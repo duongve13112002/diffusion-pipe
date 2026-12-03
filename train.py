@@ -52,7 +52,7 @@ from utils.lora_plus import NAME as LORA_PLUS, apply_lora_plus_config_defaults, 
 from utils.param_groups import check_resumed_param_groups, group_names, split_2d_param_groups
 from utils.ema import ParameterEMA, apply_ema_config_defaults, load_ema_checkpoint, load_ema_weights
 from utils.optimizer_factory import resolve_optimizer_class
-from utils.step_stats import LossAverage, StepStats
+from utils.step_stats import LossAverage, StepStats, step_timing
 from utils.pipeline_optim import (DummyOptimizer, check_pipeline_optimizer, check_prodigy_learning_rates,
                                   pipeline_collective, sync_prodigy)
 
@@ -1419,6 +1419,7 @@ if __name__ == '__main__':
               + (f', max_steps {config["max_steps"]}' if 'max_steps' in config else '')
               + '): nothing left to train. Raise epochs or max_steps to continue it.')
     while not already_complete:
+        step_started = time.monotonic()
         model_engine.reset_activation_shape()
         if teacher_pipeline is not None:
             # The teacher engine runs over this step's micro batches first, on every rank, and the last stage's
@@ -1482,6 +1483,7 @@ if __name__ == '__main__':
         if ema is not None and not step_skipped:
             ema.update(step)
         train_dataloader.sync_epoch()
+        step_seconds = time.monotonic() - step_started
 
         # Before process_epoch, whose checkpoint must not carry the finished epoch's losses into
         # the next one.
@@ -1503,6 +1505,8 @@ if __name__ == '__main__':
             extra_scalars = {**extra_scalars, **outlier_decay.log_scalars()}
         # .get, because steps_per_print is read straight into the DeepSpeed config dict and is
         # never setdefault-ed onto config itself.
+        if is_main_process():
+            extra_scalars = {**extra_scalars, **step_timing(step_seconds, model_engine.train_batch_size())}
         if is_main_process() and (extra_scalars or stats) and step % steps_per_print == 0:
             # Echoed to the console as well as Tensorboard. A run on a cluster usually has no
             # Tensorboard to hand, and a number nobody can see is not much better than no number:

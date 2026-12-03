@@ -20,6 +20,15 @@ from deepspeed.accelerator import get_accelerator
 from utils.patches import counts_in_norm
 
 
+def step_timing(seconds, batch_size):
+    """train/step_time and train/samples_per_sec of one step from its wall-clock seconds, which cover everything the
+    step does: reading the batches, the [teacher]'s forward and the student's train_batch. DeepSpeed's own `iter time`
+    / `samples/sec` line times only train_batch, so it leaves the teacher's forward out and reads higher than the
+    run's real speed while a [teacher] is on."""
+    seconds = max(float(seconds), 1e-9)
+    return {'train/step_time': seconds, 'train/samples_per_sec': batch_size / seconds}
+
+
 class StepStats:
     def __init__(self, engine, log_update_norm, gradient_release=False):
         self.engine = engine

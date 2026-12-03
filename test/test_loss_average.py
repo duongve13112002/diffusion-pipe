@@ -86,3 +86,17 @@ def test_the_checkpoint_carries_the_averages(tmp_path, monkeypatch, kept):
     resumed.load_state_dict(engine.client_state['loss_average'])
     assert resumed.average() == pytest.approx(4.0)
     assert resumed.end_epoch() == pytest.approx(3.0)
+
+
+def test_step_timing_reports_the_whole_steps_speed():
+    from utils.step_stats import step_timing
+    assert step_timing(45.6, 64) == {'train/step_time': 45.6, 'train/samples_per_sec': pytest.approx(64 / 45.6)}
+    assert step_timing(0, 64)['train/samples_per_sec'] > 0
+
+
+def test_train_py_times_the_step_from_before_the_teacher_to_after_the_student():
+    from pathlib import Path
+    source = (Path(__file__).resolve().parent.parent / 'train.py').read_text().split("if __name__ == '__main__':", 1)[1]
+    assert source.index('step_started = time.monotonic()') < source.index('teacher_pipeline.attach(')
+    assert source.index('model_engine.train_batch(iterator)') < source.index('step_seconds = time.monotonic() - step_started')
+    assert 'step_timing(step_seconds, model_engine.train_batch_size())' in source

@@ -312,6 +312,11 @@ Every `logging_steps` steps Tensorboard (and wandb) get, besides `train/loss`, t
   loss depends more on the timesteps and noise it drew than on the weights, so it jumps around; the average is
   the one to read for whether the loss is still going down. `train/epoch_loss`, logged at the end of each epoch,
   is the average over the epoch. The checkpoint carries both, so a resumed run goes on with them.
+- `train/step_time` and `train/samples_per_sec`: the wall-clock seconds of the whole step (reading the batches, the
+  `[teacher]`'s forward, the student's step) and the samples per second they make. DeepSpeed's own `steps: ... iter
+  time (s) ... samples/sec` line times only `train_batch`: with a `[teacher]` on a pipeline it leaves the teacher's
+  forward out, and with a MOSS-Image teacher it also leaves out the captions' text encoder pass, which the student
+  reuses from the teacher's. When the teacher ends, `iter time` therefore goes up while `step_time` goes down.
 - `train/grad_norm`: the norm of the whole model's gradient before clipping, over every pipeline stage. This is
   the number `gradient_clipping` is compared with.
 - `train/grad_clipped`: 1 on the steps that were clipped, 0 otherwise (with `gradient_clipping` above 0), so
