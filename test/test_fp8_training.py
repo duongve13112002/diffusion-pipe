@@ -1682,3 +1682,15 @@ def test_the_check_tool_fails_an_unsupported_mxfp8_call_that_did_not_come_out_as
     check_tool.check_attention(report, 'mxfp8')
     assert report.records[1][1] is False and report.lines[1].startswith('FAIL')
     assert 'counted: False' in report.lines[1]
+
+
+def test_the_check_tool_passes_a_training_variant_only_where_fp8_ran_in_what_it_asked(check_tool):
+    losses = [1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4]
+    verdict = check_tool.training_verdict
+    assert verdict('fp8 Linear', losses, 0.6, 10, 0) == (True, True)
+    assert verdict('fp8 Linear + attention', losses, 0.6, 10, 4) == (True, True)
+    # every attention site went off (TE refused): bf16 attention passes the loss check, the variant does not
+    assert verdict('fp8 Linear (mxfp8) + attention (mxfp8)', losses, 0.6, 10, 0) == (False, False)
+    assert verdict('fp8 Linear', losses, 0.6, 0, 0)[0] is False                 # no Linear call ran fp8
+    assert verdict('fp8 Linear', losses[:-1] + [0.9], 0.6, 10, 0)[0] is False   # learns worse than bf16
+    assert verdict('fp8 Linear', losses[:-1] + [float('nan')], 0.6, 10, 0)[0] is False

@@ -604,6 +604,16 @@ def train_steps(model, optimizer, batches, measure_from):
     return losses, statistics.median(times)
 
 
+def training_verdict(variant, losses, bf16_tail, linear_calls, attention_calls):
+    """(passes, attention ran fp8) for a variant: finite, learning as bf16 does (the end loss within 10%
+    of bf16's), and fp8 where it was asked for: a layer or site where TE failed runs bf16 and would
+    pass the loss check on its own."""
+    attention_ran = 'attention' not in variant or attention_calls > 0
+    finite = all(math.isfinite(x) for x in losses)
+    tail = statistics.mean(losses[-5:])
+    return finite and tail <= bf16_tail * 1.1 + 1e-4 and linear_calls > 0 and attention_ran, attention_ran
+
+
 def check_training(report, quick, steps, mxfp8=False, attention_mxfp8=False):
     dim, heads, depth, seq = (1536, 12, 2, 2048) if quick else (3072, 24, 4, 4096)
     report.line(f'  {depth} blocks of width {dim} ({heads} heads of 128), {seq} tokens, activation checkpointing; '
@@ -641,11 +651,7 @@ def check_training(report, quick, steps, mxfp8=False, attention_mxfp8=False):
             if variant == 'bf16':
                 continue
             v_tail = statistics.mean(v_losses[-5:])
-            finite = all(math.isfinite(x) for x in v_losses)
-            # fp8 should learn as bf16 does: the end loss within 10% of bf16's.
-            # a site where TE failed runs bf16 and would pass the loss check on its own
-            attention_ran = 'attention' not in variant or attention_calls[variant] > 0
-            ok = finite and v_tail <= tail * 1.1 + 1e-4 and fp8_calls[variant] > 0 and attention_ran
+            ok, attention_ran = training_verdict(variant, v_losses, tail, fp8_calls[variant], attention_calls[variant])
             report.line(f'{"PASS" if ok else "FAIL"}  {training}, {variant}: {v_ms:.1f} ms/step ({ms / v_ms:.2f}x bf16), '
                         f'loss {v_losses[0]:.4f} -> {v_tail:.4f}'
                         + ('' if fp8_calls[variant] else '; NO Linear call ran fp8, see the [fp8] lines')
