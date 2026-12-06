@@ -1,7 +1,8 @@
 """FP8 training with NVIDIA Transformer Engine (TE): the `[fp8_training]` table.
 
     [fp8_training]
-    recipe = 'block'               # 'block' (1x128 / 128x128 block scales) or 'current' (one scale per tensor)
+    recipe = 'block'               # 'block' (1x128 / 128x128 block scales), 'current' (one scale per tensor) or
+                                   # 'mxfp8' (1x32 block scales, Blackwell data-center GPUs)
     weights = 'dequantize'         # or 'direct': base weights stored as e4m3 go into the fp8 GEMM as they are
     exclude = ['adaLN', 'proj_out']  # regexes on module names that stay in bf16
     cache_frozen_weights = false   # keep the fp8 copy of frozen base weights between steps (adapters only)
@@ -16,25 +17,33 @@ or `fp8_target_modules` where a model sets its own) is replaced by Fp8Linear bef
 built. Fp8Linear keeps the layer's weight and bias Parameters, so LoRA, LoKr, DoRA, OPLoRA and
 full fine-tuning wrap or train it as before, and checkpoints and saved adapters do not change. Its
 forward hands the GEMM to a te.Linear, which quantizes input and weight to fp8, runs the fp8 GEMM
-and, in the backward, the dgrad and (for trained weights) wgrad GEMMs in fp8 as well. Both recipes
-compute their scales from the tensor being quantized, so a recomputation under activation
+and, in the backward, the dgrad and (for trained weights) wgrad GEMMs in fp8 as well. All three
+recipes compute their scales from the tensor being quantized, so a recomputation under activation
 checkpointing gives the forward's numbers again.
+
+recipe = 'mxfp8' is TE's MXFP8BlockScaling: every group of 32 consecutive values has its own power
+of two scale (E8M0), activations, weights and gradients all in e4m3. It needs a data-center
+Blackwell GPU (compute capability 10.x: B200, GB200, B300); TE refuses it on Hopper and on the
+workstation / consumer Blackwell GPUs (12.x: RTX 50 series, RTX PRO 6000), and check() passes TE's
+reason on.
 
 TE runs a GEMM in fp8 only when every dimension it reduces over is a multiple of 16: in_features
 (forward), out_features (input gradient) and the tokens, all dimensions but the last (weight
 gradient). A smaller multiple passes the forward and fails in the backward (block scaling:
-"Leading dimension requirement on NVTE_BLOCK_SCALING GEMM. Caller must pad."). Layers whose
-weight does not fit stay bf16 for good. A call whose token count is not a multiple of 16 (packed
-text of any caption length, as in MiniMax H3) gets zero rows up to the next multiple, which add
-nothing to the weight gradient, and its extra output rows are cut; such calls are counted.
+"Leading dimension requirement on NVTE_BLOCK_SCALING GEMM. Caller must pad."). MXFP8 wants
+multiples of 32 (its block size) for the same three dimensions. Layers whose weight does not fit
+stay bf16 for good. A call whose token count is not a multiple of 16 (32 with mxfp8) (packed text
+of any caption length, as in MiniMax H3) gets zero rows up to the next multiple, which add nothing
+to the weight gradient, and its extra output rows are cut; such calls are counted.
 
 `weights` decides what happens to base weights stored in fp8 or another quantized format:
 'dequantize' (the default) turns them into the model dtype at load, so they take the same path as
 bf16 weights. 'direct' keeps an e4m3 weight with one scale per tensor (ComfyUI `float8_e4m3fn`
 checkpoints, or `transformer_dtype = 'float8'`, scale 1) as it is and gives it to the fp8 GEMM
 without quantizing it again; those layers use the 'current' recipe whatever `recipe` says (TE
-pairs a per-tensor fp8 weight with per-tensor scaling only). Other formats (mxfp8, nvfp4, int8,
-w4a4, e5m2) are dequantized in either mode.
+pairs a per-tensor fp8 weight with per-tensor scaling only, so recipe = 'mxfp8' leaves them on
+'current' as well). Other formats (mxfp8, nvfp4, int8, w4a4, e5m2) are dequantized in either mode:
+a checkpoint stored as mxfp8 trains with recipe = 'block' or 'current' the same as with 'mxfp8'.
 
 Attention
 ---------
@@ -72,7 +81,7 @@ import torch.nn.functional as F
 from utils.common import warn_ignored
 
 TABLE = 'fp8_training'
-RECIPES = ('block', 'current')
+RECIPES = ('block', 'current', 'mxfp8')
 WEIGHT_MODES = ('dequantize', 'direct')
 DEFAULTS = {
     'recipe': 'block',
@@ -83,6 +92,11 @@ DEFAULTS = {
     'attention_amax_history': 16,
     'attention_min_tokens': 8192,
 }
+# What a recipe's GEMMs need the dimensions to be a multiple of: 16 for TE's per-tensor and 128 x 128 block
+# scaling, 32 (the scaling block) for MXFP8.
+ALIGNMENT = {'block': 16, 'current': 16, 'mxfp8': 32}
+# Blackwell data-center GPUs (compute capability 10.x) and the CUDA that has MXFP8 GEMMs in cuBLAS.
+MXFP8_MIN_CUDA = (12, 8)
 # fp8 attention pays off only on long sequences: on H200 (TE 2.20, cuDNN 9.20) 4096 tokens ran at
 # 0.36x the speed of cuDNN's bf16 attention, 16384 at 1.06x, two of 8192 at 1.31x.
 ATTENTION_MODES = (False, True, 'auto')
@@ -264,6 +278,17 @@ class TransformerEngineBackend:
                     f"[{TABLE}] recipe = 'block' cannot run here: {reason} (PyTorch's CUDA is {torch.version.cuda}; "
                     "block scaling needs Hopper and CUDA 12.9 or newer). Set recipe = 'current' (one scale per "
                     "tensor), which runs on every fp8 GPU")
+        if settings.recipe == 'mxfp8':
+            ok, reason = self.te.is_mxfp8_available(return_reason=True)
+            cuda = tuple(int(part) for part in (torch.version.cuda or '0.0').split('.')[:2])
+            if ok and cuda < MXFP8_MIN_CUDA:
+                ok, reason = False, f'MXFP8 GEMMs need CUDA {MXFP8_MIN_CUDA[0]}.{MXFP8_MIN_CUDA[1]} or newer'
+            if not ok:
+                raise RuntimeError(
+                    f"[{TABLE}] recipe = 'mxfp8' cannot run here: {reason} (PyTorch's CUDA is {torch.version.cuda}; "
+                    f"{gpu} has compute capability {major}.{minor}). MXFP8 runs on data-center Blackwell GPUs "
+                    "(B200, GB200, B300); Transformer Engine does not support it on Hopper or on RTX 50 / RTX PRO "
+                    "6000. Set recipe = 'block' (Hopper and newer) or 'current' (every fp8 GPU)")
         if settings.attention and (major, minor) < (9, 0):
             raise RuntimeError(f"[{TABLE}] attention = {settings.attention!r}: {gpu} (compute capability {major}.{minor}) has no "
                                "cuDNN fp8 attention for training; it needs Hopper (9.0) or newer. Turn attention off")
@@ -275,6 +300,9 @@ class TransformerEngineBackend:
                 self._recipes[name] = r.Float8BlockScaling(fp8_format=r.Format.E4M3)
             elif name == 'current':
                 self._recipes[name] = r.Float8CurrentScaling(fp8_format=r.Format.HYBRID)
+            elif name == 'mxfp8':
+                # E4M3 for the gradients too: the 1x32 scales keep their range, as with 'block'.
+                self._recipes[name] = r.MXFP8BlockScaling(fp8_format=r.Format.E4M3)
             else:
                 raise ValueError(name)
         return self._recipes[name]
@@ -522,11 +550,13 @@ class Fp8Linear(nn.Linear):
                                           f'{tuple(x.shape)}); further ones are counted')
             return self._bf16(x)
         tokens = x.numel() // x.shape[-1]
-        pad = -tokens % 16
+        align = ALIGNMENT[self.fp8_recipe]
+        pad = -tokens % align
         try:
             if pad:
                 # The weight-gradient GEMM reduces over the tokens, which TE needs to be a multiple
-                # of 16 ("Caller must pad"): zero rows add nothing to it, and their output is cut.
+                # of 16 (32 for mxfp8; "Caller must pad"): zero rows add nothing to it, and their
+                # output is cut.
                 rows = F.pad(x.reshape(tokens, x.shape[-1]), (0, 0, 0, pad))
                 out = self._fp8(rows)[:tokens].reshape(*x.shape[:-1], self.out_features)
             else:
@@ -542,7 +572,7 @@ class Fp8Linear(nn.Linear):
         self.fp8_ok = True
         _linear_counts['fp8'] += 1
         if pad:
-            _linear_counts['fp8 calls padded to a multiple of 16 tokens'] += 1
+            _linear_counts[f'fp8 calls padded to a multiple of {align} tokens'] += 1
         return out
 
     def _fp8(self, x):
@@ -664,17 +694,20 @@ def convert(target_model, classes, dtype, keep=()):
         if any(p.search(name) for p in settings.exclude):
             summary['excluded'] += 1
             continue
-        if module.in_features % 16 or module.out_features % 16:
-            summary['unfit'] += 1
-            unfit.append(f'{name} ({module.in_features}->{module.out_features})')
-            continue
         weight = module.weight
         recipe, mode, replacement, scale_inv = settings.recipe, 'quantize', None, None
         stored = _is_quantized_tensor(weight) or weight.dtype in FP8_DTYPES
+        direct = _direct_scale(module, weight) if stored and settings.weights == 'direct' else None
+        if direct is not None:
+            # A stored per-tensor e4m3 weight goes through the 'current' recipe, whatever recipe says.
+            mode, recipe, scale_inv = 'direct', 'current', direct[1]
+        align = ALIGNMENT[recipe]
+        if module.in_features % align or module.out_features % align:
+            summary['unfit'] += 1
+            unfit.append(f'{name} ({module.in_features}->{module.out_features})')
+            continue
         if stored:
-            direct = _direct_scale(module, weight) if settings.weights == 'direct' else None
             if direct is not None:
-                mode, recipe, scale_inv = 'direct', 'current', direct[1]
                 summary['direct'] += 1
             else:
                 replacement = _dequantize(module, weight, dtype)
@@ -702,7 +735,7 @@ def convert(target_model, classes, dtype, keep=()):
         line += f"; {summary['excluded']} excluded by exclude"
     if unfit:
         line += (f"; {len(unfit)} stay bf16, their sizes do not fit TE's fp8 GEMM (in_features and out_features "
-                 f"multiples of 16): {', '.join(unfit[:4])}{', ...' if len(unfit) > 4 else ''}")
+                 f"multiples of {ALIGNMENT[settings.recipe]}): {', '.join(unfit[:4])}{', ...' if len(unfit) > 4 else ''}")
     _print(line)
     if summary['fp8'] == 0:
         raise ValueError(f'[{TABLE}] found no Linear layer to run in fp8 in the {", ".join(classes)} blocks')
@@ -1100,10 +1133,12 @@ def report():
         if not _is_main():
             continue
         fp8 = totals.pop('fp8', 0)
-        padded = totals.pop('fp8 calls padded to a multiple of 16 tokens', 0)
+        padded = {align: totals.pop(f'fp8 calls padded to a multiple of {align} tokens', 0)
+                  for align in sorted(set(ALIGNMENT.values()))}
         line = f'so far, all ranks: {fp8} {what} calls ran fp8'
+        padded = [f'{n} of them padded to a multiple of {align} tokens' for align, n in padded.items() if n]
         if padded:
-            line += f' ({padded} of them padded to a multiple of 16 tokens)'
+            line += f' ({", ".join(padded)})'
         if totals:
             line += '; without fp8: ' + ', '.join(f'{n} {reason}' for reason, n in totals.most_common())
         _print(line)

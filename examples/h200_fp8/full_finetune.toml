@@ -101,7 +101,8 @@ attention = 'flash3'
 
 [fp8_training]
 # Block scaling is the closest to bf16 and runs on Hopper with CUDA 12.9 or newer. If startup says
-# it cannot run, use 'current'.
+# it cannot run, use 'current'. On a data-center Blackwell GPU (B200 / GB200 / B300, CUDA 12.8+) 'mxfp8'
+# (a scale per 32 values) is the format its tensor cores run natively.
 recipe = 'block'
 # A full fine-tune trains the base weights, so they are bf16 and quantized at every step:
 # 'direct' and cache_frozen_weights apply to adapters only.

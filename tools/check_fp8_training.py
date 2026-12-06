@@ -12,9 +12,10 @@ needed: every check uses random tensors.
 
 What it checks:
   1. environment: Python, torch, CUDA, cuDNN, driver, GPU, Transformer Engine, and what
-     utils/fp8_training.py's own start-up check says for recipe 'block' and 'current' and for
-     attention;
-  2. Linear layers (Fp8Linear, the layer train.py puts in the transformer blocks) for both recipes:
+     utils/fp8_training.py's own start-up check says for recipe 'block', 'current' and 'mxfp8' (the
+     last needs a data-center Blackwell GPU) and for attention;
+  2. Linear layers (Fp8Linear, the layer train.py puts in the transformer blocks) for every recipe
+     this GPU can run:
      output, input gradient and weight gradient against a float32 reference, next to bf16's own
      error; a frozen weight (adapters) with and without cache_frozen_weights; weights = 'direct'
      with a stored e4m3 weight; and that a call with a token count TE cannot take runs bf16;
@@ -119,6 +120,7 @@ def check_environment(report):
     report.results['environment'].update(info)
     usable = {}
     for name, table in (("recipe 'block'", {}), ("recipe 'current'", {'recipe': 'current'}),
+                        ("recipe 'mxfp8'", {'recipe': 'mxfp8'}),
                         ('attention', {'recipe': 'current', 'attention': True})):
         try:
             fp8_training.check_environment(fp8_config(**table))
@@ -214,15 +216,17 @@ def check_linear(report, recipes):
     compare_linear(report, "weights = 'direct', stored e4m3, 4096x3072->3072", layer, x, grad,
                    data.float() * scale, False, bf16=False)
 
-    # 520 tokens (a multiple of 8, not 16): TE's weight-gradient GEMM needs a multiple of 16, so the
-    # rows are padded with zeros to 528; the result must match an unpadded reference.
+    # 520 tokens (a multiple of 8, not 16): TE's weight-gradient GEMM needs a multiple of 16 (32 for
+    # mxfp8), so the rows are padded with zeros to 528 (544); the result must match an unpadded reference.
     for recipe in recipes:
+        align = fp8_training.ALIGNMENT[recipe]
+        key = f'fp8 calls padded to a multiple of {align} tokens'
         layer = linear_layer(recipe, 1536, 8960)
         x, grad = gen(520, 1536, seed=3), gen(520, 8960, seed=4, scale=1e-3)
-        padded_before = fp8_training.counts()[0].get('fp8 calls padded to a multiple of 16 tokens', 0)
-        compare_linear(report, f'{recipe}, full fine-tune, 520 tokens (padded to 528) x1536->8960', layer, x, grad,
-                       layer.weight, True)
-        if fp8_training.counts()[0].get('fp8 calls padded to a multiple of 16 tokens', 0) != padded_before + 1:
+        padded_before = fp8_training.counts()[0].get(key, 0)
+        compare_linear(report, f'{recipe}, full fine-tune, 520 tokens (padded to {520 + -520 % align}) x1536->8960',
+                       layer, x, grad, layer.weight, True)
+        if fp8_training.counts()[0].get(key, 0) != padded_before + 1:
             report.line(f'FAIL  {recipe}: the 520-token call was not counted as padded')
             report.record({'case': f'{recipe}, padded count'}, False)
 
@@ -515,7 +519,8 @@ def build_model(base, variant, training):
     import peft
     model = copy.deepcopy(base)
     if variant != 'bf16':
-        fresh(attention=variant == 'fp8 Linear + attention')
+        fresh(attention=variant == 'fp8 Linear + attention',
+              **({'recipe': 'mxfp8'} if variant == 'fp8 Linear (mxfp8)' else {}))
         fp8_training.convert(model, ['DiTBlock'], BF16)
         if variant == 'fp8 Linear + attention':
             fp8_training._attention.hook_blocks(model, ['DiTBlock'])
@@ -547,7 +552,7 @@ def train_steps(model, optimizer, batches, measure_from):
     return losses, statistics.median(times)
 
 
-def check_training(report, quick, steps):
+def check_training(report, quick, steps, mxfp8=False):
     dim, heads, depth, seq = (1536, 12, 2, 2048) if quick else (3072, 24, 4, 4096)
     report.line(f'  {depth} blocks of width {dim} ({heads} heads of 128), {seq} tokens, activation checkpointing; '
                 f'{steps} steps; median step time from step 5 on')
@@ -561,7 +566,7 @@ def check_training(report, quick, steps):
         batches.append((x, x @ teacher))
     for training in ('LoRA', 'full fine-tune'):
         results = {}
-        for variant in ('bf16', 'fp8 Linear', 'fp8 Linear + attention'):
+        for variant in ('bf16', 'fp8 Linear', 'fp8 Linear + attention') + (('fp8 Linear (mxfp8)',) if mxfp8 else ()):
             try:
                 model, optimizer = build_model(base, variant, training)
                 results[variant] = train_steps(model, optimizer, batches, measure_from=5)
@@ -673,7 +678,7 @@ def main(argv=None):
         torch.cuda.set_device(int(os.environ.get('LOCAL_RANK', '0')))
         torch.distributed.init_process_group('nccl')
         rank = torch.distributed.get_rank()
-    else:
+    elif torch.cuda.is_available():
         torch.cuda.set_device(0)
     report = None
     if rank == 0:
@@ -704,9 +709,10 @@ def main(argv=None):
             return 1
         recipes = [r for r in fp8_training.RECIPES if usable[f"recipe '{r}'"] is None]
         if not recipes:
-            report.line('  Neither recipe can run here: nothing else to check.')
+            report.line('  No recipe can run here: nothing else to check.')
             return 1
-        fp8_training.check_environment(fp8_config(recipe=recipes[-1]))
+        # the later sections run with the last of the recipes every fp8 GPU has
+        fp8_training.check_environment(fp8_config(recipe=([r for r in recipes if r != 'mxfp8'] or recipes)[-1]))
         section(report, '2. Linear layers: error against float32', check_linear, recipes)
         if usable['attention'] is None:
             section(report, '3. fp8 attention: error against float32', check_attention)
@@ -715,7 +721,7 @@ def main(argv=None):
             if usable['attention'] is None:
                 section(report, '5. Attention speed (forward + backward)', bench_attention, args.quick, args.iterations)
         if usable['attention'] is None:
-            section(report, '6. Training a small DiT', check_training, args.quick, args.steps)
+            section(report, '6. Training a small DiT', check_training, args.quick, args.steps, 'mxfp8' in recipes)
         section(report, '7. torch.compile', check_compile)
         report.section('Summary')
         failed = len(report.failures)
