@@ -1639,6 +1639,8 @@ class MossImagePipeline(ComfyPipeline):
             size = sum(p.numel() * p.element_size() for p in copy_of_model.parameters()) / 2**30
             print(f'MOSS-Image: [teacher] keeps a frozen copy of {"the starting model" if path is None else path} '
                   f'({size:.1f} GiB) on the GPU of every rank of the first pipeline stage')
+        from utils import fp8_training
+        fp8_training.prepare_teacher([copy_of_model], self)
         return TeacherForward(copy_of_model, state, finished=self.distill_finished)
 
     def distill_finished(self):
@@ -1990,8 +1992,9 @@ class TeacherForward:
         from utils import fp8_training
 
         inputs = tuple(t.detach() for t in (x, sigma, text, mask))
-        # The adapter case runs the student's own blocks, with their fp8 layers and calibration: the teacher is bf16
-        with fp8_training.disabled(), (self.adapter_off() if self.adapter_off is not None else nullcontext()):
+        # The adapter case runs the student's own blocks, with their fp8 layers and calibration: the teacher's attention
+        # is bf16, and its Linear layers fp8 only with [fp8_training] teacher = true
+        with fp8_training.teacher_run(), (self.adapter_off() if self.adapter_off is not None else nullcontext()):
             for layer in self.layers:
                 inputs = layer(inputs)
         return inputs.detach().float()

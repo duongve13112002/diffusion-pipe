@@ -152,8 +152,9 @@ class ModelTeacher:
             raise RuntimeError('This rank holds no teacher layers (with several pipeline stages the teacher runs in the '
                                'TeacherPipeline, not here)')
         x = tuple(t.to(self.device) if torch.is_tensor(t) and self.device is not None else t for t in features)
-        # The student's fp8 attention sites count the calls of its own blocks; the teacher is plain bf16.
-        with fp8_training.disabled():
+        # The student's fp8 attention sites count the calls of its own blocks: the teacher's attention is plain bf16,
+        # and so are its Linear layers unless [fp8_training] teacher = true converted them.
+        with fp8_training.teacher_run():
             for layer in self.layers:
                 x = layer(x)
         outputs = self.select(x)
@@ -252,6 +253,9 @@ def empty_weights(layers, kept=()):
             if isinstance(source, tuple):
                 modules.extend(s for s in source if isinstance(s, torch.nn.Module))
         for m in modules:
+            if m.__dict__.get('_te') is not None:
+                # fp8_training.Fp8Linear's hidden te.Linear holds the fp8 copy of the weight cache_frozen_weights kept.
+                m.__dict__['_te'] = None
             for name, p in list(m._parameters.items()):
                 if p is not None and id(p) not in kept:
                     m._parameters[name] = torch.nn.Parameter(torch.empty(0, dtype=p.dtype), requires_grad=False)
@@ -379,7 +383,7 @@ class TeacherPipeline:
         engine.total_loss = None
         engine.total_additional_losses = None
         engine.reset_activation_shape()
-        with fp8_training.disabled():
+        with fp8_training.teacher_run():
             teacher_items = (None if items is None else
                              [(self.hooks.inputs(features, label), label) for features, label in items])
             outputs = engine.eval_batch(iter(teacher_items) if items is not None else None, compute_loss=False,

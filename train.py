@@ -810,6 +810,9 @@ if __name__ == '__main__':
                   f'(lambda = {pipeline_teacher_config.loss_weight} x decay {pipeline_teacher_config.decay!r})')
     # Before the adapter, which then wraps the fp8 layers like any Linear.
     fp8_training.prepare_model(model)
+    if teacher is not None and teacher.layers:
+        # After the student, so what the two share (a text encoder) is already converted.
+        fp8_training.prepare_teacher(teacher.layers, model)
 
     if adapter_config := config.get('adapter', None):
         model.configure_adapter(adapter_config)

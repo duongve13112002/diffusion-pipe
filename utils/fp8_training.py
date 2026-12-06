@@ -10,6 +10,9 @@
     attention_recipe = 'delayed'   # 'delayed' (scales from an amax history) or 'mxfp8' (1x32 block scales, B200)
     attention_min_tokens = 8192    # with 'auto': calls on shorter sequences run bf16
     attention_amax_history = 16    # steps of amax history behind each attention scale
+    outside_blocks = false         # also the Linear layers outside the transformer blocks (calls of 128+ tokens)
+    text_encoder = false           # also the Linear layers in the text encoders that run during training
+    teacher = false                # also the Linear layers of the [teacher] (distillation), which runs forward only
 
 Linear layers
 -------------
@@ -107,6 +110,7 @@ DEFAULTS = {
     'attention_min_tokens': 8192,
     'outside_blocks': False,
     'text_encoder': False,
+    'teacher': False,
 }
 # Linear layers outside the transformer blocks and in text encoders run fp8 only for calls of at least
 # this many tokens: a call of fewer (a timestep embedding has one token per sample) pads to 16 or 32 and
@@ -147,11 +151,17 @@ _settings = None
 _backend = None
 # Inside disabled() (sampling): everything runs bf16.
 _disabled = 0
+# Above 0 while the [teacher] runs with teacher = true: its Linear layers run fp8, its attention does not (the
+# attention call sites count the calls of the student's own blocks).
+_attention_disabled = 0
 # The active step_scope(): None outside one, else True for a training step, False for eval.
 _scope = None
 _linear_counts = collections.Counter()
 # The Linear calls of text encoders (text_encoder = true), apart: they would drown in the model's.
 _text_encoder_counts = collections.Counter()
+# The Linear calls of the [teacher] (teacher = true), apart for the same reason.
+_teacher_counts = collections.Counter()
+_KIND_COUNTS = {'model': _linear_counts, 'text encoder': _text_encoder_counts, 'teacher': _teacher_counts}
 _attention_counts = collections.Counter()
 _noted = set()
 
@@ -172,6 +182,7 @@ class Settings:
         self.attention_min_tokens = table['attention_min_tokens'] if table['attention'] == 'auto' else 0
         self.outside_blocks = table['outside_blocks']
         self.text_encoder = table['text_encoder']
+        self.teacher = table['teacher']
 
 
 def apply_fp8_training_config_defaults(config):
@@ -225,9 +236,11 @@ def apply_fp8_training_config_defaults(config):
     elif 'attention_amax_history' in given and table['attention_recipe'] == 'mxfp8':
         warn_ignored(f"[{TABLE}] attention_amax_history is ignored: attention_recipe = 'mxfp8' keeps no amax history")
 
-    for key in ('outside_blocks', 'text_encoder'):
+    for key in ('outside_blocks', 'text_encoder', 'teacher'):
         if not isinstance(table[key], bool):
             raise ValueError(f'[{TABLE}] {key} must be true or false, got {table[key]!r}')
+    if table['teacher'] and 'teacher' not in config:
+        warn_ignored(f"[{TABLE}] teacher is ignored: this config has no [teacher] table, so no teacher runs")
 
     has_adapter = 'adapter' in config
     if table['weights'] == 'direct' and not has_adapter:
@@ -568,6 +581,22 @@ def disabled():
 
 
 @contextlib.contextmanager
+def teacher_run():
+    """Wraps one run of the [teacher]: bf16 for everything, or, with teacher = true, bf16 attention only
+    (its Linear layers were converted by prepare_teacher and run fp8)."""
+    global _attention_disabled
+    if _settings is not None and _settings.teacher:
+        _attention_disabled += 1
+        try:
+            yield
+        finally:
+            _attention_disabled -= 1
+    else:
+        with disabled():
+            yield
+
+
+@contextlib.contextmanager
 def step_scope(training):
     """Wraps one training step (training=True) or one eval batch: fp8 attention runs only inside,
     with the same scales throughout; a training step's end updates them and starts the call sites
@@ -693,7 +722,7 @@ class Fp8Linear(nn.Linear):
         return None
 
     def forward(self, x):
-        counts = _text_encoder_counts if self.fp8_kind == 'text encoder' else _linear_counts
+        counts = _KIND_COUNTS[self.fp8_kind]
         reason = self._skip_reason(x)
         if reason:
             _note(counts, reason, f'Linear calls that run bf16: {reason} (first: {self.fp8_name}, input '
@@ -891,12 +920,13 @@ def _unfit_text(unfit, direct=0):
             f"multiples of {multiple}): {', '.join(unfit[:4])}{', ...' if len(unfit) > 4 else ''}")
 
 
-def convert(target_model, classes, dtype, keep=(), outside=False):
+def convert(target_model, classes, dtype, keep=(), outside=False, label=None, kind='model'):
     """Replaces the Linear layers inside the blocks of `target_model` whose class name is in
     `classes`; returns a summary Counter. Layers whose name matches a regex of `keep` (the model's
     fp8_keep_modules) stay as they are whatever `exclude` says. With `outside`, the Linear layers
     outside those blocks are replaced too, running fp8 only for calls of SMALL_CALL_TOKENS tokens or
-    more."""
+    more. `label` names a model that is not the student (the teacher): a stored quantized weight stays
+    as it is there unless weights = 'direct', and a model without a layer to convert is a warning."""
     settings = _settings
     names = []
     for block_name, block in target_model.named_modules():
@@ -911,16 +941,19 @@ def convert(target_model, classes, dtype, keep=(), outside=False):
         outside_names = [name for name, module in target_model.named_modules()
                          if isinstance(module, nn.Linear) and not isinstance(module, Fp8Linear)
                          and name not in inside]
-    summary, formats, unfit, skipped = _convert_layers(target_model, names, dtype, keep, settings.exclude)
+    summary, formats, unfit, skipped = _convert_layers(target_model, names, dtype, keep, settings.exclude,
+                                                       keep_stored=label is not None, kind=kind)
     if outside_names:
         extra, extra_formats, extra_unfit, extra_skipped = _convert_layers(
-            target_model, outside_names, dtype, keep, settings.exclude, min_tokens=SMALL_CALL_TOKENS)
+            target_model, outside_names, dtype, keep, settings.exclude, min_tokens=SMALL_CALL_TOKENS,
+            keep_stored=label is not None, kind=kind)
         summary['outside'] = extra['fp8']
         summary.update(extra)
         formats.update(extra_formats)
         unfit += extra_unfit
         skipped.update(extra_skipped)
-    line = f"{summary['fp8']} Linear layers run their GEMMs in fp8 (recipe '{settings.recipe}'"
+    line = (f"{summary['fp8']} Linear layers" + (f' of the {label}' if label else '')
+            + f" run their GEMMs in fp8 (recipe '{settings.recipe}'")
     if summary['direct']:
         line += f", {summary['direct']} of them from their stored e4m3 weights with recipe 'current'"
     line += ')'
@@ -940,8 +973,25 @@ def convert(target_model, classes, dtype, keep=(), outside=False):
         line += '; ' + _skipped_text(skipped)
     _print(line)
     if summary['fp8'] == 0:
+        if label:
+            _print(f'WARNING: no Linear layer of the {label} runs in fp8 (none in its {", ".join(classes)} blocks fits)')
+            return summary
         raise ValueError(f'[{TABLE}] found no Linear layer to run in fp8 in the {", ".join(classes)} blocks')
     return summary
+
+
+def prepare_teacher(layers, model):
+    """teacher = true: the Linear layers of the frozen [teacher] copy (a list of layers, or modules) run fp8 as the
+    student's do, forward only. Called after prepare_model, so a module the teacher shares with the student (a
+    text encoder both hold) is already converted and stays as it is. Layers that are plain functions are skipped."""
+    if _settings is None or not _settings.teacher:
+        return None
+    modules = [m for m in layers if isinstance(m, nn.Module)]
+    if not modules:
+        return None
+    keep = [re.compile(p) for p in getattr(model, 'fp8_keep_modules', ())]
+    return convert(nn.ModuleList(modules), target_classes(model), model.model_config['dtype'], keep,
+                   outside=_settings.outside_blocks, label='teacher', kind='teacher')
 
 
 def _layer_stack_linears(module):
@@ -1150,7 +1200,7 @@ class AttentionSites:
 
     def skip(self, reason, q, fallback):
         """fallback(), counting the call when it would otherwise have been a candidate."""
-        if not (_disabled or _scope is None or self.running):
+        if not (_disabled or _attention_disabled or _scope is None or self.running):
             self._skip(reason, q)
         return fallback()
 
@@ -1160,7 +1210,7 @@ class AttentionSites:
 
         post() turns TE's output into the layout fallback() returns; observe is the (q, k, v)
         fallback() computes from, when not these (the calibration hooks their gradients)."""
-        if _disabled or _scope is None or self.running:
+        if _disabled or _attention_disabled or _scope is None or self.running:
             return fallback()
         self.running = True
         try:
@@ -1405,8 +1455,9 @@ def text_encoder_counts():
 
 def reset(backend=None):
     """Back to the state of a fresh process (fp8 off), with `backend` as the TE wrapper."""
-    global _settings, _backend, _disabled, _scope, _attention
+    global _settings, _backend, _disabled, _attention_disabled, _scope, _attention
     _settings, _backend, _disabled, _scope = None, backend, 0, None
+    _attention_disabled = 0
     _attention = AttentionSites()
     reset_counts()
 
@@ -1414,6 +1465,7 @@ def reset(backend=None):
 def reset_counts():
     _linear_counts.clear()
     _text_encoder_counts.clear()
+    _teacher_counts.clear()
     _attention_counts.clear()
     _noted.clear()
 
@@ -1439,8 +1491,8 @@ def report():
     if _settings is None:
         return
     for what, counter in (('Linear', _linear_counts), ('text encoder Linear', _text_encoder_counts),
-                          ('attention', _attention_counts)):
-        if what == 'text encoder Linear' and not _settings.text_encoder:
+                          ('teacher Linear', _teacher_counts), ('attention', _attention_counts)):
+        if not {'text encoder Linear': _settings.text_encoder, 'teacher Linear': _settings.teacher}.get(what, True):
             continue
         if what == 'attention':
             if not _settings.attention_requested:
@@ -1455,8 +1507,8 @@ def report():
         if not _is_main():
             continue
         fp8 = totals.pop('fp8', 0)
-        if what == 'text encoder Linear' and not fp8 and not totals:
-            continue            # no encoder call yet (the first batch has not come, or none runs in training)
+        if what in ('text encoder Linear', 'teacher Linear') and not fp8 and not totals:
+            continue            # no call yet (the first batch has not come, or none runs in this process)
         padded = {align: totals.pop(f'fp8 calls padded to a multiple of {align} tokens', 0)
                   for align in sorted(set(ALIGNMENT.values()))}
         line = f'so far, all ranks: {fp8} {what} calls ran fp8'

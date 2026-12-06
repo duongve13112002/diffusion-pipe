@@ -23,6 +23,9 @@ What it checks:
      more) and text_encoder (the Linear layers in a text encoder's layer stacks): they run fp8 on a
      long call, bf16 on a short one, and stay close to float32 (forward only; SDXL's trained
      encoders also run backward through these layers, which section 2's layers show);
+  2c. [fp8_training] teacher (the Linear layers of the frozen [teacher], forward only, attention bf16):
+     the teacher's output against float32 next to a bf16 teacher's own error, which is how much the
+     fp8 teacher moves the target the student is pulled toward;
   3. fp8 attention through the SDPA replacement and the flash-attn entry points: no mask, causal,
      key padding (also with masked keys in the middle), GQA, head sizes 64 / 128, packed varlen
      (thd, run padded before Blackwell); the bf16 calibration step, then
@@ -81,6 +84,8 @@ RECOMPUTE_LIMIT = 1e-2
 
 def fp8_config(**table):
     config = {'model': {'type': 'check'}, 'adapter': {'type': 'lora'}, 'fp8_training': dict(table)}
+    if table.get('teacher'):
+        config['teacher'] = {}
     fp8_training.apply_fp8_training_config_defaults(config)
     return config
 
@@ -662,6 +667,36 @@ def check_outside_blocks_and_text_encoder(report, recipes):
             report.record({'case': f'text_encoder {recipe}', 'crash': traceback.format_exc()}, False)
 
 
+def check_teacher(report, recipes):
+    """[fp8_training] teacher: a frozen copy of a model run under teacher_run() with its blocks converted by
+    prepare_teacher: the four layers of each block run fp8 (counted as the teacher's), attention does not,
+    and the output stays close to float32; a bf16 copy's error is printed beside it."""
+    import types
+    for recipe in recipes:
+        try:
+            fresh(recipe=recipe, teacher=True)
+            torch.manual_seed(2)
+            model = TinyDiT(1024, 8, 2, checkpointing=False).to(DEVICE, BF16).requires_grad_(False).eval()
+            reference = copy.deepcopy(model).float()
+            plain = copy.deepcopy(model)
+            owner = types.SimpleNamespace(adapter_target_modules=['DiTBlock'], model_config={'dtype': BF16})
+            summary = fp8_training.prepare_teacher([model], owner)
+            x = gen(1, 2048, 1024)
+            with torch.no_grad():
+                with fp8_training.teacher_run():
+                    out = model(x)
+                expected = reference(x.float())
+                error, bf16_error = rel_error(out, expected), rel_error(plain(x), expected)
+            ran = fp8_training._teacher_counts.get('fp8', 0)
+            ok = summary['fp8'] == 8 and ran == 8 and error <= LINEAR_LIMIT * 2
+            report.line(f"{'PASS' if ok else 'FAIL'}  recipe {recipe!r}, teacher: {summary['fp8']} layers converted, "
+                        f'{ran} of 8 calls ran fp8; output vs float32 {error:.4f} (a bf16 teacher: {bf16_error:.4f})')
+            report.record({'case': f'teacher {recipe}', 'error': error, 'bf16_error': bf16_error, 'ran_fp8': ran}, ok)
+        except Exception:
+            report.line(f'FAIL  recipe {recipe!r}, teacher: crashed\n' + traceback.format_exc())
+            report.record({'case': f'teacher {recipe}', 'crash': traceback.format_exc()}, False)
+
+
 def build_model(base, variant, training):
     """A copy of `base` set up as train.py would: fp8 conversion before the adapter."""
     import peft
@@ -888,6 +923,7 @@ def main(argv=None):
         fp8_training.check_environment(fp8_config(recipe=RECIPE))
         section(report, '2. Linear layers: error against float32', check_linear, recipes)
         section(report, '2b. outside_blocks and text_encoder', check_outside_blocks_and_text_encoder, recipes)
+        section(report, '2c. teacher', check_teacher, recipes)
         if usable['attention'] is None:
             section(report, '3. fp8 attention: error against float32', check_attention)
         if usable['attention mxfp8'] is None:
