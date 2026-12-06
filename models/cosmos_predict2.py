@@ -1308,6 +1308,12 @@ class CosmosPredict2Pipeline(BasePipeline):
     def fp8_text_encoders(self):
         return [] if self.cache_text_embeddings else [('text_encoder', self.text_encoder)]
 
+    def fp8_teacher_unsupported(self):
+        if self.teacher_cfg.enabled:
+            return ('the stock-Anima [teacher] (transformer_path / llm_path) runs under TeacherGuide with one pipeline '
+                    'stage and as the teacher pipeline with several, and with an LLM and a DiT of its own: it stays bf16')
+        return None
+
     def free_unused_text_encoder(self, engine):
         if not self.cache_text_embeddings:
             free_text_encoder_off_first_stage(self.text_encoder, engine)

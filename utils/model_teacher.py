@@ -253,7 +253,8 @@ def empty_weights(layers, kept=()):
             if isinstance(source, tuple):
                 modules.extend(s for s in source if isinstance(s, torch.nn.Module))
         for m in modules:
-            if m.__dict__.get('_te') is not None:
+            if m.__dict__.get('_te') is not None and not any(
+                    id(p) in kept for p in m._parameters.values() if p is not None):
                 # fp8_training.Fp8Linear's hidden te.Linear holds the fp8 copy of the weight cache_frozen_weights kept.
                 m.__dict__['_te'] = None
             for name, p in list(m._parameters.items()):

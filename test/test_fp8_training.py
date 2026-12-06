@@ -2280,6 +2280,7 @@ def test_the_teachers_attention_calls_run_bf16_and_are_not_counted_as_the_studen
     teacher_settings(teacher=True, attention=True)
     net = attention_net()
     fp8_training.prepare_model(Pipeline(net))
+    fp8_training.prepare_teacher([TeacherChain(attention_net())], Pipeline(net))
     attention_util.install()
     x = inputs(2, 16, 32)
     train_step(net, x)
@@ -2298,6 +2299,7 @@ def test_the_teachers_attention_calls_that_fp8_cannot_take_are_not_counted_among
     teacher_settings(teacher=True, attention=True)
     net = attention_net()
     fp8_training.prepare_model(Pipeline(net))
+    fp8_training.prepare_teacher([TeacherChain(attention_net())], Pipeline(net))
     attention_util.install()
     q = inputs(1, 2, 16, 16)
     with fp8_training.teacher_run(), fp8_training.step_scope(training=True):
@@ -2308,13 +2310,18 @@ def test_the_teachers_attention_calls_that_fp8_cannot_take_are_not_counted_among
     assert dict(fp8_training._attention_counts) == {'attention dropout': 1}      # the student's own are
 
 
-def test_the_teachers_attention_is_off_and_with_teacher_off_everything_is_bf16(te):
+def test_the_teachers_attention_is_off_and_without_a_converted_teacher_everything_is_bf16(te):
     teacher_settings(teacher=True)
+    with fp8_training.teacher_run():                       # teacher = true, but no teacher was prepared: bf16 as before
+        assert fp8_training._disabled == 1 and fp8_training._attention_disabled == 0
+    pipe = Pipeline(attention_net(blocks=1))
+    fp8_training.prepare_teacher([TeacherChain(attention_net(blocks=1))], pipe)
     with fp8_training.teacher_run():
-        assert fp8_training._attention_disabled == 1 and fp8_training._disabled == 0
-    assert fp8_training._attention_disabled == 0
+        assert fp8_training._attention_disabled == 1 and fp8_training._disabled == 0 and fp8_training._teacher_depth == 1
+    assert fp8_training._attention_disabled == 0 and fp8_training._teacher_depth == 0
     fp8_training.reset(te)
-    teacher_settings()
+    teacher_settings()                                     # teacher off
+    fp8_training.prepare_teacher([TeacherChain(attention_net(blocks=1))], pipe)
     with fp8_training.teacher_run():
         assert fp8_training._disabled == 1 and fp8_training._attention_disabled == 0
     assert fp8_training._disabled == 0
@@ -2351,7 +2358,7 @@ def test_a_teacher_with_no_layer_to_convert_is_a_warning_not_an_error(te, capsys
     net = attention_net(blocks=1)
     pipe = Pipeline(net)
     assert fp8_training.prepare_teacher([TeacherChain(nn.Linear(32, 32))], pipe)['fp8'] == 0
-    assert 'WARNING: no Linear layer of the teacher runs in fp8' in capsys.readouterr().out
+    assert 'WARNING: no Linear layer of the teacher was converted to fp8' in capsys.readouterr().out
 
 
 def test_report_says_nothing_of_the_teacher_where_none_ran_or_teacher_is_off(te, capsys):
@@ -2365,7 +2372,7 @@ def test_report_says_nothing_of_the_teacher_where_none_ran_or_teacher_is_off(te,
     assert 'teacher Linear' not in capsys.readouterr().out
 
 
-def test_iris_teacher_keeps_the_shared_modulation_cores_with_outside_blocks(te, tmp_path):
+def test_iris_teacher_converts_its_blocks_and_leaves_everything_outside_them(te, tmp_path):
     from test.test_iris import make_pipeline, write_checkpoint
     write_checkpoint(tmp_path / 'ckpt')
     pipe = make_pipeline(tmp_path / 'ckpt', cache_text_embeddings=True)
@@ -2374,15 +2381,219 @@ def test_iris_teacher_keeps_the_shared_modulation_cores_with_outside_blocks(te, 
     teacher_settings(teacher=True, outside_blocks=True)
     fp8_training.prepare_model(pipe)
     summary = fp8_training.prepare_teacher(layers, pipe)
-    assert summary['fp8'] > 0 and summary['kept'] > 0
-    cores = [m for layer in layers if isinstance(layer, nn.Module) for name, m in layer.named_modules()
-             if 'modulation_cores' in name and isinstance(m, nn.Linear)]
-    assert cores and not any(isinstance(core, fp8_training.Fp8Linear) for core in cores)
+    assert summary['fp8'] > 0 and 'outside' not in summary
+    blocks = tuple(type(m) for layer in layers if isinstance(layer, nn.Module) for m in layer.modules()
+                   if type(m).__name__ in pipe.adapter_target_modules)
+    inside = {id(m) for layer in layers if isinstance(layer, nn.Module) for block in layer.modules()
+              if isinstance(block, blocks) for m in block.modules()}
+    assert blocks
+    for layer in layers:
+        if isinstance(layer, nn.Module):
+            for m in layer.modules():
+                if isinstance(m, fp8_training.Fp8Linear):
+                    assert id(m) in inside
+
+
+def test_outside_blocks_does_not_reach_a_text_encoder_a_teacher_layer_registers(te, capsys):
+    """Wan's, HiDream's and Cosmos-Predict2's first teacher layers hold the student's text encoder as a submodule
+    (and SDXL's and the stock Anima teacher's hold copies): text_encoder decides those, not the teacher key."""
+    class FirstLayer(nn.Module):
+        def __init__(self, encoder):
+            super().__init__()
+            self.text_encoder = encoder
+
+        def forward(self, features):
+            return features
+
+    teacher_settings(teacher=True, outside_blocks=True)             # text_encoder stays off
+    net = attention_net(blocks=1)
+    encoder = ToyEncoder()
+    chain = [FirstLayer(encoder), TeacherChain(copy.deepcopy(net))]
+    fp8_training.prepare_model(Pipeline(net))
+    summary = fp8_training.prepare_teacher(chain, Pipeline(net))
+    assert summary['fp8'] == 4 and 'outside' not in summary
+    assert not any(isinstance(m, fp8_training.Fp8Linear) for m in encoder.modules())
+    assert not isinstance(chain[1].net.proj_in, fp8_training.Fp8Linear)
+
+
+def test_prepare_teachers_converts_the_built_teacher_and_says_when_the_key_cannot_apply(te, capsys):
+    from utils import common
+    from utils.model_teacher import ModelTeacher
+
+    class Model(Pipeline):
+        config = {'teacher': {'loss_weight': 0.5}}
+
+        def __init__(self, net, reason=None, own=False):
+            super().__init__(net)
+            self.reason, self.own = reason, own
+
+        def fp8_teacher_unsupported(self):
+            return self.reason
+
+        def fp8_own_teacher(self):
+            return self.own
+
+    def built(net):
+        teacher = ModelTeacher(types.SimpleNamespace(), select=lambda f: [f[0]])
+        teacher.layers = [TeacherChain(copy.deepcopy(net))]
+        return teacher
+
+    teacher_settings(teacher=True)
+    net = attention_net(blocks=1)
+    teacher = built(net)
+    fp8_training.prepare_teachers(Model(net), teacher)
+    assert isinstance(teacher.layers[0].net.blocks[0].mlp[0], fp8_training.Fp8Linear)
+    assert fp8_training._teacher_fp8
+
+    fp8_training.reset(te)
+    teacher_settings(teacher=True)
+    common._warned.clear()
+    teacher = built(net)
+    fp8_training.prepare_teachers(Model(net, reason='a teacher of its own'), teacher)
+    assert not any(isinstance(m, fp8_training.Fp8Linear) for m in teacher.layers[0].modules())
+    assert not fp8_training._teacher_fp8
+    assert 'teacher is ignored: a teacher of its own' in capsys.readouterr().out
+    with fp8_training.teacher_run():
+        assert fp8_training._disabled == 1                  # bf16, on every pipeline stage count
+
+    fp8_training.reset(te)
+    teacher_settings(teacher=True)
+    common._warned.clear()
+    fp8_training.prepare_teachers(Model(net), None)         # [teacher] with loss_weight 0: no teacher was built
+    assert 'teacher is ignored: [teacher] runs no teacher in this run' in capsys.readouterr().out
+    assert not fp8_training._teacher_fp8
+
+    fp8_training.reset(te)
+    teacher_settings(teacher=True)
+    fp8_training.prepare_teachers(Model(net, own=True), None)     # MOSS-Image's TeacherForward converts itself
+    assert fp8_training._teacher_fp8 and 'ignored' not in capsys.readouterr().out
+    fp8_training.reset(te)
+    settings()
+    fp8_training.prepare_teachers(Model(net), built(net))         # teacher off: nothing happens
+    assert not fp8_training._teacher_fp8
+
+
+def test_the_stock_anima_teacher_is_unsupported_and_moss_images_own_teacher_is_known():
+    cosmos = model_class('models.cosmos_predict2', 'CosmosPredict2Pipeline')
+    stock = types.SimpleNamespace(teacher_cfg=types.SimpleNamespace(enabled=True))
+    assert 'stock-Anima [teacher]' in cosmos.fp8_teacher_unsupported(stock)
+    assert cosmos.fp8_teacher_unsupported(types.SimpleNamespace(teacher_cfg=types.SimpleNamespace(enabled=False))) is None
+    moss = model_class('models.moss_image', 'MossImagePipeline')
+    assert moss.fp8_own_teacher(types.SimpleNamespace(distill=object())) is True
+    assert moss.fp8_own_teacher(types.SimpleNamespace(distill=None)) is False
+    base = model_class('models.base', 'BasePipeline')
+    assert base.fp8_teacher_unsupported(object()) is None and base.fp8_own_teacher(object()) is False
+
+
+def test_every_linear_call_inside_the_teachers_run_is_counted_on_the_teachers_line(te, capsys):
+    teacher_settings(teacher=True)
+    net = attention_net(blocks=1)
+    pipe = Pipeline(net)
+    fp8_training.prepare_model(pipe)
+    fp8_training.prepare_teacher([TeacherChain(attention_net(blocks=1))], pipe)
+    layer = net.blocks[0].mlp[0]                           # a student layer the teacher runs too (MOSS with an adapter)
+    with torch.no_grad(), fp8_training.teacher_run():
+        layer(inputs(2, 32))
+    layer(inputs(2, 32))                                   # outside, the student's
+    fp8_training.report()
+    text = capsys.readouterr().out
+    assert 'so far, all ranks: 1 teacher Linear calls ran fp8' in text
+    assert 'so far, all ranks: 1 Linear calls ran fp8' in text
+
+
+def test_empty_weights_keeps_the_fp8_copy_of_a_weight_it_keeps(te):
+    from utils.model_teacher import empty_weights
+    teacher_settings(teacher=True)
+    chain = TeacherChain(attention_net(blocks=1))
+    fp8_training.prepare_teacher([chain], Pipeline(attention_net(blocks=1)))
+    layers = [m for m in chain.modules() if isinstance(m, fp8_training.Fp8Linear)]
+    for layer in layers:
+        layer.__dict__['_te'] = ('cached fp8 copy',)
+    kept = {id(layers[0].weight), id(layers[0].bias)}
+    empty_weights([chain], kept)
+    assert layers[0]._te == ('cached fp8 copy',) and layers[0].weight.numel() > 0
+    assert all(layer._te is None for layer in layers[1:])
+
+
+def test_prepare_teacher_converts_a_teacher_whose_stages_weights_were_freed(te):
+    from utils.model_teacher import empty_weights
+    teacher_settings(teacher=True)
+    chain = TeacherChain(attention_net(blocks=2))
+    empty_weights([chain.net.blocks[1]])                   # another stage's block: freed before the conversion
+    summary = fp8_training.prepare_teacher([chain], Pipeline(attention_net(blocks=1)))
+    assert summary['fp8'] == 8 and summary['unfit'] == 0
+    empty_weights([chain])
+    assert all(m._te is None for m in chain.modules() if isinstance(m, fp8_training.Fp8Linear))
+    assert sum(p.numel() for p in chain.parameters()) == 0
+
+
+def test_the_teacher_pipeline_runs_its_engine_with_the_teachers_fp8_rules(te):
+    from utils.model_teacher import ModelTeacher, TeacherPipeline
+
+    class Engine:
+        seen = None
+
+        def is_last_stage(self):
+            return True
+
+        def reset_activation_shape(self):
+            pass
+
+        def eval_batch(self, items, **kwargs):
+            Engine.seen = (fp8_training._disabled, fp8_training._attention_disabled, fp8_training._teacher_depth)
+            return [features[0] for features, label in items]
+
+    def attach():
+        teacher = ModelTeacher(types.SimpleNamespace(decay='none', decay_steps=0, loss_weight=1.0),
+                               select=lambda out: [out])
+        teacher.layers = []
+        features, target = (torch.zeros(1, 4),), torch.zeros(1, 4)
+        TeacherPipeline(teacher, Engine()).attach([(features, (target, torch.ones(1, 4)))])    # (target, mask)
+        return Engine.seen
+
+    teacher_settings(teacher=True)
+    pipe = Pipeline(attention_net(blocks=1))
+    assert attach() == (1, 0, 0)                           # no converted teacher: bf16
+    fp8_training.prepare_teacher([TeacherChain(attention_net(blocks=1))], pipe)
+    assert attach() == (0, 1, 1)                           # Linear fp8, attention bf16
+
+
+def test_moss_teacher_forward_runs_under_the_teachers_fp8_rules(te):
+    from models.moss_image import TeacherForward
+
+    seen = []
+
+    class Layer:
+        def __call__(self, inputs):
+            seen.append((fp8_training._disabled, fp8_training._attention_disabled, fp8_training._teacher_depth))
+            return inputs[0]
+
+    forward = object.__new__(TeacherForward)
+    forward.adapter_off, forward.finished, forward.layers = None, None, [Layer()]
+    teacher_settings(teacher=True)
+    forward.velocity(*(torch.zeros(1, 2) for _ in range(4)))
+    fp8_training.prepare_teachers(types.SimpleNamespace(fp8_own_teacher=lambda: True, config={}), None)
+    forward.velocity(*(torch.zeros(1, 2) for _ in range(4)))
+    assert seen == [(1, 0, 0), (0, 1, 1)]
+
+
+def test_report_gathers_the_teachers_counts_on_every_rank_even_without_a_call(te, monkeypatch, capsys):
+    gathered = []
+    real = fp8_training._gather
+    monkeypatch.setattr(fp8_training, '_gather', lambda counter: gathered.append(dict(counter)) or real(counter))
+    teacher_settings(teacher=True, text_encoder=True)
+    fp8_training.report()
+    assert len(gathered) == 3                              # Linear, text encoder Linear, teacher Linear: no call anywhere
+    gathered.clear()
+    fp8_training.reset(te)
+    settings()
+    fp8_training.report()
+    assert len(gathered) == 1                              # off for every rank alike: the same collectives everywhere
 
 
 def test_train_py_and_moss_image_hand_their_teacher_to_fp8_training():
     train = open('train.py').read()
-    assert train.index('fp8_training.prepare_model(model)') < train.index('fp8_training.prepare_teacher(teacher.layers, model)')
+    assert train.index('fp8_training.prepare_model(model)') < train.index('fp8_training.prepare_teachers(model, teacher)')
     moss = open('models/moss_image.py').read()
     assert 'fp8_training.prepare_teacher([copy_of_model], self)' in moss
     assert 'with fp8_training.teacher_run(), (self.adapter_off()' in moss

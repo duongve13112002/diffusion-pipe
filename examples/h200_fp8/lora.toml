@@ -103,10 +103,12 @@ attention = 'auto'
 # On a B200 (cuDNN 9.21+) attention_recipe = 'mxfp8' uses TE's MXFP8 attention: no calibration step, sequences in
 # multiples of 128 and head sizes in multiples of 32 only. See README "FP8 training".
 #attention_recipe = 'delayed'
-# More fp8: the Linear layers outside the blocks (calls of 128+ tokens), and those of the text encoders that run
-# during training (the caching stays bf16). Off by default; see README "FP8 training".
+# More fp8: the Linear layers outside the blocks (calls of 128+ tokens), those of the text encoders that run
+# during training (the caching stays bf16), and those inside the blocks of a [teacher]. Off by default; see README
+# "FP8 training".
 #outside_blocks = true
 #text_encoder = true
+#teacher = true
 
 [adapter]
 type = 'lora'

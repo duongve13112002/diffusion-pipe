@@ -288,6 +288,9 @@ timestep_sample_method = 'logit_normal'
 # Also the Linear layers in the text encoders that run during training (SDXL's, HiDream's Llama, and the encoders
 # of runs with cache_text_embeddings = false); the caching itself stays bf16.
 #text_encoder = true
+# Also the Linear layers inside the blocks of the frozen [teacher] (forward only; its attention stays bf16). Ignored
+# with a warning where no [teacher] runs.
+#teacher = true
 # fp8 attention too (Hopper and newer; not with compile = true; ignored with a warning on RTX 50 / RTX PRO 6000,
 # where Transformer Engine has none).
 #attention = true

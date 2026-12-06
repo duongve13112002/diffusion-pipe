@@ -632,6 +632,15 @@ class CommonPipeline:
         layer runs them each step. Not the ones TextEncodingOnTheFly loads, which it hands over itself."""
         return []
 
+    def fp8_teacher_unsupported(self):
+        """The reason [fp8_training] teacher = true cannot apply to this model's teacher, or None."""
+        return None
+
+    def fp8_own_teacher(self):
+        """Whether the model runs a [teacher] of its own, outside utils/model_teacher's generic one (MOSS-Image's
+        TeacherForward): [fp8_training] teacher = true applies to it where the model converts it itself."""
+        return False
+
     def free_unused_text_encoder(self, engine):
         """Called once the pipeline engine exists. A model whose first layer encodes the captions (it has no
         cached text embeddings) frees the text encoder's weights on the stages that never run it."""

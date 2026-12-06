@@ -154,6 +154,10 @@ _disabled = 0
 # Above 0 while the [teacher] runs with teacher = true: its Linear layers run fp8, its attention does not (the
 # attention call sites count the calls of the student's own blocks).
 _attention_disabled = 0
+# teacher = true applies to a teacher this run has (prepare_teacher / prepare_teachers set it); _teacher_depth is above 0
+# while that teacher runs, and every Linear call inside is counted on the teacher's line.
+_teacher_fp8 = False
+_teacher_depth = 0
 # The active step_scope(): None outside one, else True for a training step, False for eval.
 _scope = None
 _linear_counts = collections.Counter()
@@ -582,15 +586,17 @@ def disabled():
 
 @contextlib.contextmanager
 def teacher_run():
-    """Wraps one run of the [teacher]: bf16 for everything, or, with teacher = true, bf16 attention only
-    (its Linear layers were converted by prepare_teacher and run fp8)."""
-    global _attention_disabled
-    if _settings is not None and _settings.teacher:
+    """Wraps one run of the [teacher]: bf16 for everything, or, where teacher = true applies to this run, bf16
+    attention only (its Linear layers were converted by prepare_teacher and run fp8)."""
+    global _attention_disabled, _teacher_depth
+    if _teacher_fp8:
         _attention_disabled += 1
+        _teacher_depth += 1
         try:
             yield
         finally:
             _attention_disabled -= 1
+            _teacher_depth -= 1
     else:
         with disabled():
             yield
@@ -661,7 +667,8 @@ class Fp8Linear(nn.Linear):
         self.fp8_cache = cache
         # Calls of fewer tokens run bf16 (outside the blocks, text encoders).
         self.fp8_min_tokens = min_tokens
-        # 'model' or 'text encoder': which counter report() adds the layer's calls to.
+        # 'model', 'text encoder' or 'teacher': which counter report() adds the layer's calls to (inside the teacher's
+        # run every call goes to the teacher's).
         self.fp8_kind = kind
         # None until the first fp8 call works; False once it failed (bf16 from then on).
         self.fp8_ok = None
@@ -722,7 +729,7 @@ class Fp8Linear(nn.Linear):
         return None
 
     def forward(self, x):
-        counts = _KIND_COUNTS[self.fp8_kind]
+        counts = _teacher_counts if _teacher_depth else _KIND_COUNTS[self.fp8_kind]
         reason = self._skip_reason(x)
         if reason:
             _note(counts, reason, f'Linear calls that run bf16: {reason} (first: {self.fp8_name}, input '
@@ -974,24 +981,49 @@ def convert(target_model, classes, dtype, keep=(), outside=False, label=None, ki
     _print(line)
     if summary['fp8'] == 0:
         if label:
-            _print(f'WARNING: no Linear layer of the {label} runs in fp8 (none in its {", ".join(classes)} blocks fits)')
+            _print(f'WARNING: no Linear layer of the {label} was converted to fp8 (see the sizes and the layers left as '
+                   f'they are in the line above; its {", ".join(classes)} blocks were searched)')
             return summary
         raise ValueError(f'[{TABLE}] found no Linear layer to run in fp8 in the {", ".join(classes)} blocks')
     return summary
 
 
 def prepare_teacher(layers, model):
-    """teacher = true: the Linear layers of the frozen [teacher] copy (a list of layers, or modules) run fp8 as the
-    student's do, forward only. Called after prepare_model, so a module the teacher shares with the student (a
-    text encoder both hold) is already converted and stays as it is. Layers that are plain functions are skipped."""
+    """teacher = true: the Linear layers inside the blocks of the frozen [teacher] copy (a list of layers, or
+    modules) run fp8 as the student's do, forward only. Only the blocks: the teacher's layers outside them can hold a
+    text encoder (the student's own, in Wan's, HiDream's and Cosmos-Predict2's first layers, or a teacher copy of
+    one), which text_encoder decides, so outside_blocks does not reach the teacher. Layers that are plain functions
+    are skipped. Returns the summary, or None where nothing applies."""
+    global _teacher_fp8
     if _settings is None or not _settings.teacher:
         return None
     modules = [m for m in layers if isinstance(m, nn.Module)]
     if not modules:
         return None
     keep = [re.compile(p) for p in getattr(model, 'fp8_keep_modules', ())]
-    return convert(nn.ModuleList(modules), target_classes(model), model.model_config['dtype'], keep,
-                   outside=_settings.outside_blocks, label='teacher', kind='teacher')
+    summary = convert(nn.ModuleList(modules), target_classes(model), model.model_config['dtype'], keep,
+                      label='teacher', kind='teacher')
+    _teacher_fp8 = True
+    return summary
+
+
+def prepare_teachers(model, teacher):
+    """teacher = true, from train.py after prepare_model: converts the teacher train.py built (None where it built
+    none) and says when the key cannot apply: a model whose teacher stays bf16, or a [teacher] that runs no
+    teacher (loss_weight 0 or missing). MOSS-Image's own teacher (fp8_own_teacher) converts itself where it is
+    made."""
+    global _teacher_fp8
+    if _settings is None or not _settings.teacher:
+        return
+    if reason := getattr(model, 'fp8_teacher_unsupported', lambda: None)():
+        warn_ignored(f'[{TABLE}] teacher is ignored: {reason}')
+        return
+    if teacher is not None and teacher.layers:
+        prepare_teacher(teacher.layers, model)
+    elif getattr(model, 'fp8_own_teacher', lambda: False)():
+        _teacher_fp8 = True
+    elif 'teacher' in (getattr(model, 'config', None) or {}):
+        warn_ignored(f'[{TABLE}] teacher is ignored: [teacher] runs no teacher in this run (it needs loss_weight > 0)')
 
 
 def _layer_stack_linears(module):
@@ -1455,9 +1487,10 @@ def text_encoder_counts():
 
 def reset(backend=None):
     """Back to the state of a fresh process (fp8 off), with `backend` as the TE wrapper."""
-    global _settings, _backend, _disabled, _attention_disabled, _scope, _attention
+    global _settings, _backend, _disabled, _attention_disabled, _scope, _attention, _teacher_fp8, _teacher_depth
     _settings, _backend, _disabled, _scope = None, backend, 0, None
     _attention_disabled = 0
+    _teacher_fp8, _teacher_depth = False, 0
     _attention = AttentionSites()
     reset_counts()
 

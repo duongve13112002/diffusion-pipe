@@ -23,7 +23,7 @@ What it checks:
      more) and text_encoder (the Linear layers in a text encoder's layer stacks): they run fp8 on a
      long call, bf16 on a short one, and stay close to float32 (forward only; SDXL's trained
      encoders also run backward through these layers, which section 2's layers show);
-  2c. [fp8_training] teacher (the Linear layers of the frozen [teacher], forward only, attention bf16):
+  2c. [fp8_training] teacher (the Linear layers inside the blocks of the frozen [teacher], forward only):
      the teacher's output against float32 next to a bf16 teacher's own error, which is how much the
      fp8 teacher moves the target the student is pulled toward;
   3. fp8 attention through the SDPA replacement and the flash-attn entry points: no mask, causal,
@@ -669,8 +669,9 @@ def check_outside_blocks_and_text_encoder(report, recipes):
 
 def check_teacher(report, recipes):
     """[fp8_training] teacher: a frozen copy of a model run under teacher_run() with its blocks converted by
-    prepare_teacher: the four layers of each block run fp8 (counted as the teacher's), attention does not,
-    and the output stays close to float32; a bf16 copy's error is printed beside it."""
+    prepare_teacher: the four layers of each block run fp8 (counted as the teacher's) and the output stays close to
+    float32; a bf16 copy's error is printed beside it. Attention is off here: the teacher never runs fp8 attention
+    (the unit tests check that)."""
     import types
     for recipe in recipes:
         try:

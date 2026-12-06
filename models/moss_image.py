@@ -1329,6 +1329,9 @@ class MossImagePipeline(ComfyPipeline):
         than one pipeline stage. With one, TeacherForward runs it in the first layer."""
         return self.distill is not None and int(self.config.get('pipeline_stages', 1)) > 1
 
+    def fp8_own_teacher(self):
+        return self.distill is not None
+
     def own_teacher_config(self):
         """The [teacher] config train.py builds the teacher pipeline from (its own table, not the generic one)."""
         return self.distill if self.teacher_in_pipeline() else None
