@@ -5,6 +5,10 @@ Neither key set: nothing here runs and the model behaves, and caches, as before.
 caches in `vae_dtype`; `latent_cache_dtype` alone encodes as before and rounds the latents to it
 (encoded in float32, stored in float16 or bfloat16 to halve the disk).
 
+`latent_cache_dtype = 'int8_rot'` stores the latents as int8 after a block Hadamard rotation
+(utils/int8_rotation.py): a quarter of float32, half of bfloat16, with an error under 1% of a block's norm. The VAE runs
+in `vae_dtype` as for any other value, and the latents are read back in the dtype it made them in.
+
 A latent that comes out non-finite would be cached and trained on, so the images concerned are
 encoded again in a wider dtype, and a batch whose latents overflow the storage dtype is cached in
 float32 instead.
@@ -14,7 +18,9 @@ import functools
 
 import torch
 
+from utils import int8_rotation
 from utils.common import warn_ignored
+from utils.embedding_dtype import DTYPE, SCALE
 
 DTYPES = {
     'bfloat16': torch.bfloat16, 'bf16': torch.bfloat16, 'float32': torch.float32, 'fp32': torch.float32,
@@ -28,14 +34,17 @@ KEYS = ('vae_dtype', 'latent_cache_dtype')
 
 def parse_dtype(model_config, key, default=None):
     value = model_config.get(key, default)
+    names = sorted(DTYPES) + ([int8_rotation.INT8_ROT] if key == 'latent_cache_dtype' else [])
     if value is None:
         return None
+    if key == 'latent_cache_dtype' and value == int8_rotation.INT8_ROT:
+        return value
     if isinstance(value, torch.dtype):
         if value not in NAMES:
-            raise ValueError(f'{key} must be one of {", ".join(sorted(DTYPES))}, got {value}')
+            raise ValueError(f'{key} must be one of {", ".join(names)}, got {value}')
         return value
     if not isinstance(value, str) or value not in DTYPES:
-        raise ValueError(f'{key} must be one of {", ".join(sorted(DTYPES))}, got {value!r}')
+        raise ValueError(f'{key} must be one of {", ".join(names)}, got {value!r}')
     return DTYPES[value]
 
 
@@ -43,13 +52,16 @@ class LatentDtypes:
     """The two settings of a model.
 
     encode: the dtype the VAE runs in, None for the model's own (the `dtype` it is loaded in).
-    cache: the dtype set by latent_cache_dtype, None when unset.
+    cache: the dtype set by latent_cache_dtype, None when unset or int8_rot.
+    int8: latent_cache_dtype is 'int8_rot': the latents are cached as rotated int8, read back as they came.
     store: the dtype the latents are cached in: `cache`, else `encode`, else None (as they come).
     """
 
     def __init__(self, model_config, default_encode=None):
         self.encode = parse_dtype(model_config, 'vae_dtype', default_encode)
-        self.cache = parse_dtype(model_config, 'latent_cache_dtype')
+        cache = parse_dtype(model_config, 'latent_cache_dtype')
+        self.int8 = cache == int8_rotation.INT8_ROT
+        self.cache = None if self.int8 else cache
 
     @property
     def store(self):
@@ -57,7 +69,7 @@ class LatentDtypes:
 
     @property
     def active(self):
-        return self.encode is not None or self.cache is not None
+        return self.encode is not None or self.cache is not None or self.int8
 
     def cache_key(self, float32_is_default=False):
         """What a latent cache must record so that one made with other settings is rebuilt.
@@ -70,6 +82,8 @@ class LatentDtypes:
             key += f'|vae_dtype={NAMES[self.encode]}'
         if self.cache is not None and self.cache != self.encode:
             key += f'|latent_cache_dtype={NAMES[self.cache]}'
+        if self.int8:
+            key += f'|latent_cache_dtype={int8_rotation.INT8_ROT}'
         return key
 
 
@@ -127,6 +141,42 @@ def _bad_rows(value, batch, device):
     return torch.full((batch,), not _finite(value), device=device)
 
 
+def _original_dtype(value):
+    if torch.is_tensor(value):
+        return value.dtype
+    return next(x.dtype for x in value if torch.is_tensor(x))
+
+
+def encode_latents(result, originals, keys):
+    """`result` with the entries `keys` (float32 latents, a batch tensor or a list of per-image tensors with
+    None for an image without) stored as int8_rot, to be read back in originals[key]. The companion entries
+    (see utils/embedding_dtype.py) keep the batch first, one per image like the latents themselves."""
+    encoded = dict(result)
+    for key in keys:
+        value, dtype = result[key], originals[key]
+        if torch.is_tensor(value):
+            block = int8_rotation.latent_block(value, True)
+            if block is None:
+                encoded[key] = value.to(dtype)
+                continue
+            q, scale, shape = int8_rotation.quantize_latent(value, block, True)
+            encoded[key], encoded[key + SCALE], encoded[key + int8_rotation.SHAPE] = q, scale, shape
+            encoded[key + DTYPE] = torch.empty(len(value), 0, dtype=dtype)
+            continue
+        rows = []
+        for x in value:
+            block = int8_rotation.latent_block(x, False) if torch.is_tensor(x) else None
+            rows.append(int8_rotation.quantize_latent(x, block, False) if block else None)
+        # A row without a block (a latent too small, None) is kept as it is, with no scale to say otherwise. The
+        # companions are there for every batch, even when no row has a block, so that the batches of one caching
+        # run concatenate.
+        encoded[key] = [row[0] if row else (x if x is None else x.to(dtype)) for row, x in zip(rows, value)]
+        encoded[key + SCALE] = [row[1] if row else None for row in rows]
+        encoded[key + int8_rotation.SHAPE] = [row[2] if row else None for row in rows]
+        encoded[key + DTYPE] = [torch.empty(0, dtype=dtype) for _ in value]
+    return encoded
+
+
 def wrap_call_vae_fn(fn, dtypes, keys, fallback_fn, store_latents=True):
     """fn: a model's call_vae_fn. keys: the entries of its result that the VAE produced.
     fallback_fn(dtype): a call_vae_fn for the VAE loaded in dtype (only called after an overflow).
@@ -157,6 +207,10 @@ def wrap_call_vae_fn(fn, dtypes, keys, fallback_fn, store_latents=True):
                 for k in present:
                     result[k] = work[k]
             return result
+        if dtypes.int8:
+            # Read back in the dtype the VAE made them in; float32 where a wider dtype encoded some image.
+            originals = {k: _original_dtype(result[k]) if tried == dtypes.encode else torch.float32 for k in present}
+            return encode_latents({**result, **work}, originals, present)
         for k in present:
             stored = _to(work[k], store)
             if _finite(work[k]) and not _finite(stored):

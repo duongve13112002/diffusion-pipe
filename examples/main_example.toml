@@ -256,6 +256,9 @@ timestep_sample_method = 'logit_normal'
 # embeddings are stored in. Unset stores what the text encoder returns (usually bfloat16). Either
 # way the model reads them back in the encoder's own dtype. Changing it rebuilds the text embedding
 # cache only; removing it finds the old cache again.
+#   'int8_rot' int8 after a block Hadamard rotation (blocks of up to 256 values per token, each with
+#              its scale and mean): about half the size of bfloat16, error under 1%, finer than float8.
+#              Reading is one matrix product per tensor in the data loader workers.
 #   'float8'   e4m3 with a scale per token: about half the size of bfloat16, each value off by ~2%
 #              (up to ~6%). For very large datasets where the cache size matters.
 #   'bfloat16' same size as the usual cache, no loss when the encoder returns bfloat16.
@@ -270,6 +273,9 @@ timestep_sample_method = 'logit_normal'
 # float32 and storing in float16 keeps the cache half the size of float32:
 #vae_dtype = 'float32'
 #latent_cache_dtype = 'float16'
+# latent_cache_dtype = 'int8_rot' stores each channel's values as int8 after a block Hadamard rotation:
+# a quarter of float32, a bit over half of bfloat16, error under 1%, read back in the dtype the VAE made
+# the latents in. Ignored with cache_latents = false.
 # An image whose latents are non-finite is encoded again in a wider dtype, and a batch that does
 # not fit in the storage dtype is cached in float32, each with a warning. A cache made with other
 # values is rebuilt.

@@ -54,7 +54,7 @@ Models supported: SDXL, Flux, LTX-Video, HunyuanVideo (t2v), Cosmos, Lumina Imag
   - Faster launches with complete caches and `reuse_metadata_cache = false`: the fingerprints that check the latent and text embedding caches against the metadata are read as Arrow columns and remembered next to the metadata files (`diffusion_pipe_digests.json`), instead of every rank hashing every row at every launch (about 1.5 h per process for 10M images before, a few minutes after; the first launch after updating hashes once more). Fingerprints keep their values, so no cache is re-encoded. Layout-caption models no longer read every caption at every launch on every rank. See [docs/note/warm-startup-cost.md](docs/note/warm-startup-cost.md).
   - Startup timing: `[startup] <phase>: <seconds>` lines as each phase ends, and a summary with the slowest rank per phase before the first step.
 - 2026-10-31
-  - `vae_dtype` and `latent_cache_dtype` in `[model]`, for every model that caches latents (`vae_dtype` was MOSS-Image's). `vae_dtype` is the precision the VAE encodes the images in; `latent_cache_dtype` is the precision the latents are stored in: `'float32'`, `'bfloat16'` or `'float16'` for both. Encode in float32 and store in float16 to halve the cache, or set only `vae_dtype` and the cache is stored in it. Left out, a model encodes and caches exactly as before, and its caches are kept; MOSS-Image keeps its default `vae_dtype = 'float16'` and its caches too. An image whose latents come out non-finite is encoded again in a wider dtype (bfloat16, then float32) with a warning, and a batch whose latents do not fit in the storage dtype is cached in float32 with a warning. A cache made with other values is rebuilt. Iris ignores both keys with a warning (it caches pixels). See [VAE precision and latent cache dtype](#vae-precision-and-latent-cache-dtype).
+  - `vae_dtype` and `latent_cache_dtype` in `[model]`, for every model that caches latents (`vae_dtype` was MOSS-Image's). `vae_dtype` is the precision the VAE encodes the images in; `latent_cache_dtype` is the precision the latents are stored in: `'float32'`, `'bfloat16'` or `'float16'` for both, and `latent_cache_dtype` also `'int8_rot'` (int8 after a block Hadamard rotation, a quarter of float32, error under 1%). Encode in float32 and store in float16 to halve the cache, or set only `vae_dtype` and the cache is stored in it. Left out, a model encodes and caches exactly as before, and its caches are kept; MOSS-Image keeps its default `vae_dtype = 'float16'` and its caches too. An image whose latents come out non-finite is encoded again in a wider dtype (bfloat16, then float32) with a warning, and a batch whose latents do not fit in the storage dtype is cached in float32 with a warning. A cache made with other values is rebuilt. Iris ignores both keys with a warning (it caches pixels). See [VAE precision and latent cache dtype](#vae-precision-and-latent-cache-dtype).
   - ComfyUI submodule updated to master 7c4390a6f.
   - `tools/check_flash_attention.py` lists the warnings raised while it ran. FlashAttention 4's `aux_data ... cannot be converted to a JitArgument` message comes from the CuTe DSL compiling a kernel; the checks above it say whether the results are right.
 - 2026-10-29
@@ -71,7 +71,7 @@ Models supported: SDXL, Flux, LTX-Video, HunyuanVideo (t2v), Cosmos, Lumina Imag
   - ComfyUI submodule updated to master 79cf64c (v0.43.0).
 - 2026-10-27
   - MOSS-Image caches its latents in `vae_dtype` instead of float32 (ComfyUI's VAE always returned float32). Existing caches are kept and still work.
-  - `text_embedding_dtype` in `[model]` chooses the dtype cached text embeddings are stored in, for every model: `'float8'` (e4m3 with a scale per token, about half the size of bfloat16), `'bfloat16'`, `'float16'` or `'float32'`. They are read back in the text encoder's own dtype. See [text embeddings: cached or on the fly](#text-embeddings-cached-or-on-the-fly).
+  - `text_embedding_dtype` in `[model]` chooses the dtype cached text embeddings are stored in, for every model: `'int8_rot'` (int8 after a block Hadamard rotation, about half the size of bfloat16 and finer than float8), `'float8'` (e4m3 with a scale per token, about half the size of bfloat16), `'bfloat16'`, `'float16'` or `'float32'`. They are read back in the text encoder's own dtype. See [text embeddings: cached or on the fly](#text-embeddings-cached-or-on-the-fly).
   - `max_cached_captions` (top level or per `[[directory]]`) keeps at most that many captions of each image, picked at random once per image; unset keeps them all. The pick is one seeded shuffle per image, so a smaller limit keeps a subset of what a larger one kept: with `reuse_metadata_cache = true`, lowering the limit re-encodes nothing and raising it encodes only the added captions.
 - 2026-10-26
   - DoRA: set `use_dora = true` in a `type = "lora"` `[adapter]` table. It costs extra VRAM and step time. It cannot be combined with `oplora` (refused since 2026-10-28: the trained magnitude rescales the base weight and moves the subspace OPLoRA protects). The magnitude vector is saved as `<module>.dora_scale` (shape `(out, 1)`, the kohya name for SDXL), which ComfyUI and kohya read; ComfyUI measures the norm on the original weight, a small approximation (a few percent for a small adapter) of what PEFT trains with. Flux and SDXL resume a DoRA adapter through their own loader (diffusers would drop the magnitude); Flux's `fuse_adapters`, `tools/iris_merge_adapter.py --strength` and `tools/sample_anima_refiner.py --lora-strength` other than 1 refuse a DoRA adapter; the other models' `fuse_adapters` merge it through PEFT. Refused since 2026-10-28: `use_dora` with a float8 `transformer_dtype` or `diffusion_model_dtype`, and an `init_from_existing` of the other kind (a plain LoRA with `use_dora = true`, or a DoRA without it); EMA `ema_init_path` now reads a DoRA save.
@@ -626,6 +626,7 @@ dtype is rebuilt, and removing the setting finds the old cache again. It needs
 
 | value | size (vs bfloat16) | precision |
 |---|---|---|
+| `'int8_rot'` | about half (a bit over: 8 bytes of scale and mean per 256 values) | under 1% of a token's norm; the outliers of hidden states are spread, not clipped |
 | `'float8'` | about half | each value off by about 2% (up to about 6%) |
 | `'bfloat16'` | same | exact for an encoder that returns bfloat16 |
 | `'float16'` | same | finer than bfloat16; refused if a value is above 65504 |
@@ -633,6 +634,15 @@ dtype is rebuilt, and removing the setting finds the old cache again. It needs
 
 `'float8'` stores float8_e4m3fn with each token's vector divided by a power-of-two scale (its
 largest value over 448, rounded up), so the outliers of text encoder hidden states are not clipped.
+
+`'int8_rot'` cuts each token's vector into blocks of 256 values (the largest power of two that
+divides the width, 16 at least; a tensor with no such block, a mask or a pooled vector narrower
+than that, is stored as it is), takes out each block's mean, rotates it with an orthonormal
+Hadamard matrix, which spreads a few large values over the whole block, and stores it as int8 with
+the block's float32 scale and mean. Reading is the same rotation again, one batched matrix product
+per tensor in the DataLoader workers (about as long as float8 takes), so it costs the training step
+nothing on one GPU, many GPUs, many nodes or pipeline stages. Values that are not finite are refused
+(use `'bfloat16'`).
 
 **`false`**: only the latents are cached. The text encoders stay loaded on the GPU and encode
 each batch's captions during training, so tag shuffling and `tag_dropout_rate` draw anew for
@@ -761,7 +771,7 @@ Two keys in `[model]`, for every model that caches latents:
 - `vae_dtype`: the precision the VAE encodes the images in (and, for MOSS-Image, decodes samples in).
 - `latent_cache_dtype`: the precision the latents are stored in on disk.
 
-Both take `'float32'`, `'bfloat16'` or `'float16'`. Training reads the latents back in float32 either way.
+Both take `'float32'`, `'bfloat16'` or `'float16'`; `latent_cache_dtype` also takes `'int8_rot'` (below). Training reads the latents back in float32 either way, and `'int8_rot'` ones in the dtype the VAE made them in.
 
 | set | the VAE encodes in | the cache stores |
 | --- | --- | --- |
@@ -769,6 +779,8 @@ Both take `'float32'`, `'bfloat16'` or `'float16'`. Training reads the latents b
 | `vae_dtype` | `vae_dtype` | `vae_dtype` |
 | `latent_cache_dtype` | what the model always did | `latent_cache_dtype` (the latents are rounded to it) |
 | both | `vae_dtype` | `latent_cache_dtype` |
+
+`latent_cache_dtype = 'int8_rot'` stores each channel of a latent (its spatial plane, or frames and plane for a video) as int8 after the same block rotation as `text_embedding_dtype = 'int8_rot'`: blocks of 256 values with their own scale and mean, the last one padded with zeros (a plane under 16 values is stored as it is), the original shape kept beside it. It is a quarter of float32 and a bit over half of bfloat16, with an error under 1% of a block's norm, and the VAE still runs in `vae_dtype`. The latents are read back in the dtype the VAE made them in (float32 for a batch that was encoded again in a wider dtype, which an int8 cache has no reason to clip); a latent with a value that is not finite is refused. Reading is one batched matrix product per tensor, in the DataLoader workers, so it adds nothing to the step on any number of GPUs, nodes or pipeline stages. With `cache_latents = false` it is ignored with a warning like the other values.
 
 For example `vae_dtype = 'float32'` with `latent_cache_dtype = 'float16'` encodes with the full precision VAE and keeps the cache half the size of float32. float16 keeps three more mantissa bits than bfloat16, but stops at 65504 where bfloat16 reaches float32's range.
 

@@ -1033,7 +1033,7 @@ rather than loaded with layers' weights in their neighbours.
   Eval losses are computed at the last point's share in every epoch, so they stay comparable.
 - `vae_dtype` is the precision the VAE encodes the training images (and decodes samples) in:
   `'float16'` (default), `'bfloat16'` or `'float32'` (what the reference pipeline uses), and
-  `latent_cache_dtype` the precision the latents are cached in (default: `vae_dtype`). Both are
+  `latent_cache_dtype` the precision the latents are cached in (default: `vae_dtype`; also `'int8_rot'`). Both are
   described, with the checks on non-finite latents, in the README's
   [VAE precision and latent cache dtype](../README.md#vae-precision-and-latent-cache-dtype); they work for
   every model. On six photos from Wikimedia Commons at about 1 MP (a shop sign with text, people,
