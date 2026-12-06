@@ -245,6 +245,13 @@ timestep_sample_method = 'logit_normal'
 # Any model: false keeps the text encoders on the GPU and encodes each batch's captions during
 # training instead of caching their embeddings (see README "Text embeddings: cached or on the fly").
 #cache_text_embeddings = false
+# Any model: false caches no latents; the DataLoader workers decode and resize the images (and
+# control images, video, audio) and each batch is encoded by the VAE in the training process, in the
+# dtype vae_dtype names. Saves the latent cache's disk, and lets random_crop / random_flip (in the
+# dataset config) differ on every pass. Costs the VAE's memory and encoding time on every step; use
+# more dataloader_workers. latent_cache_dtype, use_cached_latents_only and Iris's cache_pixels are
+# ignored with a warning (README "Latents: cached or on the fly").
+#cache_latents = false
 # Any model, with cached text embeddings (cache_text_embeddings = true, the default): the dtype the
 # embeddings are stored in. Unset stores what the text encoder returns (usually bfloat16). Either
 # way the model reads them back in the encoder's own dtype. Changing it rebuilds the text embedding

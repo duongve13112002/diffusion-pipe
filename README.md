@@ -15,6 +15,7 @@ Models supported: SDXL, Flux, LTX-Video, HunyuanVideo (t2v), Cosmos, Lumina Imag
 
 ## Recent changes
 - 2026-12-06
+  - `cache_latents = false` in `[model]`, for every model (default `true`): the latents are not cached; the DataLoader workers decode and resize the images, videos, control images and audio as caching does, and the training process runs the model's own VAE on each batch. Saves the disk of the latent cache, and `random_crop` / `random_flip` (top level or per `[[directory]]`, default `false`) then differ on every pass. The VAE runs in the dtype `vae_dtype` names (float16 stays float16); `latent_cache_dtype` has nothing to round and is ignored with a warning, as are `use_cached_latents_only` and Iris's `cache_pixels`. Works with data parallel, multi-node and pipeline stages (only the first stage runs the VAE and sends the latents to the last). See [Latents: cached or on the fly](#latents-cached-or-on-the-fly).
   - `[fp8_training] attention_recipe = 'mxfp8'`: fp8 attention with TE's MXFP8 attention instead of delayed scaling (B200, GB200, B300 and the other data-center Blackwell cards, cuDNN 9.21+; no calibration step; sequence lengths in multiples of 128, head sizes in multiples of 32, no padding mask or packed varlen: other calls run without fp8, counted). On compute capability 12.0 cards (RTX PRO 6000, RTX 50) TE has no fp8 attention at all: `attention` is now ignored with a warning at start-up there (it used to fail at every site's first call and run bf16 from then on). Same status as the recipe: tested on the CPU with a stand-in for TE, not run on a Blackwell GPU.
   - `[fp8_training] outside_blocks = true` runs the Linear layers outside the transformer blocks in fp8 as well (for calls of 128+ tokens), and `[fp8_training] text_encoder = true` those in the layer stacks of the text encoders that run during training (SDXL's, HiDream's Llama, and the encoders of runs with `cache_text_embeddings = false`; never the caching, so caches do not change), and `[fp8_training] teacher = true` those of the frozen `[teacher]` (forward only, attention stays bf16). All off by default, tested on the CPU with a stand-in for TE; not run on a GPU. `tools/check_fp8_training.py` has sections 2b and 2c for them.
   - `[fp8_training]` start-up checks that came out of the review of the MXFP8 attention: start-up stops when `NVTE_DPA_FP8_RECIPE` (other than empty or the recipe's own) or `NVTE_FP8_DPA_BWD=0` is set with `attention` on, since TE would then run something other than the configured attention while the calls still count as fp8; the cuDNN version of the MXFP8 attention check is the one TE loaded (printed next to PyTorch's when they differ); `attention` with `compile = true` or Cosmos is now refused at start-up, not at config time, so it conflicts with nothing on a compute capability 12.0 card, where `attention` is ignored; under `attention = 'auto'` a call too short for `attention_min_tokens` is counted as short, not as a shape that MXFP8 attention refuses; `tools/check_fp8_training.py` fails a MXFP8 attention call that TE refuses (it only passed it as bf16 before) and a training variant with attention whose attention calls never ran fp8.
@@ -694,6 +695,59 @@ of the ones the model loaded on every rank.
 Switching between `true` and `false` keeps the latent caches; the text embedding cache is only
 written and read with `true`.
 
+### Latents: cached or on the fly
+
+`cache_latents` in `[model]` chooses, for every model, whether the latents are cached or the VAE
+encodes each batch during training. Text embeddings are chosen separately
+(`cache_text_embeddings`).
+
+**`true`** (the default): the latents are encoded once, stored on disk, and the VAE is freed before
+training.
+
+**`false`**: nothing is cached for the VAE. The DataLoader workers (`dataloader_workers`, raise it
+from the default of 1 if the GPU waits for images) decode and resize the pixels exactly as the
+caching run would (the bucket's crop, the control images of an edit dataset, the audio of
+MiniMax-H3), and hand them over as uint8, which loses nothing: every pixel the preprocessing makes
+is a multiple of 1/255. The training process then runs the model's own VAE function on them,
+`caching_batch_size` images at a time, and the batch holds the latents, `control_latents`, Wan's `y`
+and `clip_context`, MiniMax-H3's `audio_latents` and so on, as the cache's rows would have, so
+`prepare_inputs` sees the same keys, shapes and dtypes either way. The VAE stays on the GPU of every
+data parallel rank, so it costs its weights plus the activations of encoding `caching_batch_size`
+images (a fp32 VAE at 1024x1024, or a video VAE, is several GB) on top of the training memory, and
+each step pays the encoding time; in exchange there is no latent cache to write, store or rebuild
+when the buckets or the VAE change.
+
+- **Precision.** The VAE runs in the dtype `vae_dtype` names, or the model's own without it: with
+  `vae_dtype = 'float16'` the VAE encodes in float16 and is not raised to float32. An image whose
+  latents come out non-finite is encoded again in a wider dtype with a warning, as when caching.
+  `latent_cache_dtype` rounds latents for the cache and there is none, so it is ignored with a
+  warning. Training autocast, the FlashAttention / fp8 attention replacement and `[fp8_training]` do
+  not reach the VAE: it runs as caching ran it.
+- **Augmentation.** `random_crop = true` crops each image at a random position instead of the
+  middle (the part of the image the bucket's shape cuts off), and `random_flip = true` mirrors each
+  sample half of the time, image, mask and control images together. They are drawn per image, per
+  epoch and per draw (an image drawn twice, with `num_repeats` or several captions, is cut
+  differently each time), the same on every rank and after a resume, and eval datasets are never
+  augmented. Both are ignored with a warning with `cache_latents = true`, with a layout-caption model
+  (its boxes are written for the centered, unflipped image) and, for `random_crop`, for a model whose
+  preprocessing is not the stock one. A flip also mirrors left and right in the picture, not in the
+  caption.
+- **Pipeline stages.** The first stage runs the VAE and sends the latents to the last stage (as the
+  text encoders' rows are sent); the stages in between and the last drop the VAE weights they were
+  built with.
+- **Models that read their media while training anyway** (Iris, with `cache_pixels = false`, its
+  default) already behave like this; `cache_pixels = true` is ignored with a warning when
+  `cache_latents = false`.
+- **Sampling variance.** The VAEs of Chroma, Flux, HiDream, Lumina-2, OmniGen2, SD3, SDXL and
+  Hunyuan Video draw a sample of the latent distribution: encoded on the fly, each pass sees a new
+  sample instead of the one the cache froze (and the eval loss is a little noisier).
+- `use_cached_latents_only` is ignored with a warning (there is no cache); `--cache_only` still
+  caches the text embeddings and the metadata; `--cache_status` reports no latent cache.
+
+Not run on a GPU or against a real VAE: the tests use a stand-in VAE and check that the batch is
+byte-for-byte the cached batch, the uint8 transport, the augmentation, the pipeline relay (gloo) and
+the keys of every kind of model.
+
 ### VAE precision and latent cache dtype
 
 Two keys in `[model]`, for every model that caches latents:
@@ -717,7 +771,7 @@ Setting `vae_dtype` loads the VAE from its weights in that dtype (a float32 VAE 
 - An image whose latents come out non-finite is encoded again in bfloat16, then in float32 (from float16; from bfloat16 only float32), with a warning each time; the rest of its batch is kept. Those VAEs are loaded from the weights when first needed. Latents that are non-finite in float32 too (an image with non-finite pixels) stop the caching with an error. If the warning comes up often, set `vae_dtype` to the dtype it names.
 - A batch whose latents do not fit in the storage dtype (float16 overflows at 65504) is cached in float32, with a warning.
 
-A latent cache records both keys, so a cache made with other values is rebuilt, and going back finds the old cache again with `reuse_metadata_cache = true`. A config that sets neither is unaffected: the cache identity, the metadata and the caches stay as they were.
+With `cache_latents = false` the VAE runs in `vae_dtype` on every batch and `latent_cache_dtype` is ignored. A latent cache records both keys, so a cache made with other values is rebuilt, and going back finds the old cache again with `reuse_metadata_cache = true`. A config that sets neither is unaffected: the cache identity, the metadata and the caches stay as they were.
 
 Defaults: MOSS-Image encodes in float16 (`vae_dtype = 'float16'`); its caches written in float32 before the option (`vae_dtype = 'float32'`) stay valid. Every other model keeps its own precision when the keys are left out. SDXL always runs its VAE in float32 unless `vae_dtype` is set. Iris caches pixels, not latents, and ignores both keys with a warning. MiniMax-H3 applies `vae_dtype` to its audio VAE too, and `latent_cache_dtype` to the audio latents.
 

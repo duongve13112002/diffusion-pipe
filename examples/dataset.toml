@@ -191,6 +191,14 @@ path = '/home/anon/data/images/grayscale'
 # The semantics of this are the same as sd-scripts: num_repeats=1 means one epoch is a single pass over all examples (no duplication).
 num_repeats = 1
 
+# Only with cache_latents = false in [model] (the images are decoded again on every pass; ignored with a
+# warning otherwise, and never applied to eval datasets): crop each image at a random position instead
+# of the middle, and mirror each sample half of the time (image, mask and control images together).
+# Chosen per image, epoch and draw, the same on every rank and after a resume. A flip also swaps left
+# and right in the picture but not in the caption. Ignored for layout-caption models.
+#random_crop = true
+#random_flip = true
+
 # Example of overriding some settings, and using ar_buckets to directly specify ARs.
 # ar_buckets = [[448, 576]]
 # resolutions = [[448, 576]]
