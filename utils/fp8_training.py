@@ -23,16 +23,17 @@ checkpointing gives the forward's numbers again.
 
 recipe = 'mxfp8' is TE's MXFP8BlockScaling: every group of 32 consecutive values has its own power
 of two scale (E8M0), activations, weights and gradients all in e4m3. It needs a data-center
-Blackwell GPU (compute capability 10.x: B200, GB200, B300); TE refuses it on Hopper and on the
-workstation / consumer Blackwell GPUs (12.x: RTX 50 series, RTX PRO 6000), and check() passes TE's
-reason on.
+Blackwell GPU (B200, GB200, B300: compute capability 10.x; TE's check takes every capability from
+10.0 up to, not including, 12.0, so Jetson Thor's 11.0 passes it too); TE refuses it on Ada,
+Hopper and on the workstation / consumer Blackwell GPUs (12.x: RTX 50 series, RTX PRO 6000), and
+check() passes TE's reason on. CUDA and cuBLASLt 12.8 are the first with MXFP8 GEMMs.
 
 TE runs a GEMM in fp8 only when every dimension it reduces over is a multiple of 16: in_features
 (forward), out_features (input gradient) and the tokens, all dimensions but the last (weight
 gradient). A smaller multiple passes the forward and fails in the backward (block scaling:
 "Leading dimension requirement on NVTE_BLOCK_SCALING GEMM. Caller must pad."). MXFP8 wants
-multiples of 32 (its block size) for the same three dimensions. Layers whose weight does not fit
-stay bf16 for good. A call whose token count is not a multiple of 16 (32 with mxfp8) (packed text
+multiples of 32 (its block size) for the same three dimensions, except for the layers 'direct'
+keeps on the 'current' recipe, which need 16. Layers whose weight does not fit stay bf16 for good. A call whose token count is not a multiple of 16 (32 with mxfp8) (packed text
 of any caption length, as in MiniMax H3) gets zero rows up to the next multiple, which add nothing
 to the weight gradient, and its extra output rows are cut; such calls are counted.
 
@@ -42,8 +43,9 @@ bf16 weights. 'direct' keeps an e4m3 weight with one scale per tensor (ComfyUI `
 checkpoints, or `transformer_dtype = 'float8'`, scale 1) as it is and gives it to the fp8 GEMM
 without quantizing it again; those layers use the 'current' recipe whatever `recipe` says (TE
 pairs a per-tensor fp8 weight with per-tensor scaling only, so recipe = 'mxfp8' leaves them on
-'current' as well). Other formats (mxfp8, nvfp4, int8, w4a4, e5m2) are dequantized in either mode:
-a checkpoint stored as mxfp8 trains with recipe = 'block' or 'current' the same as with 'mxfp8'.
+'current' as well). Other formats (mxfp8, nvfp4, int8, w4a4, e5m2) are dequantized in either mode,
+for the layers that run fp8; a layer whose size does not fit the recipe stays bf16 with its stored
+weight as it is (with 'mxfp8' that is every layer that is a multiple of 16 but not of 32).
 
 Attention
 ---------
@@ -95,8 +97,9 @@ DEFAULTS = {
 # What a recipe's GEMMs need the dimensions to be a multiple of: 16 for TE's per-tensor and 128 x 128 block
 # scaling, 32 (the scaling block) for MXFP8.
 ALIGNMENT = {'block': 16, 'current': 16, 'mxfp8': 32}
-# Blackwell data-center GPUs (compute capability 10.x) and the CUDA that has MXFP8 GEMMs in cuBLAS.
+# The CUDA and cuBLASLt that have MXFP8 GEMMs (the first to know Blackwell's block-scaled tensor cores).
 MXFP8_MIN_CUDA = (12, 8)
+MXFP8_MIN_CUBLASLT = 120800
 # fp8 attention pays off only on long sequences: on H200 (TE 2.20, cuDNN 9.20) 4096 tokens ran at
 # 0.36x the speed of cuDNN's bf16 attention, 16384 at 1.06x, two of 8192 at 1.31x.
 ATTENTION_MODES = (False, True, 'auto')
@@ -279,16 +282,20 @@ class TransformerEngineBackend:
                     "block scaling needs Hopper and CUDA 12.9 or newer). Set recipe = 'current' (one scale per "
                     "tensor), which runs on every fp8 GPU")
         if settings.recipe == 'mxfp8':
+            # TE's own answer first: it names the GPU problem, which the CUDA checks below would hide.
             ok, reason = self.te.is_mxfp8_available(return_reason=True)
             cuda = tuple(int(part) for part in (torch.version.cuda or '0.0').split('.')[:2])
             if ok and cuda < MXFP8_MIN_CUDA:
                 ok, reason = False, f'MXFP8 GEMMs need CUDA {MXFP8_MIN_CUDA[0]}.{MXFP8_MIN_CUDA[1]} or newer'
+            if ok and (cublaslt := self.tex.get_cublasLt_version()) < MXFP8_MIN_CUBLASLT:
+                ok, reason = False, (f'MXFP8 GEMMs need cuBLASLt {MXFP8_MIN_CUBLASLT // 10000}.'
+                                     f'{MXFP8_MIN_CUBLASLT // 100 % 100} or newer, this one is {cublaslt}')
             if not ok:
                 raise RuntimeError(
                     f"[{TABLE}] recipe = 'mxfp8' cannot run here: {reason} (PyTorch's CUDA is {torch.version.cuda}; "
                     f"{gpu} has compute capability {major}.{minor}). MXFP8 runs on data-center Blackwell GPUs "
-                    "(B200, GB200, B300); Transformer Engine does not support it on Hopper or on RTX 50 / RTX PRO "
-                    "6000. Set recipe = 'block' (Hopper and newer) or 'current' (every fp8 GPU)")
+                    "(B200, GB200, B300); Transformer Engine does not support it on Ada, Hopper or on RTX 50 / "
+                    "RTX PRO 6000. Set recipe = 'block' (Hopper and newer) or 'current' (every fp8 GPU)")
         if settings.attention and (major, minor) < (9, 0):
             raise RuntimeError(f"[{TABLE}] attention = {settings.attention!r}: {gpu} (compute capability {major}.{minor}) has no "
                                "cuDNN fp8 attention for training; it needs Hopper (9.0) or newer. Turn attention off")
@@ -734,8 +741,11 @@ def convert(target_model, classes, dtype, keep=()):
     if summary['excluded']:
         line += f"; {summary['excluded']} excluded by exclude"
     if unfit:
+        multiple = f'{ALIGNMENT[settings.recipe]}'
+        if summary['direct'] and ALIGNMENT[settings.recipe] != ALIGNMENT['current']:
+            multiple += f", {ALIGNMENT['current']} for the stored e4m3 weights run with recipe 'current'"
         line += (f"; {len(unfit)} stay bf16, their sizes do not fit TE's fp8 GEMM (in_features and out_features "
-                 f"multiples of {ALIGNMENT[settings.recipe]}): {', '.join(unfit[:4])}{', ...' if len(unfit) > 4 else ''}")
+                 f"multiples of {multiple}): {', '.join(unfit[:4])}{', ...' if len(unfit) > 4 else ''}")
     _print(line)
     if summary['fp8'] == 0:
         raise ValueError(f'[{TABLE}] found no Linear layer to run in fp8 in the {", ".join(classes)} blocks')

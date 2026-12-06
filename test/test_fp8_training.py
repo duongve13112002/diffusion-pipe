@@ -501,13 +501,15 @@ def test_mxfp8_pads_tokens_to_a_multiple_of_32(te, capsys):
     net = Net(blocks=1)
     fp8_training.prepare_model(Pipeline(net))
     layer = net.blocks[0].mlp[0]
-    for shape in ((16, 32), (2, 24, 32), (45, 32)):
+    for shape in ((16, 32), (2, 24, 32), (45, 32), (64, 32)):
         x = torch.randn(*shape)
         tokens = x.numel() // 32
         xs = x.detach().clone().requires_grad_()
         layer.weight.grad = None
         out = layer(xs)
         assert math.prod(te.linear_calls[-1]['x_shape'][:-1]) % 32 == 0 and out.shape == (*shape[:-1], 64)
+        # a call that is already a multiple of 32 goes through as it is
+        assert (te.linear_calls[-1]['x_shape'][0] == tokens) == (tokens % 32 == 0)
         assert te.linear_calls[-1]['recipe'] == 'mxfp8'
         out.square().sum().backward()
         grads = xs.grad.clone(), layer.weight.grad.clone()
@@ -519,7 +521,7 @@ def test_mxfp8_pads_tokens_to_a_multiple_of_32(te, capsys):
         torch.testing.assert_close(grads[0].reshape(tokens, 32), rows.grad[:tokens])
         torch.testing.assert_close(grads[1], layer.weight.grad)
     counts = fp8_training.counts()[0]
-    assert counts['fp8'] == 6 and counts['fp8 calls padded to a multiple of 32 tokens'] == 3
+    assert counts['fp8'] == 8 and counts['fp8 calls padded to a multiple of 32 tokens'] == 3
     assert 'fp8 calls padded to a multiple of 16 tokens' not in counts
     capsys.readouterr()
     fp8_training.report()
@@ -538,6 +540,68 @@ def test_mxfp8_leaves_stored_e4m3_weights_on_current_scaling(te):
     assert 'padded' not in ''.join(fp8_training.counts()[0])
 
 
+class StoredMixed(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.stored_narrow = nn.Linear(32, 48)
+        self.plain_narrow = nn.Linear(32, 48)
+        self.plain_fits = nn.Linear(64, 64)
+        self.stored_fits = nn.Linear(64, 64)
+        for layer in (self.stored_narrow, self.stored_fits):
+            layer._parameters['weight'] = StoredQuantized(layer.weight.detach())
+
+
+class StoredHolder(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.blocks = nn.ModuleList([StoredMixed()])
+
+
+class StoredPipeline(Pipeline):
+    adapter_target_modules = ['StoredMixed']
+
+
+def test_mxfp8_direct_layers_need_16_and_dequantized_ones_32(te, capsys):
+    """'direct' keeps a stored per-tensor e4m3 weight on the 'current' recipe, so a 48-wide one runs fp8
+    under recipe = 'mxfp8'; the same layer dequantized would be an MXFP8 layer and stays out."""
+    torch.manual_seed(0)
+    settings(recipe='mxfp8', weights='direct')
+    net = StoredHolder()
+    summary = fp8_training.prepare_model(StoredPipeline(net))
+    block = net.blocks[0]
+    assert summary['direct'] == 2 and summary['unfit'] == 1 and summary['fp8'] == 3
+    assert (block.stored_narrow.fp8_mode, block.stored_narrow.fp8_recipe) == ('direct', 'current')
+    assert (block.stored_fits.fp8_mode, block.stored_fits.fp8_recipe) == ('direct', 'current')
+    assert (block.plain_fits.fp8_mode, block.plain_fits.fp8_recipe) == ('quantize', 'mxfp8')
+    assert not isinstance(block.plain_narrow, fp8_training.Fp8Linear)
+    out = capsys.readouterr().out
+    assert ("multiples of 32, 16 for the stored e4m3 weights run with recipe 'current'): "
+            "blocks.0.plain_narrow (32->48)") in out
+
+    # a call of 5 tokens: 16 for the direct layer, 32 for the MXFP8 one, and the report lists both
+    block.stored_narrow(torch.randn(5, 32))
+    block.plain_fits(torch.randn(5, 64))
+    assert [call['x_shape'][0] for call in te.linear_calls] == [16, 32]
+    capsys.readouterr()
+    fp8_training.report()
+    assert ('2 Linear calls ran fp8 (1 of them padded to a multiple of 16 tokens, 1 of them padded to a multiple '
+            'of 32 tokens)') in capsys.readouterr().out
+
+    # dequantized instead: the stored 48-wide layer is not an MXFP8 layer and keeps its stored weight
+    fp8_training.reset(te)
+    settings(recipe='mxfp8', weights='dequantize')
+    net = StoredHolder()
+    summary = fp8_training.prepare_model(StoredPipeline(net))
+    block = net.blocks[0]
+    assert summary['dequantized'] == 1 and summary['unfit'] == 2 and summary['direct'] == 0
+    assert isinstance(block.stored_fits, fp8_training.Fp8Linear) and block.stored_fits.fp8_recipe == 'mxfp8'
+    assert not isinstance(block.stored_narrow, fp8_training.Fp8Linear)
+    assert isinstance(block.stored_narrow.weight, StoredQuantized)
+    out = capsys.readouterr().out
+    assert 'multiples of 32): ' in out and '16 for the stored' not in out
+    assert 'blocks.0.stored_narrow (32->48)' in out and 'blocks.0.plain_narrow (32->48)' in out
+
+
 def test_te_backend_builds_the_mxfp8_recipe_and_refuses_gpus_that_cannot_run_it(monkeypatch, capsys):
     """The real backend against stand-ins for TE and the CUDA queries (no GPU here)."""
     import types
@@ -553,7 +617,9 @@ def test_te_backend_builds_the_mxfp8_recipe_and_refuses_gpus_that_cannot_run_it(
         is_mxfp8_available=lambda return_reason=False: state['mxfp8'],
         is_fp8_block_scaling_available=lambda return_reason=False: (True, ''))
     backend = object.__new__(fp8_training.TransformerEngineBackend)
+    cublaslt = {'version': 120900}
     backend.te, backend.recipe_module, backend.version, backend._recipes = te_module, recipe_module, '2.21.0', {}
+    backend.tex = types.SimpleNamespace(get_cublasLt_version=lambda: cublaslt['version'])
 
     assert backend.linear_recipe('mxfp8') == 'mxfp8 recipe'
     assert made == [('mxfp8', {'fp8_format': 'e4m3'})]
@@ -585,6 +651,25 @@ def test_te_backend_builds_the_mxfp8_recipe_and_refuses_gpus_that_cannot_run_it(
     gpu((10, 0), '12.6', 'NVIDIA B200')
     with pytest.raises(RuntimeError, match='MXFP8 GEMMs need CUDA 12.8 or newer'):
         backend.check(mxfp8)
+    gpu((10, 0), None, 'NVIDIA B200')       # a PyTorch build without CUDA
+    with pytest.raises(RuntimeError, match='MXFP8 GEMMs need CUDA 12.8 or newer'):
+        backend.check(mxfp8)
+    gpu((10, 0), '12.8', 'NVIDIA B200')
+    cublaslt['version'] = 120700
+    with pytest.raises(RuntimeError, match=r'MXFP8 GEMMs need cuBLASLt 12.8 or newer, this one is 120700'):
+        backend.check(mxfp8)
+    cublaslt['version'] = 120800
+    backend.check(mxfp8)
+    # TE's own refusal names the GPU and wins over the CUDA messages
+    state['mxfp8'] = (False, 'Device compute capability 10.0 or higher required for MXFP8 execution.')
+    gpu((9, 0), '12.6', 'NVIDIA H200')
+    cublaslt['version'] = 120000
+    with pytest.raises(RuntimeError) as refused:
+        backend.check(mxfp8)
+    assert 'compute capability 10.0 or higher' in str(refused.value) and 'need CUDA' not in str(refused.value)
+    assert 'Ada, Hopper' in str(refused.value)
+    cublaslt['version'] = 120900
+    state['mxfp8'] = (True, '')
     # the other recipes do not ask for MXFP8
     state['mxfp8'] = (False, 'no')
     gpu((9, 0), '12.9', 'NVIDIA H200')
@@ -1073,3 +1158,34 @@ def test_auto_with_only_short_calls_does_not_warn_of_no_attention(te, capsys):
     fp8_training.report()
     out = capsys.readouterr().out
     assert 'sequences shorter than attention_min_tokens' in out and 'WARNING' not in out
+
+
+def test_the_check_tool_runs_to_its_end_without_a_gpu(tmp_path, monkeypatch):
+    """tools/check_fp8_training.py on a machine with no CUDA GPU: it reports what each recipe says (the
+    mxfp8 one included) and stops with 'No CUDA GPU' instead of crashing on torch.cuda.set_device."""
+    monkeypatch.syspath_prepend(str(ROOT / 'tools'))
+    import check_fp8_training
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
+    try:
+        assert check_fp8_training.main(['--out-dir', str(tmp_path)]) == 1
+    finally:
+        fp8_training.reset()
+    report = next(tmp_path.glob('fp8_training_check_*.txt')).read_text()
+    for recipe in ('block', 'current', 'mxfp8'):
+        assert f"fp8_training start-up check, recipe '{recipe}'" in report
+    assert 'No CUDA GPU: nothing else to check.' in report
+
+
+def test_the_check_tool_gives_every_section_the_recipe_it_chose(te, monkeypatch):
+    """fresh() sets up each section from scratch; without a recipe of its own it takes the tool's, not
+    the default 'block' (which cannot run on a B200 with CUDA 12.8, where the layers would quietly run bf16)."""
+    monkeypatch.syspath_prepend(str(ROOT / 'tools'))
+    import check_fp8_training
+    monkeypatch.setattr(check_fp8_training, 'RECIPE', 'current')
+    monkeypatch.setattr(check_fp8_training.attention, 'install', lambda: None)
+    monkeypatch.setattr(check_fp8_training.attention, 'uninstall', lambda: None)
+    monkeypatch.setattr(check_fp8_training.attention, 'configure', lambda config: None)
+    check_fp8_training.fresh()
+    assert fp8_training._settings.recipe == 'current'
+    check_fp8_training.fresh(recipe='mxfp8')
+    assert fp8_training._settings.recipe == 'mxfp8'

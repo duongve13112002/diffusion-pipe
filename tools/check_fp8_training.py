@@ -78,8 +78,13 @@ def fp8_config(**table):
     return config
 
 
+# The recipe the sections that do not loop over the recipes run with (set in main()).
+RECIPE = 'block'
+
+
 def fresh(**table):
     """fp8_training as a new process would have it, with the real TE backend kept."""
+    table.setdefault('recipe', RECIPE)
     backend = fp8_training._backend
     attention.uninstall()
     fp8_training.reset(backend)
@@ -519,10 +524,10 @@ def build_model(base, variant, training):
     import peft
     model = copy.deepcopy(base)
     if variant != 'bf16':
-        fresh(attention=variant == 'fp8 Linear + attention',
-              **({'recipe': 'mxfp8'} if variant == 'fp8 Linear (mxfp8)' else {}))
+        with_attention = variant.endswith('+ attention')
+        fresh(attention=with_attention, **({'recipe': 'mxfp8'} if '(mxfp8)' in variant else {}))
         fp8_training.convert(model, ['DiTBlock'], BF16)
-        if variant == 'fp8 Linear + attention':
+        if with_attention:
             fp8_training._attention.hook_blocks(model, ['DiTBlock'])
     else:
         attention.uninstall()
@@ -565,11 +570,14 @@ def check_training(report, quick, steps, mxfp8=False):
         x = gen(1, seq, dim, seed=100 + i)
         batches.append((x, x @ teacher))
     for training in ('LoRA', 'full fine-tune'):
-        results = {}
-        for variant in ('bf16', 'fp8 Linear', 'fp8 Linear + attention') + (('fp8 Linear (mxfp8)',) if mxfp8 else ()):
+        results, fp8_calls = {}, {}
+        for variant in ('bf16', 'fp8 Linear', 'fp8 Linear + attention') + (
+                ('fp8 Linear (mxfp8)', 'fp8 Linear (mxfp8) + attention') if mxfp8 else ()):
             try:
                 model, optimizer = build_model(base, variant, training)
                 results[variant] = train_steps(model, optimizer, batches, measure_from=5)
+                # a layer where TE failed runs bf16 and would pass the loss check on its own
+                fp8_calls[variant] = fp8_training.counts()[0].get('fp8', 0)
                 del model, optimizer
             except Exception:
                 report.line(f'FAIL  {training}, {variant}: crashed\n' + traceback.format_exc())
@@ -586,41 +594,47 @@ def check_training(report, quick, steps, mxfp8=False):
             v_tail = statistics.mean(v_losses[-5:])
             finite = all(math.isfinite(x) for x in v_losses)
             # fp8 should learn as bf16 does: the end loss within 10% of bf16's.
-            ok = finite and v_tail <= tail * 1.1 + 1e-4
+            ok = finite and v_tail <= tail * 1.1 + 1e-4 and fp8_calls[variant] > 0
             report.line(f'{"PASS" if ok else "FAIL"}  {training}, {variant}: {v_ms:.1f} ms/step ({ms / v_ms:.2f}x bf16), '
-                        f'loss {v_losses[0]:.4f} -> {v_tail:.4f}')
+                        f'loss {v_losses[0]:.4f} -> {v_tail:.4f}'
+                        + ('' if fp8_calls[variant] else '; NO Linear call ran fp8, see the [fp8] lines'))
             report.record({'case': f'{training}, {variant}', 'ms': v_ms, 'bf16_ms': ms, 'speedup': ms / v_ms,
                            'losses': v_losses, 'bf16_losses': losses}, ok)
         report.line(f'  counts of the last run: Linear {fp8_training.counts()[0]}, attention {fp8_training.counts()[1]}')
 
 
-def check_compile(report):
-    fresh()
-    torch.manual_seed(0)
-    model = TinyDiT(1024, 8, 1, checkpointing=False).to(DEVICE, BF16)
-    reference = copy.deepcopy(model)
-    fp8_training.convert(model, ['DiTBlock'], BF16)
-    x = gen(1, 1024, 1024)
-    try:
-        compiled = torch.compile(model)
-        out = compiled(x)
-        out.float().square().mean().backward()
-        error = rel_error(out, reference(x))
-        ok = error <= LINEAR_LIMIT * 2
-        report.line(f'{"PASS" if ok else "FAIL"}  torch.compile with fp8 Linear layers runs; output vs bf16 {error:.4f}')
-        report.record({'case': 'compile', 'error': error}, ok)
-    except Exception as error:
-        report.line(f'FAIL  torch.compile with fp8 Linear layers: {type(error).__name__}: {error}'.splitlines()[0])
-        report.line('  (set compile = false with [fp8_training], and send this report back)')
-        report.record({'case': 'compile', 'crash': traceback.format_exc()}, False)
+def check_compile(report, recipes):
+    for recipe in recipes:
+        fresh(recipe=recipe)
+        torch.manual_seed(0)
+        model = TinyDiT(1024, 8, 1, checkpointing=False).to(DEVICE, BF16)
+        reference = copy.deepcopy(model)
+        fp8_training.convert(model, ['DiTBlock'], BF16)
+        x = gen(1, 1024, 1024)
+        try:
+            compiled = torch.compile(model)
+            out = compiled(x)
+            out.float().square().mean().backward()
+            error = rel_error(out, reference(x))
+            # a layer where TE failed runs bf16 and would pass the error check on its own
+            ran_fp8 = fp8_training.counts()[0].get('fp8', 0) > 0
+            ok = ran_fp8 and error <= LINEAR_LIMIT * 2
+            report.line(f'{"PASS" if ok else "FAIL"}  torch.compile with fp8 Linear layers, recipe {recipe!r}, runs; '
+                        f'output vs bf16 {error:.4f}' + ('' if ran_fp8 else '; NO call ran fp8, see the [fp8] lines'))
+            report.record({'case': f'compile {recipe}', 'error': error, 'ran_fp8': ran_fp8}, ok)
+        except Exception as error:
+            report.line(f'FAIL  torch.compile with fp8 Linear layers, recipe {recipe!r}: '
+                        f'{type(error).__name__}: {error}'.splitlines()[0])
+            report.line('  (set compile = false with [fp8_training], and send this report back)')
+            report.record({'case': f'compile {recipe}', 'crash': traceback.format_exc()}, False)
 
 
-def check_distributed(report, steps=8):
+def check_distributed(report, recipe, steps=8):
     """Data parallel over every rank (gradients all-reduced, as DeepSpeed does)."""
     rank, world = torch.distributed.get_rank(), torch.distributed.get_world_size()
     torch.manual_seed(0)
     model = TinyDiT(1024, 8, 2, checkpointing=True).to(DEVICE, BF16)
-    fresh(attention=True)
+    fresh(recipe=recipe, attention=True)
     fp8_training.convert(model, ['DiTBlock'], BF16)
     fp8_training._attention.hook_blocks(model, ['DiTBlock'])
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-5)
@@ -647,9 +661,10 @@ def check_distributed(report, steps=8):
     all_fp8 = all(g['counts'][1].get('fp8', 0) > 0 and g['counts'][0].get('fp8', 0) > 0 for g in gathered)
     ok = same_sites and all_fp8 and drift == 0
     if report is not None:
-        report.line(f'{"PASS" if ok else "FAIL"}  {world} ranks, {steps} steps: same call sites on every rank '
-                    f'{same_sites}, fp8 ran on every rank {all_fp8}, largest weight difference between ranks {drift}')
-        report.record({'case': 'distributed', 'ranks': gathered, 'drift': drift}, ok)
+        report.line(f'{"PASS" if ok else "FAIL"}  recipe {recipe!r}, {world} ranks, {steps} steps: same call sites on '
+                    f'every rank {same_sites}, fp8 ran on every rank {all_fp8}, largest weight difference between '
+                    f'ranks {drift}')
+        report.record({'case': f'distributed {recipe}', 'ranks': gathered, 'drift': drift}, ok)
 
 
 def section(report, title, fn, *args):
@@ -691,15 +706,14 @@ def main(argv=None):
         if distributed:
             if report is not None:
                 report.section('8. Several GPUs')
-            usable = None
-            try:
-                fp8_training.check_environment(fp8_config(recipe='current', attention=True))
-                usable = True
-            except Exception as error:
-                if report is not None:
-                    report.line(f'  fp8 attention cannot run here ({error}); not checked')
-            if usable:
-                check_distributed(report)
+            for recipe in fp8_training.RECIPES:
+                try:
+                    fp8_training.check_environment(fp8_config(recipe=recipe, attention=True))
+                except Exception as error:
+                    if report is not None:
+                        report.line(f'  recipe {recipe!r} with fp8 attention cannot run here ({error}); not checked')
+                    continue
+                check_distributed(report, recipe)
             torch.distributed.barrier()
             if rank != 0:
                 return 0
@@ -711,8 +725,10 @@ def main(argv=None):
         if not recipes:
             report.line('  No recipe can run here: nothing else to check.')
             return 1
-        # the later sections run with the last of the recipes every fp8 GPU has
-        fp8_training.check_environment(fp8_config(recipe=([r for r in recipes if r != 'mxfp8'] or recipes)[-1]))
+        # sections 6 runs with this recipe; fresh() puts it in every other section that does not loop over them
+        global RECIPE
+        RECIPE = ([r for r in recipes if r != 'mxfp8'] or recipes)[-1]
+        fp8_training.check_environment(fp8_config(recipe=RECIPE))
         section(report, '2. Linear layers: error against float32', check_linear, recipes)
         if usable['attention'] is None:
             section(report, '3. fp8 attention: error against float32', check_attention)
@@ -722,7 +738,7 @@ def main(argv=None):
                 section(report, '5. Attention speed (forward + backward)', bench_attention, args.quick, args.iterations)
         if usable['attention'] is None:
             section(report, '6. Training a small DiT', check_training, args.quick, args.steps, 'mxfp8' in recipes)
-        section(report, '7. torch.compile', check_compile)
+        section(report, '7. torch.compile', check_compile, recipes)
         report.section('Summary')
         failed = len(report.failures)
         report.line(f'  {failed} failed check(s)' + (': ' + '; '.join(
