@@ -354,6 +354,7 @@ def attention_cases():
 
 # Calls TE's MXFP8 attention does not take (padding masks, packed varlen): they must run as without fp8.
 MXFP8_UNSUPPORTED = ('key padding', 'varlen')
+MXFP8_UNSUPPORTED_REASON = 'packed varlen or padding-mask calls (attention_recipe mxfp8)'
 
 
 def check_attention(report, attention_recipe='delayed'):
@@ -392,9 +393,16 @@ def check_attention(report, attention_recipe='delayed'):
             line += f'; checkpointed vs not {recompute:.2e}'
             if mxfp8_unsupported:
                 # the call must not reach TE, and must come out as the plain attention does
-                ok = not ran_fp8 and errors['out'] <= ATTENTION_LIMITS['out'] / 4
-                line += ' -- not a call MXFP8 attention takes: ' + ('runs without fp8, as expected' if ok else
-                                                                      'it ran fp8 or is off, FAIL')
+                # counted under the reason ours, not a site TE failed at
+                counted = fp8_training.counts()[1].get(MXFP8_UNSUPPORTED_REASON, 0) > 0
+                failed = [site.error for site in fp8_training._attention.sites.values() if site.error]
+                ok = not ran_fp8 and counted and not failed and errors['out'] <= ATTENTION_LIMITS['out'] / 4
+                if ok:
+                    line += ' -- not a call MXFP8 attention takes: runs without fp8, as expected'
+                else:
+                    line += (f' -- not a call MXFP8 attention takes, and it should run without fp8 and be counted as '
+                             f'{MXFP8_UNSUPPORTED_REASON!r}: FAIL (ran fp8: {ran_fp8}, counted: {counted}, '
+                             f'TE failed: {failed[:1]}, counts {fp8_training.counts()[1]})')
                 report.line(('PASS' if ok else 'FAIL') + line)
                 report.record({'case': case, 'errors': errors, 'ran_fp8': ran_fp8, 'counts': fp8_training.counts()[1]},
                               ok)
@@ -403,7 +411,10 @@ def check_attention(report, attention_recipe='delayed'):
             # Only TE's own 'no backend for these inputs' counts as a call kind it cannot take; any
             # other exception at a site's first call is ours to fix (as the (q mask, kv mask) pair
             # given to a 'self' DotProductAttention was) and stays a failure.
-            if not ran_fp8 and refused and all(NO_BACKEND in e for e in refused) and errors['out'] <= ATTENTION_LIMITS['out'] / 4:
+            # (Not with attention_recipe 'mxfp8': this section is what shows its kernel runs, and a call
+            # it accepted that TE then refuses is a failure to send back.)
+            if (attention_recipe == 'delayed' and not ran_fp8 and refused and all(NO_BACKEND in e for e in refused)
+                    and errors['out'] <= ATTENTION_LIMITS['out'] / 4):
                 # TE cannot take this kind of call on this GPU / cuDNN: it runs bf16, as training does.
                 ok = True
                 line += ' -- runs bf16, TE cannot take it here: ' + refused[0].splitlines()[0][:300]
@@ -606,7 +617,7 @@ def check_training(report, quick, steps, mxfp8=False, attention_mxfp8=False):
         x = gen(1, seq, dim, seed=100 + i)
         batches.append((x, x @ teacher))
     for training in ('LoRA', 'full fine-tune'):
-        results, fp8_calls = {}, {}
+        results, fp8_calls, attention_calls = {}, {}, {}
         for variant in ('bf16', 'fp8 Linear', 'fp8 Linear + attention') + (
                 ('fp8 Linear (mxfp8)', 'fp8 Linear (mxfp8) + attention') if mxfp8 else ()) + (
                 ('fp8 Linear (mxfp8) + attention (mxfp8)',) if mxfp8 and attention_mxfp8 else ()):
@@ -615,6 +626,7 @@ def check_training(report, quick, steps, mxfp8=False, attention_mxfp8=False):
                 results[variant] = train_steps(model, optimizer, batches, measure_from=5)
                 # a layer where TE failed runs bf16 and would pass the loss check on its own
                 fp8_calls[variant] = fp8_training.counts()[0].get('fp8', 0)
+                attention_calls[variant] = fp8_training.counts()[1].get('fp8', 0)
                 del model, optimizer
             except Exception:
                 report.line(f'FAIL  {training}, {variant}: crashed\n' + traceback.format_exc())
@@ -631,10 +643,13 @@ def check_training(report, quick, steps, mxfp8=False, attention_mxfp8=False):
             v_tail = statistics.mean(v_losses[-5:])
             finite = all(math.isfinite(x) for x in v_losses)
             # fp8 should learn as bf16 does: the end loss within 10% of bf16's.
-            ok = finite and v_tail <= tail * 1.1 + 1e-4 and fp8_calls[variant] > 0
+            # a site where TE failed runs bf16 and would pass the loss check on its own
+            attention_ran = 'attention' not in variant or attention_calls[variant] > 0
+            ok = finite and v_tail <= tail * 1.1 + 1e-4 and fp8_calls[variant] > 0 and attention_ran
             report.line(f'{"PASS" if ok else "FAIL"}  {training}, {variant}: {v_ms:.1f} ms/step ({ms / v_ms:.2f}x bf16), '
                         f'loss {v_losses[0]:.4f} -> {v_tail:.4f}'
-                        + ('' if fp8_calls[variant] else '; NO Linear call ran fp8, see the [fp8] lines'))
+                        + ('' if fp8_calls[variant] else '; NO Linear call ran fp8, see the [fp8] lines')
+                        + ('' if attention_ran else '; NO attention call ran fp8, see the [fp8] lines'))
             report.record({'case': f'{training}, {variant}', 'ms': v_ms, 'bf16_ms': ms, 'speedup': ms / v_ms,
                            'losses': v_losses, 'bf16_losses': losses}, ok)
         report.line(f'  counts of the last run: Linear {fp8_training.counts()[0]}, attention {fp8_training.counts()[1]}')

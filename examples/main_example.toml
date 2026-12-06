@@ -287,7 +287,7 @@ timestep_sample_method = 'logit_normal'
 # where Transformer Engine has none).
 #attention = true
 # 'delayed' (default): scales from a history of the largest values, after a bf16 calibration step. 'mxfp8': TE's
-# MXFP8 attention, B200 and the other 10.x cards with cuDNN 9.21+; sequence lengths in multiples of 128, head sizes
+# MXFP8 attention, B200 / GB200 / B300 with cuDNN 9.21+; sequence lengths in multiples of 128, head sizes
 # in multiples of 32, no padding mask or packed varlen (those calls run without fp8).
 #attention_recipe = 'delayed'
 

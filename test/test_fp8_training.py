@@ -5,6 +5,7 @@ results are close to bf16 but not equal, and records what the code under test as
 tools/check_fp8_training.py runs the real TE on a GPU.
 """
 
+import contextlib
 import copy
 import re
 import json
@@ -261,19 +262,40 @@ def test_config_defaults_and_refusals():
     refused({'attention': 1}, "attention must be true, false or 'auto'")
     refused({'attention': 'auto', 'attention_min_tokens': 0}, 'whole number of tokens')
     refused({'attention': 'auto', 'attention_min_tokens': True}, 'whole number of tokens')
-    refused({'attention': 'auto'}, 'compile = true', compile=True)
     refused({'attention_amax_history': 0}, 'from 1 to 1024')
     refused({'attention': True, 'attention_recipe': 'block'}, "attention_recipe must be one of 'delayed', 'mxfp8'")
     refused({'attention': True, 'attention_recipe': True}, "attention_recipe must be one of 'delayed', 'mxfp8'")
-    refused({'attention': 'auto'}, "attention = 'auto' cannot be combined with compile", compile=True)
     refused({'weights': 'direct'}, "needs an \\[adapter\\]")
     refused({'weights': 'direct'}, 'use_dora', adapter={'use_dora': True})
     refused({'cache_frozen_weights': True}, 'applies only to frozen base weights')
     refused({'cache_frozen_weights': True}, 'blocks_to_swap', adapter={}, blocks_to_swap=4)
-    refused({'attention': True}, 'compile = true', compile=True)
-    refused({'attention': True}, 'does not apply to cosmos', model_type='cosmos')
     config = {'model': {'type': 'flux'}, 'adapter': {}, 'fp8_training': {'exclude': 'adaLN', 'weights': 'direct'}}
     assert fp8_training.apply_fp8_training_config_defaults(config)['exclude'] == ['adaLN']
+
+
+def test_attention_conflicts_are_refused_once_the_gpu_is_known(te, monkeypatch):
+    """attention with compile or Cosmos is asked in check_environment, after the backend: where the
+    backend drops attention (sm120) the key is ignored with a warning and conflicts with nothing."""
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
+
+    def config(attention=True, **top):
+        return {'model': {'type': top.pop('model_type', 'flux')}, 'fp8_training': {'attention': attention}, **top}
+
+    cases = [(config(compile=True), "attention = True cannot be combined with compile = true"),
+             (config('auto', compile=True), "attention = 'auto' cannot be combined with compile = true"),
+             (config(model_type='cosmos'), 'attention = True does not apply to cosmos')]
+    for cfg, match in cases:
+        fp8_training.apply_fp8_training_config_defaults(cfg)        # nothing is refused at config time
+        with pytest.raises(ValueError, match=match):
+            fp8_training.check_environment(cfg)
+        # the backend drops attention on this GPU: no conflict, and report() still knows it was asked for
+        te.check = lambda settings_: setattr(settings_, 'attention', False)
+        fp8_training.check_environment(cfg)
+        assert fp8_training._settings.attention is False and fp8_training._settings.attention_requested
+        del te.check
+    for cfg in (config(False, compile=True), config(False, model_type='cosmos')):
+        fp8_training.apply_fp8_training_config_defaults(cfg)
+        fp8_training.check_environment(cfg)
 
 
 def test_train_py_wires_fp8_training():
@@ -608,6 +630,16 @@ def test_mxfp8_direct_layers_need_16_and_dequantized_ones_32(te, capsys):
     assert 'blocks.0.stored_narrow (32->48)' in out and 'blocks.0.plain_narrow (32->48)' in out
 
 
+@contextlib.contextmanager
+def in_block(name='blocks.0'):
+    """A call has an attention site only inside a transformer block."""
+    fp8_training._attention.stack.append(fp8_training._Block(name))
+    try:
+        yield
+    finally:
+        fp8_training._attention.stack.pop()
+
+
 def mxfp8_attention_net(blocks=2):
     """Head size 32 and sequences of 128: what TE's MXFP8 attention takes."""
     torch.manual_seed(0)
@@ -627,10 +659,21 @@ def test_mxfp8_attention_runs_fp8_from_its_first_call_without_calibration(te):
     assert 'bf16 calibration' not in fp8_training.counts()[1]
     # no scales to measure or pin: the module is never primed
     assert all(s.module.primed is None and not hasattr(s.module, 'pinned') for s in sites.values())
-    assert out.shape == reference(x).shape
-    # a second step, an evaluation pass and a recomputation all run fp8 with nothing to update
-    for checkpoint in (None, 'reentrant', 'non_reentrant'):
+    # fp8 emulated with e4m3: close to the bf16 net, not equal to it
+    assert (out - reference(x)).float().norm() / reference(x).float().norm() < 0.2
+    assert not torch.equal(out, reference(x))
+
+    def gradients(checkpoint):
+        net.zero_grad()
         train_step(net, x, checkpoint)
+        return {name: p.grad.clone() for name, p in net.named_parameters()}
+    plain = gradients(None)
+    # a second step, an evaluation pass and a recomputation all run fp8 with nothing to update, and the
+    # recomputation gives the gradients of the run without checkpointing
+    for checkpoint in ('reentrant', 'non_reentrant'):
+        got = gradients(checkpoint)
+        for name in plain:
+            torch.testing.assert_close(got[name], plain[name], msg=lambda m, n=name: f'{checkpoint} {n}: {m}')
     with fp8_training.step_scope(training=False):
         net(x)
     counts = fp8_training.counts()[1]
@@ -662,16 +705,217 @@ def test_mxfp8_attention_runs_the_calls_te_cannot_take_without_fp8_and_counts_wh
     setup_attention(narrow, attention_recipe='mxfp8')
     train_step(narrow, inputs(2, 128, 32))
     assert fp8_training.counts()[1]['head_dim 16 (attention_recipe mxfp8 needs a multiple of 32)'] == 1
-    # a causal call fits, and the layers are not asked anything of fp8 attention
+    # a causal call fits (inside a block: a call has a site only there)
     fp8_training.reset(te)
     causal = mxfp8_attention_net(blocks=1)
     setup_attention(causal, attention_recipe='mxfp8')
     q = torch.randn(1, 2, 128, 32, dtype=torch.bfloat16)
-    with fp8_training.step_scope(training=True):
-        causal.blocks[0](torch.randn(1, 128, 64, dtype=torch.bfloat16))
+    with fp8_training.step_scope(training=True), in_block():
         out = attention_util.fp8_dense(q.transpose(1, 2), q.transpose(1, 2), q.transpose(1, 2), None, True,
                                        lambda: REAL_SDPA(q, q, q, is_causal=True).transpose(1, 2))
     assert out.shape == (1, 128, 2, 32)
+    assert fp8_training.counts()[1] == {'fp8': 1}
+    assert [call['mask_type'] for call in te.attention_calls] == ['causal']
+
+
+def test_mxfp8_attention_reads_the_sequence_length_off_the_axis_of_each_layout(te):
+    """SDPA is (B, H, S, D) and the flash-attn dense call (B, L, H, D): the 128 multiple is asked of the
+    sequence axis of both, of the keys as well as the queries."""
+    setup_attention(mxfp8_attention_net(blocks=1), attention_recipe='mxfp8')
+    reason = 'sequence lengths that are not multiples of 128 (attention_recipe mxfp8)'
+
+    def sdpa(lq, lk):
+        q, k = (torch.randn(1, 2, n, 32, dtype=torch.bfloat16) for n in (lq, lk))
+        with fp8_training.step_scope(training=True), in_block():
+            return F.scaled_dot_product_attention(q, k, k)
+
+    def dense(length):
+        q = torch.randn(1, length, 2, 32, dtype=torch.bfloat16)
+        with fp8_training.step_scope(training=True), in_block():
+            return attention_util.fp8_dense(q, q, q, None, False, lambda: torch.zeros_like(q))
+
+    sdpa(128, 128)
+    dense(128)
+    assert fp8_training.counts()[1] == {'fp8': 2}
+    # 2 heads would pass a 128 test of the wrong axis, 100 tokens must not
+    dense(100)
+    sdpa(128, 100)         # cross attention: only the keys are off
+    sdpa(100, 128)
+    sdpa(100, 100)
+    assert fp8_training.counts()[1] == {'fp8': 2, reason: 4}
+    assert len(te.attention_calls) == 2
+
+
+def test_mxfp8_attention_falls_back_where_te_refuses_a_site_at_its_first_call(te, capsys):
+    """A site starts active (nothing to calibrate) with no module yet; whatever TE or the module's
+    construction raises at its first call turns the site off for the run, as for delayed scaling."""
+    net = mxfp8_attention_net(blocks=1)
+    setup_attention(net, attention_recipe='mxfp8')
+    x = inputs(2, 128, 64)
+    te.fail_attention = True
+    out = train_step(net, x)
+    assert torch.isfinite(out).all()
+    site = next(iter(fp8_training._attention.sites.values()))
+    assert site.state == 'off' and site.error == 'RuntimeError: no fused attention backend' and not site.ok
+    assert 'cannot run in fp8' in capsys.readouterr().out
+    train_step(net, x)
+    assert fp8_training.counts()[1] == {'sites where TE failed': 2}
+    # the module itself cannot be made (the call is inside the same guard)
+    fp8_training.reset(te)
+    net = mxfp8_attention_net(blocks=1)
+    setup_attention(net, attention_recipe='mxfp8')
+    te.fail_attention = False
+
+    def broken(*args):
+        raise RuntimeError('no module')
+    te.make_attention = broken
+    assert torch.isfinite(train_step(net, x)).all()
+    assert next(iter(fp8_training._attention.sites.values())).error == 'RuntimeError: no module'
+    assert fp8_training.counts()[1] == {'sites where TE failed': 1}
+
+
+def test_a_short_call_under_auto_is_not_reported_as_a_shape_to_fix(te):
+    net = mxfp8_attention_net(blocks=1)
+    settings(attention='auto', attention_recipe='mxfp8')       # attention_min_tokens 8192
+    fp8_training.prepare_model(Pipeline(net))
+    attention_util.install()
+    train_step(net, inputs(2, 100, 64))
+    assert fp8_training.counts()[1] == {'sequences shorter than attention_min_tokens': 1}
+
+
+def attention_backend(monkeypatch, state=None):
+    import types
+    state = state if state is not None else {'mxfp8': (True, '')}
+    te_module = types.SimpleNamespace(
+        is_fp8_available=lambda return_reason=False: (True, ''),
+        is_mxfp8_available=lambda return_reason=False: state['mxfp8'],
+        is_fp8_block_scaling_available=lambda return_reason=False: (True, ''))
+    backend = object.__new__(fp8_training.TransformerEngineBackend)
+    backend.te, backend.version, backend._recipes = te_module, '2.21.0', {}
+    backend.tex = types.SimpleNamespace(get_cublasLt_version=lambda: 120900)
+
+    def gpu(capability, cudnn, name):
+        monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda *a: capability)
+        monkeypatch.setattr(torch.cuda, 'get_device_name', lambda *a: name)
+        monkeypatch.setattr(torch.version, 'cuda', '12.9')
+        monkeypatch.setattr(torch.backends.cudnn, 'version', lambda: cudnn)
+    return backend, gpu, state
+
+
+def attention_table(attention_recipe, **kw):
+    import types
+    return types.SimpleNamespace(recipe='current', attention=True, attention_recipe=attention_recipe,
+                                 attention_min_tokens=0, **kw)
+
+
+@pytest.mark.parametrize('attention_recipe', ['delayed', 'mxfp8'])
+def test_start_up_refuses_the_te_environment_variables_that_change_what_attention_runs(
+        monkeypatch, attention_recipe):
+    backend, gpu, _ = attention_backend(monkeypatch)
+    gpu((10, 0), 92200, 'NVIDIA B200')
+    backend.check(attention_table(attention_recipe))
+    own = 'DelayedScaling' if attention_recipe == 'delayed' else 'MXFP8BlockScaling'
+    other = 'MXFP8BlockScaling' if attention_recipe == 'delayed' else 'DelayedScaling'
+    for value in ('', own):
+        monkeypatch.setenv('NVTE_DPA_FP8_RECIPE', value)
+        backend.check(attention_table(attention_recipe))
+    for value, match in (('F16', 'run every attention call without fp8'), (other, 'replace the attention recipe'),
+                         ('Float8CurrentScaling', 'replace the attention recipe')):
+        monkeypatch.setenv('NVTE_DPA_FP8_RECIPE', value)
+        with pytest.raises(RuntimeError, match=f'NVTE_DPA_FP8_RECIPE={value} is set.*{match}'):
+            backend.check(attention_table(attention_recipe))
+    monkeypatch.delenv('NVTE_DPA_FP8_RECIPE')
+    for value in ('1', 'x'):
+        monkeypatch.setenv('NVTE_FP8_DPA_BWD', value)
+        backend.check(attention_table(attention_recipe))
+    monkeypatch.setenv('NVTE_FP8_DPA_BWD', '0')
+    with pytest.raises(RuntimeError, match='NVTE_FP8_DPA_BWD=0 is set.*backward without fp8'):
+        backend.check(attention_table(attention_recipe))
+    # attention off: the variables are not looked at
+    off = attention_table(attention_recipe)
+    off.attention = False
+    backend.check(off)
+
+
+def test_mxfp8_attention_checks_the_cudnn_transformer_engine_runs_on(monkeypatch, capsys):
+    import types
+    backend, gpu, _ = attention_backend(monkeypatch)
+    gpu((10, 0), 92400, 'NVIDIA B200')
+    # TE loaded an older cuDNN than PyTorch reports: TE's filter drops every MXFP8 call, so start-up stops
+    backend.te_cudnn = lambda: 92000
+    with pytest.raises(RuntimeError, match=r"needs cuDNN 9.21 or newer \(cuDNN 92400 \(Transformer Engine's: 92000\)"):
+        backend.check(attention_table('mxfp8'))
+    backend.te_cudnn = lambda: 92300
+    with pytest.raises(RuntimeError, match='known bugs'):
+        backend.check(attention_table('mxfp8'))
+    # the other way round: PyTorch's cuDNN is too old, TE's is not
+    gpu((10, 0), 91900, 'NVIDIA B200')
+    backend.te_cudnn = lambda: 92100
+    capsys.readouterr()
+    backend.check(attention_table('mxfp8'))
+    assert "cuDNN 91900 (Transformer Engine's: 92100)" in capsys.readouterr().out
+    # TE cannot say: PyTorch's is used; when both agree the line stays short
+    backend.te_cudnn = lambda: None
+    with pytest.raises(RuntimeError, match='needs cuDNN 9.21'):
+        backend.check(attention_table('mxfp8'))
+    gpu((10, 0), 92100, 'NVIDIA B200')
+    backend.te_cudnn = lambda: 92100
+    capsys.readouterr()
+    backend.check(attention_table('mxfp8'))
+    assert 'cuDNN 92100,' in capsys.readouterr().out
+
+    # TE's own call, from its python package
+    for name, module in (('transformer_engine', types.ModuleType('transformer_engine')),
+                         ('transformer_engine.pytorch', types.ModuleType('transformer_engine.pytorch')),
+                         ('transformer_engine.pytorch.utils', types.ModuleType('transformer_engine.pytorch.utils'))):
+        monkeypatch.setitem(sys.modules, name, module)
+    sys.modules['transformer_engine.pytorch.utils'].get_cudnn_version = lambda: (9, 21, 1)
+    assert fp8_training.TransformerEngineBackend.te_cudnn() == 92101
+    del sys.modules['transformer_engine.pytorch.utils'].get_cudnn_version
+    assert fp8_training.TransformerEngineBackend.te_cudnn() is None
+
+
+def test_fp8_attention_is_dropped_on_exactly_compute_capability_12_0(monkeypatch, capsys):
+    """TE compares (major, minor) == (12, 0): GB10 (12.1) keeps its fp8 attention."""
+    backend, gpu, state = attention_backend(monkeypatch)
+    state['mxfp8'] = (False, 'MXFP8 is not supported on 12.0+ architectures yet.')
+    gpu((12, 1), 92100, 'NVIDIA GB10')
+    delayed = attention_table('delayed')
+    backend.check(delayed)
+    assert delayed.attention is True
+    gpu((12, 0), 92100, 'NVIDIA RTX PRO 6000 Blackwell')
+    dropped = attention_table('delayed')
+    backend.check(dropped)
+    assert dropped.attention is False
+
+
+def test_report_has_every_rank_join_the_attention_gather_also_where_attention_was_dropped(te, monkeypatch, capsys):
+    settings(attention=True)
+    fp8_training._settings.attention = False            # check() dropped it on this GPU (sm120)
+    gathers = []
+
+    def gather(counter):
+        gathers.append(dict(counter))
+        return fp8_training.collections.Counter(counter)
+    monkeypatch.setattr(fp8_training, '_gather', gather)
+    fp8_training.report()
+    # the Linear counter and the attention one: the other ranks, with attention on, join both
+    assert len(gathers) == 2 and gathers[1] == {fp8_training.NO_ATTENTION_RANK: 1}
+    out = capsys.readouterr().out
+    assert 'attention' not in out                       # every rank dropped it: nothing to report
+    # a mixed cluster: the other rank ran 3 attention calls
+    monkeypatch.setattr(fp8_training, '_world_size', lambda: 2)
+    monkeypatch.setattr(fp8_training, '_gather', lambda counter: fp8_training.collections.Counter(
+        {**counter, 'fp8': 3}))
+    fp8_training.report()
+    assert ('3 attention calls ran fp8; without fp8: 1 ranks whose GPU has no fp8 attention'
+            in capsys.readouterr().out)
+    # attention never asked for: no gather at all
+    settings(attention=False)
+    gathers.clear()
+    monkeypatch.setattr(fp8_training, '_gather', gather)
+    fp8_training.report()
+    assert len(gathers) == 1
 
 
 def test_mxfp8_attention_does_not_take_packed_varlen_calls(te):
@@ -1371,3 +1615,70 @@ def test_the_check_tool_counts_attention_that_start_up_drops_as_refused(te, monk
     with pytest.raises(RuntimeError, match='fp8 attention is ignored on this GPU'):
         check_fp8_training.startup_check({'recipe': 'current', 'attention': True})
     check_fp8_training.startup_check({'recipe': 'current'})     # nothing to drop without attention
+
+
+class ToolReport:
+    def __init__(self):
+        self.lines, self.records = [], []
+
+    def line(self, text):
+        self.lines.append(text)
+
+    def record(self, entry, ok=None):
+        self.records.append((entry, ok))
+
+
+def tool_attention_cases(check_fp8_training):
+    """attention_cases() with sizes a CPU can run: one call TE's MXFP8 attention takes, one it does not."""
+    mask = torch.ones(2, 1, 1, 128, dtype=torch.bool)
+    mask[1, ..., 100:] = False
+    fn, fn32 = check_fp8_training.sdpa_bhsd()
+    padded, padded32 = check_fp8_training.sdpa_bhsd(mask=mask)
+    shape = (2, 2, 128, 32)
+    return [('SDPA, no mask', fn, fn32, [shape] * 3, shape),
+            ('SDPA, key padding (bool mask)', padded, padded32, [shape] * 3, shape)]
+
+
+@pytest.fixture
+def check_tool(te, monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / 'tools'))
+    import check_fp8_training
+    monkeypatch.setattr(check_fp8_training, 'DEVICE', 'cpu')
+    monkeypatch.setattr(check_fp8_training, 'RECIPE', 'current')
+    monkeypatch.setattr(check_fp8_training, 'attention_cases', lambda: tool_attention_cases(check_fp8_training))
+    # the CUDA calls
+    monkeypatch.setattr(check_fp8_training.fp8_training, 'step_scope', fp8_training.step_scope)
+    yield check_fp8_training
+    attention_util.uninstall()
+
+
+def test_the_check_tool_passes_mxfp8_attention_only_where_the_kernel_ran(check_tool, te):
+    report = ToolReport()
+    check_tool.check_attention(report, 'mxfp8')
+    assert [ok for _, ok in report.records] == [True, True], report.lines
+    assert 'runs without fp8, as expected' in report.lines[1]
+    # the last case: all its calls (the step, the plain one, the checkpointed one and its recomputation)
+    assert set(fp8_training.counts()[1]) == {'packed varlen or padding-mask calls (attention_recipe mxfp8)'}
+    assert all(call['mask_type'] != 'padding' for call in te.attention_calls)
+
+
+def test_the_check_tool_fails_a_mxfp8_call_that_te_refuses_where_delayed_scaling_takes_it_as_bf16(check_tool, te):
+    def refuse(*args, **kwargs):
+        raise RuntimeError(check_tool.NO_BACKEND + ' for these inputs')
+    te.run_attention = refuse
+    report = ToolReport()
+    check_tool.check_attention(report, 'mxfp8')
+    # the call MXFP8 attention takes and TE refused: a failure to send back, not a quiet BF16 pass
+    assert report.records[0][1] is False and report.lines[0].startswith('FAIL') and 'did NOT run fp8' in report.lines[0]
+    report = ToolReport()
+    check_tool.check_attention(report, 'delayed')
+    assert report.lines[0].startswith('BF16') and report.records[0][1] is True
+
+
+def test_the_check_tool_fails_an_unsupported_mxfp8_call_that_did_not_come_out_as_counted(check_tool, te, monkeypatch):
+    # the padding call reaches no counter: the tool cannot tell it was skipped for the reason it expects
+    monkeypatch.setattr(check_tool, 'MXFP8_UNSUPPORTED_REASON', 'some other reason')
+    report = ToolReport()
+    check_tool.check_attention(report, 'mxfp8')
+    assert report.records[1][1] is False and report.lines[1].startswith('FAIL')
+    assert 'counted: False' in report.lines[1]

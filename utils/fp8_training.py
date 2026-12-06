@@ -83,6 +83,7 @@ counted. Sampling previews run bf16.
 
 import collections
 import contextlib
+import os
 import re
 
 import torch
@@ -120,6 +121,8 @@ MXFP8_ATTENTION_HEAD = 32
 # fp8 attention pays off only on long sequences: on H200 (TE 2.20, cuDNN 9.20) 4096 tokens ran at
 # 0.36x the speed of cuDNN's bf16 attention, 16384 at 1.06x, two of 8192 at 1.31x.
 ATTENTION_MODES = (False, True, 'auto')
+# counted by report() on a rank whose GPU has none, so that every rank still joins its collectives
+NO_ATTENTION_RANK = 'ranks whose GPU has no fp8 attention'
 INSTALL_HINT = ("pip install --no-build-isolation 'transformer_engine[pytorch]' (it compiles against the installed "
                 "PyTorch and needs the CUDA toolkit (nvcc) and cuDNN 9.12 or newer)")
 # TE's own minimum (docs/installation.rst).
@@ -147,6 +150,9 @@ class Settings:
         self.exclude = [re.compile(p) for p in table['exclude']]
         self.cache_frozen_weights = table['cache_frozen_weights']
         self.attention = table['attention']
+        # what the config asked for; check() turns .attention off where TE has no fp8 attention, and
+        # report() still has every rank take part in its collectives
+        self.attention_requested = table['attention']
         self.attention_recipe = table['attention_recipe']
         self.attention_amax_history = table['attention_amax_history']
         # 'auto': calls shorter than this run bf16
@@ -219,14 +225,20 @@ def apply_fp8_training_config_defaults(config):
         if config.get('blocks_to_swap', 0):
             raise ValueError(f'[{TABLE}] cache_frozen_weights cannot be combined with blocks_to_swap: the cached fp8 '
                              'copies would stay on the GPU while their blocks are swapped out')
-    if table['attention']:
-        if config.get('compile', False):
-            raise ValueError(f'[{TABLE}] attention = {table["attention"]!r} cannot be combined with compile = true: torch.compile would '
-                             'trace through the attention replacement and its per-call checks; turn one off')
-        if config['model']['type'] == 'cosmos':
-            raise ValueError(f'[{TABLE}] attention = {table["attention"]!r} does not apply to cosmos: Cosmos runs its attention '
-                             'through its own Transformer Engine modules, not PyTorch SDPA or flash-attn')
     return table
+
+
+def refuse_attention_conflicts(config, attention):
+    """attention with compile or Cosmos. Asked once the GPU is known (check_environment): where TE has
+    no fp8 attention the key is ignored with a warning and conflicts with nothing."""
+    if not attention:
+        return
+    if config.get('compile', False):
+        raise ValueError(f'[{TABLE}] attention = {attention!r} cannot be combined with compile = true: torch.compile would '
+                         'trace through the attention replacement and its per-call checks; turn one off')
+    if config['model']['type'] == 'cosmos':
+        raise ValueError(f'[{TABLE}] attention = {attention!r} does not apply to cosmos: Cosmos runs its attention '
+                         'through its own Transformer Engine modules, not PyTorch SDPA or flash-attn')
 
 
 def configure_settings(config):
@@ -269,6 +281,29 @@ def check_environment(config):
     if not torch.cuda.is_available():
         raise RuntimeError(f'[{TABLE}] needs a CUDA GPU')
     _backend.check(settings)
+    refuse_attention_conflicts(config, settings.attention)
+
+
+def attention_environment_problem(attention_recipe):
+    """What an environment variable of Transformer Engine's attention would change in the attention
+    this module asks for (TE reads them in DotProductAttention), else None. Each of them runs
+    something other than the configured recipe while the calls are still counted fp8."""
+    taken = {'delayed': ('', 'DelayedScaling'), 'mxfp8': ('', 'MXFP8BlockScaling')}[attention_recipe]
+    chosen = os.environ.get('NVTE_DPA_FP8_RECIPE', '')
+    if chosen == 'F16':
+        return (f"NVTE_DPA_FP8_RECIPE=F16 is set in the environment: Transformer Engine would run every attention "
+                f"call without fp8 whatever attention_recipe says. Unset it, or set attention = false")
+    if chosen not in taken:
+        return (f"NVTE_DPA_FP8_RECIPE={chosen} is set in the environment: Transformer Engine would replace the "
+                f"attention recipe {attention_recipe!r} with that one. Unset it")
+    try:
+        backward = int(os.environ.get('NVTE_FP8_DPA_BWD', '1'))
+    except ValueError:
+        backward = 1
+    if not backward:
+        return ('NVTE_FP8_DPA_BWD=0 is set in the environment: Transformer Engine would run the attention backward '
+                'without fp8. Unset it')
+    return None
 
 
 class TransformerEngineBackend:
@@ -292,8 +327,13 @@ class TransformerEngineBackend:
         major, minor = torch.cuda.get_device_capability()
         gpu = torch.cuda.get_device_name()
         cudnn = torch.backends.cudnn.version() or 0
+        # Transformer Engine's attention filters read the cuDNN TE itself loaded, which is not always
+        # the one PyTorch reports (a pip wheel against a system library on LD_LIBRARY_PATH)
+        te_cudnn = self.te_cudnn()
+        attention_cudnn = te_cudnn or cudnn
+        cudnn_note = f"cuDNN {cudnn}" + (f" (Transformer Engine's: {te_cudnn})" if te_cudnn not in (None, cudnn) else '')
         _print(f'Transformer Engine {self.version}, PyTorch {torch.__version__} (CUDA {torch.version.cuda}), '
-               f'cuDNN {cudnn}, {gpu} (compute capability {major}.{minor})')
+               f'{cudnn_note}, {gpu} (compute capability {major}.{minor})')
         ok, reason = self.te.is_fp8_available(return_reason=True)
         if not ok:
             raise RuntimeError(f'[{TABLE}] {gpu} cannot run fp8: {reason}. FP8 needs Ada (8.9), Hopper (9.0) or newer')
@@ -332,15 +372,29 @@ class TransformerEngineBackend:
             settings.attention_min_tokens = 0
         if settings.attention and settings.attention_recipe == 'mxfp8':
             ok, reason = self.te.is_mxfp8_available(return_reason=True)
-            if ok and cudnn < MXFP8_ATTENTION_MIN_CUDNN:
+            if ok and attention_cudnn < MXFP8_ATTENTION_MIN_CUDNN:
                 ok, reason = False, 'MXFP8 attention needs cuDNN 9.21 or newer'
-            if ok and cudnn in MXFP8_ATTENTION_BAD_CUDNN:
+            if ok and attention_cudnn in MXFP8_ATTENTION_BAD_CUDNN:
                 ok, reason = False, 'cuDNN 9.23.0 and 9.23.1 have known bugs in MXFP8 attention'
             if not ok:
                 raise RuntimeError(
-                    f"[{TABLE}] attention_recipe = 'mxfp8' cannot run here: {reason} (cuDNN {cudnn}, {gpu} has "
+                    f"[{TABLE}] attention_recipe = 'mxfp8' cannot run here: {reason} ({cudnn_note}, {gpu} has "
                     f"compute capability {major}.{minor}). MXFP8 attention runs on data-center Blackwell GPUs "
                     "(B200, GB200, B300) with cuDNN 9.21 or newer. Set attention_recipe = 'delayed' (Hopper and newer)")
+        if settings.attention:
+            problem = attention_environment_problem(settings.attention_recipe)
+            if problem:
+                raise RuntimeError(f'[{TABLE}] {problem}')
+
+    @staticmethod
+    def te_cudnn():
+        """The cuDNN version (92100 for 9.21.0) Transformer Engine runs on; None where it cannot tell."""
+        try:
+            from transformer_engine.pytorch.utils import get_cudnn_version
+            major, minor, patch = get_cudnn_version()
+        except Exception:
+            return None
+        return major * 10000 + minor * 100 + patch
 
     def linear_recipe(self, name):
         if name not in self._recipes:
@@ -963,8 +1017,6 @@ class AttentionSites:
         index = block.calls
         block.calls += 1
         reason = self._reason(layout, q, k, v)
-        if not reason and _settings.attention_recipe == 'mxfp8':
-            reason = self._mxfp8_reason(layout, q, k, mask_type, kv_pack)
         if not reason and _settings.attention_min_tokens:
             if layout == 'thd':
                 length = max(int(max_seqlen_q), int(max_seqlen_kv))
@@ -973,6 +1025,9 @@ class AttentionSites:
                 length = max(q.shape[axis], k.shape[axis])
             if length < _settings.attention_min_tokens:
                 reason = 'sequences shorter than attention_min_tokens'
+        # after the length: a call 'auto' runs bf16 for its length is not reported as a shape to fix
+        if not reason and _settings.attention_recipe == 'mxfp8':
+            reason = self._mxfp8_reason(layout, q, k, mask_type, kv_pack)
         if reason:
             self._skip(reason, q)
             return fallback()
@@ -1194,6 +1249,10 @@ def reset_counts():
     _noted.clear()
 
 
+def _world_size():
+    return torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
+
+
 def _gather(counter):
     total = collections.Counter(counter)
     if torch.distributed.is_initialized():
@@ -1211,9 +1270,16 @@ def report():
     if _settings is None:
         return
     for what, counter in (('Linear', _linear_counts), ('attention', _attention_counts)):
-        if what == 'attention' and not _settings.attention:
-            continue
+        if what == 'attention':
+            if not _settings.attention_requested:
+                continue
+            # every rank takes part, also the ones whose GPU has no fp8 attention (mixed clusters)
+            counter = collections.Counter(counter)
+            if not _settings.attention:
+                counter[NO_ATTENTION_RANK] += 1
         totals = _gather(counter)
+        if what == 'attention' and totals[NO_ATTENTION_RANK] == _world_size():
+            continue
         if not _is_main():
             continue
         fp8 = totals.pop('fp8', 0)
