@@ -30,6 +30,7 @@ from utils.common import is_main_process, get_rank, DTYPE_MAP, empty_cuda_cache,
 import utils.saver
 from utils.isolate_rng import isolate_rng
 from utils.text_encoding import TextEncodingOnTheFly, encodes_text_in_loader
+from utils.vae_on_the_fly import VaeOnTheFly, encodes_vae_in_loader
 from utils.patches import apply_patches
 from utils.unsloth_utils import unsloth_checkpoint
 from utils.pipeline import ManualPipelineModule
@@ -632,6 +633,9 @@ if __name__ == '__main__':
     # encoders encode each batch's captions in the training process instead of filling a cache.
     text_encoding = (TextEncodingOnTheFly(model, caching_batch_size=caching_batch_size)
                      if encodes_text_in_loader(model) else None)
+    # cache_latents = false: the VAE encodes each batch's pixels in the training process instead of filling a cache.
+    vae_encoding = (VaeOnTheFly(model, caching_batch_size=caching_batch_size)
+                    if encodes_vae_in_loader(model) else None)
 
     # The batch fill keys belong in the dataset config, but several training configs share one
     # dataset TOML, so the same keys are accepted here and win. Applied to the eval datasets
@@ -654,7 +658,7 @@ if __name__ == '__main__':
         with open(config_path) as f:
             eval_dataset_config = toml.load(f)
         eval_data_map[name] = dataset_util.Dataset(
-            eval_dataset_config, model, skip_dataset_validation=args.i_know_what_i_am_doing,
+            eval_dataset_config, model, skip_dataset_validation=args.i_know_what_i_am_doing, augment=False,
             # Eval should be the same set every time it runs, so a figure from epoch 7 is
             # comparable with one from epoch 3. Rotating the tail would move part of the eval
             # set between runs for reasons that have nothing to do with the model.
@@ -737,6 +741,8 @@ if __name__ == '__main__':
                 vae = model.vae.to('cuda')
                 train_data.post_init(0, 1, micro_batch_size_per_gpu, 1, image_micro_batch_size_per_gpu)
                 for i, item in enumerate(train_data):
+                    if vae_encoding is not None:
+                        item = vae_encoding(item)
                     latents = item['latents']
                     latents = latents / vae.config.scaling_factor
                     if hasattr(vae.config, 'shift_factor') and vae.config.shift_factor is not None:
@@ -762,7 +768,8 @@ if __name__ == '__main__':
     if (config['model'].get('cache_text_embeddings', True) or text_encoding is not None) and not args.test_sample:
         # Only ComfyUI-based models, and only if we are caching text embeddings (which most models require).
         # text_encoding holds its own references to the text encoders, so only the VAE goes then.
-        model.free_vae_and_te()
+        # The VAE stays when it encodes every batch (cache_latents = false).
+        model.free_vae_and_te(keep_vae=vae_encoding is not None)
 
     if args.test_sample:
         model.prepare_sample_test('a golden retriever running through a grassy field', cfg=1)
@@ -1216,9 +1223,10 @@ if __name__ == '__main__':
     train_dataloader = dataset_util.PipelineDataLoader(
         train_data, model_engine, model_engine.gradient_accumulation_steps(), model,
         # More than one worker pays off when the dataset decodes media at __getitem__ time
-        # (models with load_media_on_the_fly, e.g. iris); cached latents need only the default.
+        # (models with load_media_on_the_fly, e.g. iris, or cache_latents = false); cached latents need only the default.
         num_dataloader_workers=config.get('dataloader_workers', 1),
         text_encoding=text_encoding,
+        vae_encoding=vae_encoding,
         teacher=teacher if teacher_pipeline is None and teacher_config is not None else None,
     )
     steps_per_epoch = len(train_dataloader) // model_engine.gradient_accumulation_steps()
@@ -1342,7 +1350,8 @@ if __name__ == '__main__':
 
     eval_dataloaders = {
         name: dataset_util.PipelineDataLoader(eval_data, model_engine, config['eval_gradient_accumulation_steps'], model,
-                                              num_dataloader_workers=0, text_encoding=text_encoding)
+                                              num_dataloader_workers=0, text_encoding=text_encoding,
+                                              vae_encoding=vae_encoding)
         for name, eval_data in eval_data_map.items()
     }
 

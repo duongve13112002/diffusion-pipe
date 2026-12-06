@@ -16,7 +16,7 @@ import copy
 # that cache instead of triggering a fresh path search once ComfyUI is on sys.path. Any entry
 # point that imports a model module before importing anything under utils/ itself would
 # otherwise hit 'ModuleNotFoundError: No module named utils.common'.
-from utils.common import is_main_process, VIDEO_EXTENSIONS, round_to_nearest_multiple, round_down_to_multiple, AUTOCAST_DTYPE, empty_cuda_cache
+from utils.common import warn_ignored, is_main_process, VIDEO_EXTENSIONS, round_to_nearest_multiple, round_down_to_multiple, AUTOCAST_DTYPE, empty_cuda_cache
 
 sys.path.insert(0, os.path.join(os.path.abspath(os.path.dirname(__file__)), '../submodules/ComfyUI'))
 
@@ -154,8 +154,8 @@ def convert_to_rgb(pil_img):
     return pil_img.convert('RGB')
 
 
-def convert_crop_and_resize(pil_img, width_and_height):
-    return ImageOps.fit(convert_to_rgb(pil_img), width_and_height)
+def convert_crop_and_resize(pil_img, width_and_height, centering=(0.5, 0.5)):
+    return ImageOps.fit(convert_to_rgb(pil_img), width_and_height, centering=centering)
 
 
 class PreprocessMediaFile:
@@ -180,6 +180,9 @@ class PreprocessMediaFile:
         if self.support_audio:
             assert self.audio_sample_rate
         self.tarfile_map = {}
+        # Which part of the image the crop to the bucket's shape keeps, as ImageOps.fit's `centering`:
+        # (0.5, 0.5) the middle. [[directory]] random_crop (with cache_latents = false) sets it per sample.
+        self.centering = (0.5, 0.5)
 
     def __del__(self):
         for tar_f in self.tarfile_map.values():
@@ -288,7 +291,7 @@ class PreprocessMediaFile:
                     f'Image path: {spec[1]}\n'
                     f'Mask path: {mask_filepath}'
                 )
-            mask_img = ImageOps.fit(mask_img, resize_wh)
+            mask_img = ImageOps.fit(mask_img, resize_wh, centering=self.centering)
             mask = torchvision.transforms.functional.to_tensor(mask_img)[0].to(torch.float16)  # use first channel
         else:
             mask = None
@@ -297,7 +300,7 @@ class PreprocessMediaFile:
         for i, frame in enumerate(video):
             if not isinstance(frame, Image.Image):
                 frame = torchvision.transforms.functional.to_pil_image(frame)
-            cropped_image = convert_crop_and_resize(frame, resize_wh)
+            cropped_image = convert_crop_and_resize(frame, resize_wh, self.centering)
             tmp = self.pil_to_tensor(cropped_image)
             resized_video[i, ...] = tmp
 
@@ -400,6 +403,21 @@ class CommonPipeline:
         if not self.vae_dtypes.active:
             return fn
         return vae_dtype_lib.wrap_call_vae_fn(fn, self.vae_dtypes, self.vae_latent_keys, self.fallback_call_vae_fn)
+
+    def get_loader_vae_fn(self, vae):
+        """get_call_vae_fn for [model] cache_latents = false: the VAE runs on each batch in the dtype vae_dtype
+        names (the model's own without it), and the latents come out as it makes them. There is no cache to
+        round them for, so latent_cache_dtype is ignored."""
+        fn = self.get_call_vae_fn(vae)
+        dtypes = self.vae_dtypes
+        if dtypes.cache is not None:
+            warn_ignored('latent_cache_dtype in [model] is ignored: cache_latents = false stores no latents, so there '
+                         'is nothing to round. vae_dtype still sets the dtype the VAE runs in.')
+            dtypes = copy.copy(dtypes)
+            dtypes.cache = None
+        if dtypes.encode is None:
+            return fn
+        return vae_dtype_lib.wrap_call_vae_fn(fn, dtypes, self.vae_latent_keys, self.fallback_call_vae_fn)
 
     def fallback_call_vae_fn(self, dtype):
         fns = self.__dict__.setdefault('_fallback_vae_fns', {})
@@ -623,7 +641,7 @@ class CommonPipeline:
             img = img.squeeze(1)
         return img
 
-    def free_vae_and_te(self):
+    def free_vae_and_te(self, keep_vae=False):
         pass
 
     def fp8_text_encoders(self):
@@ -1155,8 +1173,10 @@ class ComfyPipeline(CommonPipeline):
     def get_text_encoders(self):
         return self.text_encoders
 
-    def free_vae_and_te(self):
-        del self.vae
+    def free_vae_and_te(self, keep_vae=False):
+        # keep_vae: [model] cache_latents = false, whose VAE encodes every batch.
+        if not keep_vae:
+            del self.vae
         del self.text_encoders
         empty_cuda_cache()
 

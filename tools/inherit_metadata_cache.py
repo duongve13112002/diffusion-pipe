@@ -258,7 +258,8 @@ def plan_directory(directory_config, dataset_config, donor, target_model, round_
     plan = Plan(directory_config.get('path'))
     target = DirectoryDataset(copy.deepcopy(directory_config), copy.deepcopy(dataset_config), target_model,
                               framerate=None, round_to_multiple=round_to_multiple,
-                              skip_dataset_validation=True, caches_text_embeddings=caches_text_embeddings)
+                              skip_dataset_validation=True, caches_text_embeddings=caches_text_embeddings,
+                              augment=False)
     plan.target = target
     if target.frame_buckets.tolist() != [1]:
         plan.note(f'frame_buckets = {target.frame_buckets.tolist()}: only image datasets can be inherited.')

@@ -39,10 +39,11 @@ from accelerate.utils import set_module_tensor_to_device
 
 from models.base import BasePipeline, PreprocessMediaFile, make_contiguous
 from utils import attention as attention_util
-from utils.common import AUTOCAST_DTYPE, is_main_process, iterate_safetensors, zero_first
+from utils.common import AUTOCAST_DTYPE, is_main_process, iterate_safetensors, warn_ignored, zero_first
 from utils.offloading import ModelOffloader
 from utils.memory_partition import module_weight_bytes
 from utils.text_encoding import free_text_encoder_off_first_stage
+from utils.vae_on_the_fly import cache_latents_setting
 
 from iris3b.config import RepaConfig, inference_config
 from iris3b.flow.schedule import FlowSchedule, resolution_shift
@@ -481,6 +482,10 @@ class IrisPipeline(BasePipeline):
         self.model_config.setdefault('cache_text_embeddings', False)
         self.cache_text_embeddings = self.model_config['cache_text_embeddings']
         self.cache_pixels = self.model_config.get('cache_pixels', False)
+        if self.cache_pixels and not cache_latents_setting(self.model_config):
+            warn_ignored('cache_pixels in [model] is ignored: cache_latents = false reads the images while training '
+                         'and caches nothing.')
+            self.cache_pixels = False
         self.load_media_on_the_fly = not self.cache_pixels
         # A resident text encoder is held outside the pipeline modules (see TextEncoderLayer),
         # so it follows the batch to the GPU by itself and block swapping is safe with it.
@@ -739,7 +744,7 @@ class IrisPipeline(BasePipeline):
             return [self.text_encoder]
         return []
 
-    def free_vae_and_te(self):
+    def free_vae_and_te(self, keep_vae=False):
         if self.cache_text_embeddings:
             self.text_encoder = None
 

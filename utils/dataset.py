@@ -37,7 +37,7 @@ from tqdm import tqdm
 from comfy_api.latest import InputImpl
 
 from utils import startup_timing
-from utils.common import all_ok, fsync_dir, is_main_process, VIDEO_EXTENSIONS, round_to_nearest_multiple
+from utils.common import all_ok, fsync_dir, is_main_process, VIDEO_EXTENSIONS, round_to_nearest_multiple, warn_ignored
 from utils.cache import Cache
 from utils.embedding_dtype import check_text_embedding_dtype, encode_results
 from utils.cache_profiles import (align_legacy_metadata, IndexedTextEmbeddingDataset, RowsByImage, open_prefix_cache,
@@ -205,6 +205,7 @@ from utils.captions import (
 )
 from utils.layout_captions import LAYOUT_METADATA_VERSION, LayoutCaptionRewriter, is_layout_caption
 from utils.text_encoding import CONTROL_FILE_KEY, IS_VIDEO_KEY, encodes_text_in_loader
+from utils.vae_on_the_fly import AUDIO_KEY, CONTROL_KEY, PIXELS_KEY, encodes_vae_in_loader, pixels_to_uint8
 
 
 def size_bucket_matching_is_current(metadata_dir, suffix):
@@ -1111,32 +1112,95 @@ def collapse_to_one_entry_per_image(iteration_order_list):
 
 
 class OnTheFlyMediaDataset:
-    """Stands in for a latent cache when the model reads its media at __getitem__ time.
+    """Stands in for a latent cache when the media is read at __getitem__ time.
 
     Row i is metadata row i decoded and resized now, with the same functions and the same
     output layout the caching path would have stored: {latents, mask, image_spec, caption}.
-    Used by models with load_media_on_the_fly (iris), whose 'latents' are just the pixels,
-    so caching them would only duplicate the dataset on disk.
+    Two users:
+    - models with load_media_on_the_fly (iris), whose 'latents' are just the pixels, so caching
+      them would only duplicate the dataset on disk: encode_fn turns the pixels into them here.
+    - [model] cache_latents = false (encode_fn None): the sample carries the pixels, as uint8, and
+      the control images and audio the VAE function takes; utils/vae_on_the_fly.py encodes them
+      in the training process, where the VAE lives. random_crop / random_flip then differ per pass.
     """
 
-    def __init__(self, metadata_dataset, media_loader, encode_fn):
-        if 'control_file' in metadata_dataset.column_names:
-            raise NotImplementedError('Reading media on the fly does not support control/edit datasets')
-        self.metadata_dataset = metadata_dataset.select_columns(['image_spec', 'mask_file', 'size_bucket', 'caption'])
+    def __init__(self, metadata_dataset, media_loader, encode_fn=None, random_crop=False, random_flip=False):
+        columns = ['image_spec', 'mask_file', 'size_bucket', 'caption']
+        self.edit = 'control_file' in metadata_dataset.column_names
+        if self.edit:
+            if encode_fn is not None:
+                raise NotImplementedError('Reading media on the fly does not support control/edit datasets')
+            columns += [c for c in ('control_file', 'control_extra_file') if c in metadata_dataset.column_names]
+        self.metadata_dataset = metadata_dataset.select_columns(columns)
         self.media_loader = media_loader
         self.encode_fn = encode_fn
+        self.preprocess_control = getattr(media_loader, 'preprocess_control', None)
+        self.random_crop = random_crop
+        self.random_flip = random_flip
+        self.epoch = 1
+
+    @property
+    def augments(self):
+        return self.random_crop or self.random_flip
+
+    def set_epoch(self, epoch):
+        self.epoch = epoch
 
     def __len__(self):
         return len(self.metadata_dataset)
 
     def __getitem__(self, idx):
+        return self.sample(idx, idx)
+
+    def _rng(self, image_spec, draw):
+        # One per (image, epoch, draw): the same on every rank and after a resume, different on every pass.
+        digest = hashlib.md5(repr((tuple(image_spec), self.epoch, int(draw))).encode()).digest()
+        return random.Random(int.from_bytes(digest[:8], 'little'))
+
+    def sample(self, idx, draw):
+        """Metadata row idx. `draw` is which draw of the epoch it is (an image drawn twice, as with
+        num_repeats or several captions, is cropped and flipped differently each time)."""
         row = self.metadata_dataset[int(idx)]
-        items = self.media_loader(row['image_spec'], row['mask_file'], row['size_bucket'])
-        if len(items) != 1:
-            raise RuntimeError(f'Expected exactly one item from {row["image_spec"]}, got {len(items)}')
-        tensor, _audio, mask = items[0]
-        latents = self.encode_fn(tensor.unsqueeze(0))['latents'][0]
-        return {'latents': latents, 'mask': mask, 'image_spec': row['image_spec'], 'caption': row['caption']}
+        rng = self._rng(row['image_spec'], draw) if self.augments else None
+        crop = rng is not None and self.random_crop and hasattr(self.media_loader, 'centering')
+        if crop:
+            self.media_loader.centering = (rng.random(), rng.random())
+        try:
+            items = self.media_loader(row['image_spec'], row['mask_file'], row['size_bucket'])
+            if len(items) != 1:
+                raise RuntimeError(f'Expected exactly one item from {row["image_spec"]}, got {len(items)}')
+            tensor, audio, mask = items[0]
+            if self.encode_fn is not None:
+                latents = self.encode_fn(tensor.unsqueeze(0))['latents'][0]
+                return {'latents': latents, 'mask': mask, 'image_spec': row['image_spec'], 'caption': row['caption']}
+            control = self._control(row) if self.edit else None
+        finally:
+            if crop:
+                self.media_loader.centering = (0.5, 0.5)
+        flip = rng is not None and self.random_flip and rng.random() < 0.5
+        out = {PIXELS_KEY: self._ship(tensor, flip), 'mask': mask if mask is None or not flip else mask.flip(-1),
+               'image_spec': row['image_spec'], 'caption': row['caption']}
+        if control is not None:
+            out[CONTROL_KEY] = ([self._ship(c, flip) for c in control] if isinstance(control, list)
+                                else self._ship(control, flip))
+        out[AUDIO_KEY] = audio
+        return out
+
+    @staticmethod
+    def _ship(tensor, flip):
+        tensor = pixels_to_uint8(tensor)
+        return tensor.flip(-1) if flip else tensor
+
+    def _control(self, row):
+        """The control image of the row as the caching run gives it to the VAE: a list of the reference
+        images when the model sizes them itself, else one tensor sized as the image."""
+        size_bucket = row['size_bucket']
+        files = [row['control_file']] + list(row.get('control_extra_file') or [])
+        if self.preprocess_control is not None:
+            return [self.preprocess_control(file, size_bucket, n) for n, file in enumerate(files)]
+        items = self.media_loader((None, files[0]), None, size_bucket)
+        assert len(items) == 1
+        return items[0][0]
 
 
 def shuffle_in_memory(dataset, seed):
@@ -1261,7 +1325,8 @@ class SizeBucketDataset:
             # order is still built (and cached) exactly as below, indexed by the same metadata
             # rows the decoder reads, so everything downstream is unchanged.
             print(f'media read on the fly (nothing cached): {self.size_bucket}')
-            self.latent_dataset = OnTheFlyMediaDataset(self.metadata_dataset, *on_the_fly_media)
+            self.latent_dataset = OnTheFlyMediaDataset(
+                self.metadata_dataset, *on_the_fly_media, **getattr(self.directory_dataset, 'pixel_augment', {}))
             if not getattr(self.directory_dataset, 'reading_cache_status', False):
                 self._build_iteration_order(regenerate_cache, trust_cache)
             return
@@ -1495,11 +1560,25 @@ class SizeBucketDataset:
         """
         return self.augment_at_runtime and not self.text_embedding_datasets
 
+    @property
+    def augments_pixels(self):
+        latent_dataset = getattr(self, 'latent_dataset', None)
+        return isinstance(latent_dataset, OnTheFlyMediaDataset) and latent_dataset.augments
+
+    def set_pixel_epoch(self, epoch):
+        latent_dataset = getattr(self, 'latent_dataset', None)
+        if isinstance(latent_dataset, OnTheFlyMediaDataset):
+            latent_dataset.set_epoch(epoch)
+
     def __getitem__(self, idx):
+        draw = idx
         idx = idx % len(self.iteration_order)
         entry = self.iteration_order[idx]
 
-        ret = self.latent_dataset[entry['latents_idx']]
+        if isinstance(self.latent_dataset, OnTheFlyMediaDataset):
+            ret = self.latent_dataset.sample(entry['latents_idx'], draw)
+        else:
+            ret = self.latent_dataset[entry['latents_idx']]
 
         if self.caption_sampling == 'random_per_epoch':
             # Every caption of this image is cached; pick which one this pass uses. The same
@@ -1889,6 +1968,9 @@ class ConcatenatedBatchedDataset:
         Only the padding moves: the static part stays put, so the change to the training order
         stays bounded by the size of the tail.
         """
+        for ds in self.datasets:
+            if hasattr(ds, 'set_pixel_epoch'):
+                ds.set_pixel_epoch(epoch)
         if not self.post_init_called or self._is_static():
             return
         before = len(self.iteration_order)
@@ -1898,6 +1980,10 @@ class ConcatenatedBatchedDataset:
         # because Dataset.post_init built its own iteration order from this length and would
         # silently index off the end if it ever did.
         assert len(self.iteration_order) == before, (len(self.iteration_order), before)
+
+    @property
+    def augments_pixels(self):
+        return any(getattr(ds, 'augments_pixels', False) for ds in self.datasets)
 
     def _is_static(self):
         return (
@@ -2095,7 +2181,7 @@ class DirectoryDataset:
     def __init__(self, directory_config, dataset_config, model_name, framerate=None,
                  round_to_multiple=32, skip_dataset_validation=False,
                  caches_text_embeddings=True, vae_identity='', vae_identity_required=False, on_the_fly_media=None,
-                 layout_caption_format=None, encode_text_in_loader=False, control_sizing=None):
+                 layout_caption_format=None, encode_text_in_loader=False, control_sizing=None, augment=True):
         self._set_defaults(directory_config, dataset_config)
         self.directory_config = directory_config
         # Each sample then carries what utils/text_encoding.py needs to encode its caption.
@@ -2181,8 +2267,9 @@ class DirectoryDataset:
             directory_config.get('use_cached_embeddings_only', dataset_config.get('use_cached_embeddings_only', False)),
             'use_cached_embeddings_only', directory_config['path'])
         if self.use_cached_latents_only and on_the_fly_media is not None:
-            raise ValueError(f'{directory_config["path"]}: use_cached_latents_only does not apply: this model reads '
-                             'its media when a sample is drawn and caches no latents. Remove use_cached_latents_only.')
+            warn_ignored(f'{directory_config["path"]}: use_cached_latents_only is ignored: this run reads its media '
+                         'when a sample is drawn and caches no latents.')
+            self.use_cached_latents_only = False
         if self.use_cached_embeddings_only and not caches_text_embeddings:
             raise ValueError(f'{directory_config["path"]}: use_cached_embeddings_only does not apply: this run '
                              'encodes captions on the fly and caches no text embeddings. Remove '
@@ -2206,6 +2293,7 @@ class DirectoryDataset:
         self.layout_caption_format = layout_caption_format
         self.layout_rewriter = (LayoutCaptionRewriter(layout_caption_format, directory_config['caption_prefix'])
                                 if layout_caption_format else None)
+        self.pixel_augment = self._pixel_augment(directory_config, dataset_config, on_the_fly_media, augment)
         self.grouping_keys_json_file = self.cache_dir / f'metadata/grouping_keys{self.caption_cache_suffix}.json'
         self.skip_empty_caption = directory_config.get('skip_empty_caption', dataset_config.get('skip_empty_caption', True))
         self.multiline_captions = directory_config.get('multiline_captions', dataset_config.get('multiline_captions', False))
@@ -2435,7 +2523,7 @@ class DirectoryDataset:
                                online_captions=False)
         baseline = DirectoryDataset(baseline_config, self.dataset_config, self.model_name,
                                     self.framerate, self.round_to_multiple, True,
-                                    caches_text_embeddings=True)
+                                    caches_text_embeddings=True, augment=False)
         baseline.cache_dir = self.snapshot_dir / 'bootstrap'
         baseline.cache_dir.joinpath('metadata').mkdir(parents=True, exist_ok=True)
         intermediate = self.legacy_cache_dir / 'metadata' / 'metadata_intermediate'
@@ -3007,6 +3095,34 @@ class DirectoryDataset:
             )
         return metadata_dataset
 
+    def _pixel_augment(self, directory_config, dataset_config, on_the_fly_media, augment):
+        """OnTheFlyMediaDataset's random_crop / random_flip for this directory. They need the images decoded
+        again every pass, so they apply with [model] cache_latents = false only; anywhere else they are ignored,
+        said so. A crop or flip also moves what a layout caption's boxes point at, so those datasets ignore them."""
+        where = directory_config['path']
+        wanted = {}
+        for key in ('random_crop', 'random_flip'):
+            value = directory_config.get(key, dataset_config.get(key, False))
+            if not isinstance(value, bool):
+                raise ValueError(f'{where}: {key} must be true or false, got {value!r}.')
+            if value:
+                wanted[key] = value
+        if not wanted or not augment:
+            return {}
+        names = ' and '.join(wanted)
+        if on_the_fly_media is None or on_the_fly_media[1] is not None:
+            warn_ignored(f'{where}: {names} ignored: they apply when the latents are encoded while training '
+                         '([model] cache_latents = false).')
+            return {}
+        if self.layout_rewriter is not None:
+            warn_ignored(f'{where}: {names} ignored: the boxes of a layout caption are written for the centered, '
+                         'unflipped image.')
+            return {}
+        if 'random_crop' in wanted and not hasattr(on_the_fly_media[0], 'centering'):
+            warn_ignored(f'{where}: random_crop ignored: this model\'s image preprocessing always crops the middle.')
+            del wanted['random_crop']
+        return wanted
+
     def _set_defaults(self, directory_config, dataset_config):
         directory_config.setdefault('reuse_metadata_cache', dataset_config.get('reuse_metadata_cache', True))
         if not isinstance(directory_config['reuse_metadata_cache'], bool):
@@ -3328,7 +3444,9 @@ class DirectoryDataset:
 # returned tuple of tensors is whatever the model needs.
 class Dataset:
     def __init__(self, dataset_config, model, skip_dataset_validation=False,
-                 batch_fill_defaults=None, batch_fill_overrides=None):
+                 batch_fill_defaults=None, batch_fill_overrides=None, augment=True):
+        """augment: False for an eval dataset, which sees the same crop of the same image every time it runs
+        (random_crop / random_flip with [model] cache_latents = false are for training)."""
         super().__init__()
         self.dataset_config = dataset_config
         self.model = model
@@ -3365,6 +3483,9 @@ class Dataset:
                 self.model.get_preprocess_media_file_fn(),
                 self.model.get_call_vae_fn(self.model.get_vae()),
             )
+        elif encodes_vae_in_loader(model):
+            # [model] cache_latents = false: the workers decode and resize, utils/vae_on_the_fly.py encodes.
+            on_the_fly_media = (self.model.get_preprocess_media_file_fn(), None)
 
         # cache_text_embeddings = false on a model that cannot encode its captions itself.
         encode_text_in_loader = encodes_text_in_loader(model)
@@ -3389,6 +3510,7 @@ class Dataset:
                 on_the_fly_media=on_the_fly_media,
                 layout_caption_format=getattr(model, 'layout_caption_format', None),
                 control_sizing=getattr(model, 'control_sizing', None),
+                augment=augment,
             )
             self.directory_datasets.append(directory_dataset)
         if 'max_ar_crop' in dataset_config and not any(
@@ -3474,7 +3596,7 @@ class Dataset:
 
     def is_batch_fill_static(self):
         """True when set_epoch can never change anything, so nothing has to be rebuilt for it."""
-        return all(bucket._is_static() for bucket in self.buckets)
+        return all(bucket._is_static() and not getattr(bucket, 'augments_pixels', False) for bucket in self.buckets)
 
     def set_eval_quantile(self, quantile):
         self.eval_quantile = quantile
@@ -4422,6 +4544,9 @@ class DatasetManager:
         # rank 0's node caches everything while the others wait.
         self.multi_node = multi_node
         self.vae = self.model.get_vae()
+        # [model] cache_latents = false: nothing to cache for the VAE either; utils/vae_on_the_fly.py
+        # encodes each batch with it, so it must survive this manager.
+        self.vae_in_loader = encodes_vae_in_loader(model)
         # Nothing to cache for text encoders that encode each batch during training instead.
         self.text_encoders = [] if encodes_text_in_loader(model) else self.model.get_text_encoders()
         self.submodels = [self.vae] + list(self.text_encoders)
@@ -4488,6 +4613,8 @@ class DatasetManager:
             # TODO: check if this is actually freeing memory.
             for model in self.submodels:
                 if not isinstance(model, nn.Module):
+                    continue
+                if model is self.vae and self.vae_in_loader:
                     continue
                 if (self.model.name == 'sdxl' and model is self.vae) or self.keep_models_loaded:
                     # If full fine tuning SDXL, we need to keep the VAE weights around for saving the model.
@@ -4754,7 +4881,7 @@ def split_batch(batch, pieces):
 # Updates epoch as soon as the final batch is returned (notably different from qlora-pipe).
 class PipelineDataLoader:
     def __init__(self, dataset, model_engine, gradient_accumulation_steps, model, num_dataloader_workers=1,
-                 text_encoding=None, teacher=None):
+                 text_encoding=None, teacher=None, vae_encoding=None):
         if len(dataset) == 0:
             raise RuntimeError(
                 'Processed dataset was empty. Probably caused by rounding down for each size bucket.\n'
@@ -4766,6 +4893,10 @@ class PipelineDataLoader:
         self.text_encoding = text_encoding
         if hasattr(text_encoding, 'bind'):
             text_encoding.bind(model_engine)
+        # A utils.vae_on_the_fly.VaeOnTheFly when the latents are encoded per batch.
+        self.vae_encoding = vae_encoding
+        if hasattr(vae_encoding, 'bind'):
+            vae_encoding.bind(model_engine)
         # A utils.model_teacher.ModelTeacher on the training loader of a run with [teacher]; its output joins the label.
         self.teacher = teacher
         self.dataset = dataset
@@ -4861,6 +4992,8 @@ class PipelineDataLoader:
                 self.model.set_training_epoch(self.epoch)
             if self.text_encoding is not None:
                 batch = self.text_encoding(batch)
+            if self.vae_encoding is not None:
+                batch = self.vae_encoding(batch)
             features, label = self.model.prepare_inputs(batch, timestep_quantile=self.eval_quantile)
             *target_list, mask = label
             # The target depends on the noise, so we must broadcast it from the first stage to the last.
