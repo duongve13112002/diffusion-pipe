@@ -21,7 +21,8 @@ What it checks:
      with a stored e4m3 weight; and that a call with a token count TE cannot take runs bf16;
   2b. [fp8_training] outside_blocks (Linear layers outside the blocks, for calls of 128 tokens or
      more) and text_encoder (the Linear layers in a text encoder's layer stacks): they run fp8 on a
-     long call, bf16 on a short one, and stay close to float32;
+     long call, bf16 on a short one, and stay close to float32 (forward only; SDXL's trained
+     encoders also run backward through these layers, which section 2's layers show);
   3. fp8 attention through the SDPA replacement and the flash-attn entry points: no mask, causal,
      key padding (also with masked keys in the middle), GQA, head sizes 64 / 128, packed varlen
      (thd, run padded before Blackwell); the bf16 calibration step, then
@@ -647,12 +648,15 @@ def check_outside_blocks_and_text_encoder(report, recipes):
             x = gen(1, 512, 1024)
             with torch.no_grad():
                 error = rel_error(encoder(x), reference(x.float()))
-            ran = fp8_training.counts()[0].get('fp8', 0)
-            ok = converted and ran == 24 and error <= ENCODER_LIMIT
+                ran = fp8_training.text_encoder_counts().get('fp8', 0)
+                encoder(gen(1, 16, 1024))           # a short caption: bf16, counted
+            counts = fp8_training.text_encoder_counts()
+            small = counts.get(fp8_training.small_call_reason(), 0)
+            ok = converted and ran == 24 and small == 24 and counts.get('fp8', 0) == 24 and error <= ENCODER_LIMIT
             report.line(f"{'PASS' if ok else 'FAIL'}  recipe {recipe!r}, text_encoder: {ran} of 24 layer calls on "
-                        f'512 tokens ran fp8 (the projection outside the stack stays bf16); output vs float32 '
-                        f'{error:.4f}')
-            report.record({'case': f'text_encoder {recipe}', 'error': error, 'ran_fp8': ran}, ok)
+                        f'512 tokens ran fp8 (the projection outside the stack stays bf16), {small} of 24 on 16 '
+                        f'tokens ran bf16; output vs float32 {error:.4f}')
+            report.record({'case': f'text_encoder {recipe}', 'error': error, 'ran_fp8': ran, 'small': small}, ok)
         except Exception:
             report.line(f'FAIL  recipe {recipe!r}, text_encoder: crashed\n' + traceback.format_exc())
             report.record({'case': f'text_encoder {recipe}', 'crash': traceback.format_exc()}, False)

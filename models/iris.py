@@ -453,6 +453,9 @@ def check_iris_flash_backend(backend):
 class IrisPipeline(BasePipeline):
     vae_dtype_refusal = 'Iris caches pixels, not VAE latents'
     encodes_text_on_the_fly = True
+    # The shared adaLN cores sit outside the blocks (fp8_training outside_blocks = true would convert them) and every
+    # block reaches one through a hidden tuple (SharedCoreBias._core) that pack_modulation looks up by identity.
+    fp8_keep_modules = ['modulation_cores']
     name = 'iris'
 
     def teacher_unsupported(self):

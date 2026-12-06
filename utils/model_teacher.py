@@ -245,7 +245,13 @@ def empty_weights(layers, kept=()):
     for layer in layers:
         if not isinstance(layer, torch.nn.Module):
             continue
-        for m in layer.modules():
+        modules = list(layer.modules())
+        for m in modules:
+            # fp8_training.Fp8Linear keeps the layer it replaced in a hidden tuple, which still holds the weight.
+            source = m.__dict__.get('_source')
+            if isinstance(source, tuple):
+                modules.extend(s for s in source if isinstance(s, torch.nn.Module))
+        for m in modules:
             for name, p in list(m._parameters.items()):
                 if p is not None and id(p) not in kept:
                     m._parameters[name] = torch.nn.Parameter(torch.empty(0, dtype=p.dtype), requires_grad=False)

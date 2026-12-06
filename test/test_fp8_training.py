@@ -1827,12 +1827,14 @@ def test_text_encoder_converts_the_linear_layers_of_its_layer_stacks_once(te, ca
     ids = torch.randint(0, 100, (1, 200))
     with torch.no_grad():
         got, want = encoder(ids), reference(ids)
-    assert fp8_training.counts()[0]['fp8'] == 12
+    assert fp8_training.text_encoder_counts()['fp8'] == 12
+    assert fp8_training.counts()[0] == {}               # counted apart from the model's Linear layers
     assert 0 < (got - want).float().norm() / want.float().norm() < 0.2
     with torch.no_grad():
         encoder(ids[:, :10])
-    assert fp8_training.counts()[0]['fp8'] == 12
-    assert fp8_training.counts()[0]['calls of fewer than 128 tokens (layers outside the blocks, text encoders)'] == 12
+    assert fp8_training.text_encoder_counts()['fp8'] == 12
+    assert fp8_training.text_encoder_counts()[
+        'calls of fewer than 128 tokens (layers outside the blocks, text encoders)'] == 12
 
 
 def test_text_encoder_finds_the_module_behind_a_lazy_comfyui_wrapper(te, capsys):
@@ -1996,7 +1998,8 @@ def test_the_check_tool_checks_outside_blocks_and_the_text_encoder(check_tool):
     check_tool.check_outside_blocks_and_text_encoder(report, ['block'])
     assert [ok for _, ok in report.records] == [True, True], report.lines
     assert 'outside_blocks: 2 layers outside the blocks, 5 of 5 calls on 2048 tokens ran fp8' in report.lines[0]
-    assert 'text_encoder: 24 of 24 layer calls' in report.lines[1]
+    assert 'text_encoder: 24 of 24 layer calls on 512 tokens ran fp8' in report.lines[1]
+    assert '24 of 24 on 16 tokens ran bf16' in report.lines[1]
 
 
 def test_moss_image_converts_its_comfyui_encoder_after_it_loads():
@@ -2006,3 +2009,179 @@ def test_moss_image_converts_its_comfyui_encoder_after_it_loads():
     encode = source[source.index('    def encode(self, ids, lengths, device):'):]
     load, convert = encode.index('te.load_model_if_needed()'), encode.index('fp8_training.prepare_text_encoder(te,')
     assert load < convert < encode.index('encode_tokens(te,')
+
+
+def test_iris_with_outside_blocks_keeps_the_shared_modulation_cores_its_blocks_reach_by_identity(te, tmp_path):
+    """The blocks hold a hidden reference to a shared core (SharedCoreBias._core) that pack_modulation looks up by
+    identity: a replaced core made to_layers() fail with a KeyError on every rank."""
+    from test.test_iris import make_pipeline, write_checkpoint
+    write_checkpoint(tmp_path / 'ckpt')
+    pipe = make_pipeline(tmp_path / 'ckpt', cache_text_embeddings=True)
+    pipe.load_diffusion_model()
+    settings(outside_blocks=True)
+    summary = fp8_training.prepare_model(pipe)
+    cores = list(pipe.transformer.modulation_cores.values())
+    assert cores and not any(isinstance(core, fp8_training.Fp8Linear) for core in cores)
+    assert summary['kept'] == len(cores) and summary['outside'] > 0
+    assert pipe.to_layers()
+
+
+def test_empty_weights_also_frees_the_layers_fp8_training_replaced():
+    """The stages of a pipeline that never run a text encoder empty its weights; the Linear layer inside each
+    Fp8Linear (hidden from modules()) held its weight and bias on every one of them."""
+    from utils.model_teacher import empty_weights
+    fp8_training.reset(FakeTE())
+    settings(text_encoder=True)
+    encoder = ToyEncoder()
+    fp8_training.prepare_text_encoder(encoder, 'text_encoder')
+    layers = [m for m in encoder.modules() if isinstance(m, fp8_training.Fp8Linear)]
+    sources = [m._source[0] for m in layers]
+    assert layers and all(s.weight.numel() and s.bias.numel() for s in sources)
+    empty_weights([encoder])
+    assert all(m.weight.numel() == 0 for m in layers)
+    assert all(s.weight.numel() == 0 and s.bias.numel() == 0 for s in sources)
+    assert sum(p.numel() for p in encoder.parameters()) == 0
+    fp8_training.reset()
+
+
+def test_fp8_linear_passes_comfyuis_cast_markers_to_the_layer_it_wraps(te):
+    """ComfyUI's patcher walks the model it loaded: for a layer it keeps partly on the CPU it sets
+    comfy_cast_weights and weight_function on the module it finds, which must reach the layer whose forward
+    reads them."""
+    settings()
+    net = attention_net(blocks=1)
+    fp8_training.prepare_model(Pipeline(net))
+    layer = net.blocks[0].mlp[0]
+    assert isinstance(layer, fp8_training.Fp8Linear)
+    layer.comfy_cast_weights = True
+    layer.weight_function, layer.bias_function = ['w'], ['b']
+    source = layer._source[0]
+    assert source.comfy_cast_weights is True and source.weight_function == ['w'] and source.bias_function == ['b']
+    layer.other_attribute = 1
+    assert not hasattr(source, 'other_attribute')
+
+
+def test_fp8_linear_runs_bf16_through_its_own_layer_where_the_weight_is_not_on_the_inputs_device(te):
+    settings()
+    net = attention_net(blocks=1)
+    fp8_training.prepare_model(Pipeline(net))
+    layer = net.blocks[0].mlp[0]
+    assert layer._skip_reason(inputs(4, 32)) is None
+    assert layer._skip_reason(torch.empty(4, 32, device='meta', dtype=torch.bfloat16)) == (
+        "weights not on the input's device")
+
+
+def test_text_encoder_leaves_stored_quantized_weights_as_they_are_unless_weights_is_direct(te, capsys):
+    """Dequantizing a stored fp8 weight gives each layer a second copy twice its size (an fp8 T5 or LLM
+    encoder would double); 'direct' runs it from the stored weight instead."""
+    def stored_encoder():
+        torch.manual_seed(0)
+        encoder = ToyEncoder()
+        stored = {}
+        for name, module in encoder.layers.named_modules():
+            if isinstance(module, nn.Linear):
+                stored[name] = StoredQuantized(module.weight.detach())
+                module._parameters['weight'] = stored[name]
+        return encoder, stored
+
+    settings(text_encoder=True)
+    encoder, stored = stored_encoder()
+    assert fp8_training.prepare_text_encoder(encoder, 'text_encoder') is False
+    assert not any(isinstance(m, fp8_training.Fp8Linear) for m in encoder.modules())
+    assert encoder.layers[0].q.weight is stored['0.q']
+    out = capsys.readouterr().out
+    assert '0 Linear layers of the text_encoder run' in out and '12 stay as they are, 12 with stored' in out
+    assert "weights = 'direct' runs them as they are" in out
+
+    fp8_training.reset(te)
+    settings(text_encoder=True, weights='direct', recipe='mxfp8')
+    encoder, stored = stored_encoder()
+    assert fp8_training.prepare_text_encoder(encoder, 'text_encoder') is True
+    layer = encoder.layers[0].q
+    assert isinstance(layer, fp8_training.Fp8Linear) and layer.fp8_mode == 'direct' and layer.fp8_recipe == 'current'
+    assert layer.weight is stored['0.q']
+    out = capsys.readouterr().out
+    assert "12 Linear layers of the text_encoder run their GEMMs in fp8 (recipe 'mxfp8', 12 of them from their " \
+           "stored e4m3 weights with recipe 'current'" in out
+
+
+def test_layers_with_weights_of_a_format_te_cannot_take_stay_as_they_are(te, capsys):
+    """bitsandbytes 4 / 8 bit layers subclass nn.Linear with packed uint8 / int8 weights."""
+    settings(text_encoder=True)
+    encoder = ToyEncoder()
+    encoder.layers[0].q.weight = nn.Parameter(torch.zeros(64, 64, dtype=torch.int8), requires_grad=False)
+    encoder.layers[1].k.weight = nn.Parameter(torch.zeros(64 * 64 // 2, 1, dtype=torch.uint8), requires_grad=False)
+    assert fp8_training.prepare_text_encoder(encoder, 'text_encoder') is True
+    assert not isinstance(encoder.layers[0].q, fp8_training.Fp8Linear)
+    assert not isinstance(encoder.layers[1].k, fp8_training.Fp8Linear)
+    assert isinstance(encoder.layers[0].k, fp8_training.Fp8Linear)
+    out = capsys.readouterr().out
+    assert '10 Linear layers of the text_encoder run' in out
+    assert '2 stay as they are, 1 with int8 weights, a format TE cannot take; 1 with uint8 weights' in out
+    # the same for the layers inside the blocks of the diffusion model
+    fp8_training.reset(te)
+    settings()
+    net = attention_net(blocks=1)
+    net.blocks[0].mlp[0].weight = nn.Parameter(torch.zeros(64, 32, dtype=torch.int8), requires_grad=False)
+    summary = fp8_training.prepare_model(Pipeline(net))
+    assert summary['fp8'] == 3 and not isinstance(net.blocks[0].mlp[0], fp8_training.Fp8Linear)
+    assert '1 stay as they are, 1 with int8 weights' in capsys.readouterr().out
+
+
+def test_a_call_of_exactly_128_tokens_runs_fp8_and_one_of_127_does_not(te):
+    settings(text_encoder=True)
+    encoder = ToyEncoder()
+    fp8_training.prepare_text_encoder(encoder, 'text_encoder')
+    layer = encoder.layers[0].q
+    layer(torch.randn(1, 127, 64))
+    assert fp8_training.text_encoder_counts().get('fp8', 0) == 0
+    layer(torch.randn(1, 128, 64))
+    assert fp8_training.text_encoder_counts()['fp8'] == 1
+
+
+def test_the_lazy_wrapper_of_models_base_is_unwrapped_once_it_has_loaded(te):
+    import types
+    from models.base import ModelWrapper
+    settings(text_encoder=True)
+    inner = ToyEncoder()
+    wrapper = ModelWrapper(lambda: types.SimpleNamespace(cond_stage_model=inner))
+    assert fp8_training.prepare_text_encoder(wrapper, 'text_encoder') is False       # not loaded: nothing, no error
+    wrapper.load_model_if_needed()
+    assert fp8_training.prepare_text_encoder(wrapper, 'text_encoder') is True
+    assert isinstance(inner.layers[0].q, fp8_training.Fp8Linear)
+
+
+class LoaderPipeline(EncoderPipeline):
+    """A model whose captions TextEncodingOnTheFly encodes: no encoder of its own in training."""
+
+    def fp8_text_encoders(self):
+        return []
+
+    def get_text_encoders(self):
+        return [self.encoder]
+
+
+def test_text_encoder_is_not_reported_as_ignored_where_the_loader_runs_the_encoders(te, capsys):
+    settings(text_encoder=True)
+    fp8_training.prepare_model(LoaderPipeline(OutsideNet().to(torch.bfloat16), ToyEncoder(), cached=False))
+    assert 'text_encoder is ignored' not in capsys.readouterr().out
+    # cached embeddings: the loader never runs, the key is ignored
+    fp8_training.reset(te)
+    settings(text_encoder=True)
+    fp8_training.prepare_model(LoaderPipeline(OutsideNet().to(torch.bfloat16), ToyEncoder(), cached=True))
+    assert 'text_encoder is ignored' in capsys.readouterr().out
+
+
+def test_report_counts_the_text_encoders_calls_apart_from_the_models(te, capsys):
+    settings(text_encoder=True)
+    encoder = ToyEncoder()
+    fp8_training.prepare_text_encoder(encoder, 'text_encoder')
+    fp8_training.report()
+    assert 'text encoder Linear' not in capsys.readouterr().out         # no call yet: nothing to say
+    with torch.no_grad():
+        encoder(torch.randint(0, 100, (1, 10)))
+    fp8_training.report()
+    out = capsys.readouterr().out
+    assert ('so far, all ranks: 0 text encoder Linear calls ran fp8; without fp8: 12 calls of fewer than 128 tokens'
+            in out)
+    assert 'so far, all ranks: 0 Linear calls ran fp8' in out         # the encoder's calls are not in the model's count

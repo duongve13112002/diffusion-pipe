@@ -150,6 +150,8 @@ _disabled = 0
 # The active step_scope(): None outside one, else True for a training step, False for eval.
 _scope = None
 _linear_counts = collections.Counter()
+# The Linear calls of text encoders (text_encoder = true), apart: they would drown in the model's.
+_text_encoder_counts = collections.Counter()
 _attention_counts = collections.Counter()
 _noted = set()
 
@@ -613,7 +615,8 @@ class Fp8Linear(nn.Linear):
     weight casting, quantized-weight dispatch).
     """
 
-    def __init__(self, source, name, recipe, mode, weight=None, scale_inv=None, cache=False, min_tokens=0):
+    def __init__(self, source, name, recipe, mode, weight=None, scale_inv=None, cache=False, min_tokens=0,
+                 kind='model'):
         nn.Module.__init__(self)
         self.in_features, self.out_features = source.in_features, source.out_features
         # Through _parameters: a quantized weight is not always an nn.Parameter.
@@ -629,6 +632,8 @@ class Fp8Linear(nn.Linear):
         self.fp8_cache = cache
         # Calls of fewer tokens run bf16 (outside the blocks, text encoders).
         self.fp8_min_tokens = min_tokens
+        # 'model' or 'text encoder': which counter report() adds the layer's calls to.
+        self.fp8_kind = kind
         # None until the first fp8 call works; False once it failed (bf16 from then on).
         self.fp8_ok = None
 
@@ -641,6 +646,16 @@ class Fp8Linear(nn.Linear):
                 raise
             return getattr(source[0], name)
 
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        # ComfyUI's model patcher marks the layers it keeps partly on the CPU (comfy_cast_weights,
+        # weight_function, ...) on the modules it walks, which are these; the hidden layer's own forward
+        # is what reads them when the call runs bf16.
+        if name.startswith('comfy_') or name in ('weight_function', 'bias_function'):
+            source = self.__dict__.get('_source')
+            if source is not None:
+                setattr(source[0], name, value)
+
     def extra_repr(self):
         return (f'in_features={self.in_features}, out_features={self.out_features}, bias={self.bias is not None}, '
                 f'fp8={self.fp8_recipe}, weights={self.fp8_mode}')
@@ -649,8 +664,8 @@ class Fp8Linear(nn.Linear):
         if self._dequantized:
             weight, bias = self.weight, self.bias
             if not torch.is_autocast_enabled(x.device.type):
-                weight = weight.to(x.dtype)
-                bias = bias.to(x.dtype) if bias is not None else None
+                weight = weight.to(x.device, x.dtype)
+                bias = bias.to(x.device, x.dtype) if bias is not None else None
             return F.linear(x, weight, bias)
         source = self._source[0]
         # Block swapping and PEFT keep these Parameter objects, but a reassignment would not reach
@@ -669,14 +684,19 @@ class Fp8Linear(nn.Linear):
             return 'inputs that are not float CUDA tensors'
         if x.shape[-1] != self.in_features or x.numel() == 0:
             return 'inputs of another shape or empty'
+        if getattr(self.weight, 'device', x.device) != x.device:
+            # Kept on the CPU by ComfyUI's partial load, block swapping or an offload: the layer's own
+            # forward moves it for the call.
+            return 'weights not on the input\'s device'
         if self.fp8_min_tokens and x.numel() // x.shape[-1] < self.fp8_min_tokens:
             return small_call_reason(self.fp8_min_tokens)
         return None
 
     def forward(self, x):
+        counts = _text_encoder_counts if self.fp8_kind == 'text encoder' else _linear_counts
         reason = self._skip_reason(x)
         if reason:
-            _note(_linear_counts, reason, f'Linear calls that run bf16: {reason} (first: {self.fp8_name}, input '
+            _note(counts, reason, f'Linear calls that run bf16: {reason} (first: {self.fp8_name}, input '
                                           f'{tuple(x.shape)}); further ones are counted')
             return self._bf16(x)
         tokens = x.numel() // x.shape[-1]
@@ -697,12 +717,12 @@ class Fp8Linear(nn.Linear):
             self.fp8_ok = False
             _print(f'WARNING: {self.fp8_name} cannot run in fp8 ({type(error).__name__}: {error}); it runs bf16 '
                    'from here on')
-            _linear_counts['layers where TE failed'] += 1
+            counts['layers where TE failed'] += 1
             return self._bf16(x)
         self.fp8_ok = True
-        _linear_counts['fp8'] += 1
+        counts['fp8'] += 1
         if pad:
-            _linear_counts[f'fp8 calls padded to a multiple of {align} tokens'] += 1
+            counts[f'fp8 calls padded to a multiple of {align} tokens'] += 1
         return out
 
     def _fp8(self, x):
@@ -800,12 +820,16 @@ def target_classes(model):
     return list(classes)
 
 
-def _convert_layers(root, names, dtype, keep, exclude, prefix='', min_tokens=0):
+def _convert_layers(root, names, dtype, keep, exclude, prefix='', min_tokens=0, keep_stored=False, kind='model'):
     """Replaces the Linear layers of `root` named in `names` (relative to root) with Fp8Linear where
-    their size and weights allow; returns (summary, formats, unfit)."""
+    their size and weights allow; returns (summary, formats, unfit, skipped). `skipped` counts the layers
+    left as they are for their weights: a format TE cannot take (bitsandbytes 4 / 8 bit), or, with
+    `keep_stored`, a stored quantized weight that would have to be dequantized (a second, larger copy
+    of the weight) unless weights = 'direct' runs it from the stored one."""
     settings = _settings
     summary = collections.Counter()
     formats = collections.Counter()
+    skipped = collections.Counter()
     unfit = []
     modules = dict(root.named_modules())
     for name in names:
@@ -820,10 +844,17 @@ def _convert_layers(root, names, dtype, keep, exclude, prefix='', min_tokens=0):
         weight = module.weight
         recipe, mode, replacement, scale_inv = settings.recipe, 'quantize', None, None
         stored = _is_quantized_tensor(weight) or weight.dtype in FP8_DTYPES
+        if not stored and weight.dtype not in HALF + (torch.float32,):
+            skipped[f'with {str(weight.dtype).replace("torch.", "")} weights, a format TE cannot take'] += 1
+            continue
         direct = _direct_scale(module, weight) if stored and settings.weights == 'direct' else None
         if direct is not None:
             # A stored per-tensor e4m3 weight goes through the 'current' recipe, whatever recipe says.
             mode, recipe, scale_inv = 'direct', 'current', direct[1]
+        elif stored and keep_stored:
+            skipped[f'with stored {_describe(weight)} weights (dequantizing them would give each a second, '
+                    "larger copy; weights = 'direct' runs them as they are)"] += 1
+            continue
         align = ALIGNMENT[recipe]
         if module.in_features % align or module.out_features % align:
             summary['unfit'] += 1
@@ -840,12 +871,16 @@ def _convert_layers(root, names, dtype, keep, exclude, prefix='', min_tokens=0):
             # The hidden original then holds no reference to the stored weight, which is freed.
             module._parameters['weight'] = replacement
         layer = Fp8Linear(module, full, recipe, mode, weight=replacement, scale_inv=scale_inv,
-                          cache=settings.cache_frozen_weights, min_tokens=min_tokens)
+                          cache=settings.cache_frozen_weights, min_tokens=min_tokens, kind=kind)
         parent_name, _, child = name.rpartition('.')
         parent = modules[parent_name] if parent_name else root
         parent._modules[child] = layer
         summary['fp8'] += 1
-    return summary, formats, unfit
+    return summary, formats, unfit, skipped
+
+
+def _skipped_text(skipped):
+    return f"{sum(skipped.values())} stay as they are, " + '; '.join(f'{n} {what}' for what, n in skipped.items())
 
 
 def _unfit_text(unfit, direct=0):
@@ -876,14 +911,15 @@ def convert(target_model, classes, dtype, keep=(), outside=False):
         outside_names = [name for name, module in target_model.named_modules()
                          if isinstance(module, nn.Linear) and not isinstance(module, Fp8Linear)
                          and name not in inside]
-    summary, formats, unfit = _convert_layers(target_model, names, dtype, keep, settings.exclude)
+    summary, formats, unfit, skipped = _convert_layers(target_model, names, dtype, keep, settings.exclude)
     if outside_names:
-        extra, extra_formats, extra_unfit = _convert_layers(target_model, outside_names, dtype, keep,
-                                                            settings.exclude, min_tokens=SMALL_CALL_TOKENS)
+        extra, extra_formats, extra_unfit, extra_skipped = _convert_layers(
+            target_model, outside_names, dtype, keep, settings.exclude, min_tokens=SMALL_CALL_TOKENS)
         summary['outside'] = extra['fp8']
         summary.update(extra)
         formats.update(extra_formats)
         unfit += extra_unfit
+        skipped.update(extra_skipped)
     line = f"{summary['fp8']} Linear layers run their GEMMs in fp8 (recipe '{settings.recipe}'"
     if summary['direct']:
         line += f", {summary['direct']} of them from their stored e4m3 weights with recipe 'current'"
@@ -900,6 +936,8 @@ def convert(target_model, classes, dtype, keep=(), outside=False):
         line += f"; {summary['excluded']} excluded by exclude"
     if unfit:
         line += '; ' + _unfit_text(unfit, summary['direct'])
+    if skipped:
+        line += '; ' + _skipped_text(skipped)
     _print(line)
     if summary['fp8'] == 0:
         raise ValueError(f'[{TABLE}] found no Linear layer to run in fp8 in the {", ".join(classes)} blocks')
@@ -943,17 +981,21 @@ def prepare_text_encoder(encoder, label='text encoder', dtype=torch.bfloat16):
         return False
     module.__dict__['_fp8_text_encoder'] = True
     names = _layer_stack_linears(module)
-    summary, formats, unfit = _convert_layers(module, names, dtype, (), _settings.exclude, prefix=f'{label}.',
-                                              min_tokens=SMALL_CALL_TOKENS)
-    line = (f"{summary['fp8']} Linear layers of the {label} run their GEMMs in fp8 (recipe '{_settings.recipe}', "
-            f"calls of {SMALL_CALL_TOKENS} tokens or more)")
+    summary, formats, unfit, skipped = _convert_layers(module, names, dtype, (), _settings.exclude,
+                                                       prefix=f'{label}.', min_tokens=SMALL_CALL_TOKENS,
+                                                       keep_stored=True, kind='text encoder')
+    line = (f"{summary['fp8']} Linear layers of the {label} run their GEMMs in fp8 (recipe '{_settings.recipe}'"
+            + (f", {summary['direct']} of them from their stored e4m3 weights with recipe 'current'"
+               if summary['direct'] else '') + f", calls of {SMALL_CALL_TOKENS} tokens or more)")
     if formats:
         line += '; dequantized at load to ' + str(dtype).replace('torch.', '') + ': ' + ', '.join(
             f'{n} {fmt}' for fmt, n in formats.most_common())
     if summary['excluded']:
         line += f"; {summary['excluded']} excluded by exclude"
     if unfit:
-        line += '; ' + _unfit_text(unfit)
+        line += '; ' + _unfit_text(unfit, summary['direct'])
+    if skipped:
+        line += '; ' + _skipped_text(skipped)
     if not names:
         line = f'WARNING: the {label} has no stack of identical layers, so none of its Linear layers runs fp8'
     _print(line)
@@ -1357,6 +1399,10 @@ def counts():
     return dict(_linear_counts), dict(_attention_counts)
 
 
+def text_encoder_counts():
+    return dict(_text_encoder_counts)
+
+
 def reset(backend=None):
     """Back to the state of a fresh process (fp8 off), with `backend` as the TE wrapper."""
     global _settings, _backend, _disabled, _scope, _attention
@@ -1367,6 +1413,7 @@ def reset(backend=None):
 
 def reset_counts():
     _linear_counts.clear()
+    _text_encoder_counts.clear()
     _attention_counts.clear()
     _noted.clear()
 
@@ -1391,7 +1438,10 @@ def report():
     others did not."""
     if _settings is None:
         return
-    for what, counter in (('Linear', _linear_counts), ('attention', _attention_counts)):
+    for what, counter in (('Linear', _linear_counts), ('text encoder Linear', _text_encoder_counts),
+                          ('attention', _attention_counts)):
+        if what == 'text encoder Linear' and not _settings.text_encoder:
+            continue
         if what == 'attention':
             if not _settings.attention_requested:
                 continue
@@ -1405,6 +1455,8 @@ def report():
         if not _is_main():
             continue
         fp8 = totals.pop('fp8', 0)
+        if what == 'text encoder Linear' and not fp8 and not totals:
+            continue            # no encoder call yet (the first batch has not come, or none runs in training)
         padded = {align: totals.pop(f'fp8 calls padded to a multiple of {align} tokens', 0)
                   for align in sorted(set(ALIGNMENT.values()))}
         line = f'so far, all ranks: {fp8} {what} calls ran fp8'
