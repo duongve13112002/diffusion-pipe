@@ -7,6 +7,7 @@
     exclude = ['adaLN', 'proj_out']  # regexes on module names that stay in bf16
     cache_frozen_weights = false   # keep the fp8 copy of frozen base weights between steps (adapters only)
     attention = false              # fp8 attention through TE's cuDNN kernels: true, 'auto' or false
+    attention_recipe = 'delayed'   # 'delayed' (scales from an amax history) or 'mxfp8' (1x32 block scales, B200)
     attention_min_tokens = 8192    # with 'auto': calls on shorter sequences run bf16
     attention_amax_history = 16    # steps of amax history behind each attention scale
 
@@ -65,6 +66,14 @@ are state. Two things keep that state from breaking training:
   scales instead of TE's initial 1, at which the softmax probabilities and the small gradients of
   a diffusion loss would mostly round to zero.
 
+attention_recipe = 'mxfp8' runs attention with TE's MXFP8BlockScaling instead (cuDNN, data-center
+Blackwell with cuDNN 9.21 or newer): q, k, v and the output gradient in MXFP8, every group of 32
+values with its own scale computed from the tensor, so there is no state to calibrate: a site runs
+fp8 from its first call, and a recomputation gives the forward's numbers again. TE's kernel takes
+the plain layouts only (no packed varlen, no padding mask) with sequence lengths that are multiples
+of 128 and head sizes that are multiples of 32; other calls run as without fp8, counted with the
+reason. Nothing of the delayed machinery below applies to it.
+
 Call sites are told apart by the transformer block they run in (a forward hook on each block)
 and their order within it, so each layer has its own scales and a recomputation finds the same
 site. Calls outside the blocks, with an arbitrary mask or bias, dropout, float32 inputs or head
@@ -85,12 +94,14 @@ from utils.common import warn_ignored
 TABLE = 'fp8_training'
 RECIPES = ('block', 'current', 'mxfp8')
 WEIGHT_MODES = ('dequantize', 'direct')
+ATTENTION_RECIPES = ('delayed', 'mxfp8')
 DEFAULTS = {
     'recipe': 'block',
     'weights': 'dequantize',
     'exclude': [],
     'cache_frozen_weights': False,
     'attention': False,
+    'attention_recipe': 'delayed',
     'attention_amax_history': 16,
     'attention_min_tokens': 8192,
 }
@@ -100,6 +111,12 @@ ALIGNMENT = {'block': 16, 'current': 16, 'mxfp8': 32}
 # The CUDA and cuBLASLt that have MXFP8 GEMMs (the first to know Blackwell's block-scaled tensor cores).
 MXFP8_MIN_CUDA = (12, 8)
 MXFP8_MIN_CUBLASLT = 120800
+# cuDNN's MXFP8 attention (TE's get_attention_backend): 9.21 or newer, not 9.23.0 / 9.23.1 (known bugs).
+MXFP8_ATTENTION_MIN_CUDNN = 92100
+MXFP8_ATTENTION_BAD_CUDNN = (92300, 92301)
+# MXFP8 attention wants the sequence lengths in multiples of 128 and the head sizes in multiples of 32.
+MXFP8_ATTENTION_SEQUENCE = 128
+MXFP8_ATTENTION_HEAD = 32
 # fp8 attention pays off only on long sequences: on H200 (TE 2.20, cuDNN 9.20) 4096 tokens ran at
 # 0.36x the speed of cuDNN's bf16 attention, 16384 at 1.06x, two of 8192 at 1.31x.
 ATTENTION_MODES = (False, True, 'auto')
@@ -130,6 +147,7 @@ class Settings:
         self.exclude = [re.compile(p) for p in table['exclude']]
         self.cache_frozen_weights = table['cache_frozen_weights']
         self.attention = table['attention']
+        self.attention_recipe = table['attention_recipe']
         self.attention_amax_history = table['attention_amax_history']
         # 'auto': calls shorter than this run bf16
         self.attention_min_tokens = table['attention_min_tokens'] if table['attention'] == 'auto' else 0
@@ -168,6 +186,11 @@ def apply_fp8_training_config_defaults(config):
     if not any(table['attention'] is mode or (isinstance(mode, str) and table['attention'] == mode)
                for mode in ATTENTION_MODES):
         raise ValueError(f"[{TABLE}] attention must be true, false or 'auto', got {table['attention']!r}")
+    if table['attention_recipe'] not in ATTENTION_RECIPES:
+        raise ValueError(f"[{TABLE}] attention_recipe must be one of {', '.join(repr(r) for r in ATTENTION_RECIPES)}, "
+                         f"got {table['attention_recipe']!r}")
+    if 'attention_recipe' in given and not table['attention']:
+        warn_ignored(f"[{TABLE}] attention_recipe is ignored: it applies with attention on (true or 'auto')")
     minimum = table['attention_min_tokens']
     if isinstance(minimum, bool) or not isinstance(minimum, int) or minimum < 1:
         raise ValueError(f'[{TABLE}] attention_min_tokens must be a whole number of tokens, got {minimum!r}')
@@ -178,6 +201,8 @@ def apply_fp8_training_config_defaults(config):
         raise ValueError(f'[{TABLE}] attention_amax_history must be a whole number from 1 to 1024, got {history!r}')
     if 'attention_amax_history' in given and not table['attention']:
         warn_ignored(f"[{TABLE}] attention_amax_history is ignored: it applies with attention on (true or 'auto')")
+    elif 'attention_amax_history' in given and table['attention_recipe'] == 'mxfp8':
+        warn_ignored(f"[{TABLE}] attention_amax_history is ignored: attention_recipe = 'mxfp8' keeps no amax history")
 
     has_adapter = 'adapter' in config
     if table['weights'] == 'direct' and not has_adapter:
@@ -299,6 +324,23 @@ class TransformerEngineBackend:
         if settings.attention and (major, minor) < (9, 0):
             raise RuntimeError(f"[{TABLE}] attention = {settings.attention!r}: {gpu} (compute capability {major}.{minor}) has no "
                                "cuDNN fp8 attention for training; it needs Hopper (9.0) or newer. Turn attention off")
+        if settings.attention and (major, minor) == (12, 0):
+            # TE's get_attention_backend turns every fp8 attention backend off on sm120.
+            warn_ignored(f"[{TABLE}] attention = {settings.attention!r} is ignored: Transformer Engine has no fp8 "
+                         f"attention for {gpu} (compute capability 12.0); attention runs as without fp8")
+            settings.attention = False
+            settings.attention_min_tokens = 0
+        if settings.attention and settings.attention_recipe == 'mxfp8':
+            ok, reason = self.te.is_mxfp8_available(return_reason=True)
+            if ok and cudnn < MXFP8_ATTENTION_MIN_CUDNN:
+                ok, reason = False, 'MXFP8 attention needs cuDNN 9.21 or newer'
+            if ok and cudnn in MXFP8_ATTENTION_BAD_CUDNN:
+                ok, reason = False, 'cuDNN 9.23.0 and 9.23.1 have known bugs in MXFP8 attention'
+            if not ok:
+                raise RuntimeError(
+                    f"[{TABLE}] attention_recipe = 'mxfp8' cannot run here: {reason} (cuDNN {cudnn}, {gpu} has "
+                    f"compute capability {major}.{minor}). MXFP8 attention runs on data-center Blackwell GPUs "
+                    "(B200, GB200, B300) with cuDNN 9.21 or newer. Set attention_recipe = 'delayed' (Hopper and newer)")
 
     def linear_recipe(self, name):
         if name not in self._recipes:
@@ -314,9 +356,14 @@ class TransformerEngineBackend:
                 raise ValueError(name)
         return self._recipes[name]
 
-    def attention_recipe(self, history):
-        key = ('attention', history)
-        if key not in self._recipes:
+    def attention_recipe(self, history, kind='delayed'):
+        key = ('attention', history, kind)
+        if key not in self._recipes and kind == 'mxfp8':
+            r = self.recipe_module
+            # Q, K, V and dO in MXFP8; TE keeps O and the input gradients in the model's precision and
+            # has the kernel handle S and dP, so there is no scale to keep.
+            self._recipes[key] = r.MXFP8BlockScaling(fp8_format=r.Format.E4M3, fp8_dpa=True, fp8_mha=False)
+        elif key not in self._recipes:
             r = self.recipe_module
             # reduce_amax False: an all-reduce over the world group at every scale update would
             # hang pipeline stages that hold different layers; each rank keeps its own scales.
@@ -465,12 +512,13 @@ def step_scope(training):
     finally:
         _scope = None
         _backend.end_scope(update=training and completed)
-        if training and completed:
+        delayed = _settings.attention_recipe == 'delayed'
+        if training and completed and delayed:
             recipe = _backend.attention_recipe(_settings.attention_amax_history)
             for site in _attention.sites.values():
                 if site.state == 'active':
                     _backend.pin_softmax_scale(site.module, recipe)
-        if not training:
+        if not training and delayed:
             # Eval does not move the scales: what it measured is not kept for the next update.
             for site in _attention.sites.values():
                 if site.state == 'active':
@@ -858,14 +906,19 @@ class AttentionSites:
                 module.register_forward_hook(leave, always_call=True)
                 self.hooked += 1
 
+    @staticmethod
+    def _make_module(site):
+        heads, kv_heads, head_dim, layout, mask_type, scale = site.signature[:6]
+        with torch.cuda.device(site.device) if site.device.type == 'cuda' else contextlib.nullcontext():
+            return _backend.make_attention(heads, kv_heads, head_dim, layout, mask_type, scale)
+
     def after_training_step(self):
         started = 0
         for site in self.sites.values():
             if site.state == 'calibrating' and site.ready():
-                heads, kv_heads, head_dim, layout, mask_type, scale = site.signature[:6]
                 recipe = _backend.attention_recipe(_settings.attention_amax_history)
+                site.module = self._make_module(site)
                 with torch.cuda.device(site.device) if site.device.type == 'cuda' else contextlib.nullcontext():
-                    site.module = _backend.make_attention(heads, kv_heads, head_dim, layout, mask_type, scale)
                     _backend.prime_attention(site.module, recipe, site.amax_fwd, site.amax_bwd)
                 site.state = 'active'
                 started += 1
@@ -910,6 +963,8 @@ class AttentionSites:
         index = block.calls
         block.calls += 1
         reason = self._reason(layout, q, k, v)
+        if not reason and _settings.attention_recipe == 'mxfp8':
+            reason = self._mxfp8_reason(layout, q, k, mask_type, kv_pack)
         if not reason and _settings.attention_min_tokens:
             if layout == 'thd':
                 length = max(int(max_seqlen_q), int(max_seqlen_kv))
@@ -928,6 +983,9 @@ class AttentionSites:
         site = self.sites.get(key)
         if site is None:
             site = self.sites[key] = _Site(key, signature, q.device)
+            if _settings.attention_recipe == 'mxfp8':
+                # per-block scales computed from the tensors: nothing to calibrate
+                site.state = 'active'
         if site.state == 'calibrating':
             out = fallback()
             seen = observe if observe is not None else (q, k, v)
@@ -974,6 +1032,20 @@ class AttentionSites:
         return None
 
     @staticmethod
+    def _mxfp8_reason(layout, q, k, mask_type, kv_pack):
+        """What TE's MXFP8 attention takes beyond what every fp8 attention does (TE's
+        get_attention_backend and combine_and_quantize): bshd / sbhd with no padding mask, sequence
+        lengths in multiples of 128, head sizes in multiples of 32."""
+        if layout == 'thd' or kv_pack is not None or 'padding' in mask_type:
+            return 'packed varlen or padding-mask calls (attention_recipe mxfp8)'
+        axis = 2 if layout == 'bhsd' else 1
+        if q.shape[axis] % MXFP8_ATTENTION_SEQUENCE or k.shape[axis] % MXFP8_ATTENTION_SEQUENCE:
+            return f'sequence lengths that are not multiples of {MXFP8_ATTENTION_SEQUENCE} (attention_recipe mxfp8)'
+        if q.shape[-1] % MXFP8_ATTENTION_HEAD:
+            return f'head_dim {q.shape[-1]} (attention_recipe mxfp8 needs a multiple of {MXFP8_ATTENTION_HEAD})'
+        return None
+
+    @staticmethod
     def _te_layout(layout, q):
         """The qkv_format TE runs a call in. Packed (thd) calls run padded (bshd) where TE has no
         fp8 backward for thd (before Blackwell)."""
@@ -982,7 +1054,9 @@ class AttentionSites:
         return layout
 
     def _fp8(self, site, layout, q, k, v, kv_pack, cu_seqlens_q, cu_seqlens_kv, max_seqlen_q, max_seqlen_kv):
-        recipe = _backend.attention_recipe(_settings.attention_amax_history)
+        recipe = _backend.attention_recipe(_settings.attention_amax_history, _settings.attention_recipe)
+        if site.module is None:
+            site.module = self._make_module(site)
         mask_type = site.signature[4]
         if layout == 'thd' and site.signature[3] == 'bshd':
             return self._fp8_padded(site, recipe, mask_type, q, k, v, cu_seqlens_q, cu_seqlens_kv, int(max_seqlen_q),

@@ -283,8 +283,13 @@ timestep_sample_method = 'logit_normal'
 #exclude = ['adaLN']
 # Adapters only: keep the fp8 copy of frozen base weights between steps (not with blocks_to_swap).
 #cache_frozen_weights = true
-# fp8 attention too (Hopper and newer; not with compile = true).
+# fp8 attention too (Hopper and newer; not with compile = true; ignored with a warning on RTX 50 / RTX PRO 6000,
+# where Transformer Engine has none).
 #attention = true
+# 'delayed' (default): scales from a history of the largest values, after a bf16 calibration step. 'mxfp8': TE's
+# MXFP8 attention, B200 and the other 10.x cards with cuDNN 9.21+; sequence lengths in multiples of 128, head sizes
+# in multiples of 32, no padding mask or packed varlen (those calls run without fp8).
+#attention_recipe = 'delayed'
 
 [adapter]
 type = 'lora'

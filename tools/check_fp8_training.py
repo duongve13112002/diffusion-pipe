@@ -24,9 +24,12 @@ What it checks:
      (thd, run padded before Blackwell); the bf16 calibration step, then
      fp8 output and gradients against float32; and that activation checkpointing's recomputation
      gives the same gradients as no checkpointing;
+  3b. with attention_recipe = 'mxfp8' (data-center Blackwell, cuDNN 9.21+): the same against float32 for the
+     calls TE's MXFP8 attention takes (no calibration step; padding masks and packed varlen must run
+     without fp8);
   4. speed of the Linear GEMMs (forward + backward) in bf16 and fp8 on the shapes of the models
      this repo trains, for full fine-tuning and for frozen weights;
-  5. speed of attention forward + backward: PyTorch SDPA (bf16) against TE fp8;
+  5. speed of attention forward + backward: PyTorch SDPA (bf16) against TE fp8 (and TE MXFP8);
   6. a small DiT trained for a few dozen steps in bf16, fp8 Linear, and fp8 Linear + attention,
      with LoRA and full fine-tuning, with activation checkpointing: step time (the speed-up you can
      expect in training) and the loss next to bf16's;
@@ -114,6 +117,14 @@ def cuda_time(fn, iterations, warmup=3):
     return statistics.median(times)
 
 
+def startup_check(table):
+    """fp8_training's own start-up check for a table; attention that it drops (TE has no fp8 attention on
+    this GPU) counts as a refusal here, since there would be nothing to check."""
+    fp8_training.check_environment(fp8_config(**table))
+    if table.get('attention') and not fp8_training.attention_enabled():
+        raise RuntimeError('fp8 attention is ignored on this GPU (Transformer Engine has none for it)')
+
+
 def check_environment(report):
     environment(report)
     info = {}
@@ -126,9 +137,10 @@ def check_environment(report):
     usable = {}
     for name, table in (("recipe 'block'", {}), ("recipe 'current'", {'recipe': 'current'}),
                         ("recipe 'mxfp8'", {'recipe': 'mxfp8'}),
-                        ('attention', {'recipe': 'current', 'attention': True})):
+                        ('attention', {'recipe': 'current', 'attention': True}),
+                        ('attention mxfp8', {'recipe': 'current', 'attention': True, 'attention_recipe': 'mxfp8'})):
         try:
-            fp8_training.check_environment(fp8_config(**table))
+            startup_check(table)
             usable[name] = None
         except Exception as error:
             usable[name] = f'{type(error).__name__}: {error}'
@@ -340,18 +352,28 @@ def attention_cases():
     return cases
 
 
-def check_attention(report):
+# Calls TE's MXFP8 attention does not take (padding masks, packed varlen): they must run as without fp8.
+MXFP8_UNSUPPORTED = ('key padding', 'varlen')
+
+
+def check_attention(report, attention_recipe='delayed'):
+    label = '' if attention_recipe == 'delayed' else f' [attention_recipe = {attention_recipe!r}]'
     for case, fn, fn32, shapes, out_shape in attention_cases():
+        case += label
+        mxfp8_unsupported = attention_recipe == 'mxfp8' and any(word in case for word in MXFP8_UNSUPPORTED)
         try:
-            fresh(attention=True)
+            fresh(attention=True, attention_recipe=attention_recipe)
             block = CheckBlock(fn)
             fp8_training._attention.hook_blocks(block, ['CheckBlock'])
             q, k, v = (gen(*shape, seed=10 + i) for i, shape in enumerate(shapes))
             grad = gen(*out_shape, seed=20, scale=1e-2)
-            attention_step(block, q, k, v, grad)  # bf16 calibration step
-            sites = list(fp8_training._attention.sites.values())
-            active = bool(sites) and all(site.state == 'active' for site in sites)
-            attention_step(block, q, k, v, grad)
+            if attention_recipe == 'delayed':
+                attention_step(block, q, k, v, grad)  # bf16 calibration step
+                sites = list(fp8_training._attention.sites.values())
+                active = bool(sites) and all(site.state == 'active' for site in sites)
+                attention_step(block, q, k, v, grad)
+            else:
+                active = True       # per-block scales: nothing to calibrate
             before = fp8_training.counts()[1].get('fp8', 0)
             got = attention_step(block, q, k, v, grad)
             ran_fp8 = fp8_training.counts()[1].get('fp8', 0) > before
@@ -368,6 +390,15 @@ def check_attention(report):
                   and recompute <= RECOMPUTE_LIMIT)
             line = f'  {case}: ' + ', '.join(f'{k} {v:.4f}' for k, v in errors.items())
             line += f'; checkpointed vs not {recompute:.2e}'
+            if mxfp8_unsupported:
+                # the call must not reach TE, and must come out as the plain attention does
+                ok = not ran_fp8 and errors['out'] <= ATTENTION_LIMITS['out'] / 4
+                line += ' -- not a call MXFP8 attention takes: ' + ('runs without fp8, as expected' if ok else
+                                                                      'it ran fp8 or is off, FAIL')
+                report.line(('PASS' if ok else 'FAIL') + line)
+                report.record({'case': case, 'errors': errors, 'ran_fp8': ran_fp8, 'counts': fp8_training.counts()[1]},
+                              ok)
+                continue
             refused = [site.error for site in fp8_training._attention.sites.values() if site.error]
             # Only TE's own 'no backend for these inputs' counts as a call kind it cannot take; any
             # other exception at a site's first call is ours to fix (as the (q mask, kv mask) pair
@@ -389,7 +420,8 @@ def check_attention(report):
         except Exception:
             report.line(f'FAIL  {case}: crashed\n' + traceback.format_exc())
             report.record({'case': case, 'crash': traceback.format_exc()}, False)
-    check_auto_attention(report)
+    if attention_recipe == 'delayed':
+        check_auto_attention(report)
 
 
 def check_auto_attention(report):
@@ -450,7 +482,7 @@ def bench_linear(report, recipes, quick, iterations):
             report.record(entry)
 
 
-def bench_attention(report, quick, iterations):
+def bench_attention(report, quick, iterations, mxfp8=False):
     from torch.nn.attention import SDPBackend, sdpa_kernel
     shapes = [(1, 24, 4096, 128), (1, 24, 16384, 128), (2, 40, 8192, 128), (1, 24, 4096, 64)]
     if quick:
@@ -466,22 +498,25 @@ def bench_attention(report, quick, iterations):
                     times[name] = cuda_time(lambda: REAL_SDPA(q, k, v).backward(grad), iterations)
             except Exception as error:
                 times[name] = f'{type(error).__name__}'
-        fresh(attention=True)
-        block = CheckBlock(lambda q, k, v: F.scaled_dot_product_attention(q, k, v))
-        fp8_training._attention.hook_blocks(block, ['CheckBlock'])
-        try:
-            attention_step(block, q, k, v, grad)
+        for name, attention_recipe in (('TE fp8', 'delayed'),) + ((('TE mxfp8', 'mxfp8'),) if mxfp8 else ()):
+            fresh(attention=True, attention_recipe=attention_recipe)
+            block = CheckBlock(lambda q, k, v: F.scaled_dot_product_attention(q, k, v))
+            fp8_training._attention.hook_blocks(block, ['CheckBlock'])
+            try:
+                if attention_recipe == 'delayed':
+                    attention_step(block, q, k, v, grad)    # the bf16 calibration step
 
-            def fp8():
-                with fp8_training.step_scope(training=True):
-                    block(q, k, v).backward(grad)
-            times['TE fp8'] = cuda_time(fp8, iterations)
-        except Exception as error:
-            times['TE fp8'] = f'{type(error).__name__}: {error}'
-        numbers = [t for n, t in times.items() if n != 'TE fp8' and isinstance(t, float)]
+                def fp8():
+                    with fp8_training.step_scope(training=True):
+                        block(q, k, v).backward(grad)
+                times[name] = cuda_time(fp8, iterations)
+            except Exception as error:
+                times[name] = f'{type(error).__name__}: {error}'
+        numbers = [t for n, t in times.items() if not n.startswith('TE') and isinstance(t, float)]
         line = f'  {shape}: ' + ', '.join(f'{n} {t:.2f}' if isinstance(t, float) else f'{n} {t}' for n, t in times.items())
-        if numbers and isinstance(times['TE fp8'], float):
-            line += f' ({min(numbers) / times["TE fp8"]:.2f}x)'
+        for name in ('TE fp8', 'TE mxfp8'):
+            if numbers and isinstance(times.get(name), float):
+                line += f' ({name} {min(numbers) / times[name]:.2f}x)'
         report.line(line)
         report.record({'shape': shape, **times})
 
@@ -524,8 +559,9 @@ def build_model(base, variant, training):
     import peft
     model = copy.deepcopy(base)
     if variant != 'bf16':
-        with_attention = variant.endswith('+ attention')
-        fresh(attention=with_attention, **({'recipe': 'mxfp8'} if '(mxfp8)' in variant else {}))
+        with_attention = '+ attention' in variant
+        fresh(attention=with_attention, **({'recipe': 'mxfp8'} if variant.startswith('fp8 Linear (mxfp8)') else {}),
+              **({'attention_recipe': 'mxfp8'} if variant.endswith('attention (mxfp8)') else {}))
         fp8_training.convert(model, ['DiTBlock'], BF16)
         if with_attention:
             fp8_training._attention.hook_blocks(model, ['DiTBlock'])
@@ -557,7 +593,7 @@ def train_steps(model, optimizer, batches, measure_from):
     return losses, statistics.median(times)
 
 
-def check_training(report, quick, steps, mxfp8=False):
+def check_training(report, quick, steps, mxfp8=False, attention_mxfp8=False):
     dim, heads, depth, seq = (1536, 12, 2, 2048) if quick else (3072, 24, 4, 4096)
     report.line(f'  {depth} blocks of width {dim} ({heads} heads of 128), {seq} tokens, activation checkpointing; '
                 f'{steps} steps; median step time from step 5 on')
@@ -572,7 +608,8 @@ def check_training(report, quick, steps, mxfp8=False):
     for training in ('LoRA', 'full fine-tune'):
         results, fp8_calls = {}, {}
         for variant in ('bf16', 'fp8 Linear', 'fp8 Linear + attention') + (
-                ('fp8 Linear (mxfp8)', 'fp8 Linear (mxfp8) + attention') if mxfp8 else ()):
+                ('fp8 Linear (mxfp8)', 'fp8 Linear (mxfp8) + attention') if mxfp8 else ()) + (
+                ('fp8 Linear (mxfp8) + attention (mxfp8)',) if mxfp8 and attention_mxfp8 else ()):
             try:
                 model, optimizer = build_model(base, variant, training)
                 results[variant] = train_steps(model, optimizer, batches, measure_from=5)
@@ -629,12 +666,12 @@ def check_compile(report, recipes):
             report.record({'case': f'compile {recipe}', 'crash': traceback.format_exc()}, False)
 
 
-def check_distributed(report, recipe, steps=8):
+def check_distributed(report, recipe, attention_recipe='delayed', steps=8):
     """Data parallel over every rank (gradients all-reduced, as DeepSpeed does)."""
     rank, world = torch.distributed.get_rank(), torch.distributed.get_world_size()
     torch.manual_seed(0)
     model = TinyDiT(1024, 8, 2, checkpointing=True).to(DEVICE, BF16)
-    fresh(recipe=recipe, attention=True)
+    fresh(recipe=recipe, attention=True, attention_recipe=attention_recipe)
     fp8_training.convert(model, ['DiTBlock'], BF16)
     fp8_training._attention.hook_blocks(model, ['DiTBlock'])
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-5)
@@ -661,10 +698,10 @@ def check_distributed(report, recipe, steps=8):
     all_fp8 = all(g['counts'][1].get('fp8', 0) > 0 and g['counts'][0].get('fp8', 0) > 0 for g in gathered)
     ok = same_sites and all_fp8 and drift == 0
     if report is not None:
-        report.line(f'{"PASS" if ok else "FAIL"}  recipe {recipe!r}, {world} ranks, {steps} steps: same call sites on '
-                    f'every rank {same_sites}, fp8 ran on every rank {all_fp8}, largest weight difference between '
-                    f'ranks {drift}')
-        report.record({'case': f'distributed {recipe}', 'ranks': gathered, 'drift': drift}, ok)
+        report.line(f'{"PASS" if ok else "FAIL"}  recipe {recipe!r}, attention {attention_recipe!r}, {world} ranks, '
+                    f'{steps} steps: same call sites on every rank {same_sites}, fp8 ran on every rank {all_fp8}, '
+                    f'largest weight difference between ranks {drift}')
+        report.record({'case': f'distributed {recipe} {attention_recipe}', 'ranks': gathered, 'drift': drift}, ok)
 
 
 def section(report, title, fn, *args):
@@ -706,14 +743,16 @@ def main(argv=None):
         if distributed:
             if report is not None:
                 report.section('8. Several GPUs')
-            for recipe in fp8_training.RECIPES:
+            for recipe, attention_recipe in (('block', 'delayed'), ('current', 'delayed'), ('mxfp8', 'delayed'),
+                                             ('mxfp8', 'mxfp8')):
                 try:
-                    fp8_training.check_environment(fp8_config(recipe=recipe, attention=True))
+                    startup_check({'recipe': recipe, 'attention': True, 'attention_recipe': attention_recipe})
                 except Exception as error:
                     if report is not None:
-                        report.line(f'  recipe {recipe!r} with fp8 attention cannot run here ({error}); not checked')
+                        report.line(f'  recipe {recipe!r} with fp8 attention ({attention_recipe}) cannot run here '
+                                    f'({error}); not checked')
                     continue
-                check_distributed(report, recipe)
+                check_distributed(report, recipe, attention_recipe)
             torch.distributed.barrier()
             if rank != 0:
                 return 0
@@ -732,12 +771,16 @@ def main(argv=None):
         section(report, '2. Linear layers: error against float32', check_linear, recipes)
         if usable['attention'] is None:
             section(report, '3. fp8 attention: error against float32', check_attention)
+        if usable['attention mxfp8'] is None:
+            section(report, '3b. MXFP8 attention: error against float32', check_attention, 'mxfp8')
         if not args.skip_benchmarks:
             section(report, '4. Linear speed (forward + backward)', bench_linear, recipes, args.quick, args.iterations)
             if usable['attention'] is None:
-                section(report, '5. Attention speed (forward + backward)', bench_attention, args.quick, args.iterations)
+                section(report, '5. Attention speed (forward + backward)', bench_attention, args.quick, args.iterations,
+                        usable['attention mxfp8'] is None)
         if usable['attention'] is None:
-            section(report, '6. Training a small DiT', check_training, args.quick, args.steps, 'mxfp8' in recipes)
+            section(report, '6. Training a small DiT', check_training, args.quick, args.steps, 'mxfp8' in recipes,
+                    usable['attention mxfp8'] is None)
         section(report, '7. torch.compile', check_compile, recipes)
         report.section('Summary')
         failed = len(report.failures)

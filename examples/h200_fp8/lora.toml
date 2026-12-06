@@ -100,6 +100,9 @@ cache_frozen_weights = true
 # (about 4096 tokens: fp8 0.36x of bf16), run bf16. true runs every call fp8, false none.
 attention = 'auto'
 #attention_min_tokens = 8192
+# On a B200 (cuDNN 9.21+) attention_recipe = 'mxfp8' uses TE's MXFP8 attention: no calibration step, sequences in
+# multiples of 128 and head sizes in multiples of 32 only. See README "FP8 training".
+#attention_recipe = 'delayed'
 
 [adapter]
 type = 'lora'
