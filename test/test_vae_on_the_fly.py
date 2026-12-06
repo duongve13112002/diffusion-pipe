@@ -368,7 +368,8 @@ def test_the_vae_dtype_fallback_still_guards_the_batches():
             return lambda tensor: {'latents': torch.ones(len(tensor), 1, dtype=dtype)}
 
     result = CommonPipeline.get_loader_vae_fn(Fake(), None)(torch.zeros(2, 3, 2, 2))
-    assert torch.isfinite(result['latents']).all() and result['latents'].dtype == torch.float16
+    # the batch with an image encoded again comes back in float32: float16 would overflow it again
+    assert torch.isfinite(result['latents']).all() and result['latents'].dtype == torch.float32
 
 
 def test_vae_dtype_is_untouched_without_the_setting():
@@ -652,3 +653,136 @@ def test_objects_travel_through_the_gpu_only_under_nccl(monkeypatch, backend, cu
     monkeypatch.setattr(vae_on_the_fly.torch.cuda, 'current_device', lambda: 0)
     found = VaeOnTheFly._object_device()
     assert (found.type if found is not None else None) == device
+
+
+def test_random_flip_is_ignored_for_a_directory_with_control_images(tmp_path, capsys):
+    """The text encoder reads the control image from its file, unflipped."""
+    images = make_images(tmp_path / 'images', 4)
+    control = make_controls(tmp_path / 'control', 4, 1)
+    ds = dataset_util.Dataset(dataset_config(images, control_path=str(control), random_flip=True, random_crop=True),
+                              Model(cache_latents=False, control=True))
+    assert ds.directory_datasets[0].pixel_augment == {'random_crop': True}
+    assert 'random_flip ignored: this directory has control images' in capsys.readouterr().out
+
+
+def test_an_eval_dataset_that_sets_the_keys_says_they_are_ignored(tmp_path, capsys):
+    images = make_images(tmp_path / 'images', 4)
+    dataset_util.Dataset(dataset_config(images, random_flip=True), Model(cache_latents=False), augment=False)
+    assert 'an eval dataset' in capsys.readouterr().out
+
+
+def test_a_model_that_encodes_in_the_workers_says_why_the_keys_are_ignored(tmp_path, capsys):
+    images = make_images(tmp_path / 'images', 4)
+    model = Model(cache_latents=False)
+    model.load_media_on_the_fly = True
+    model.get_call_vae_fn = lambda vae: (lambda tensor: {'latents': tensor})
+    dataset_util.Dataset(dataset_config(images, random_flip=True), model)
+    assert 'encodes its images in the data loader workers' in capsys.readouterr().out
+
+
+def test_resuming_with_reset_dataloader_starts_the_given_epoch_with_its_crops(tmp_path):
+    images = make_images(tmp_path / 'images', 4)
+    ds = dataset_util.Dataset(dataset_config(images, random_flip=True, random_crop=True), Model(cache_latents=False))
+    ds.cache_metadata()
+    ds.cache_latents(None)
+    ds.post_init(0, 1, {None: 4}, 1, {None: 4})
+    engine = types.SimpleNamespace(is_pipe_parallel=False)
+    loader = dataset_util.PipelineDataLoader(ds, engine, 1, types.SimpleNamespace(), num_dataloader_workers=0)
+    loader.resume_epoch_only(5)
+    assert loader.epoch == 5 and ds.buckets[0].datasets[0].latent_dataset.epoch == 5
+
+
+def test_the_stage_that_receives_its_latents_does_not_decode_the_images(tmp_path):
+    images = make_images(tmp_path / 'images', 4)
+    model = Model(cache_latents=False)
+    ds = dataset_util.Dataset(dataset_config(images), model)
+    ds.cache_metadata()
+    ds.cache_latents(None)
+    ds.post_init(0, 1, {None: 4}, 1, {None: 4})
+    sample = ds.buckets[0].datasets[0]
+    calls = []
+    loader_fn = sample.latent_dataset.media_loader
+    sample.latent_dataset.media_loader = lambda *args: calls.append(args) or loader_fn(*args)
+    ds.set_pixels_needed(False)
+    batch = ds[0]
+    assert not calls and batch[PIXELS_KEY].shape == (4, 1) and batch['caption'][0].startswith('caption')
+    ds.set_pixels_needed(True)
+    assert ds[0][PIXELS_KEY].shape[1:] == (3, 32, 32) and len(calls) == 4
+
+
+def test_the_receiving_stage_asks_its_loader_for_masks_only():
+    seen = []
+
+    class Data(list):
+        def set_pixels_needed(self, needed):
+            seen.append(needed)
+
+    encoder = VaeOnTheFly(Model(cache_latents=False))
+    encoder.bind = lambda engine: setattr(encoder, 'relay', ('recv', 0))
+    engine = types.SimpleNamespace(is_pipe_parallel=False)
+    dataset_util.PipelineDataLoader(Data([{PIXELS_KEY: None}]), engine, 1, types.SimpleNamespace(),
+                                    num_dataloader_workers=0, vae_encoding=encoder)
+    assert seen == [False]
+
+
+def _error_worker(rank, world, init_file, out_dir):
+    import json
+    import os
+    import deepspeed
+    os.environ['LOCAL_RANK'] = str(rank)
+    deepspeed.init_distributed('gloo', auto_mpi_discovery=False, init_method=f'file://{init_file}',
+                               rank=rank, world_size=world, verbose=False)
+    grid = types.SimpleNamespace(stage_to_global=lambda stage: stage, pp_group=list(range(world)))
+    engine = types.SimpleNamespace(is_pipe_parallel=True, grid=grid, num_stages=world,
+                                   is_first_stage=lambda: rank == 0, is_last_stage=lambda: rank == world - 1)
+    model = Model(cache_latents=False)
+
+    def broken(vae):
+        def fn(tensor):
+            raise RuntimeError('out of memory')
+        return fn
+
+    model.get_loader_vae_fn = broken
+    encoder = VaeOnTheFly(model)
+    encoder.bind(engine)
+    message = None
+    try:
+        encoder({PIXELS_KEY: torch.zeros(1, 3, 4, 4, dtype=torch.uint8), 'caption': ['a']})
+    except RuntimeError as e:
+        message = str(e)
+    with open(f'{out_dir}/{rank}.json', 'w') as f:
+        json.dump(message, f)
+
+
+def test_a_vae_that_fails_on_the_first_stage_fails_the_last_stage_at_once(tmp_path):
+    import json
+    torch.multiprocessing.spawn(_error_worker, args=(2, str(tmp_path / 'init'), str(tmp_path)), nprocs=2)
+    first, last = (json.loads((tmp_path / f'{r}.json').read_text()) for r in range(2))
+    assert first == 'out of memory'
+    assert 'first pipeline stage could not encode' in last and 'out of memory' in last
+
+
+def test_latents_are_not_rounded_to_vae_dtype_when_nothing_is_stored():
+    """A ComfyUI VAE returns float32 whatever vae_dtype is: with no cache to store into, it stays float32."""
+    class Fake:
+        vae_latent_keys = ('latents',)
+        vae_dtypes = vae_dtype_lib.LatentDtypes({'vae_dtype': 'float16'})
+
+        def get_call_vae_fn(self, vae):
+            return lambda tensor: {'latents': torch.full((len(tensor), 1), 1.0001)}
+
+        def fallback_call_vae_fn(self, dtype):
+            raise AssertionError('finite latents need no second pass')
+
+    assert CommonPipeline.get_loader_vae_fn(Fake(), None)(torch.zeros(1, 3, 2, 2))['latents'].dtype == torch.float32
+    cached = CommonPipeline.get_cached_vae_fn(types.SimpleNamespace(
+        get_call_vae_fn=Fake().get_call_vae_fn, vae_dtypes=Fake.vae_dtypes, vae_latent_keys=('latents',),
+        fallback_call_vae_fn=None), None)
+    assert cached(torch.zeros(1, 3, 2, 2))['latents'].dtype == torch.float16
+
+
+def test_a_model_without_the_attribute_does_not_recurse_through_wans_getattr():
+    from models.base import CommonPipeline as Common
+    assert Common.load_media_on_the_fly is False
+    source = (REPO / 'models' / 'wan' / 'wan.py').read_text()
+    assert "self.__dict__.get('diffusers_pipeline')" in source

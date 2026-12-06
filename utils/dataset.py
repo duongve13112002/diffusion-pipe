@@ -1138,6 +1138,11 @@ class OnTheFlyMediaDataset:
         self.random_crop = random_crop
         self.random_flip = random_flip
         self.epoch = 1
+        self.pixels_needed = True
+
+    def set_pixels_needed(self, needed):
+        """False on the pipeline stage that receives its latents from the first: it needs the masks only."""
+        self.pixels_needed = needed
 
     @property
     def augments(self):
@@ -1161,6 +1166,10 @@ class OnTheFlyMediaDataset:
         """Metadata row idx. `draw` is which draw of the epoch it is (an image drawn twice, as with
         num_repeats or several captions, is cropped and flipped differently each time)."""
         row = self.metadata_dataset[int(idx)]
+        if not self.pixels_needed and self.encode_fn is None and not row['mask_file']:
+            # Nothing of this sample is read here but its caption: the latents come from another stage.
+            return {PIXELS_KEY: torch.zeros(1, dtype=torch.uint8), 'mask': None,
+                    'image_spec': row['image_spec'], 'caption': row['caption']}
         rng = self._rng(row['image_spec'], draw) if self.augments else None
         crop = rng is not None and self.random_crop and hasattr(self.media_loader, 'centering')
         if crop:
@@ -1564,6 +1573,11 @@ class SizeBucketDataset:
     def augments_pixels(self):
         latent_dataset = getattr(self, 'latent_dataset', None)
         return isinstance(latent_dataset, OnTheFlyMediaDataset) and latent_dataset.augments
+
+    def set_pixels_needed(self, needed):
+        latent_dataset = getattr(self, 'latent_dataset', None)
+        if isinstance(latent_dataset, OnTheFlyMediaDataset):
+            latent_dataset.set_pixels_needed(needed)
 
     def set_pixel_epoch(self, epoch):
         latent_dataset = getattr(self, 'latent_dataset', None)
@@ -1981,6 +1995,11 @@ class ConcatenatedBatchedDataset:
         # silently index off the end if it ever did.
         assert len(self.iteration_order) == before, (len(self.iteration_order), before)
 
+    def set_pixels_needed(self, needed):
+        for ds in self.datasets:
+            if hasattr(ds, 'set_pixels_needed'):
+                ds.set_pixels_needed(needed)
+
     @property
     def augments_pixels(self):
         return any(getattr(ds, 'augments_pixels', False) for ds in self.datasets)
@@ -2181,7 +2200,7 @@ class DirectoryDataset:
     def __init__(self, directory_config, dataset_config, model_name, framerate=None,
                  round_to_multiple=32, skip_dataset_validation=False,
                  caches_text_embeddings=True, vae_identity='', vae_identity_required=False, on_the_fly_media=None,
-                 layout_caption_format=None, encode_text_in_loader=False, control_sizing=None, augment=True):
+                 layout_caption_format=None, encode_text_in_loader=False, control_sizing=None, augment=True, eval_dataset=False):
         self._set_defaults(directory_config, dataset_config)
         self.directory_config = directory_config
         # Each sample then carries what utils/text_encoding.py needs to encode its caption.
@@ -2293,7 +2312,7 @@ class DirectoryDataset:
         self.layout_caption_format = layout_caption_format
         self.layout_rewriter = (LayoutCaptionRewriter(layout_caption_format, directory_config['caption_prefix'])
                                 if layout_caption_format else None)
-        self.pixel_augment = self._pixel_augment(directory_config, dataset_config, on_the_fly_media, augment)
+        self.pixel_augment = self._pixel_augment(directory_config, dataset_config, on_the_fly_media, augment, eval_dataset)
         self.grouping_keys_json_file = self.cache_dir / f'metadata/grouping_keys{self.caption_cache_suffix}.json'
         self.skip_empty_caption = directory_config.get('skip_empty_caption', dataset_config.get('skip_empty_caption', True))
         self.multiline_captions = directory_config.get('multiline_captions', dataset_config.get('multiline_captions', False))
@@ -3095,7 +3114,7 @@ class DirectoryDataset:
             )
         return metadata_dataset
 
-    def _pixel_augment(self, directory_config, dataset_config, on_the_fly_media, augment):
+    def _pixel_augment(self, directory_config, dataset_config, on_the_fly_media, augment, eval_dataset=False):
         """OnTheFlyMediaDataset's random_crop / random_flip for this directory. They need the images decoded
         again every pass, so they apply with [model] cache_latents = false only; anywhere else they are ignored,
         said so. A crop or flip also moves what a layout caption's boxes point at, so those datasets ignore them."""
@@ -3107,17 +3126,31 @@ class DirectoryDataset:
                 raise ValueError(f'{where}: {key} must be true or false, got {value!r}.')
             if value:
                 wanted[key] = value
-        if not wanted or not augment:
+        if not wanted:
             return {}
         names = ' and '.join(wanted)
-        if on_the_fly_media is None or on_the_fly_media[1] is not None:
+        if not augment:
+            if eval_dataset:
+                warn_ignored(f'{where}: {names} ignored: an eval dataset is the same set of crops every time it runs.')
+            return {}
+        if on_the_fly_media is None:
             warn_ignored(f'{where}: {names} ignored: they apply when the latents are encoded while training '
                          '([model] cache_latents = false).')
+            return {}
+        if on_the_fly_media[1] is not None:
+            warn_ignored(f'{where}: {names} ignored: this model encodes its images in the data loader workers, '
+                         'which do not augment them.')
             return {}
         if self.layout_rewriter is not None:
             warn_ignored(f'{where}: {names} ignored: the boxes of a layout caption are written for the centered, '
                          'unflipped image.')
             return {}
+        if 'random_flip' in wanted and 'control_path' in directory_config:
+            # The text encoder reads the control image from its file, unflipped, and the cached or per batch
+            # embeddings would then disagree with the flipped reference latents.
+            warn_ignored(f'{where}: random_flip ignored: this directory has control images, which the text '
+                         'encoder reads unflipped.')
+            del wanted['random_flip']
         if 'random_crop' in wanted and not hasattr(on_the_fly_media[0], 'centering'):
             warn_ignored(f'{where}: random_crop ignored: this model\'s image preprocessing always crops the middle.')
             del wanted['random_crop']
@@ -3511,6 +3544,7 @@ class Dataset:
                 layout_caption_format=getattr(model, 'layout_caption_format', None),
                 control_sizing=getattr(model, 'control_sizing', None),
                 augment=augment,
+                eval_dataset=not augment,
             )
             self.directory_datasets.append(directory_dataset)
         if 'max_ar_crop' in dataset_config and not any(
@@ -3593,6 +3627,10 @@ class Dataset:
         """
         for bucket in self.buckets:
             bucket.set_epoch(epoch)
+
+    def set_pixels_needed(self, needed):
+        for bucket in self.buckets:
+            bucket.set_pixels_needed(needed)
 
     def is_batch_fill_static(self):
         """True when set_epoch can never change anything, so nothing has to be rebuilt for it."""
@@ -4897,6 +4935,10 @@ class PipelineDataLoader:
         self.vae_encoding = vae_encoding
         if hasattr(vae_encoding, 'bind'):
             vae_encoding.bind(model_engine)
+            if getattr(vae_encoding, 'relay', None) is not None and vae_encoding.relay[0] == 'recv' \
+                    and hasattr(dataset, 'set_pixels_needed'):
+                # This stage gets its latents from the first: its workers need not decode the images.
+                dataset.set_pixels_needed(False)
         # A utils.model_teacher.ModelTeacher on the training loader of a run with [teacher]; its output joins the label.
         self.teacher = teacher
         self.dataset = dataset
@@ -4942,6 +4984,15 @@ class PipelineDataLoader:
 
     def set_eval_quantile(self, quantile):
         self.eval_quantile = quantile
+
+    def resume_epoch_only(self, epoch):
+        """--reset_dataloader: start at `epoch`, with its batch fill tail, crops and flips, from its first batch."""
+        self.epoch = epoch
+        self._set_dataset_epoch()
+        if self.recreate_dataloader:
+            self._create_dataloader()
+            self.recreate_dataloader = False
+            self.data = self._pull_batches_from_dataloader()
 
     def __iter__(self):
         self.iter_called = True

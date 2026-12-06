@@ -28,6 +28,8 @@ PIXELS_KEY = '_vae_pixels'
 CONTROL_KEY = '_vae_control_pixels'
 AUDIO_KEY = '_vae_audio'
 KEYS = (PIXELS_KEY, CONTROL_KEY, AUDIO_KEY)
+# What the first stage sends the last when it could not encode a batch, instead of the latents.
+ERROR_KEY = '_vae_error'
 
 
 def cache_latents_setting(model_config):
@@ -152,10 +154,19 @@ class VaeOnTheFly:
         control = batch.pop(CONTROL_KEY, None)
         audio = batch.pop(AUDIO_KEY, None)
         if self.relay is not None and self.relay[0] == 'recv':
-            batch.update(self._receive())
+            received = self._receive()
+            if ERROR_KEY in received:
+                raise RuntimeError(f'The first pipeline stage could not encode this batch: {received[ERROR_KEY]}')
+            batch.update(received)
             return batch
-        self._load()
-        encoded = self._encode(pixels, control, audio)
+        try:
+            self._load()
+            encoded = self._encode(pixels, control, audio)
+        except Exception as e:  # noqa: BLE001
+            if self.relay is not None:
+                # The last stage is waiting for these rows: tell it, so it fails now and not at its timeout.
+                self._send({ERROR_KEY: f'{type(e).__name__}: {e}'})
+            raise
         if self.relay is not None:
             self._send(encoded)
         batch.update(encoded)

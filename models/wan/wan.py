@@ -248,7 +248,12 @@ class WanPipeline(BasePipeline):
             p.original_name = name
 
     def __getattr__(self, name):
-        return getattr(self.diffusers_pipeline, name)
+        # Wan has no diffusers pipeline; without this, any attribute it lacks recursed through here
+        # (getattr(model, name, default) raised RecursionError instead of returning the default).
+        pipeline = self.__dict__.get('diffusers_pipeline')
+        if pipeline is None:
+            raise AttributeError(name)
+        return getattr(pipeline, name)
 
     def load_wan_vae(self, dtype):
         vae = self.vae_class(

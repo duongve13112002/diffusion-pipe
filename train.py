@@ -1317,7 +1317,7 @@ if __name__ == '__main__':
         dist.barrier()  # just so the print below doesn't get swamped
         assert load_path is not None
         if args.reset_dataloader:
-            train_dataloader.epoch = client_state['custom_loader']['epoch']
+            train_dataloader.resume_epoch_only(client_state['custom_loader']['epoch'])
         else:
             train_dataloader.load_state_dict(client_state['custom_loader'])
         step = client_state['step'] + 1

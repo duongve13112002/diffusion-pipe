@@ -127,11 +127,14 @@ def _bad_rows(value, batch, device):
     return torch.full((batch,), not _finite(value), device=device)
 
 
-def wrap_call_vae_fn(fn, dtypes, keys, fallback_fn):
+def wrap_call_vae_fn(fn, dtypes, keys, fallback_fn, store_latents=True):
     """fn: a model's call_vae_fn. keys: the entries of its result that the VAE produced.
     fallback_fn(dtype): a call_vae_fn for the VAE loaded in dtype (only called after an overflow).
 
-    The result has those entries in dtypes.store (dtypes must be active).
+    The result has those entries in dtypes.store (dtypes must be active). With store_latents=False (latents that are
+    encoded per batch, not cached) they stay as the VAE made them -- no rounding to a storage dtype -- except
+    the entries of a batch in which an image was encoded again in a wider dtype, which come back in float32
+    (they would overflow the narrower one).
     """
     @functools.wraps(fn)
     def wrapped(*args, **kwargs):
@@ -149,6 +152,11 @@ def wrap_call_vae_fn(fn, dtypes, keys, fallback_fn):
                     raise RuntimeError(f'The VAE gave non-finite {k} even in {NAMES[tried]}: '
                                        'an image in this batch has non-finite pixels')
         store = dtypes.store
+        if not store_latents:
+            if tried != dtypes.encode:
+                for k in present:
+                    result[k] = work[k]
+            return result
         for k in present:
             stored = _to(work[k], store)
             if _finite(work[k]) and not _finite(stored):

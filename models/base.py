@@ -327,6 +327,8 @@ class CommonPipeline:
     # cache_text_embeddings = false or always). Any other model with cache_text_embeddings =
     # false has each batch's captions encoded by utils/text_encoding.py with its text encoders.
     encodes_text_on_the_fly = False
+    # True for a model that reads its media while training and has no VAE to cache (Iris).
+    load_media_on_the_fly = False
     pixels_round_to_multiple = 16
     keep_in_high_precision = []
     spatial_compression = 8
@@ -417,7 +419,7 @@ class CommonPipeline:
             dtypes.cache = None
         if dtypes.encode is None:
             return fn
-        return vae_dtype_lib.wrap_call_vae_fn(fn, dtypes, self.vae_latent_keys, self.fallback_call_vae_fn)
+        return vae_dtype_lib.wrap_call_vae_fn(fn, dtypes, self.vae_latent_keys, self.fallback_call_vae_fn, store_latents=False)
 
     def fallback_call_vae_fn(self, dtype):
         fns = self.__dict__.setdefault('_fallback_vae_fns', {})

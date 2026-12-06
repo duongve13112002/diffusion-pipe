@@ -23,6 +23,8 @@ from utils.common import all_ok
 # again before it reaches the model.
 IS_VIDEO_KEY = '_text_encoder_is_video'
 CONTROL_FILE_KEY = '_text_encoder_control_file'
+# What the first stage sends the last when it could not encode, instead of the rows.
+ERROR_KEY = '_text_encoder_error'
 
 
 def encodes_text_in_loader(model):
@@ -136,14 +138,29 @@ class TextEncodingOnTheFly:
     def _load(self):
         self.loaded = True
         if self.relay is not None and self.relay[0] == 'recv':
-            self.model.uncond_dict = self._receive()
+            self.model.uncond_dict = self._received()
             return
-        self._load_encoders()
-        # The empty caption's embeddings, which caching leaves in model.uncond_dict for a model
-        # that reads them (MiniMax H3 with cfg > 1). Encoded as caching encodes it.
-        self.model.uncond_dict = self._encode([''], [False], None)[0]
+        try:
+            self._load_encoders()
+            # The empty caption's embeddings, which caching leaves in model.uncond_dict for a model
+            # that reads them (MiniMax H3 with cfg > 1). Encoded as caching encodes it.
+            self.model.uncond_dict = self._encode([''], [False], None)[0]
+        except Exception as e:  # noqa: BLE001
+            self._send_error(e)
+            raise
         if self.relay is not None:
             self._send(self.model.uncond_dict)
+
+    def _received(self):
+        received = self._receive()
+        if ERROR_KEY in received:
+            raise RuntimeError(f'The first pipeline stage could not encode the captions: {received[ERROR_KEY]}')
+        return received
+
+    def _send_error(self, error):
+        # The last stage is waiting for these rows: tell it, so it fails now and not at its timeout.
+        if self.relay is not None and self.relay[0] == 'send':
+            self._send({ERROR_KEY: f'{type(error).__name__}: {error}'})
 
     @torch.no_grad()
     def __call__(self, batch):
@@ -156,9 +173,13 @@ class TextEncodingOnTheFly:
             # As caching passes it for a dataset without control images.
             control_files = None
         if self.relay is not None and self.relay[0] == 'recv':
-            batch.update(self._receive())
+            batch.update(self._received())
             return batch
-        rows = self._encode(captions, is_video, control_files)
+        try:
+            rows = self._encode(captions, is_video, control_files)
+        except Exception as e:  # noqa: BLE001
+            self._send_error(e)
+            raise
         encoded = {key: _batched([row[key] for row in rows]) for key in rows[0]}
         if self.relay is not None:
             self._send(encoded)
