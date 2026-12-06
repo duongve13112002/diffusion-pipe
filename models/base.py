@@ -415,8 +415,6 @@ class CommonPipeline:
         if dtypes.cache is not None:
             warn_ignored('latent_cache_dtype in [model] is ignored: cache_latents = false stores no latents, so there '
                          'is nothing to round. vae_dtype still sets the dtype the VAE runs in.')
-            dtypes = copy.copy(dtypes)
-            dtypes.cache = None
         if dtypes.encode is None:
             return fn
         return vae_dtype_lib.wrap_call_vae_fn(fn, dtypes, self.vae_latent_keys, self.fallback_call_vae_fn, store_latents=False)

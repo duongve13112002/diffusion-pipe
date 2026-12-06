@@ -330,7 +330,7 @@ def test_the_vae_runs_without_autocast_or_the_replaced_attention(monkeypatch):
     assert seen == [(False, 1, 1)]
 
 
-def test_the_vae_dtype_the_user_set_is_the_dtype_it_runs_in():
+def test_the_vae_dtype_the_user_set_is_the_dtype_it_runs_in(capsys):
     """vae_dtype = float16 encodes in float16: nothing is raised to float32, and latent_cache_dtype, which
     rounds latents for a cache, is ignored (said so)."""
     seen = []
@@ -350,6 +350,7 @@ def test_the_vae_dtype_the_user_set_is_the_dtype_it_runs_in():
 
     fn = CommonPipeline.get_loader_vae_fn(Fake(), None)
     assert fn(torch.zeros(1, 3, 2, 2))['latents'].dtype == torch.float16
+    assert 'latent_cache_dtype in [model] is ignored' in capsys.readouterr().out
     cache_fn = CommonPipeline.get_cached_vae_fn(types.SimpleNamespace(
         get_call_vae_fn=Fake().get_call_vae_fn, vae_dtypes=Fake.vae_dtypes, vae_latent_keys=('latents',),
         fallback_call_vae_fn=None), None)
@@ -786,3 +787,31 @@ def test_a_model_without_the_attribute_does_not_recurse_through_wans_getattr():
     assert Common.load_media_on_the_fly is False
     source = (REPO / 'models' / 'wan' / 'wan.py').read_text()
     assert "self.__dict__.get('diffusers_pipeline')" in source
+
+
+def test_a_row_of_a_result_that_stays_a_list_does_not_keep_its_batch_alive():
+    big = torch.zeros(3, 8)
+    model = Model(cache_latents=False)
+    inner = model.get_call_vae_fn(model.vae)
+    model.get_loader_vae_fn = lambda vae: (lambda tensor: {**inner(tensor), 'extra': [big[i, :i + 1] for i in range(3)]})
+    batch = VaeOnTheFly(model, caching_batch_size=3)({PIXELS_KEY: torch.zeros(3, 3, 4, 4, dtype=torch.uint8),
+                                                      'caption': ['a', 'b', 'c']})
+    assert [row.untyped_storage().nbytes() for row in batch['extra']] == [4, 8, 12]
+
+
+def test_resuming_with_reset_dataloader_rebuilds_the_workers_for_the_epoch(tmp_path):
+    images = make_images(tmp_path / 'images', 4)
+    ds = dataset_util.Dataset(dataset_config(images, random_flip=True, random_crop=True), Model(cache_latents=False))
+    ds.cache_metadata()
+    ds.cache_latents(None)
+    ds.post_init(0, 1, {None: 4}, 1, {None: 4})
+    engine = types.SimpleNamespace(is_pipe_parallel=False)
+    loader = dataset_util.PipelineDataLoader(ds, engine, 1, types.SimpleNamespace(), num_dataloader_workers=1)
+    before = loader.dataloader
+    loader.resume_epoch_only(5)
+    assert loader.dataloader is not before
+    from_workers = next(iter(loader.dataloader))[PIXELS_KEY]
+    ds.set_epoch(5)
+    assert torch.equal(from_workers, ds[0][PIXELS_KEY])
+    ds.set_epoch(1)
+    assert not torch.equal(from_workers, ds[0][PIXELS_KEY])
