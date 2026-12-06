@@ -244,7 +244,7 @@ def test_config_defaults_and_refusals():
     table = fp8_training.apply_fp8_training_config_defaults(config)
     assert table == {'recipe': 'block', 'weights': 'dequantize', 'exclude': [], 'cache_frozen_weights': False,
                      'attention': False, 'attention_recipe': 'delayed', 'attention_amax_history': 16,
-                     'attention_min_tokens': 8192}
+                     'attention_min_tokens': 8192, 'outside_blocks': False, 'text_encoder': False}
     assert fp8_training.apply_fp8_training_config_defaults({'model': {'type': 'flux'}}) is None
 
     def refused(table, match, **top):
@@ -263,6 +263,8 @@ def test_config_defaults_and_refusals():
     refused({'attention': 'auto', 'attention_min_tokens': 0}, 'whole number of tokens')
     refused({'attention': 'auto', 'attention_min_tokens': True}, 'whole number of tokens')
     refused({'attention_amax_history': 0}, 'from 1 to 1024')
+    refused({'outside_blocks': 'yes'}, 'outside_blocks must be true or false')
+    refused({'text_encoder': 1}, 'text_encoder must be true or false')
     refused({'attention': True, 'attention_recipe': 'block'}, "attention_recipe must be one of 'delayed', 'mxfp8'")
     refused({'attention': True, 'attention_recipe': True}, "attention_recipe must be one of 'delayed', 'mxfp8'")
     refused({'weights': 'direct'}, "needs an \\[adapter\\]")
@@ -1694,3 +1696,313 @@ def test_the_check_tool_passes_a_training_variant_only_where_fp8_ran_in_what_it_
     assert verdict('fp8 Linear', losses, 0.6, 0, 0)[0] is False                 # no Linear call ran fp8
     assert verdict('fp8 Linear', losses[:-1] + [0.9], 0.6, 10, 0)[0] is False   # learns worse than bf16
     assert verdict('fp8 Linear', losses[:-1] + [float('nan')], 0.6, 10, 0)[0] is False
+
+
+class OutsideNet(Net):
+    """Net with Linear layers outside its blocks: an embedder over many tokens, a per-sample
+    timestep projection (one token per sample) and a final layer that does not fit."""
+
+    def __init__(self):
+        super().__init__(blocks=1, dim=32)
+        self.time_proj = nn.Linear(32, 32)
+        self.head = nn.Linear(32, 5)
+
+
+class OutsidePipeline(Pipeline):
+    fp8_keep_modules = ['keep_me']
+
+
+def test_outside_blocks_converts_the_other_linear_layers_for_calls_of_enough_tokens(te, capsys):
+    torch.manual_seed(0)
+    # off by default: only the blocks
+    settings()
+    net = OutsideNet().to(torch.bfloat16)
+    summary = fp8_training.prepare_model(Pipeline(net))
+    assert summary['fp8'] == 4 and 'outside' not in summary
+    assert not isinstance(net.proj_in, fp8_training.Fp8Linear) and not isinstance(net.time_proj, fp8_training.Fp8Linear)
+    assert 'outside the blocks' not in capsys.readouterr().out
+
+    fp8_training.reset(te)
+    settings(outside_blocks=True)
+    net = OutsideNet().to(torch.bfloat16)
+    summary = fp8_training.prepare_model(Pipeline(net))
+    # proj_in, time_proj and final fit; head (32 -> 5) does not
+    assert summary['fp8'] == 7 and summary['outside'] == 3 and summary['unfit'] == 1
+    out = capsys.readouterr().out
+    assert '3 of them outside the blocks, for calls of 128 tokens or more' in out and 'head (32->5)' in out
+    for name in ('proj_in', 'time_proj', 'final'):
+        layer = getattr(net, name)
+        assert isinstance(layer, fp8_training.Fp8Linear) and layer.fp8_min_tokens == fp8_training.SMALL_CALL_TOKENS
+    assert not isinstance(net.head, fp8_training.Fp8Linear)
+    assert all(layer.fp8_min_tokens == 0 for layer in net.blocks[0].modules() if isinstance(layer, fp8_training.Fp8Linear))
+    # a call of one token per sample runs bf16 and is counted; the embedder over 256 tokens and every block layer run fp8
+    net.time_proj(inputs(2, 32))
+    assert fp8_training.counts()[0] == {
+        'calls of fewer than 128 tokens (layers outside the blocks, text encoders)': 1}
+    net(inputs(1, 256, 32))
+    assert fp8_training.counts()[0]['fp8'] == 6           # proj_in, final and the block's four
+    net(inputs(1, 8, 32))                                   # 8 tokens: outside layers bf16, the block's still fp8
+    assert fp8_training.counts()[0]['fp8'] == 6 + 4
+    assert fp8_training.counts()[0]['calls of fewer than 128 tokens (layers outside the blocks, text encoders)'] == 3
+
+
+def test_outside_blocks_follows_exclude_and_the_models_kept_layers(te, capsys):
+    settings(outside_blocks=True, exclude=['^time_proj$'])
+    net = OutsideNet().to(torch.bfloat16)
+    net.keep_me = nn.Linear(32, 32)
+    summary = fp8_training.prepare_model(OutsidePipeline(net))
+    assert summary['excluded'] == 1 and summary['kept'] == 1
+    assert not isinstance(net.time_proj, fp8_training.Fp8Linear) and not isinstance(net.keep_me, fp8_training.Fp8Linear)
+    assert isinstance(net.proj_in, fp8_training.Fp8Linear)
+
+
+class ToyLayer(nn.Module):
+    def __init__(self, dim=64):
+        super().__init__()
+        self.q, self.k, self.v, self.o = (nn.Linear(dim, dim) for _ in range(4))
+        self.up, self.down = nn.Linear(dim, dim * 2), nn.Linear(dim * 2, dim)
+
+    def forward(self, x):
+        x = x + self.o(self.q(x) * self.k(x) + self.v(x))
+        return x + self.down(F.gelu(self.up(x)))
+
+
+class ToyOther(nn.Module):
+    def __init__(self, dim=64):
+        super().__init__()
+        self.proj = nn.Linear(dim, dim)
+
+    def forward(self, x):
+        return self.proj(x)
+
+
+class ToyEncoder(nn.Module):
+    """An embedding, a stack of identical layers, a stack of one, a mixed stack and two Linear layers
+    outside them: only the identical stack is converted."""
+
+    def __init__(self, dim=64, layers=2):
+        super().__init__()
+        self.embed = nn.Embedding(100, dim)
+        self.layers = nn.ModuleList([ToyLayer(dim) for _ in range(layers)])
+        self.single = nn.ModuleList([ToyOther(dim)])
+        self.mixed = nn.ModuleList([ToyOther(dim), ToyLayer(dim)])
+        self.projection = nn.Linear(dim, dim)
+        self.lm_head = nn.Linear(dim, 100)
+
+    def forward(self, ids):
+        x = self.embed(ids)
+        for layer in self.layers:
+            x = layer(x)
+        return self.lm_head(self.projection(x))
+
+    def to(self, *args, **kwargs):          # the tests have no GPU
+        return self
+
+
+def test_text_encoder_converts_the_linear_layers_of_its_layer_stacks_once(te, capsys):
+    torch.manual_seed(0)
+    encoder = ToyEncoder().to(torch.bfloat16)
+    reference = copy.deepcopy(encoder)
+    # not asked for: nothing happens
+    settings()
+    assert fp8_training.prepare_text_encoder(encoder, 'text_encoder_1', torch.bfloat16) is False
+    assert not any(isinstance(m, fp8_training.Fp8Linear) for m in encoder.modules())
+    fp8_training.reset(te)
+    settings(text_encoder=True)
+    assert fp8_training.prepare_text_encoder(encoder, 'text_encoder_1', torch.bfloat16) is True
+    converted = {name for name, m in encoder.named_modules() if isinstance(m, fp8_training.Fp8Linear)}
+    assert converted == {f'layers.{i}.{n}' for i in range(2) for n in ('q', 'k', 'v', 'o', 'up', 'down')}
+    assert all(m.fp8_min_tokens == fp8_training.SMALL_CALL_TOKENS and m.fp8_name.startswith('text_encoder_1.layers.')
+               for m in encoder.modules() if isinstance(m, fp8_training.Fp8Linear))
+    for outside in (encoder.projection, encoder.lm_head, encoder.single[0].proj, encoder.mixed[0].proj,
+                    encoder.mixed[1].q):
+        assert not isinstance(outside, fp8_training.Fp8Linear)
+    out = capsys.readouterr().out
+    assert ("12 Linear layers of the text_encoder_1 run their GEMMs in fp8 (recipe 'block', calls of 128 tokens or more)"
+            in out)
+    # once: a second call (another worker, a second batch) converts nothing and prints nothing
+    assert fp8_training.prepare_text_encoder(encoder, 'text_encoder_1', torch.bfloat16) is False
+    assert capsys.readouterr().out == ''
+    # a caption of 200 tokens runs fp8 in every converted layer, one of 10 runs bf16; the numbers stay close
+    ids = torch.randint(0, 100, (1, 200))
+    with torch.no_grad():
+        got, want = encoder(ids), reference(ids)
+    assert fp8_training.counts()[0]['fp8'] == 12
+    assert 0 < (got - want).float().norm() / want.float().norm() < 0.2
+    with torch.no_grad():
+        encoder(ids[:, :10])
+    assert fp8_training.counts()[0]['fp8'] == 12
+    assert fp8_training.counts()[0]['calls of fewer than 128 tokens (layers outside the blocks, text encoders)'] == 12
+
+
+def test_text_encoder_finds_the_module_behind_a_lazy_comfyui_wrapper(te, capsys):
+    import types
+    settings(text_encoder=True)
+    inner = ToyEncoder()
+    clip = types.SimpleNamespace(cond_stage_model=inner)           # what comfy.sd.load_clip returns
+    wrapper = types.SimpleNamespace(_model=None)                   # ModelWrapper before it loads
+    assert fp8_training.prepare_text_encoder(wrapper, 'text_encoder') is False
+    assert not inner.__dict__.get('_fp8_text_encoder')
+    wrapper._model = clip
+    assert fp8_training.prepare_text_encoder(wrapper, 'text_encoder') is True
+    assert isinstance(inner.layers[0].q, fp8_training.Fp8Linear)
+    # an object with no module behind it is left alone
+    assert fp8_training.prepare_text_encoder(types.SimpleNamespace(), 'text_encoder') is False
+
+
+def test_text_encoder_without_a_layer_stack_says_so(te, capsys):
+    settings(text_encoder=True)
+    encoder = nn.Sequential(nn.Linear(64, 64), nn.Linear(64, 64))
+    assert fp8_training.prepare_text_encoder(encoder, 'text_encoder') is False
+    assert 'WARNING: the text_encoder has no stack of identical layers' in capsys.readouterr().out
+
+
+def test_text_encoder_follows_exclude_and_the_recipe_alignment(te, capsys):
+    settings(text_encoder=True, exclude=['\\.up$'], recipe='mxfp8')
+    encoder = ToyEncoder(dim=48)             # 48 is a multiple of 16, not of 32: every layer is unfit under mxfp8
+    fp8_training.prepare_text_encoder(encoder, 'text_encoder')
+    out = capsys.readouterr().out
+    assert '0 Linear layers of the text_encoder run' in out and '2 excluded by exclude' in out
+    assert '10 stay bf16' in out and 'multiples of 32' in out and 'text_encoder.layers.0.q (48->48)' in out
+
+
+class EncoderPipeline(Pipeline):
+    """A model with one text encoder in the training process (an SDXL, a Wan without cached text)."""
+
+    def __init__(self, net, encoder, cached=False):
+        super().__init__(net)
+        self.encoder = encoder
+        self.config = {'model': {'cache_text_embeddings': cached}}
+
+    def fp8_text_encoders(self):
+        return [('text_encoder', self.encoder)]
+
+    def get_text_encoders(self):
+        return []
+
+
+def test_prepare_model_converts_the_text_encoders_the_model_runs_in_training(te, capsys):
+    settings(text_encoder=True)
+    encoder = ToyEncoder()
+    net = OutsideNet().to(torch.bfloat16)
+    fp8_training.prepare_model(EncoderPipeline(net, encoder))
+    assert isinstance(encoder.layers[0].q, fp8_training.Fp8Linear) and isinstance(net.blocks[0].attn.qkv, fp8_training.Fp8Linear)
+    assert 'Linear layers of the text_encoder run their GEMMs in fp8' in capsys.readouterr().out
+    # with text_encoder off the model's encoders are not touched
+    fp8_training.reset(te)
+    settings()
+    other = ToyEncoder()
+    fp8_training.prepare_model(EncoderPipeline(OutsideNet().to(torch.bfloat16), other))
+    assert not isinstance(other.layers[0].q, fp8_training.Fp8Linear)
+
+
+def test_text_encoder_is_ignored_with_a_warning_where_no_encoder_runs_in_training(te, capsys):
+    settings(text_encoder=True)
+    model = EncoderPipeline(OutsideNet().to(torch.bfloat16), ToyEncoder(), cached=True)
+    model.fp8_text_encoders = lambda: []
+    fp8_training.prepare_model(model)
+    assert 'text_encoder is ignored: this run\'s text embeddings are cached' in capsys.readouterr().out
+
+
+def test_the_loader_converts_the_text_encoders_it_loads_after_the_caching_run(te, monkeypatch, capsys):
+    """TextEncodingOnTheFly loads its encoders at the first batch, after caching: that is where
+    [fp8_training] text_encoder converts the ones a model encodes captions with in the loader."""
+    import types
+    from utils.text_encoding import TextEncodingOnTheFly
+    settings(text_encoder=True)
+    first, second = ToyEncoder(), ToyEncoder()
+    loader = object.__new__(TextEncodingOnTheFly)
+    loader.model = types.SimpleNamespace(model_config={'dtype': torch.bfloat16})
+    loader.text_encoders, loader.encoders_loaded = [first, second], False
+    loader._load_encoders()
+    for encoder in (first, second):
+        assert isinstance(encoder.layers[0].q, fp8_training.Fp8Linear)
+    out = capsys.readouterr().out
+    assert 'of the text_encoder_1 run' in out and 'of the text_encoder_2 run' in out
+    # a model with cached embeddings never reaches this: its encoders stay as caching left them
+    fp8_training.reset(te)
+    settings()
+    third = ToyEncoder()
+    loader.text_encoders, loader.encoders_loaded = [third], False
+    loader._load_encoders()
+    assert not isinstance(third.layers[0].q, fp8_training.Fp8Linear)
+
+
+def model_class(module, name):
+    # Some models need packages or a CUDA build this machine lacks (flash_attn, a CUDA torch for Wan's T5).
+    import importlib
+    try:
+        return getattr(importlib.import_module(module), name)
+    except Exception as error:      # noqa: BLE001
+        pytest.skip(f'cannot import {module} here: {type(error).__name__}: {error}')
+
+
+def test_the_base_model_has_no_text_encoder_in_its_training_process():
+    from models.base import BasePipeline
+    assert BasePipeline.fp8_text_encoders(object()) == []
+
+
+def test_sdxl_and_hidream_name_the_text_encoders_their_first_layer_runs():
+    import types
+    sdxl = types.SimpleNamespace(text_encoder='a', text_encoder_2='b')
+    assert model_class('models.sdxl', 'SDXLPipeline').fp8_text_encoders(sdxl) == [
+        ('text_encoder', 'a'), ('text_encoder_2', 'b')]
+    hidream = types.SimpleNamespace(text_encoder_4='llama')
+    assert model_class('models.hidream', 'HiDreamPipeline').fp8_text_encoders(hidream) == [
+        ('text_encoder_4', 'llama')]
+
+
+@pytest.mark.parametrize('module, name, encoder, expected', [
+    ('models.wan.wan', 'WanPipeline', lambda: __import__('types').SimpleNamespace(model='t5'), 't5'),
+    ('models.cosmos_predict2', 'CosmosPredict2Pipeline', lambda: 't5', 't5'),
+    ('models.iris', 'IrisPipeline', lambda: __import__('types').SimpleNamespace(decoder='llm'), 'llm'),
+])
+def test_models_that_encode_in_their_first_layer_name_the_encoder_unless_embeddings_are_cached(
+        module, name, encoder, expected):
+    import types
+    cls = model_class(module, name)
+    model = types.SimpleNamespace(text_encoder=encoder(), cache_text_embeddings=False)
+    assert cls.fp8_text_encoders(model) == [('text_encoder', expected)]
+    model.cache_text_embeddings = True
+    assert cls.fp8_text_encoders(model) == []
+    if name == 'IrisPipeline':
+        model.cache_text_embeddings, model.text_encoder = False, None
+        assert cls.fp8_text_encoders(model) == []
+
+
+def test_moss_image_names_its_comfyui_encoder_unless_embeddings_are_cached():
+    import types
+    cls = model_class('models.moss_image', 'MossImagePipeline')
+    moss = types.SimpleNamespace(text_encoders=['wrapper'], cache_text_embeddings=False)
+    assert cls.fp8_text_encoders(moss) == [('text_encoder', 'wrapper')]
+    moss.cache_text_embeddings = True
+    assert cls.fp8_text_encoders(moss) == []
+
+
+@pytest.mark.parametrize('path, expected', [
+    ('models/hidream.py', "return [('text_encoder_4', self.text_encoder_4)]"),
+    ('models/wan/wan.py', "return [] if self.cache_text_embeddings else [('text_encoder', self.text_encoder.model)]"),
+])
+def test_the_models_this_machine_cannot_import_name_their_encoders_in_source(path, expected):
+    """HiDream (flash_attn) and Wan (a CUDA torch) cannot be imported on the CPU box: their methods are
+    read from the source, next to free_unused_text_encoder, which frees the same objects."""
+    source = (ROOT / path).read_text()
+    assert 'def fp8_text_encoders(self):' in source and expected in source
+    assert source.index('def fp8_text_encoders') < source.index('def free_unused_text_encoder')
+
+
+def test_the_check_tool_checks_outside_blocks_and_the_text_encoder(check_tool):
+    report = ToolReport()
+    check_tool.check_outside_blocks_and_text_encoder(report, ['block'])
+    assert [ok for _, ok in report.records] == [True, True], report.lines
+    assert 'outside_blocks: 2 layers outside the blocks, 5 of 5 calls on 2048 tokens ran fp8' in report.lines[0]
+    assert 'text_encoder: 24 of 24 layer calls' in report.lines[1]
+
+
+def test_moss_image_converts_its_comfyui_encoder_after_it_loads():
+    """MOSS-Image's encoder is loaded by ComfyUI at the first caption (TextEncoderLayer.encode), which
+    cannot run here: the conversion must follow load_model_if_needed() and come before the first encode."""
+    source = (ROOT / 'models/moss_image.py').read_text()
+    encode = source[source.index('    def encode(self, ids, lengths, device):'):]
+    load, convert = encode.index('te.load_model_if_needed()'), encode.index('fp8_training.prepare_text_encoder(te,')
+    assert load < convert < encode.index('encode_tokens(te,')

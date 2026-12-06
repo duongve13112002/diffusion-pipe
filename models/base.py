@@ -626,6 +626,12 @@ class CommonPipeline:
     def free_vae_and_te(self):
         pass
 
+    def fp8_text_encoders(self):
+        """[(label, encoder)] for [fp8_training] text_encoder = true: the text encoders this run holds in
+        the training process (the module, or the lazy wrapper around a ComfyUI one) because a pipeline
+        layer runs them each step. Not the ones TextEncodingOnTheFly loads, which it hands over itself."""
+        return []
+
     def free_unused_text_encoder(self, engine):
         """Called once the pipeline engine exists. A model whose first layer encodes the captions (it has no
         cached text embeddings) frees the text encoder's weights on the stages that never run it."""

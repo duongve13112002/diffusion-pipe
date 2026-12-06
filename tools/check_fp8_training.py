@@ -19,6 +19,9 @@ What it checks:
      output, input gradient and weight gradient against a float32 reference, next to bf16's own
      error; a frozen weight (adapters) with and without cache_frozen_weights; weights = 'direct'
      with a stored e4m3 weight; and that a call with a token count TE cannot take runs bf16;
+  2b. [fp8_training] outside_blocks (Linear layers outside the blocks, for calls of 128 tokens or
+     more) and text_encoder (the Linear layers in a text encoder's layer stacks): they run fp8 on a
+     long call, bf16 on a short one, and stay close to float32;
   3. fp8 attention through the SDPA replacement and the flash-attn entry points: no mask, causal,
      key padding (also with masked keys in the middle), GQA, head sizes 64 / 128, packed varlen
      (thd, run padded before Blackwell); the bf16 calibration step, then
@@ -565,6 +568,96 @@ class TinyDiT(nn.Module):
         return x
 
 
+class OutsideDiT(TinyDiT):
+    """TinyDiT with Linear layers outside its blocks: an embedder over the tokens and a per-sample
+    timestep projection (one token per sample)."""
+
+    def __init__(self, dim, heads, depth):
+        super().__init__(dim, heads, depth, checkpointing=False)
+        self.embed = nn.Linear(dim, dim)
+        self.time_proj = nn.Linear(dim, dim)
+
+    def forward(self, x):
+        return super().forward(self.embed(x))
+
+
+class EncoderLayer(nn.Module):
+    def __init__(self, dim):
+        super().__init__()
+        self.q, self.k, self.v, self.o = (nn.Linear(dim, dim) for _ in range(4))
+        self.up, self.down = nn.Linear(dim, 2 * dim), nn.Linear(2 * dim, dim)
+
+    def forward(self, x):
+        x = x + self.o(F.scaled_dot_product_attention(*(t[:, None] for t in (self.q(x), self.k(x), self.v(x))))[:, 0])
+        return x + self.down(F.gelu(self.up(x)))
+
+
+class TinyEncoder(nn.Module):
+    """What a text encoder looks like to prepare_text_encoder: a stack of identical layers and a
+    projection outside it."""
+
+    def __init__(self, dim, depth):
+        super().__init__()
+        self.layers = nn.ModuleList(EncoderLayer(dim) for _ in range(depth))
+        self.projection = nn.Linear(dim, dim)
+
+    def forward(self, x):
+        for layer in self.layers:
+            x = layer(x)
+        return self.projection(x)
+
+
+# Unmeasured on a GPU: the report shows the numbers (random weights; four layers add their errors up).
+ENCODER_LIMIT = 0.25
+
+
+def check_outside_blocks_and_text_encoder(report, recipes):
+    """[fp8_training] outside_blocks and text_encoder: the layers they convert run fp8 for the calls
+    they should, bf16 for the small ones, and stay close to float32."""
+    for recipe in recipes:
+        try:
+            fresh(recipe=recipe, outside_blocks=True, text_encoder=True)
+            torch.manual_seed(0)
+            model = OutsideDiT(1024, 8, 1).to(DEVICE, BF16)
+            reference = copy.deepcopy(model).float()
+            summary = fp8_training.convert(model, ['DiTBlock'], BF16, outside=True)
+            x = gen(1, 2048, 1024)
+            before = dict(fp8_training.counts()[0])
+            with torch.no_grad():
+                error = rel_error(model(x), reference(x.float()))
+                model.time_proj(gen(2, 1024))
+            counts = fp8_training.counts()[0]
+            small = counts.get(fp8_training.small_call_reason(), 0)
+            # the embedder, the block's four layers
+            ran = counts.get('fp8', 0) - before.get('fp8', 0)
+            ok = summary['outside'] == 2 and ran == 5 and small == 1 and error <= LINEAR_LIMIT * 2
+            report.line(f"{'PASS' if ok else 'FAIL'}  recipe {recipe!r}, outside_blocks: {summary['outside']} layers "
+                        f'outside the blocks, {ran} of 5 calls on 2048 tokens ran fp8, the 2-token call ran bf16: '
+                        f'{bool(small)}; output vs float32 {error:.4f}')
+            report.record({'case': f'outside_blocks {recipe}', 'error': error, 'ran_fp8': ran, 'small': small}, ok)
+        except Exception:
+            report.line(f'FAIL  recipe {recipe!r}, outside_blocks: crashed\n' + traceback.format_exc())
+            report.record({'case': f'outside_blocks {recipe}', 'crash': traceback.format_exc()}, False)
+        try:
+            fresh(recipe=recipe, outside_blocks=True, text_encoder=True)
+            torch.manual_seed(1)
+            encoder = TinyEncoder(1024, 4).to(DEVICE, BF16)
+            reference = copy.deepcopy(encoder).float()
+            converted = fp8_training.prepare_text_encoder(encoder, 'text_encoder', BF16)
+            x = gen(1, 512, 1024)
+            with torch.no_grad():
+                error = rel_error(encoder(x), reference(x.float()))
+            ran = fp8_training.counts()[0].get('fp8', 0)
+            ok = converted and ran == 24 and error <= ENCODER_LIMIT
+            report.line(f"{'PASS' if ok else 'FAIL'}  recipe {recipe!r}, text_encoder: {ran} of 24 layer calls on "
+                        f'512 tokens ran fp8 (the projection outside the stack stays bf16); output vs float32 '
+                        f'{error:.4f}')
+            report.record({'case': f'text_encoder {recipe}', 'error': error, 'ran_fp8': ran}, ok)
+        except Exception:
+            report.line(f'FAIL  recipe {recipe!r}, text_encoder: crashed\n' + traceback.format_exc())
+            report.record({'case': f'text_encoder {recipe}', 'crash': traceback.format_exc()}, False)
+
+
 def build_model(base, variant, training):
     """A copy of `base` set up as train.py would: fp8 conversion before the adapter."""
     import peft
@@ -790,6 +883,7 @@ def main(argv=None):
         RECIPE = ([r for r in recipes if r != 'mxfp8'] or recipes)[-1]
         fp8_training.check_environment(fp8_config(recipe=RECIPE))
         section(report, '2. Linear layers: error against float32', check_linear, recipes)
+        section(report, '2b. outside_blocks and text_encoder', check_outside_blocks_and_text_encoder, recipes)
         if usable['attention'] is None:
             section(report, '3. fp8 attention: error against float32', check_attention)
         if usable['attention mxfp8'] is None:

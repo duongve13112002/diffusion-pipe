@@ -185,6 +185,9 @@ class HiDreamPipeline(BasePipeline):
     def get_text_encoders(self):
         return [self.text_encoder, self.text_encoder_2, self.text_encoder_3]
 
+    def fp8_text_encoders(self):
+        return [('text_encoder_4', self.text_encoder_4)]
+
     def free_unused_text_encoder(self, engine):
         # Llama (text_encoder_4) is the first layer: the other stages never run it.
         free_text_encoder_off_first_stage(self.text_encoder_4, engine)

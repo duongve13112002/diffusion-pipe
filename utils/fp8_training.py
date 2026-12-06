@@ -105,7 +105,18 @@ DEFAULTS = {
     'attention_recipe': 'delayed',
     'attention_amax_history': 16,
     'attention_min_tokens': 8192,
+    'outside_blocks': False,
+    'text_encoder': False,
 }
+# Linear layers outside the transformer blocks and in text encoders run fp8 only for calls of at least
+# this many tokens: a call of fewer (a timestep embedding has one token per sample) pads to 16 or 32 and
+# costs the quantization for a GEMM too small to gain. Not measured; the layers inside the blocks keep
+# running every call fp8.
+SMALL_CALL_TOKENS = 128
+
+
+def small_call_reason(tokens=SMALL_CALL_TOKENS):
+    return f'calls of fewer than {tokens} tokens (layers outside the blocks, text encoders)'
 # What a recipe's GEMMs need the dimensions to be a multiple of: 16 for TE's per-tensor and 128 x 128 block
 # scaling, 32 (the scaling block) for MXFP8.
 ALIGNMENT = {'block': 16, 'current': 16, 'mxfp8': 32}
@@ -157,6 +168,8 @@ class Settings:
         self.attention_amax_history = table['attention_amax_history']
         # 'auto': calls shorter than this run bf16
         self.attention_min_tokens = table['attention_min_tokens'] if table['attention'] == 'auto' else 0
+        self.outside_blocks = table['outside_blocks']
+        self.text_encoder = table['text_encoder']
 
 
 def apply_fp8_training_config_defaults(config):
@@ -209,6 +222,10 @@ def apply_fp8_training_config_defaults(config):
         warn_ignored(f"[{TABLE}] attention_amax_history is ignored: it applies with attention on (true or 'auto')")
     elif 'attention_amax_history' in given and table['attention_recipe'] == 'mxfp8':
         warn_ignored(f"[{TABLE}] attention_amax_history is ignored: attention_recipe = 'mxfp8' keeps no amax history")
+
+    for key in ('outside_blocks', 'text_encoder'):
+        if not isinstance(table[key], bool):
+            raise ValueError(f'[{TABLE}] {key} must be true or false, got {table[key]!r}')
 
     has_adapter = 'adapter' in config
     if table['weights'] == 'direct' and not has_adapter:
@@ -596,7 +613,7 @@ class Fp8Linear(nn.Linear):
     weight casting, quantized-weight dispatch).
     """
 
-    def __init__(self, source, name, recipe, mode, weight=None, scale_inv=None, cache=False):
+    def __init__(self, source, name, recipe, mode, weight=None, scale_inv=None, cache=False, min_tokens=0):
         nn.Module.__init__(self)
         self.in_features, self.out_features = source.in_features, source.out_features
         # Through _parameters: a quantized weight is not always an nn.Parameter.
@@ -610,6 +627,8 @@ class Fp8Linear(nn.Linear):
         self.fp8_recipe = recipe
         self.fp8_mode = mode
         self.fp8_cache = cache
+        # Calls of fewer tokens run bf16 (outside the blocks, text encoders).
+        self.fp8_min_tokens = min_tokens
         # None until the first fp8 call works; False once it failed (bf16 from then on).
         self.fp8_ok = None
 
@@ -650,6 +669,8 @@ class Fp8Linear(nn.Linear):
             return 'inputs that are not float CUDA tensors'
         if x.shape[-1] != self.in_features or x.numel() == 0:
             return 'inputs of another shape or empty'
+        if self.fp8_min_tokens and x.numel() // x.shape[-1] < self.fp8_min_tokens:
+            return small_call_reason(self.fp8_min_tokens)
         return None
 
     def forward(self, x):
@@ -779,28 +800,21 @@ def target_classes(model):
     return list(classes)
 
 
-def convert(target_model, classes, dtype, keep=()):
-    """Replaces the Linear layers inside the blocks of `target_model` whose class name is in
-    `classes`; returns a summary Counter. Layers whose name matches a regex of `keep` (the model's
-    fp8_keep_modules) stay as they are whatever `exclude` says."""
+def _convert_layers(root, names, dtype, keep, exclude, prefix='', min_tokens=0):
+    """Replaces the Linear layers of `root` named in `names` (relative to root) with Fp8Linear where
+    their size and weights allow; returns (summary, formats, unfit)."""
     settings = _settings
     summary = collections.Counter()
     formats = collections.Counter()
     unfit = []
-    names = []
-    for block_name, block in target_model.named_modules():
-        if type(block).__name__ not in classes:
-            continue
-        for name, module in block.named_modules(prefix=block_name):
-            if isinstance(module, nn.Linear) and not isinstance(module, Fp8Linear) and name not in names:
-                names.append(name)
-    modules = dict(target_model.named_modules())
+    modules = dict(root.named_modules())
     for name in names:
         module = modules[name]
-        if any(p.search(name) for p in keep):
+        full = prefix + name
+        if any(p.search(full) for p in keep):
             summary['kept'] += 1
             continue
-        if any(p.search(name) for p in settings.exclude):
+        if any(p.search(full) for p in exclude):
             summary['excluded'] += 1
             continue
         weight = module.weight
@@ -813,7 +827,7 @@ def convert(target_model, classes, dtype, keep=()):
         align = ALIGNMENT[recipe]
         if module.in_features % align or module.out_features % align:
             summary['unfit'] += 1
-            unfit.append(f'{name} ({module.in_features}->{module.out_features})')
+            unfit.append(f'{full} ({module.in_features}->{module.out_features})')
             continue
         if stored:
             if direct is not None:
@@ -825,16 +839,58 @@ def convert(target_model, classes, dtype, keep=()):
         if replacement is not None:
             # The hidden original then holds no reference to the stored weight, which is freed.
             module._parameters['weight'] = replacement
-        layer = Fp8Linear(module, name, recipe, mode, weight=replacement, scale_inv=scale_inv,
-                          cache=settings.cache_frozen_weights)
+        layer = Fp8Linear(module, full, recipe, mode, weight=replacement, scale_inv=scale_inv,
+                          cache=settings.cache_frozen_weights, min_tokens=min_tokens)
         parent_name, _, child = name.rpartition('.')
-        parent = modules[parent_name] if parent_name else target_model
+        parent = modules[parent_name] if parent_name else root
         parent._modules[child] = layer
         summary['fp8'] += 1
+    return summary, formats, unfit
+
+
+def _unfit_text(unfit, direct=0):
+    multiple = f'{ALIGNMENT[_settings.recipe]}'
+    if direct and ALIGNMENT[_settings.recipe] != ALIGNMENT['current']:
+        multiple += f", {ALIGNMENT['current']} for the stored e4m3 weights run with recipe 'current'"
+    return (f"{len(unfit)} stay bf16, their sizes do not fit TE's fp8 GEMM (in_features and out_features "
+            f"multiples of {multiple}): {', '.join(unfit[:4])}{', ...' if len(unfit) > 4 else ''}")
+
+
+def convert(target_model, classes, dtype, keep=(), outside=False):
+    """Replaces the Linear layers inside the blocks of `target_model` whose class name is in
+    `classes`; returns a summary Counter. Layers whose name matches a regex of `keep` (the model's
+    fp8_keep_modules) stay as they are whatever `exclude` says. With `outside`, the Linear layers
+    outside those blocks are replaced too, running fp8 only for calls of SMALL_CALL_TOKENS tokens or
+    more."""
+    settings = _settings
+    names = []
+    for block_name, block in target_model.named_modules():
+        if type(block).__name__ not in classes:
+            continue
+        for name, module in block.named_modules(prefix=block_name):
+            if isinstance(module, nn.Linear) and not isinstance(module, Fp8Linear) and name not in names:
+                names.append(name)
+    outside_names = []
+    if outside:
+        inside = set(names)
+        outside_names = [name for name, module in target_model.named_modules()
+                         if isinstance(module, nn.Linear) and not isinstance(module, Fp8Linear)
+                         and name not in inside]
+    summary, formats, unfit = _convert_layers(target_model, names, dtype, keep, settings.exclude)
+    if outside_names:
+        extra, extra_formats, extra_unfit = _convert_layers(target_model, outside_names, dtype, keep,
+                                                            settings.exclude, min_tokens=SMALL_CALL_TOKENS)
+        summary['outside'] = extra['fp8']
+        summary.update(extra)
+        formats.update(extra_formats)
+        unfit += extra_unfit
     line = f"{summary['fp8']} Linear layers run their GEMMs in fp8 (recipe '{settings.recipe}'"
     if summary['direct']:
         line += f", {summary['direct']} of them from their stored e4m3 weights with recipe 'current'"
     line += ')'
+    if outside:
+        line += (f"; {summary['outside']} of them outside the blocks, for calls of {SMALL_CALL_TOKENS} tokens or "
+                 "more")
     if formats:
         line += '; dequantized at load to ' + str(dtype).replace('torch.', '') + ': ' + ', '.join(
             f'{n} {fmt}' for fmt, n in formats.most_common())
@@ -843,15 +899,65 @@ def convert(target_model, classes, dtype, keep=()):
     if summary['excluded']:
         line += f"; {summary['excluded']} excluded by exclude"
     if unfit:
-        multiple = f'{ALIGNMENT[settings.recipe]}'
-        if summary['direct'] and ALIGNMENT[settings.recipe] != ALIGNMENT['current']:
-            multiple += f", {ALIGNMENT['current']} for the stored e4m3 weights run with recipe 'current'"
-        line += (f"; {len(unfit)} stay bf16, their sizes do not fit TE's fp8 GEMM (in_features and out_features "
-                 f"multiples of {multiple}): {', '.join(unfit[:4])}{', ...' if len(unfit) > 4 else ''}")
+        line += '; ' + _unfit_text(unfit, summary['direct'])
     _print(line)
     if summary['fp8'] == 0:
         raise ValueError(f'[{TABLE}] found no Linear layer to run in fp8 in the {", ".join(classes)} blocks')
     return summary
+
+
+def _layer_stack_linears(module):
+    """The Linear layers inside a stack of identical layers (an nn.ModuleList of two or more modules of one
+    class): the attention and MLP projections of a text encoder's layers, not its embeddings, its output
+    head or its final projection."""
+    names = []
+    for name, stack in module.named_modules():
+        if isinstance(stack, nn.ModuleList) and len(stack) >= 2 and len({type(m) for m in stack}) == 1:
+            for child_name, child in stack.named_modules(prefix=name):
+                if isinstance(child, nn.Linear) and not isinstance(child, Fp8Linear) and child_name not in names:
+                    names.append(child_name)
+    return names
+
+
+def _text_encoder_module(encoder):
+    """The nn.Module behind a text encoder object: itself, or what a ComfyUI CLIP or the lazy wrapper around
+    one holds; None while a wrapper has not loaded it."""
+    if isinstance(encoder, nn.Module):
+        return encoder
+    loaded = getattr(encoder, '__dict__', {}).get('_model', encoder)       # the lazy wrapper keeps what it loaded here
+    inner = getattr(loaded, 'cond_stage_model', None) if loaded is not None else None
+    if isinstance(inner, nn.Module):
+        return inner
+    return loaded if isinstance(loaded, nn.Module) else None
+
+
+def prepare_text_encoder(encoder, label='text encoder', dtype=torch.bfloat16):
+    """Turns the Linear layers in the layer stacks of a text encoder into fp8 ones, once: what a run
+    that encodes its captions during training does (not the caching, whose embeddings stay as they
+    were). `encoder` is the module or an object around it; one that has not loaded yet is left for the
+    call that follows its loading. Returns whether it converted."""
+    if _settings is None or not _settings.text_encoder:
+        return False
+    module = _text_encoder_module(encoder)
+    if module is None or module.__dict__.get('_fp8_text_encoder'):
+        return False
+    module.__dict__['_fp8_text_encoder'] = True
+    names = _layer_stack_linears(module)
+    summary, formats, unfit = _convert_layers(module, names, dtype, (), _settings.exclude, prefix=f'{label}.',
+                                              min_tokens=SMALL_CALL_TOKENS)
+    line = (f"{summary['fp8']} Linear layers of the {label} run their GEMMs in fp8 (recipe '{_settings.recipe}', "
+            f"calls of {SMALL_CALL_TOKENS} tokens or more)")
+    if formats:
+        line += '; dequantized at load to ' + str(dtype).replace('torch.', '') + ': ' + ', '.join(
+            f'{n} {fmt}' for fmt, n in formats.most_common())
+    if summary['excluded']:
+        line += f"; {summary['excluded']} excluded by exclude"
+    if unfit:
+        line += '; ' + _unfit_text(unfit)
+    if not names:
+        line = f'WARNING: the {label} has no stack of identical layers, so none of its Linear layers runs fp8'
+    _print(line)
+    return summary['fp8'] > 0
 
 
 def prepare_model(model):
@@ -862,10 +968,26 @@ def prepare_model(model):
     target = model.fp8_target_model()
     classes = target_classes(model)
     keep = [re.compile(p) for p in getattr(model, 'fp8_keep_modules', ())]
-    summary = convert(target, classes, model.model_config['dtype'], keep)
+    summary = convert(target, classes, model.model_config['dtype'], keep, outside=_settings.outside_blocks)
     if _settings.attention:
         _attention.hook_blocks(target, classes)
+    if _settings.text_encoder:
+        prepare_text_encoders(model)
     return summary
+
+
+def prepare_text_encoders(model):
+    """text_encoder = true: the encoders a run has in the training process (model.fp8_text_encoders()),
+    and, for a model whose captions are encoded per batch by TextEncodingOnTheFly, the ones it loads
+    at its first batch (utils/text_encoding.py calls prepare_text_encoder)."""
+    from utils.text_encoding import encodes_text_in_loader
+    encoders = list(model.fp8_text_encoders())
+    if not encoders and not encodes_text_in_loader(model):
+        warn_ignored(f"[{TABLE}] text_encoder is ignored: this run's text embeddings are cached "
+                     "(cache_text_embeddings = true), so no text encoder runs during training")
+        return
+    for label, encoder in encoders:
+        prepare_text_encoder(encoder, label, model.model_config['dtype'])
 
 
 class _Block:

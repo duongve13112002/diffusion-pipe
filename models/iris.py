@@ -920,6 +920,11 @@ class IrisPipeline(BasePipeline):
 
     # ---- pipeline --------------------------------------------------------------------------------
 
+    def fp8_text_encoders(self):
+        if self.cache_text_embeddings or self.text_encoder is None:
+            return []
+        return [('text_encoder', self.text_encoder.decoder)]
+
     def free_unused_text_encoder(self, engine):
         # The decoder only: prepare_inputs of the first and last stage tokenizes with the rest.
         if not self.cache_text_embeddings and self.text_encoder is not None:

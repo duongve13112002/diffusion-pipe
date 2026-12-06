@@ -283,6 +283,11 @@ timestep_sample_method = 'logit_normal'
 #exclude = ['adaLN']
 # Adapters only: keep the fp8 copy of frozen base weights between steps (not with blocks_to_swap).
 #cache_frozen_weights = true
+# Also the Linear layers outside the transformer blocks (embedders, projections), for calls of 128+ tokens.
+#outside_blocks = true
+# Also the Linear layers in the text encoders that run during training (SDXL's, HiDream's Llama, and the encoders
+# of runs with cache_text_embeddings = false); the caching itself stays bf16.
+#text_encoder = true
 # fp8 attention too (Hopper and newer; not with compile = true; ignored with a warning on RTX 50 / RTX PRO 6000,
 # where Transformer Engine has none).
 #attention = true

@@ -1305,6 +1305,9 @@ class CosmosPredict2Pipeline(BasePipeline):
                              'weights, and distilling toward them teaches nothing). Name a checkpoint a refiner run saved, '
                              'or set [model] context_refiner_path.')
 
+    def fp8_text_encoders(self):
+        return [] if self.cache_text_embeddings else [('text_encoder', self.text_encoder)]
+
     def free_unused_text_encoder(self, engine):
         if not self.cache_text_embeddings:
             free_text_encoder_off_first_stage(self.text_encoder, engine)

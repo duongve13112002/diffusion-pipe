@@ -482,6 +482,9 @@ class SDXLPipeline(BasePipeline):
         # TODO: support training with cached text embeddings.
         return []
 
+    def fp8_text_encoders(self):
+        return [('text_encoder', self.text_encoder), ('text_encoder_2', self.text_encoder_2)]
+
     def free_unused_text_encoder(self, engine):
         # Both encoders are part of the first layer (InitialLayer): the other stages never run them. Their configs and
         # the tokenizers, which prepare_inputs reads, stay.

@@ -121,13 +121,17 @@ class TextEncodingOnTheFly:
         if self.encoders_loaded:
             return
         self.encoders_loaded = True
-        for text_encoder in self.text_encoders:
+        from utils import fp8_training
+        dtype = (getattr(self.model, 'model_config', None) or {}).get('dtype', torch.bfloat16)
+        for i, text_encoder in enumerate(self.text_encoders):
             if isinstance(text_encoder, nn.Module):
                 # eval: an encoder built from its config starts in train mode, with dropout on.
                 text_encoder.to('cuda').eval()
             else:
                 # A ComfyUI model behind a ModelWrapper; ComfyUI moves it to the GPU per call.
                 text_encoder.load_model_if_needed()
+            # [fp8_training] text_encoder = true: here, after the caching run is over, never before it.
+            fp8_training.prepare_text_encoder(text_encoder, f'text_encoder_{i + 1}', dtype)
 
     def _load(self):
         self.loaded = True

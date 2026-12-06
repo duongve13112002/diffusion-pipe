@@ -1383,6 +1383,10 @@ class MossImagePipeline(ComfyPipeline):
         # TextEncoderLayer holds the ComfyUI encoder in a list, and only the first stage's rank loaded it.
         return 0 if self.cache_text_embeddings else text_encoder_bytes(self.text_encoders[0])
 
+    def fp8_text_encoders(self):
+        # The wrapper: ComfyUI loads the encoder at the first caption (TextEncoderLayer.encode converts it then).
+        return [] if self.cache_text_embeddings else [('text_encoder', self.text_encoders[0])]
+
     def get_text_encoders(self):
         # None to cache: the dataset then hands the batch its captions, which run through the
         # encoder in TextEncoderLayer.
@@ -1867,6 +1871,8 @@ class TextEncoderLayer(nn.Module):
             raise RuntimeError('Got token ids but MOSS-Image caches its text embeddings (no text encoder is loaded)')
         (te,) = self.text_encoder
         te.load_model_if_needed()
+        from utils import fp8_training
+        fp8_training.prepare_text_encoder(te, 'text_encoder', self.dtype)
         # Fully on the GPU once; a partial (low VRAM) load would stream weights in every step.
         if not fully_loaded(te.patcher):
             comfy.model_management.load_models_gpu([te.patcher], force_full_load=True)

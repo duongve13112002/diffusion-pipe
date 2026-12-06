@@ -273,6 +273,9 @@ class WanPipeline(BasePipeline):
         clip = self.clip.model if self.model_type in ('i2v', 'flf2v') else None
         return VaeAndClip(vae, clip)
 
+    def fp8_text_encoders(self):
+        return [] if self.cache_text_embeddings else [('text_encoder', self.text_encoder.model)]
+
     def free_unused_text_encoder(self, engine):
         # The T5 is read on every rank (it is part of the model), but only the first stage's layer runs it: the
         # tokenizer, which the loader of the first and last stage uses, stays.
