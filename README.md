@@ -737,7 +737,7 @@ when the buckets or the VAE change.
   not reach the VAE: it runs as caching ran it.
 - **Augmentation.** `random_crop = true` crops each image at a random position instead of the
   middle (the part of the image the bucket's shape cuts off), and `random_flip = true` mirrors each
-  sample half of the time, image, mask and control images together. They are drawn per image, per
+  sample half of the time, image and mask together (a directory with control images ignores `random_flip` with a warning: the text encoder reads those from their files, unflipped). They are drawn per image, per
   epoch and per draw (an image drawn twice, with `num_repeats` or several captions, is cut
   differently each time), the same on every rank and after a resume, and eval datasets are never
   augmented. Both are ignored with a warning with `cache_latents = true`, with a layout-caption model
