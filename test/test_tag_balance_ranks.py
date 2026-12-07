@@ -58,7 +58,7 @@ def _worker(rank, init_file, out_dir, hosts, config, multi_node):
         for bucket in directory.bucket_datasets():
             orders[f'{directory.path.name}/{bucket.size_bucket}'] = [
                 spec[1].rsplit('/', 1)[-1] for spec in bucket.iteration_order['image_spec']]
-    result = {'orders': orders, 'digests': data.tag_repeat_digest, 'agreements': agreements,
+    result = {'orders': orders, 'digests': data.tag_repeat_digest, 'agreements': list(agreements),
               'reports': [d.tag_repeat_table.report for d in data.directory_datasets]}
     # A second start finds the tables stored.
     again = dataset.Dataset(config, model)
@@ -97,7 +97,7 @@ def test_every_rank_trains_the_same_rows(tmp_path, monkeypatch, scope, hosts, mu
     for result in results:
         assert result['again'] == result['digests']
         # every rank compared the digests of both directories once
-        assert result['agreements'] == [result['digests']]
+        assert result['agreements'] == [[result['digests']]]
     rare = [first['orders'][f'{name}/(32, 32, 1)'] for name in DIRECTORIES]
     for rows in rare:
         counts = {image: rows.count(image) for image in set(rows)}
