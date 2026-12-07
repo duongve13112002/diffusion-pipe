@@ -224,7 +224,13 @@ class TestRepeatTable:
 
     def test_a_failed_save_leaves_no_file_behind(self, tmp_path, monkeypatch):
         import pyarrow.parquet as pq
-        monkeypatch.setattr(pq, 'write_table', lambda *a, **k: (_ for _ in ()).throw(OSError('disk full')))
+        def half_written(table, where, *args, **kwargs):
+            handle = where if hasattr(where, 'write') else open(where, 'wb')
+            handle.write(b'half a table')
+            handle.flush()
+            raise OSError('disk full')
+
+        monkeypatch.setattr(pq, 'write_table', half_written)
         with pytest.raises(OSError):
             table_for(four_rare_images()).save(tmp_path / 't.parquet')
         assert list(tmp_path.iterdir()) == []
@@ -419,6 +425,21 @@ class TestDataset:
              'tag_balance': True}, {'resolutions': [64]}, 'tag_balance_test', skip_dataset_validation=True,
             eval_dataset=True)
         assert 'tag_balance is ignored for an eval dataset' in capsys.readouterr().out
+
+    def test_a_warm_start_loads_the_snapshot_once_for_the_table(self, tmp_path, monkeypatch):
+        from utils.dataset import Dataset
+        from test.test_text_encoding_on_the_fly import Model
+        d = make_dataset_dir(tmp_path / 'd')
+        config = {'resolutions': [64], 'enable_ar_bucket': False, 'tag_balance': True,
+                  'directory': [{'path': str(d), 'num_repeats': 1, 'size_buckets': [[64, 64, 1]]}]}
+        Dataset(config, Model(cache_text_embeddings=False), skip_dataset_validation=True).cache_metadata()
+        warm = Dataset(config, Model(cache_text_embeddings=False), skip_dataset_validation=True)
+        loads = []
+        directory = warm.directory_datasets[0]
+        original = directory._load_source_snapshot
+        monkeypatch.setattr(directory, '_load_source_snapshot', lambda: loads.append(1) or original())
+        warm.cache_metadata(trust_cache=True)
+        assert loads == [1]
 
     def test_changing_caption_augmentation_reads_the_stored_table(self, tmp_path, monkeypatch):
         first = load(build(make_dataset_dir(tmp_path / 'd'), tag_balance=True))
