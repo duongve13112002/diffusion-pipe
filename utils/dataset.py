@@ -23,6 +23,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.abspath(os.path.dirname(__file__)), '../submodules/ComfyUI'))
 
 import numpy as np
+import pyarrow as pa
 import torch
 from torch import nn
 from deepspeed.utils.logging import logger
@@ -204,6 +205,7 @@ from utils.captions import (
     validate_non_latin_caption_requirement,
 )
 from utils.layout_captions import LAYOUT_METADATA_VERSION, LayoutCaptionRewriter, is_layout_caption
+from utils import tag_balance
 from utils.text_encoding import CONTROL_FILE_KEY, IS_VIDEO_KEY, encodes_text_in_loader
 from utils.vae_on_the_fly import AUDIO_KEY, CONTROL_KEY, PIXELS_KEY, encodes_vae_in_loader, pixels_to_uint8
 
@@ -1276,6 +1278,23 @@ def agree_on_kept(masks):
     return [None if mask is None else next(agreed) for mask in masks]
 
 
+def agree_on_tag_repeats(digests):
+    """Every data parallel rank must repeat the same images, or the buckets differ in length and the batches drift
+    apart. `digests`: the RepeatTable.digest() of each directory (None where it is not balanced). Normally every rank
+    reads one table from the cache, so this costs one gather; a rank that sees another table raises on every rank."""
+    if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
+        return
+    world = torch.distributed.get_world_size()
+    if world == 1:
+        return
+    gathered = [None] * world
+    torch.distributed.all_gather_object(gathered, list(digests), group=dist.get_world_group())
+    if any(other != gathered[0] for other in gathered):
+        raise RuntimeError('The data parallel ranks computed different tag_balance repeats (their source captions or '
+                           'tag_balance settings differ): delete the tag_balance_*.parquet files of the dataset '
+                           'cache and start again.')
+
+
 # The smallest unit of a dataset. Represents a single size bucket from a single folder of images
 # and captions on disk. Not batched; returns individual items.
 class SizeBucketDataset:
@@ -1471,6 +1490,21 @@ class SizeBucketDataset:
             del iteration_order
 
         self.iteration_order = datasets.load_from_disk(str(iteration_order_cache_dir))
+        self._apply_tag_repeats()
+
+    def _apply_tag_repeats(self):
+        """Repeat the rows of the images tag_balance repeats (utils/tag_balance.py), spread over the order. The iteration
+        order on disk is not touched, and neither are the caches of latents and text embeddings, which are per image."""
+        table = getattr(self.directory_dataset, 'tag_repeat_table', None)
+        if table is None or len(self.iteration_order) == 0:
+            return
+        spec = self.metadata_dataset.select_columns(['image_spec']).with_format('arrow')[:].column(0)
+        per_image = table.lookup(tag_balance.image_keys(spec))
+        rows = self.iteration_order.select_columns(['latents_idx']).with_format('arrow')[:].column(0).to_numpy()
+        repeats = per_image[rows]
+        if (repeats == 1).all():
+            return
+        self.iteration_order = self.iteration_order.select(tag_balance.spread_order(repeats), keep_in_memory=True)
 
     def cache_text_embeddings(self, map_fn, i, regenerate_cache=False, caching_batch_size=1,
                               text_encoder_key='', keep_text_embedding_cache=False,
@@ -2411,6 +2445,9 @@ class DirectoryDataset:
 
         online_captions = directory_config.get('online_captions', dataset_config.get('online_captions', False))
         self.reuse_metadata_cache = directory_config['reuse_metadata_cache']
+        self.tag_balance = self._tag_balance_settings(directory_config, dataset_config, eval_dataset)
+        # tag_balance.RepeatTable of this directory's images, set by cache_metadata; the size buckets read it.
+        self.tag_repeat_table = None
         if online_captions and not self.reuse_metadata_cache:
             captions_json = self.path / CAPTIONS_JSON_FILE
             assert captions_json.exists()
@@ -2638,27 +2675,144 @@ class DirectoryDataset:
         os.replace(temporary, active)
         return datasets.load_from_disk(str(self.snapshot_path))
 
+    TAG_BALANCE_KEYS = ('tag_balance_max_repeat', 'tag_balance_min_tag_count', 'tag_balance_target_percentile',
+                        'tag_balance_max_growth')
+
+    def _tag_balance_settings(self, directory_config, dataset_config, eval_dataset):
+        """The tag_balance.TagBalanceSettings of this directory, or None when it is not balanced (see utils/tag_balance.py)."""
+        def setting(key, default):
+            return directory_config.get(key, dataset_config.get(key, default))
+
+        enabled = setting('tag_balance', False)
+        if not isinstance(enabled, bool):
+            raise ValueError(f'{directory_config["path"]}: tag_balance must be true or false, got {enabled!r}')
+        given = [k for k in self.TAG_BALANCE_KEYS if k in directory_config or k in dataset_config]
+        if not enabled:
+            if given:
+                warn_ignored(f'{directory_config["path"]}: {", ".join(given)} ignored: tag_balance is not true.')
+            return None
+        if eval_dataset:
+            return None
+        if not self.reuse_metadata_cache:
+            warn_ignored(f'{directory_config["path"]}: tag_balance is ignored: it reads the source captions that the '
+                         'metadata snapshot of reuse_metadata_cache = true keeps, and this directory sets '
+                         'reuse_metadata_cache = false.')
+            return None
+        settings = tag_balance.TagBalanceSettings(
+            max_repeat=setting('tag_balance_max_repeat', tag_balance.DEFAULTS['max_repeat']),
+            min_tag_count=setting('tag_balance_min_tag_count', tag_balance.DEFAULTS['min_tag_count']),
+            target_percentile=setting('tag_balance_target_percentile', tag_balance.DEFAULTS['target_percentile']),
+            max_growth=setting('tag_balance_max_growth', tag_balance.DEFAULTS['max_growth']),
+            delimiter=self.shuffle_delimiter, prefix_tag_caption=self.prefix_tag_caption)
+        try:
+            settings.validate()
+        except ValueError as e:
+            raise ValueError(f'{directory_config["path"]}: {e}') from None
+        return settings
+
+    def _tag_repeats_path(self, snapshot):
+        """Where the repeat table of this snapshot and these settings is kept. Everything that decides which captions an
+        image has before the shuffling, dropout and prefix of the cached variants is in the name; the caches of
+        latents and text embeddings are not, since a repeat only repeats a row of the iteration order."""
+        key = tag_balance.stable_hash(
+            self.tag_balance.key(), snapshot._fingerprint, len(snapshot), str(self.path), self.multiline_captions,
+            self.max_cached_captions, self.enable_remove_non_latin, self.skip_empty_caption,
+            self.require_non_latin_caption, self.layout_caption_format)
+        return self.cache_dir / 'metadata' / f'tag_balance_{key}.parquet'
+
+    def _compute_tag_repeats(self, snapshot):
+        keys, captions = [], []
+        columns = ['image_spec', 'caption', '_caption_missing', '_caption_sidecar']
+        for batch in snapshot.select_columns(columns).iter(batch_size=20000):
+            for i, spec in enumerate(batch['image_spec']):
+                kept = self._profile_source_captions(
+                    batch['caption'][i], batch['_caption_missing'][i], batch['_caption_sidecar'][i], spec)
+                if kept is not None:
+                    keys.append(spec)
+                    captions.append(kept)
+        keys = tag_balance.image_keys(pa.array(keys, type=pa.list_(pa.string())))
+        return tag_balance.build_table(keys, pa.array(captions, type=pa.list_(pa.string())), self.tag_balance)
+
+    def _load_tag_repeats(self):
+        snapshot = self._load_source_snapshot()
+        path = self._tag_repeats_path(snapshot)
+        if self.tag_repeat_table is not None and getattr(self, '_tag_repeats_path_loaded', None) == path:
+            return
+        table = None
+        if path.exists():
+            try:
+                table = tag_balance.RepeatTable.load(path)
+            except pa.ArrowInvalid:
+                table = None
+        if table is None:
+            start = time.time()
+            table = self._compute_tag_repeats(snapshot)
+            table.report['seconds'] = round(time.time() - start, 1)
+            try:
+                table.save(path)
+            except OSError as e:
+                logger.warning(f'{self.path}: could not keep the tag balance of this dataset ({e}); it is computed again '
+                               'at the next start.')
+        self.tag_repeat_table = table
+        self._tag_repeats_path_loaded = path
+        self._report_tag_repeats()
+
+    def _report_tag_repeats(self):
+        if not is_main_process():
+            return
+        r = self.tag_repeat_table.report
+        if not r.get('eligible_tags'):
+            warn_ignored(f'{self.path}: tag_balance found no tag with {self.tag_balance.min_tag_count} images or more '
+                         f'({r.get("tags", 0)} tags in {r.get("captions", 0)} tag captions): nothing is repeated. Mark '
+                         'the tag captions with prefix_tag_caption if the dataset also has prose captions.')
+            return
+        print(f'{self.path}: tag_balance: {r["images"]} images, {r["tags"]} tags ({r["eligible_tags"]} with at least '
+              f'{self.tag_balance.min_tag_count} images). Every tag is raised towards {r["target"]:.1f} images '
+              f'(at most the p{self.tag_balance.target_percentile:g} of the tag counts, {r.get("ceiling", 0):.1f}; '
+              f'lowered to fit max_growth {self.tag_balance.max_growth:g}); '
+              f'{r["repeated_images"]} images repeated, up to {r["max_repeat_used"]}x, the epoch is x{r["growth"]:.2f} '
+              f'as long. Share of the target the tags reach on average: {r["fill_before"]:.0%} -> {r["fill_after"]:.0%} '
+              f'(the rarest tenth: {r["fill_p10_before"]:.0%} -> {r["fill_p10_after"]:.0%}) '
+              f'[{"%.1fs" % r["seconds"] if "seconds" in r else "from the cache"}].')
+        if r.get('skipped_json'):
+            print(f'{self.path}: tag_balance skipped {r["skipped_json"]} JSON captions (layout captions are not tag lists).')
+        if r.get('skipped_untagged'):
+            print(f'{self.path}: tag_balance skipped {r["skipped_untagged"]} captions without the prefix_tag_caption marker.')
+        if r.get('long_tag_fraction', 0) > 0.2:
+            warn_ignored(f'{self.path}: {r["long_tag_fraction"]:.0%} of what tag_balance reads as tags are longer than 40 '
+                         'characters: these captions look like sentences, not tag lists. Set prefix_tag_caption to mark '
+                         'the tag captions, and the others are left alone.')
+
+    def _profile_source_captions(self, captions, missing, sidecar, image_spec):
+        """The captions of one source row as the caption profile keeps them, before the shuffling, tag dropout and
+        prefix of the cached variants: None for a row the profile drops (no caption with skip_empty_caption, or one
+        that fails require_non_latin_caption)."""
+        if missing:
+            captions = None
+        elif sidecar and self.multiline_captions:
+            captions = split_caption_lines(captions[0], True, self.enable_remove_non_latin,
+                                           self.layout_rewriter is not None)
+        if not captions:
+            if self.skip_empty_caption:
+                return None
+            captions = ['']
+        if not caption_matches_non_latin_requirement(
+                captions, self.require_non_latin_caption, self.prefix_tag_caption):
+            return None
+        return limit_captions(captions, self.max_cached_captions,
+                              seed_from_hash((self.path, image_spec, 'max_cached_captions')))
+
     def _profile_metadata(self):
         snapshot = self._load_source_snapshot()
 
         def process(batch):
             result = {key: [] for key in snapshot.column_names if not key.startswith('_caption_')}
             for index in range(len(batch['image_spec'])):
-                captions = batch['caption'][index]
-                if batch['_caption_missing'][index]:
-                    captions = None
-                elif batch['_caption_sidecar'][index] and self.multiline_captions:
-                    captions = split_caption_lines(captions[0], True, self.enable_remove_non_latin,
-                                                   self.layout_rewriter is not None)
-                if not captions:
-                    if self.skip_empty_caption:
-                        continue
-                    captions = ['']
-                if not caption_matches_non_latin_requirement(
-                        captions, self.require_non_latin_caption, self.prefix_tag_caption):
+                captions = self._profile_source_captions(
+                    batch['caption'][index], batch['_caption_missing'][index], batch['_caption_sidecar'][index],
+                    batch['image_spec'][index])
+                if captions is None:
                     continue
-                captions = limit_captions(captions, self.max_cached_captions,
-                                          seed_from_hash((self.path, batch['image_spec'][index], 'max_cached_captions')))
                 if self.augment_at_runtime:
                     captions = [c for c in captions for _ in range(max(self.shuffle, 1))]
                 else:
@@ -2841,6 +2995,8 @@ class DirectoryDataset:
                 )
         if self.layout_rewriter is not None:
             self._report_layout_captions()
+        if self.tag_balance is not None:
+            self._load_tag_repeats()
 
     def _report_layout_captions(self):
         if not is_main_process():
@@ -3742,6 +3898,11 @@ class Dataset:
             masks[i] = base * weight
         ret['mask'] = torch.stack(masks)
         return ret
+
+    @property
+    def tag_repeat_digest(self):
+        return [ds.tag_repeat_table.digest() if ds.tag_repeat_table is not None else None
+                for ds in self.directory_datasets]
 
     def cache_metadata(self, regenerate_cache=False, trust_cache=False):
         for ds in self.directory_datasets:
@@ -4705,6 +4866,11 @@ class DatasetManager:
                 for i in range(1, len(self.text_encoders)+1):
                     ds.cache_text_embeddings(None, i)
                 masks.append(ds.cached_masks())
+        except Exception as e:
+            error = e
+        all_ok(error)
+        try:
+            agree_on_tag_repeats([ds.tag_repeat_digest for ds in self.datasets])
         except Exception as e:
             error = e
         all_ok(error)

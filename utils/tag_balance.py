@@ -1,0 +1,369 @@
+"""Tag balance: repeat the images that carry rare tags so that the tags of a tag-captioned dataset are seen about as often.
+
+The dataset is read once: every caption that is a tag list is split into tags, each image gets the union of the tags of
+all its captions, and the number of images carrying each tag is counted. Every tag that has fewer images than a level F
+is raised towards F: each image is repeated F / (the number of images of its rarest tag) times, capped at
+`max_repeat`. All the images of one rare tag get the same amount (unless they carry an even rarer tag), so a tag with four
+images and a level of 32 becomes 32 samples by repeating each of the four eight times, never by repeating one image 28
+times.
+
+F is the highest level that the guards allow, the same arithmetic for every dataset:
+  min_tag_count        a tag with fewer images than this is ignored: it is a typo, a name or noise, and repeating its
+                       image only makes the model memorise it.
+  target_percentile    F is at most this percentile of the image counts of the eligible tags, never the most common tag
+                       ("1girl" is on most images of a Danbooru-like dataset).
+  max_growth           the epoch has at most this many times the images it had; F is lowered (bisection) until it does.
+A dataset with a very long tail (tens of thousands of tags with a few images each) therefore cannot turn into a few
+heavily repeated images: the budget `max_growth` is spread over the tags that need it most.
+
+Pure numpy and pyarrow: no torch, so the statistics can also be run on a machine without a GPU. The result depends only
+on the captions and the settings, never on the rank that computes it.
+"""
+
+import dataclasses
+import hashlib
+import json
+import os
+import uuid
+
+import numpy as np
+
+from utils.captions import tag_markers
+from utils.layout_captions import parse_layout_caption
+
+DEFAULTS = {
+    'max_repeat': 8,
+    'min_tag_count': 4,
+    'target_percentile': 75.0,
+    'max_growth': 2.0,
+}
+
+# Bumped when the way repeats are computed changes, so a stored result is not reused.
+VERSION = 2
+
+
+@dataclasses.dataclass(frozen=True)
+class TagBalanceSettings:
+    max_repeat: float = DEFAULTS['max_repeat']
+    min_tag_count: int = DEFAULTS['min_tag_count']
+    target_percentile: float = DEFAULTS['target_percentile']
+    max_growth: float = DEFAULTS['max_growth']
+    delimiter: str = ', '
+    prefix_tag_caption: str = ''
+    seed: int = 0
+
+    def validate(self):
+        if isinstance(self.max_repeat, bool) or not isinstance(self.max_repeat, (int, float)) or self.max_repeat < 1:
+            raise ValueError(f'tag_balance max_repeat must be a number >= 1, got {self.max_repeat!r}')
+        if isinstance(self.min_tag_count, bool) or not isinstance(self.min_tag_count, int) or self.min_tag_count < 1:
+            raise ValueError(f'tag_balance min_tag_count must be an integer >= 1, got {self.min_tag_count!r}')
+        if (isinstance(self.target_percentile, bool) or not isinstance(self.target_percentile, (int, float))
+                or not 0 <= self.target_percentile <= 100):
+            raise ValueError(f'tag_balance target_percentile must be between 0 and 100, got {self.target_percentile!r}')
+        if isinstance(self.max_growth, bool) or not isinstance(self.max_growth, (int, float)) or self.max_growth < 1:
+            raise ValueError(f'tag_balance max_growth must be a number >= 1, got {self.max_growth!r}')
+        if not isinstance(self.delimiter, str) or not self.delimiter:
+            raise ValueError('tag_balance needs a delimiter (cache_shuffle_delimiter) that is not empty')
+
+    def key(self):
+        return json.dumps(dataclasses.asdict(self), sort_keys=True) + f'|v{VERSION}'
+
+
+@dataclasses.dataclass
+class Incidence:
+    """Which tags each image has: image i has the tags indices[indptr[i]:indptr[i + 1]] (distinct, sorted)."""
+    indptr: np.ndarray
+    indices: np.ndarray
+    vocabulary: list
+    counted_captions: int = 0
+    skipped_json: int = 0
+    skipped_untagged: int = 0
+    long_tag_fraction: float = 0.0
+
+    @property
+    def num_images(self):
+        return len(self.indptr) - 1
+
+    @property
+    def num_tags(self):
+        return len(self.vocabulary)
+
+
+def _tag_caption_filter(captions, prefix_tag_caption):
+    """(bodies of the captions that are tag lists, how many were JSON, how many had no tag marker). `captions` is a
+    pyarrow string array."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    n = len(captions)
+    keep = np.ones(n, dtype=bool)
+    skipped_json = skipped_untagged = 0
+    body = captions
+    if n == 0:
+        return body, keep, 0, 0
+    starts = pc.starts_with(pc.utf8_ltrim_whitespace(captions), '{').fill_null(False).to_numpy(zero_copy_only=False)
+    if starts.any():
+        for i in np.flatnonzero(starts):
+            if parse_layout_caption(captions[int(i)].as_py()) is not None:
+                keep[i] = False
+        skipped_json = int((~keep).sum())
+    markers = tag_markers(prefix_tag_caption)
+    if markers:
+        lowered = pc.utf8_lower(captions)
+        matched = np.zeros(n, dtype=bool)
+        for marker in markers:
+            hit = pc.starts_with(lowered, marker.lower()).fill_null(False).to_numpy(zero_copy_only=False)
+            take = hit & ~matched
+            if take.any():
+                body = pc.if_else(pa.array(take), pc.utf8_slice_codeunits(captions, len(marker)), body)
+            matched |= hit
+        skipped_untagged = int((keep & ~matched).sum())
+        keep &= matched
+    return body, keep, skipped_json, skipped_untagged
+
+
+def build_incidence(captions, settings):
+    """The incidence of `captions`, one entry per image: a list of that image's captions (strings).
+
+    `captions` is a pyarrow list<string> array or chunked array, or a Python list of lists of strings. Only captions that
+    are tag lists count: the ones with the `prefix_tag_caption` marker (every caption when it is unset), never a JSON
+    object (a layout caption). Tags are split on the delimiter, lower-cased and stripped; an image's tags are the union
+    over its captions.
+    """
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    if isinstance(captions, list):
+        captions = pa.array(captions, type=pa.list_(pa.string()))
+    if isinstance(captions, pa.ChunkedArray):
+        captions = captions.combine_chunks()
+    num_images = len(captions)
+    parents = pc.list_parent_indices(captions).to_numpy(zero_copy_only=False)
+    flat = pc.list_flatten(captions)
+    flat = pc.fill_null(flat, '')
+    body, keep, skipped_json, skipped_untagged = _tag_caption_filter(flat, settings.prefix_tag_caption)
+    counted = int(keep.sum())
+    if not keep.all():
+        rows = pa.array(np.flatnonzero(keep))
+        body = body.take(rows)
+        parents = parents[keep]
+    split = pc.split_pattern(body, settings.delimiter)
+    tag_parents = pc.list_parent_indices(split).to_numpy(zero_copy_only=False)
+    tags = pc.utf8_lower(pc.utf8_trim_whitespace(pc.list_flatten(split)))
+    nonempty = pc.greater(pc.utf8_length(tags), 0).to_numpy(zero_copy_only=False)
+    tags = tags.filter(pa.array(nonempty))
+    images = parents[tag_parents][nonempty]
+    encoded = pc.dictionary_encode(tags)
+    if isinstance(encoded, pa.ChunkedArray):
+        encoded = encoded.combine_chunks()
+    ids = encoded.indices.to_numpy(zero_copy_only=False).astype(np.int64)
+    vocabulary = encoded.dictionary
+    num_tags = len(vocabulary)
+    long_fraction = 0.0
+    if num_tags:
+        words = pc.utf8_length(vocabulary).to_numpy(zero_copy_only=False)
+        long_fraction = float((words > 40).mean())
+    # Sort and compare neighbours: np.unique is several times slower than this on millions of pairs.
+    key = np.sort(images.astype(np.int64) * max(num_tags, 1) + ids)
+    if key.size:
+        distinct = np.empty(key.size, dtype=bool)
+        distinct[0] = True
+        np.not_equal(key[1:], key[:-1], out=distinct[1:])
+        key = key[distinct]
+    image_of = key // max(num_tags, 1)
+    tag_of = key % max(num_tags, 1)
+    indptr = np.zeros(num_images + 1, dtype=np.int64)
+    np.cumsum(np.bincount(image_of, minlength=num_images), out=indptr[1:])
+    return Incidence(indptr, tag_of.astype(np.int64), vocabulary, counted, skipped_json, skipped_untagged, long_fraction)
+
+
+def tag_counts(incidence):
+    return np.bincount(incidence.indices, minlength=incidence.num_tags)
+
+
+def rarest_counts(incidence, counts, eligible):
+    """Per image, the number of images of its rarest eligible tag (inf for an image with none)."""
+    num_images = incidence.num_images
+    out = np.full(num_images, np.inf)
+    if incidence.indices.size == 0:
+        return out
+    values = np.where(eligible[incidence.indices], counts[incidence.indices].astype(np.float64), np.inf)
+    sizes = np.diff(incidence.indptr)
+    nonempty = np.flatnonzero(sizes > 0)
+    out[nonempty] = np.minimum.reduceat(values, incidence.indptr[:-1][nonempty])
+    return out
+
+
+def repeats_at(rarest, level, max_repeat):
+    """Repeats per image that raise every tag below `level` towards it: level / rarest, within [1, max_repeat]."""
+    return np.clip(level / rarest, 1.0, float(max_repeat))
+
+
+def continuous_repeats(incidence, settings):
+    """(repeats per image as floats in [1, max_repeat], report dict)."""
+    settings.validate()
+    counts = tag_counts(incidence)
+    n = incidence.num_images
+    eligible = counts >= settings.min_tag_count
+    report = {'images': n, 'tags': incidence.num_tags, 'eligible_tags': int(eligible.sum()), 'target': 0.0}
+    if not eligible.any() or n == 0:
+        return np.ones(n, dtype=np.float64), report
+    rarest = rarest_counts(incidence, counts, eligible)
+    ceiling = max(float(np.percentile(counts[eligible], settings.target_percentile)), float(settings.min_tag_count))
+    level = ceiling
+    if repeats_at(rarest, level, settings.max_repeat).mean() > settings.max_growth:
+        low, high = float(settings.min_tag_count), ceiling
+        for _ in range(60):
+            mid = (low + high) / 2
+            if repeats_at(rarest, mid, settings.max_repeat).mean() > settings.max_growth:
+                high = mid
+            else:
+                low = mid
+        level = low
+    report['target'] = level
+    report['ceiling'] = ceiling
+    return repeats_at(rarest, level, settings.max_repeat), report
+
+
+def key_draws(keys, seed=0):
+    """One number in [0, 1) per image key (a pyarrow string array or a list of strings), a function of the key and the seed
+    only, so the draw of an image does not depend on which other images the dataset has or in which order they are."""
+    salt = str(seed).encode()
+    out = np.empty(len(keys), dtype=np.float64)
+    for i, key in enumerate(keys.to_pylist() if hasattr(keys, 'to_pylist') else keys):
+        out[i] = int.from_bytes(hashlib.blake2b(str(key).encode(), digest_size=8, key=salt).digest(), 'big') / 2.0 ** 64
+    return out
+
+
+def integer_repeats(repeats, seed=0, keys=None):
+    """Whole repeats: the integer part, plus one more for the images whose draw falls in the fractional part. The draw is
+    that of the image's key when `keys` is given (the same image gets the same repeats in any dataset that has it), else by
+    position."""
+    whole = np.floor(repeats)
+    fraction = repeats - whole
+    draw = key_draws(keys, seed) if keys is not None else np.random.default_rng(seed).random(len(repeats))
+    return (whole + (draw < fraction)).astype(np.int64)
+
+
+def compute(incidence, settings, keys=None):
+    """(integer repeats per image, report). `keys`: the image keys, for draws that do not depend on the order of the images."""
+    repeats, report = continuous_repeats(incidence, settings)
+    whole = integer_repeats(repeats, settings.seed, keys)
+    counts = tag_counts(incidence)
+    effective = np.bincount(incidence.indices, weights=whole[np.repeat(np.arange(incidence.num_images),
+                                                                       np.diff(incidence.indptr))],
+                            minlength=incidence.num_tags)
+    report.update(summarize(incidence, counts, effective, whole, report.get('target', 0.0), settings))
+    return whole, report
+
+
+def _fill(counts, target, eligible):
+    """Mean over the eligible tags of min(count, target) / target: 1 when every eligible tag reaches the target."""
+    if target <= 0 or not eligible.any():
+        return 1.0, 1.0
+    ratio = np.minimum(counts[eligible], target) / target
+    return float(ratio.mean()), float(np.percentile(ratio, 10))
+
+
+def summarize(incidence, counts, effective, whole, target, settings):
+    eligible = counts >= settings.min_tag_count
+    before_mean, before_p10 = _fill(counts, target, eligible)
+    after_mean, after_p10 = _fill(effective, target, eligible)
+    n = max(incidence.num_images, 1)
+    return {
+        'growth': float(whole.sum() / n),
+        'repeated_images': int((whole > 1).sum()),
+        'max_repeat_used': int(whole.max()) if len(whole) else 1,
+        'fill_before': before_mean, 'fill_after': after_mean,
+        'fill_p10_before': before_p10, 'fill_p10_after': after_p10,
+    }
+
+
+def stable_hash(*parts):
+    digest = hashlib.sha256()
+    for part in parts:
+        digest.update(str(part).encode())
+        digest.update(b'\x00')
+    return digest.hexdigest()[:20]
+
+
+def image_keys(image_spec_column):
+    """One string per image from a pyarrow list<string> column of [tar, file] pairs (tar is null for a plain file)."""
+    import pyarrow.compute as pc
+
+    if hasattr(image_spec_column, 'combine_chunks'):
+        image_spec_column = image_spec_column.combine_chunks()
+    return pc.binary_join_element_wise(pc.list_element(image_spec_column, 0), pc.list_element(image_spec_column, 1),
+                                       '\x00', null_handling='replace', null_replacement='')
+
+
+def spread_order(repeats):
+    """Row indices of a list whose row j is repeated repeats[j] times, with the copies of a row as far apart as they can
+    be: copy c of row j is at the fraction (c + (j + 0.5) / M) / repeats[j] of the sequence, so a row repeated once keeps
+    its place relative to the other rows repeated once, and the copies of a row are 1 / repeats[j] of the epoch apart (a
+    batch never holds two of them unless the dataset is smaller than a few batches)."""
+    repeats = np.asarray(repeats, dtype=np.int64)
+    rows = np.repeat(np.arange(len(repeats)), repeats)
+    if len(rows) == len(repeats):
+        return rows
+    starts = np.cumsum(repeats) - repeats
+    copy = np.arange(len(rows)) - np.repeat(starts, repeats)
+    position = (copy + (rows + 0.5) / len(repeats)) / repeats[rows]
+    return rows[np.argsort(position, kind='stable')]
+
+
+@dataclasses.dataclass
+class RepeatTable:
+    """The repeat count of every image of a directory, by image key, and the numbers that describe it."""
+    keys: object
+    repeats: np.ndarray
+    report: dict
+
+    def lookup(self, keys):
+        """Repeats per entry of `keys` (a pyarrow string array): 1 for an image the table does not know."""
+        import pyarrow.compute as pc
+
+        position = pc.index_in(keys, value_set=self.keys).fill_null(-1).to_numpy(zero_copy_only=False)
+        out = np.ones(len(position), dtype=np.int64)
+        known = position >= 0
+        out[known] = self.repeats[position[known]]
+        return out
+
+    def digest(self):
+        return stable_hash(len(self.repeats), hashlib.sha256(self.repeats.astype(np.int32).tobytes()).hexdigest())
+
+    def save(self, path):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        table = pa.table({'key': self.keys, 'repeat': pa.array(self.repeats.astype(np.int32))})
+        table = table.replace_schema_metadata({b'report': json.dumps(self.report).encode()})
+        temporary = f'{path}.{os.getpid()}.{uuid.uuid4().hex}.tmp'
+        pq.write_table(table, temporary)
+        with open(temporary, 'rb') as handle:
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+        directory = os.open(os.path.dirname(path) or '.', os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+
+    @classmethod
+    def load(cls, path):
+        import pyarrow.parquet as pq
+
+        table = pq.read_table(path)
+        report = json.loads((table.schema.metadata or {}).get(b'report', b'{}'))
+        return cls(table.column('key').combine_chunks(), table.column('repeat').to_numpy().astype(np.int64), report)
+
+
+def build_table(keys, captions, settings):
+    """The RepeatTable of images `keys` (a pyarrow string array) whose captions are `captions` (a pyarrow list<string>
+    array or a list of lists of strings, one per image)."""
+    settings.validate()
+    incidence = build_incidence(captions, settings)
+    repeats, report = compute(incidence, settings, keys)
+    report.update(captions=incidence.counted_captions, skipped_json=incidence.skipped_json,
+                  skipped_untagged=incidence.skipped_untagged, long_tag_fraction=incidence.long_tag_fraction)
+    return RepeatTable(keys, repeats, report)

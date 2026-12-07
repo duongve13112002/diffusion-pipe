@@ -1,0 +1,355 @@
+"""Tag balance (utils/tag_balance.py and its place in utils/dataset.py): the arithmetic, the dataset's rows, the caches."""
+
+import queue
+import types
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import numpy as np
+import pyarrow as pa
+import pytest
+import torch
+from PIL import Image
+
+from test.test_caption_filter_dropout import latent_map, text_map
+from utils import dataset as dataset_module
+from utils import tag_balance as tb
+
+
+def table_for(captions, **settings):
+    keys = pa.array([f'img{i}' for i in range(len(captions))])
+    return tb.build_table(keys, pa.array(captions, type=pa.list_(pa.string())), tb.TagBalanceSettings(**settings))
+
+
+def repeats_of(table):
+    return dict(zip(table.keys.to_pylist(), table.repeats.tolist()))
+
+
+def four_rare_images(total=30):
+    """`common` on every image, `mid` on the first 15, `rare` on the first 4."""
+    captions = []
+    for i in range(total):
+        tags = ['common'] + (['mid'] if i < 15 else []) + (['rare'] if i < 4 else [])
+        captions.append([', '.join(tags)])
+    return captions
+
+
+class TestRepeats:
+    def test_four_images_of_a_rare_tag_are_each_repeated_evenly(self):
+        repeats = repeats_of(table_for(four_rare_images(), max_repeat=8, max_growth=3.0))
+        rare = [repeats[f'img{i}'] for i in range(4)]
+        assert max(rare) - min(rare) <= 1 and min(rare) >= 4
+        assert all(repeats[f'img{i}'] < min(rare) for i in range(4, 30))
+
+    def test_the_owner_case_is_never_one_image_repeated_28_times(self):
+        repeats = repeats_of(table_for(four_rare_images(), max_repeat=8, max_growth=10.0))
+        rare = [repeats[f'img{i}'] for i in range(4)]
+        assert max(rare) - min(rare) <= 1
+        assert sum(rare) <= 4 * 8
+
+    def test_tags_below_min_tag_count_are_ignored(self):
+        captions = [['common, typo'] if i == 0 else ['common'] for i in range(20)]
+        assert set(table_for(captions, min_tag_count=4).repeats.tolist()) == {1}
+
+    def test_growth_is_bounded(self):
+        rng = np.random.default_rng(0)
+        vocabulary = [f't{i}' for i in range(500)]
+        weights = 1 / np.arange(1, 501)
+        weights /= weights.sum()
+        captions = [[', '.join(rng.choice(vocabulary, 8, replace=False, p=weights))] for _ in range(3000)]
+        table = table_for(captions, max_growth=1.5)
+        assert table.repeats.mean() <= 1.5 + 0.02
+        assert table.repeats.max() <= 8
+
+    def test_the_epoch_does_not_depend_on_the_order_of_the_images(self):
+        captions = four_rare_images()
+        order = list(range(len(captions)))[::-1]
+        a = repeats_of(table_for(captions))
+        keys = pa.array([f'img{i}' for i in order])
+        shuffled = tb.build_table(keys, pa.array([captions[i] for i in order], type=pa.list_(pa.string())),
+                                  tb.TagBalanceSettings())
+        shuffled_repeats = repeats_of(shuffled)
+        assert a == shuffled_repeats
+
+    def test_an_image_with_several_tag_captions_has_their_union(self):
+        captions = [['common, rare', 'common, other'] if i < 4 else ['common'] for i in range(30)]
+        repeats = repeats_of(table_for(captions, max_growth=3.0))
+        assert repeats['img0'] > 1
+        assert repeats['img20'] == 1
+
+    def test_tags_are_normalised_by_case_and_spaces_only(self):
+        captions = [['Rare,  rare ,RARE, common'] if i < 4 else ['common'] for i in range(30)]
+        table = table_for(captions, delimiter=',', max_growth=3.0)
+        assert table.report['tags'] == 2
+
+    def test_json_captions_are_skipped(self):
+        captions = [['{"objects": [{"label": "rare"}]}'] for _ in range(20)]
+        table = table_for(captions)
+        assert table.report['skipped_json'] == 20 and set(table.repeats.tolist()) == {1}
+
+    def test_only_marked_captions_count_with_prefix_tag_caption(self):
+        captions = [['tags: rare, common', 'a prose caption, with a comma'] if i < 4 else ['tags: common', 'plain']
+                    for i in range(30)]
+        table = table_for(captions, prefix_tag_caption='tags:', max_growth=3.0)
+        assert table.report['tags'] == 2 and table.report['skipped_untagged'] == 30
+        assert repeats_of(table)['img0'] > 1
+
+    def test_meta_free_dataset_without_eligible_tags_is_left_alone(self):
+        table = table_for([[f'unique{i}'] for i in range(10)])
+        assert set(table.repeats.tolist()) == {1}
+
+
+class TestSpreadOrder:
+    def test_repeats_are_spread_apart(self):
+        repeats = np.ones(1000, dtype=np.int64)
+        repeats[:5] = 8
+        order = tb.spread_order(repeats)
+        assert len(order) == 1000 + 5 * 7
+        for row in range(5):
+            positions = np.flatnonzero(order == row)
+            assert np.diff(positions).min() >= 100
+
+    def test_rows_repeated_once_keep_their_order(self):
+        order = tb.spread_order(np.array([1, 3, 1, 1, 2]))
+        singles = [r for r in order.tolist() if r in (0, 2, 3)]
+        assert singles == [0, 2, 3]
+
+    def test_nothing_repeated_is_the_identity(self):
+        assert tb.spread_order(np.ones(7, dtype=np.int64)).tolist() == list(range(7))
+
+
+class TestRepeatTable:
+    def test_save_load_lookup_and_digest(self, tmp_path):
+        table = table_for(four_rare_images(), max_growth=3.0)
+        table.save(str(tmp_path / 't.parquet'))
+        loaded = tb.RepeatTable.load(str(tmp_path / 't.parquet'))
+        assert loaded.digest() == table.digest() and loaded.report['images'] == 30
+        got = loaded.lookup(pa.array(['img0', 'missing', 'img29']))
+        assert got.tolist() == [table.repeats[0], 1, table.repeats[29]]
+
+    def test_digest_changes_with_the_repeats(self):
+        a = table_for(four_rare_images(), max_growth=3.0)
+        b = table_for(four_rare_images(), max_growth=1.2)
+        assert a.digest() != b.digest()
+
+
+class LocalPool:
+    def __init__(self, count, initializer, args):
+        self.executor = ThreadPoolExecutor(count, initializer=initializer, initargs=args)
+
+    def imap(self, function, iterable):
+        return self.executor.map(function, iterable)
+
+    def close(self):
+        self.executor.shutdown(wait=True)
+
+
+@pytest.fixture(autouse=True)
+def bounded_workers(monkeypatch):
+    monkeypatch.setattr(dataset_module, 'NUM_PROC', 1)
+    monkeypatch.setattr(dataset_module, 'mp', types.SimpleNamespace(
+        Manager=lambda: types.SimpleNamespace(Queue=queue.Queue), Pool=LocalPool))
+    monkeypatch.setattr(dataset_module, 'UNCOND_FRACTION', 0.0)
+    monkeypatch.setattr(dataset_module, 'is_main_process', lambda *a, **k: True)
+
+
+def make_dataset_dir(path, total=30, captions=None):
+    path.mkdir(parents=True, exist_ok=True)
+    captions = captions or [c[0] for c in four_rare_images(total)]
+    for i, caption in enumerate(captions):
+        Image.new('RGB', (64, 64), (i * 7 % 255, 20, 30)).save(path / f'{i:03d}.png')
+        (path / f'{i:03d}.txt').write_text(caption)
+    return path
+
+
+def build(path, cached=True, global_settings=None, **settings):
+    directory = {'path': str(path), 'size_buckets': [[64, 64, 1]], 'num_repeats': 1, **settings}
+    config = {'resolutions': [64], **(global_settings or {})}
+    return dataset_module.DirectoryDataset(directory, config, 'tag_balance_test', skip_dataset_validation=True,
+                                           caches_text_embeddings=cached)
+
+
+def load(ds, cached=True, trust_cache=False):
+    ds.cache_metadata(trust_cache=trust_cache)
+    ds.cache_latents(latent_map, trust_cache=trust_cache)
+    if cached:
+        ds.cache_text_embeddings(text_map, 0)
+    return ds
+
+
+def rows_per_image(ds):
+    counts = Counter()
+    for bucket in ds.get_size_bucket_datasets():
+        for spec in bucket.iteration_order['image_spec']:
+            counts[Path(spec[1]).stem] += 1
+    return counts
+
+
+def close(ds):
+    from test.test_cache_profiles import close_directory
+    close_directory(ds)
+
+
+class TestDataset:
+    def test_off_by_default(self, tmp_path):
+        ds = load(build(make_dataset_dir(tmp_path / 'd')))
+        assert ds.tag_repeat_table is None and set(rows_per_image(ds).values()) == {1}
+        close(ds)
+
+    def test_the_rare_tag_images_are_repeated_evenly(self, tmp_path, capsys):
+        ds = load(build(make_dataset_dir(tmp_path / 'd'), tag_balance=True, tag_balance_max_growth=3.0))
+        counts = rows_per_image(ds)
+        rare = {counts[f'{i:03d}'] for i in range(4)}
+        assert max(rare) - min(rare) <= 1 and min(rare) >= 4
+        assert all(counts[f'{i:03d}'] < min(rare) for i in range(4, 30))
+        assert 'tag_balance' in capsys.readouterr().out
+        close(ds)
+
+    def test_copies_are_spread_through_the_epoch(self, tmp_path):
+        ds = load(build(make_dataset_dir(tmp_path / 'd', total=60), tag_balance=True, tag_balance_max_growth=3.0))
+        bucket = ds.get_size_bucket_datasets()[0]
+        names = [Path(spec[1]).stem for spec in bucket.iteration_order['image_spec']]
+        positions = [i for i, name in enumerate(names) if name == '000']
+        assert len(positions) >= 4
+        assert min(np.diff(positions)) >= len(names) // (len(positions) + 2)
+        close(ds)
+
+    def test_num_repeats_multiplies(self, tmp_path):
+        one = load(build(make_dataset_dir(tmp_path / 'd'), tag_balance=True))
+        length = sum(len(b) for b in one.get_size_bucket_datasets())
+        close(one)
+        two = load(build(tmp_path / 'd', tag_balance=True, num_repeats=2), trust_cache=True)
+        assert sum(len(b) for b in two.get_size_bucket_datasets()) == 2 * length
+        close(two)
+
+    def test_every_row_still_reads_its_own_latents_and_embeddings(self, tmp_path):
+        ds = load(build(make_dataset_dir(tmp_path / 'd'), tag_balance=True, tag_balance_max_growth=3.0))
+        for bucket in ds.get_size_bucket_datasets():
+            for index in range(len(bucket)):
+                item = bucket[index]
+                expected = text_map({'caption': [item['caption']]}, 0)['embedding_0'][0]
+                assert torch.equal(item['embedding_0'].reshape(-1)[:2], expected)
+        close(ds)
+
+    def test_on_the_fly_text_embeddings(self, tmp_path):
+        ds = load(build(make_dataset_dir(tmp_path / 'd'), cached=False, tag_balance=True, tag_balance_max_growth=3.0),
+                  cached=False)
+        counts = rows_per_image(ds)
+        assert counts['000'] > counts['029']
+        bucket = ds.get_size_bucket_datasets()[0]
+        assert all('embedding_0' not in bucket[i] for i in range(len(bucket)))
+        close(ds)
+
+    def test_caption_variants_do_not_change_the_repeats(self, tmp_path):
+        plain = load(build(make_dataset_dir(tmp_path / 'd'), tag_balance=True, tag_balance_max_growth=3.0))
+        reference = rows_per_image(plain)
+        digest = plain.tag_repeat_table.digest()
+        close(plain)
+        varied = load(build(tmp_path / 'd', tag_balance=True, tag_balance_max_growth=3.0, caption_prefix='photo, ',
+                            tag_dropout_rate=0.5, cache_shuffle_num=2, shuffle_tags=True))
+        assert varied.tag_repeat_table.digest() == digest
+        counts = rows_per_image(varied)
+        assert counts['000'] / counts['029'] >= reference['000'] / reference['029'] * 0.99
+        close(varied)
+
+    def test_a_second_start_reads_the_stored_table(self, tmp_path, monkeypatch):
+        first = load(build(make_dataset_dir(tmp_path / 'd'), tag_balance=True))
+        digest = first.tag_repeat_table.digest()
+        close(first)
+        again = build(tmp_path / 'd', tag_balance=True)
+        monkeypatch.setattr(again, '_compute_tag_repeats', lambda snapshot: pytest.fail('computed again'))
+        load(again, trust_cache=True)
+        assert again.tag_repeat_table.digest() == digest
+        close(again)
+
+    def test_new_settings_compute_again_and_leave_the_latent_cache_alone(self, tmp_path, monkeypatch):
+        first = load(build(make_dataset_dir(tmp_path / 'd'), tag_balance=True))
+        close(first)
+        other = build(tmp_path / 'd', tag_balance=True, tag_balance_max_repeat=2)
+        calls = []
+        original = other._compute_tag_repeats
+        monkeypatch.setattr(other, '_compute_tag_repeats', lambda snapshot: calls.append(1) or original(snapshot))
+        other.cache_metadata(trust_cache=True)
+        other.cache_latents(None, trust_cache=True)
+        other.cache_text_embeddings(None, 0)
+        assert calls == [1] and max(rows_per_image(other).values()) <= 2
+        close(other)
+
+    def test_adding_a_folder_changes_only_that_folders_statistics(self, tmp_path):
+        a = make_dataset_dir(tmp_path / 'a')
+        b = make_dataset_dir(tmp_path / 'b', captions=['other, x'] * 10 + ['other'] * 10)
+        first = load(build(a, tag_balance=True))
+        digest = first.tag_repeat_table.digest()
+        close(first)
+        second_b = load(build(b, tag_balance=True))
+        again = load(build(a, tag_balance=True), trust_cache=True)
+        assert again.tag_repeat_table.digest() == digest
+        close(second_b)
+        close(again)
+
+    def test_unset_keys_warn_when_tag_balance_is_off(self, tmp_path, capsys):
+        ds = build(make_dataset_dir(tmp_path / 'd'), tag_balance_max_repeat=4)
+        assert ds.tag_balance is None
+        assert 'tag_balance_max_repeat' in capsys.readouterr().out
+
+    def test_without_the_metadata_snapshot_it_is_ignored_with_a_warning(self, tmp_path, capsys):
+        ds = build(make_dataset_dir(tmp_path / 'd'), tag_balance=True, reuse_metadata_cache=False)
+        assert ds.tag_balance is None
+        assert 'reuse_metadata_cache' in capsys.readouterr().out
+
+    def test_bad_settings_are_refused(self, tmp_path):
+        d = make_dataset_dir(tmp_path / 'd')
+        with pytest.raises(ValueError, match='max_repeat'):
+            build(d, tag_balance=True, tag_balance_max_repeat=0)
+        with pytest.raises(ValueError, match='tag_balance must be'):
+            build(d, tag_balance='yes')
+
+    def test_global_settings_apply_to_every_directory(self, tmp_path):
+        ds = build(make_dataset_dir(tmp_path / 'd'), global_settings={'tag_balance': True,
+                                                                      'tag_balance_max_repeat': 3})
+        assert ds.tag_balance is not None and ds.tag_balance.max_repeat == 3
+        off = build(tmp_path / 'd', global_settings={'tag_balance': True}, tag_balance=False)
+        assert off.tag_balance is None
+
+    def test_eval_datasets_are_not_balanced(self, tmp_path):
+        ds = dataset_module.DirectoryDataset(
+            {'path': str(make_dataset_dir(tmp_path / 'd')), 'size_buckets': [[64, 64, 1]], 'num_repeats': 1,
+             'tag_balance': True}, {'resolutions': [64]}, 'tag_balance_test', skip_dataset_validation=True,
+            eval_dataset=True)
+        assert ds.tag_balance is None
+
+    def test_aspect_ratio_buckets(self, tmp_path):
+        d = make_dataset_dir(tmp_path / 'd')
+        ds = dataset_module.DirectoryDataset(
+            {'path': str(d), 'num_repeats': 1, 'tag_balance': True, 'tag_balance_max_growth': 3.0},
+            {'resolutions': [64], 'enable_ar_bucket': True, 'min_ar': 0.5, 'max_ar': 2.0, 'num_ar_buckets': 3},
+            'tag_balance_test', skip_dataset_validation=True, caches_text_embeddings=True)
+        load(ds)
+        counts = rows_per_image(ds)
+        assert counts['000'] > counts['029'] and ds.tag_repeat_table is not None
+        close(ds)
+
+
+def _agree(rank, world, init_file, digests):
+    import test.conftest  # noqa: F401
+    import deepspeed
+    deepspeed.init_distributed('gloo', auto_mpi_discovery=False, init_method=f'file://{init_file}',
+                               rank=rank, world_size=world, verbose=False)
+    from utils.dataset import agree_on_tag_repeats
+    outcome = 'ok'
+    try:
+        agree_on_tag_repeats(digests[rank])
+    except RuntimeError as e:
+        outcome = str(e)
+    Path(f'{init_file}.{rank}').write_text(outcome)
+
+
+class TestRanks:
+    def test_ranks_that_agree_pass(self, tmp_path):
+        torch.multiprocessing.spawn(_agree, args=(2, str(tmp_path / 'i'), [[['a']], [['a']]]), nprocs=2)
+        assert {(tmp_path / f'i.{r}').read_text() for r in range(2)} == {'ok'}
+
+    def test_ranks_that_differ_all_raise(self, tmp_path):
+        torch.multiprocessing.spawn(_agree, args=(2, str(tmp_path / 'i'), [[['a']], [['b']]]), nprocs=2)
+        assert all('different tag_balance' in (tmp_path / f'i.{r}').read_text() for r in range(2))
