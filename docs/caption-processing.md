@@ -244,6 +244,30 @@ per-directory inheritance. Whole-caption dropout is never applied during enumera
 text/markers: it is a source corpus, not a frozen training augmentation. The new dataset
 sampling settings do not configure the separate text-only distillation trainer.
 
+## Tag balance
+
+`tag_balance` (README, "Balancing rare tags") repeats the images of rare tags. This is how it fits the caches above.
+
+| Change | Tag balance table | Caption metadata / iteration order | Text embeddings / latents |
+| --- | --- | --- | --- |
+| Any `tag_balance_*` setting | Computed again, the old table stays on disk | Reused; the repeats are applied to the rows when the run starts | Reused |
+| `cache_shuffle_num`, `shuffle_tags`, `tag_dropout_rate`, `caption_prefix`, `caption_dropout_rate` | Reused (it counts the source captions) | As before | As before |
+| `enable_remove_non_latin`, `multiline_captions`, `skip_empty_caption`, `require_non_latin_caption`, `max_cached_captions` | Computed again (they change which captions an image has) | As before | As before |
+| `--regenerate_cache`, files added or removed | Computed again (a new source snapshot) | As before | As before |
+| `num_repeats` | Reused | Multiplies the repeats | Reused |
+
+The tables are `tag_balance_<hash>.parquet` in the directory's `metadata/` cache directory: one row per image (a key and its
+repeats) and the report in the file's metadata. They are written atomically (temporary file, fsync, rename, fsync of the
+directory), so an interrupted run leaves no half-written table; a table that cannot be read is computed again.
+
+With `reuse_metadata_cache = false` the metadata holds captions already shuffled, dropped and prefixed, so the source
+captions are not there to count: `tag_balance` is ignored with a warning. `online_captions` exists only with `reuse_metadata_cache = false`, so it is covered by the same rule.
+
+Runtime: the captions are read from the source snapshot in batches and split with Arrow; a 240 000-image subset of the
+Danbooru tags (8.2 million image-tag pairs) takes 3 s, 788 000 YFCC images 1.5 s. The repeats themselves cost under
+0.3 s at 200 000 images. All ranks need the same table, so each loads it (or computes it once if the caching process has
+not) and the ranks compare a digest of it; a mismatch stops the run on every rank rather than let their batches drift apart.
+
 ## Validation
 
 The migration matrix executes the actual dataset and cache implementations from commit

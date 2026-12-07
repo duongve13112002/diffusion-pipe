@@ -138,6 +138,18 @@ frame_buckets = [1, 33]
 # this repo had before the setting existed.
 # prefix_tag_caption = "Special: "
 
+# Repeat the images that carry rare tags, so that every tag is seen about as often (see README "Balancing rare tags").
+# Off by default. Dataset-wide here, or inside any [[directory]]. Needs reuse_metadata_cache = true (the default).
+# The statistics are the source tag captions: cache_shuffle_num, shuffle_tags, tag_dropout_rate and caption_prefix do not
+# change them, and no latent or text embedding cache is rebuilt. Multiplies num_repeats.
+# tag_balance = true
+# tag_balance_max_repeat = 8           # an image is repeated at most this many times
+# tag_balance_min_tag_count = 4        # tags on fewer images than this are ignored
+# tag_balance_target_percentile = 75   # the level is at most this percentile of the tags' image counts
+# tag_balance_max_growth = 2.0         # the epoch grows at most this much (the level is lowered to fit)
+# tag_balance_scope = "directory"      # "all": every directory that says "all" counts its tags together
+# See what it would do first: python tools/tag_balance_report.py --dataset dataset.toml --model <model>
+
 # Treat each non-empty line of a .txt caption file as a separate caption, the way captions.json already allows a
 # list. Off by default: turning it on changes how many training samples a dataset with wrapped .txt files
 # produces, so it must be opted into. Snapshot mode selects a new profile automatically;

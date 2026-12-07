@@ -221,6 +221,68 @@ whitespace — `"Special:"`, `"special: "` and `"SPECIAL:"` all match, and `"SPE
 still trains as `"a, b"`. Unset (the default) means the dataset is not annotated and every
 caption is treated as tags, which is how this repo behaved before the setting existed.
 
+### Balancing rare tags (`tag_balance`)
+
+A tag-captioned dataset is usually a long tail: a few tags on most images (`1girl`) and thousands on a handful. With
+`tag_balance = true` the dataset is scanned once before training, the images carrying each tag are counted, and the
+images of rare tags are repeated so that every tag is seen about as often as the tags of a mid-sized group. Off by
+default; settable dataset-wide or per `[[directory]]`.
+
+```toml
+tag_balance = true
+# Defaults, all optional:
+tag_balance_max_repeat = 8          # an image is repeated at most this many times (n)
+tag_balance_min_tag_count = 4       # tags on fewer images than this are ignored (typos, names, noise)
+tag_balance_target_percentile = 75  # the level to raise tags to is at most this percentile of the tags' image counts
+tag_balance_max_growth = 2.0        # the epoch grows at most this much; the level is lowered until it fits
+tag_balance_scope = "directory"     # "all": the directories that say "all" count their tags together
+```
+
+How it behaves:
+
+- Every image of a rare tag gets the same repeats (a tag on 4 images with `tag_balance_max_repeat = 8` becomes 32 samples
+  by repeating each of the four 8 times, never one image 28 times). An image with several tags follows its rarest tag. The
+  repeats are whole numbers; a fraction is rounded up for a share of the images chosen by a fixed draw per image, so the
+  result does not depend on the order of the files.
+- The level is bounded three ways, so a Danbooru-like dataset (hundreds of thousands of tags) and a dataset of real-world
+  tags are treated by the same arithmetic: the percentile ignores the most common tags, `min_tag_count` ignores
+  the noise, and `max_growth` spreads a fixed budget of extra samples over the tags that need it most. No dataset can turn
+  into a few images repeated hundreds of times.
+- The copies of an image are spread through the epoch, not placed next to each other.
+- Tags are the captions split on `cache_shuffle_delimiter` (default `, `), lowercased and stripped; nothing is merged. An
+  image with several tag captions has the union of their tags. With `prefix_tag_caption` set, only the captions with the
+  marker count (a prose caption is not a tag list); JSON captions (layout, boxes, palette) are skipped.
+- It multiplies `num_repeats`. The statistics are the source captions, before `cache_shuffle_num`, `shuffle_tags`,
+  `tag_dropout_rate` and `caption_prefix`, so none of those changes them.
+- Nothing that was cached is invalidated: the repeats only repeat rows of the iteration order at the start of a run.
+  Latents and text embeddings stay as they are, with cached or on-the-fly text embeddings, cached or on-the-fly latents,
+  `use_cached_*_only` and `caption_sampling = "random_per_epoch"` (each copy draws its own caption). Adding or removing a
+  folder changes only the tables of the directories that see it (every directory with the default scope counts its own
+  tags; `tag_balance_scope = "all"` counts the directories that say `"all"` as one dataset). The tables are kept in the
+  directory's metadata cache and are computed again when the source scan, the caption settings or the `tag_balance_*`
+  settings change.
+- It needs the source metadata snapshot of `reuse_metadata_cache = true` (the default); with `false` it is ignored with a
+  warning. It is ignored for eval datasets.
+- Every rank loads or computes the same table (a digest is compared across ranks and the run stops if they differ), so it
+  works on one GPU, many GPUs and many nodes; the scan takes seconds (3 s for a 240 000-image Danbooru subset) and is
+  done once.
+
+The start of a run prints what it does. To see it before training, or to try other numbers:
+
+```bash
+python tools/tag_balance_report.py --dataset dataset.toml --model iris --max-repeat 4 --max-growth 1.5
+```
+
+Measured on subsets of the Danbooru tags (long tail) and of YFCC100M user tags (real-world tags), with the defaults:
+
+| Images | Danbooru: tags that reach 80% of the level | growth | YFCC: tags that reach 80% of the level | growth |
+| --- | --- | --- | --- | --- |
+| 3 000 | 14% -> 99% | x2.00 | 10% -> 100% | x1.64 |
+| 30 000 | 11% -> 100% | x2.00 | 7% -> 100% | x1.78 |
+| 200 000 | 8% -> 100% | x2.00 | 7% -> 100% | x1.89 |
+
+The level is 10-17 images, never more than x2 samples per epoch, with at most 7% of the tags overshooting it.
+
 Both augmentations are applied when the text embeddings are **cached**, so changing either needs
 `--regenerate_cache`, and each cached variant is a separate training sample. That means
 `tag_dropout_rate` with `cache_shuffle_num = 0` gives exactly **one** frozen draw — permanent tag
