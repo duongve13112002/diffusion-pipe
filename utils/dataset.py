@@ -2614,7 +2614,7 @@ class DirectoryDataset:
                                caption_prefix='', prefix_tag_caption='', cache_shuffle_num=0,
                                shuffle_tags=False, tag_dropout_rate=0.0, multiline_captions=False,
                                enable_remove_non_latin=False, skip_empty_caption=False,
-                               online_captions=False)
+                               online_captions=False, _snapshot_baseline=True)
         baseline = DirectoryDataset(baseline_config, self.dataset_config, self.model_name,
                                     self.framerate, self.round_to_multiple, True,
                                     caches_text_embeddings=True, augment=False)
@@ -2702,6 +2702,9 @@ class DirectoryDataset:
 
     def _tag_balance_settings(self, directory_config, dataset_config, eval_dataset):
         """The tag_balance.TagBalanceSettings of this directory, or None when it is not balanced (see utils/tag_balance.py)."""
+        if directory_config.get('_snapshot_baseline'):
+            return None
+
         def setting(key, default):
             return directory_config.get(key, dataset_config.get(key, default))
 

@@ -318,15 +318,38 @@ class RepeatTable:
     keys: object
     repeats: np.ndarray
     report: dict
+    _index: object = dataclasses.field(default=None, init=False, repr=False, compare=False)
+
+    def _build_index(self):
+        """Hashes of the keys, sorted: built once per process (the size buckets of a directory each look their images
+        up, and a hash table of all the keys per bucket would cost the number of buckets times the size of the dataset).
+        Python's str hash is fine here: it is only compared inside this process, and a match is verified."""
+        hashes = np.fromiter(map(hash, self.keys.to_pylist()), dtype=np.int64, count=len(self.keys))
+        order = np.argsort(hashes, kind='stable')
+        self._index = (hashes[order], order)
+        return self._index
 
     def lookup(self, keys):
         """Repeats per entry of `keys` (a pyarrow string array): 1 for an image the table does not know."""
+        import pyarrow as pa
         import pyarrow.compute as pc
 
-        position = pc.index_in(keys, value_set=self.keys).fill_null(-1).to_numpy(zero_copy_only=False)
-        out = np.ones(len(position), dtype=np.int64)
-        known = position >= 0
-        out[known] = self.repeats[position[known]]
+        out = np.ones(len(keys), dtype=np.int64)
+        if len(keys) == 0 or len(self.keys) == 0:
+            return out
+        sorted_hashes, order = self._index or self._build_index()
+        wanted = np.fromiter(map(hash, keys.to_pylist()), dtype=np.int64, count=len(keys))
+        slot = np.minimum(np.searchsorted(sorted_hashes, wanted), len(sorted_hashes) - 1)
+        candidate = order[slot]
+        found = sorted_hashes[slot] == wanted
+        same = pc.equal(self.keys.take(pa.array(candidate)), keys).fill_null(False).to_numpy(zero_copy_only=False)
+        known = found & same
+        out[known] = self.repeats[candidate[known]]
+        for i in np.flatnonzero(found & ~same):
+            # Two keys with one hash: ask for this one by its text.
+            position = pc.index_in(keys.slice(int(i), 1), value_set=self.keys)[0].as_py()
+            if position is not None:
+                out[i] = self.repeats[position]
         return out
 
     def digest(self):

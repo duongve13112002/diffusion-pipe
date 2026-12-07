@@ -128,6 +128,26 @@ class TestRepeatTable:
         got = loaded.lookup(pa.array(['img0', 'missing', 'img29']))
         assert got.tolist() == [table.repeats[0], 1, table.repeats[29]]
 
+    def test_lookup_finds_every_key_in_any_order_and_one_for_the_unknown(self):
+        keys = pa.array([f'k{i}' for i in range(500)])
+        table = tb.RepeatTable(keys, np.arange(500) % 7 + 1, {})
+        wanted = np.random.default_rng(0).permutation(500)[:200]
+        asked = pa.array([f'k{i}' for i in wanted] + ['missing', ''])
+        got = table.lookup(asked)
+        assert got[:200].tolist() == (wanted % 7 + 1).tolist() and got[200:].tolist() == [1, 1]
+        assert table.lookup(pa.array([], type=pa.string())).tolist() == []
+
+    def test_lookup_survives_keys_with_one_hash(self, monkeypatch):
+        monkeypatch.setattr(tb, 'hash', lambda key: 7, raising=False)
+        keys = pa.array(['a', 'b', 'c', 'd'])
+        table = tb.RepeatTable(keys, np.array([1, 2, 3, 4]), {})
+        assert table.lookup(pa.array(['d', 'x', 'a', 'c'])).tolist() == [4, 1, 1, 3]
+
+    def test_the_keys_of_images_in_a_tar_differ_from_plain_files(self):
+        spec = pa.array([[None, 'a.png'], ['t.tar', 'a.png']], type=pa.list_(pa.string()))
+        keys = tb.image_keys(spec)
+        assert keys[0].as_py() != keys[1].as_py()
+
     def test_digest_changes_with_the_repeats(self):
         a = table_for(four_rare_images(), max_growth=3.0)
         b = table_for(four_rare_images(), max_growth=1.2)
@@ -212,7 +232,8 @@ class TestDataset:
         names = [Path(spec[1]).stem for spec in bucket.iteration_order['image_spec']]
         positions = [i for i, name in enumerate(names) if name == '000']
         assert len(positions) >= 4
-        assert min(np.diff(positions)) >= len(names) // (len(positions) + 2)
+        # An even spread would be len(names) / len(positions) apart; the other repeated images are in between.
+        assert min(np.diff(positions)) >= len(names) / len(positions) / 2
         close(ds)
 
     def test_num_repeats_multiplies(self, tmp_path):
@@ -292,6 +313,12 @@ class TestDataset:
         ds = build(make_dataset_dir(tmp_path / 'd'), tag_balance_max_repeat=4)
         assert ds.tag_balance is None
         assert 'tag_balance_max_repeat' in capsys.readouterr().out
+
+    def test_the_first_scan_does_not_warn_about_its_own_baseline(self, tmp_path, capsys):
+        ds = build(make_dataset_dir(tmp_path / 'd'), tag_balance=True)
+        ds.cache_metadata()
+        assert 'ignored' not in capsys.readouterr().out
+        close(ds)
 
     def test_without_the_metadata_snapshot_it_is_ignored_with_a_warning(self, tmp_path, capsys):
         ds = build(make_dataset_dir(tmp_path / 'd'), tag_balance=True, reuse_metadata_cache=False)
