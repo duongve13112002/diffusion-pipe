@@ -1081,6 +1081,8 @@ class TestModelsDeclareTheirFormat:
         seen = []
 
         class Recorder:
+            tag_balance = None
+
             def __init__(self, *args, **kwargs):
                 seen.append(kwargs.get('layout_caption_format'))
 
