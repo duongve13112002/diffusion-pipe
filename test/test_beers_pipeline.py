@@ -443,6 +443,25 @@ def test_every_stage_boundary_output_of_the_embedding_layer_has_a_gradient_path(
             assert out[index].requires_grad, index
 
 
+def test_the_loss_of_a_batch_without_answers_stays_in_the_graph_of_the_last_stage_input(ckpt, monkeypatch):
+    """The last stage may receive embedding-side tensors that need no gradient; a batch with no trained token must
+    still give a loss that backward accepts and that reaches the hidden state."""
+    path, _ = ckpt
+    pipe = fx.make_pipeline(path, monkeypatch, text_loss=True)
+    last = pipe.to_layers()[-1]
+    features = pipe.prepare_inputs({'conversation': [{'text': 'hello'}]})[0]
+    inputs = list(pipe.to_layers()[0](features))
+    inputs[0] = x = torch.randn_like(inputs[0]).requires_grad_()
+    for index in (6, 7, 8):
+        if torch.is_tensor(inputs[index]) and torch.is_floating_point(inputs[index]):
+            inputs[index] = inputs[index].detach()
+    inputs[3] = torch.full_like(inputs[3], -100)
+    _, ce_sum, _ = last(tuple(inputs))
+    assert ce_sum.requires_grad
+    ce_sum.sum().backward()
+    assert x.grad is not None
+
+
 def test_text_loss_false_with_a_conversations_dataset_is_ignored_with_a_warning(ckpt, monkeypatch, tmp_path, capsys):
     dataset = tmp_path / 'dataset.toml'
     dataset.write_text("[[directory]]\nconversations = 'x.jsonl'\n")
