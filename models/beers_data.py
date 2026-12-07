@@ -144,8 +144,8 @@ def parse_row(row, where):
 
 class ConversationBucket:
     """A [[directory]] with `conversations = "file.jsonl"`: image understanding and text data. Stands in for the
-    bucket of a size-bucketed image directory in utils/dataset.py's Dataset: batches of micro_batch_size rows, all of one
-    kind, which is how they are trained (one task per micro-batch).
+    bucket of a size-bucketed image directory in utils/dataset.py's Dataset: batches of micro_batch_size rows. Rows with
+    images and rows of plain text may share a batch; the sequences are padded to the longest.
 
     The workers read a row, decode and resize its images (uint8) and hand over the fragments; the tokens are built by the
     model's prepare_inputs, where the tokenizer is."""
@@ -367,7 +367,7 @@ def edit_items(caption, references):
         return items
     items = [('image', ref) for ref in references]
     if caption.strip():
-        items.append(('text', caption.strip().replace(IMAGE_TAG, '')))
+        items.append(('text', caption.replace(IMAGE_TAG, '').strip()))
     return items
 
 

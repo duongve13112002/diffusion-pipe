@@ -129,3 +129,48 @@ def test_resolve_instruction():
     assert bs.resolve_instruction(False) == '' and bs.resolve_instruction(None) == ''
     assert bs.resolve_instruction('Go: ') == 'Go: '
     assert bs.resolve_instruction(True) in bs.GEN_INSTRUCTION_PROMPTS
+
+
+def test_plain_qwen_layout_has_no_time_token_and_causal_pads(enc):
+    seq = bs.conversation(enc, [('image', (4, 4), False), ('text', 'hi', False), ('text', 'yo', True)], time=False)
+    block = seq.blocks[0]
+    assert block.time is False and block.pad_start == block.boi + 1
+    assert seq.ids[block.boi:block.eoi + 1] == [BOI_ID] + [IMG_PAD_ID] * 4 + [EOI_ID]
+    assert TIME_TOKEN_ID not in seq.ids
+    mask = bs.attention_mask(seq)
+    assert torch.equal(mask, torch.tril(torch.ones(len(seq), len(seq), dtype=torch.bool)))
+    pos = bs.position_ids(seq)
+    assert pos[0, block.boi].item() == block.boi
+    assert pos[0, block.pad_start].item() == block.boi + 1
+    assert pos[1, block.pad_start + 2].item() == block.boi + 1 + 1 and pos[2, block.pad_start + 1].item() == block.boi + 2
+
+
+def test_understanding_images_with_a_time_token_see_each_other(enc):
+    seq = bs.conversation(enc, [('image', (4, 4), False), ('text', 'q', False), ('text', 'a', True)], time=True)
+    block = seq.blocks[0]
+    mask = bs.attention_mask(seq)
+    assert mask[block.pad_start, block.eoi - 1] and not mask[block.pad_start, block.eoi]
+
+
+def test_conversation_trains_only_the_answer_and_its_end(enc):
+    seq = bs.conversation(enc, [('text', 'ask', False), ('text', 'reply', True)])
+    labels = bs.ce_labels(seq)
+    trained = [i for i, t in enumerate(seq.trained) if t]
+    assert [seq.ids[i] for i in trained] == [1000 + ord(c) for c in 'reply'] + [IM_END_ID]
+    assert (labels != -100).sum().item() == len(trained)
+    assert all(labels[i - 1].item() == seq.ids[i] for i in trained)
+
+
+def test_a_sampling_edit_has_no_clean_copy_and_nothing_to_hide(enc):
+    seq = bs.editing(enc, [('image', (2, 2)), ('text', 'x')], (4, 4), clean_copy=False)
+    assert [b.kind for b in seq.blocks] == [bs.REF, bs.NOISE] and seq.ids[-1] == EOI_ID
+    mask = bs.attention_mask(seq)
+    noise = seq.blocks[1]
+    assert mask[noise.eoi, noise.boi]
+    pos = bs.position_ids(seq)
+    assert pos.shape == (3, len(seq))
+
+
+def test_a_conversation_is_cut_at_max_length(enc):
+    seq = bs.conversation(enc, [('text', 'a' * 50, False), ('text', 'b' * 50, True)], max_length=20)
+    assert len(seq) <= 20 and seq.ids[-1] == IM_END_ID
