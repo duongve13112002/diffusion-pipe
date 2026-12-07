@@ -407,10 +407,10 @@ class TestDataset:
         assert 'ignored' not in capsys.readouterr().out
         close(ds)
 
-    def test_without_the_metadata_snapshot_it_is_ignored_with_a_warning(self, tmp_path, capsys):
+    def test_without_the_metadata_snapshot_it_is_balanced_too(self, tmp_path, capsys):
         ds = build(make_dataset_dir(tmp_path / 'd'), tag_balance=True, reuse_metadata_cache=False)
-        assert ds.tag_balance is None
-        assert 'reuse_metadata_cache' in capsys.readouterr().out
+        assert ds.tag_balance is not None
+        assert 'ignored' not in capsys.readouterr().out
 
     def test_bad_settings_are_refused(self, tmp_path):
         d = make_dataset_dir(tmp_path / 'd')
@@ -480,10 +480,10 @@ class TestDataset:
     def test_the_fast_and_the_slow_reading_of_the_captions_agree(self, tmp_path):
         ds = build(make_dataset_dir(tmp_path / 'd'), tag_balance=True)
         ds.cache_metadata()
-        snapshot = ds._load_source_snapshot()
-        fast_keys, fast_captions = ds._tag_rows(snapshot)
+        source = ds._tag_source()
+        fast_keys, fast_captions = ds._tag_rows(source)
         ds.skip_empty_caption = True
-        slow_keys, slow_captions = ds._tag_rows(snapshot)
+        slow_keys, slow_captions = ds._tag_rows(source)
         assert fast_keys.to_pylist() == slow_keys.to_pylist()
         assert [c for c in fast_captions.to_pylist()] == [c for c in slow_captions.to_pylist()]
         close(ds)
@@ -666,7 +666,7 @@ class TestReportTool:
                                   '--round-to-multiple', '32', '--max-repeat', '2'])
         assert 'up to 2x' in capsys.readouterr().out
 
-    def test_a_directory_it_cannot_balance_is_reported(self, tmp_path, capsys):
+    def test_a_directory_without_the_snapshot_is_balanced_after_its_metadata_is_made(self, tmp_path, capsys):
         import sys
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'tools'))
         import tag_balance_report
@@ -675,7 +675,9 @@ class TestReportTool:
         config.write_text(f"resolutions = [64]\n[[directory]]\npath = '{d}'\nnum_repeats = 1\nsize_buckets = [[64, 64, 1]]\n"
                           "reuse_metadata_cache = false\n")
         assert tag_balance_report.main(['--dataset', str(config), '--model', 'tag_balance_test',
-                                        '--round-to-multiple', '32']) == 1
+                                        '--round-to-multiple', '32']) == 0
+        out = capsys.readouterr().out
+        assert 'ignored' not in out and 'tag_balance' in out
 
 
 class TestRanks:
@@ -686,3 +688,104 @@ class TestRanks:
     def test_ranks_that_differ_all_raise(self, tmp_path):
         torch.multiprocessing.spawn(_agree, args=(2, str(tmp_path / 'i'), [[['a']], [['b']]]), nprocs=2)
         assert all('different tag_balance' in (tmp_path / f'i.{r}').read_text() for r in range(2))
+
+
+class TestLegacyMetadata:
+    """reuse_metadata_cache = false: the cached metadata has the captions shuffled, dropped and prefixed, so the tags are
+    counted from the caption files again, for the images the metadata trains on."""
+
+    def test_it_counts_what_the_snapshot_counts(self, tmp_path):
+        d = make_dataset_dir(tmp_path / 'd')
+        snapshot = load(build(d, tag_balance=True))
+        legacy = load(build(d, tag_balance=True, reuse_metadata_cache=False))
+        assert repeats_of(legacy.tag_repeat_table) == repeats_of(snapshot.tag_repeat_table)
+        assert rows_per_image(legacy) == rows_per_image(snapshot)
+        assert set(rows_per_image(legacy).values()) != {1}
+        close(snapshot)
+        close(legacy)
+
+    @pytest.mark.parametrize('cached', [True, False])
+    def test_shuffling_dropout_and_a_prefix_do_not_change_the_tags_counted(self, tmp_path, cached):
+        d = make_dataset_dir(tmp_path / 'd')
+        plain = load(build(d, cached=cached, tag_balance=True, reuse_metadata_cache=False), cached=cached)
+        digest = plain.tag_repeat_table.digest()
+        close(plain)
+        augmented = load(build(d, cached=cached, tag_balance=True, reuse_metadata_cache=False, cache_shuffle_num=2,
+                               shuffle_tags=True, tag_dropout_rate=0.5, caption_prefix='photo, '), cached=cached)
+        assert augmented.tag_repeat_table.digest() == digest
+        close(augmented)
+
+    def test_the_captions_of_captions_json_are_counted(self, tmp_path):
+        import json
+        d = make_dataset_dir(tmp_path / 'd')
+        entries = {f'{i:03d}.png': [c[0] for c in four_rare_images()][i:i + 1] for i in range(30)}
+        for txt in d.glob('*.txt'):
+            txt.unlink()
+        (d / 'captions.json').write_text(json.dumps(entries))
+        legacy = load(build(d, tag_balance=True, reuse_metadata_cache=False))
+        by_txt = load(build(make_dataset_dir(tmp_path / 'e'), tag_balance=True, reuse_metadata_cache=False))
+        stems = lambda table: {Path(k.split('\x00')[-1]).stem: r for k, r in repeats_of(table).items()}
+        a, b = stems(legacy.tag_repeat_table), stems(by_txt.tag_repeat_table)
+        assert a.keys() == b.keys() and max(abs(a[k] - b[k]) for k in a) <= 1 and set(a.values()) != {1}
+        close(legacy)
+        close(by_txt)
+
+    def test_an_image_that_cannot_be_opened_is_not_counted(self, tmp_path):
+        captions = ['common, rare' if i < 5 else 'common' for i in range(20)]
+        d = make_dataset_dir(tmp_path / 'd', total=20, captions=captions)
+        (d / '000.png').write_bytes(b'not an image')
+        legacy = load(build(d, tag_balance=True, reuse_metadata_cache=False))
+        assert len(legacy.tag_repeat_table.keys) == 19
+        close(legacy)
+
+    def test_a_warm_start_finds_the_table_without_opening_a_caption_file(self, tmp_path, monkeypatch):
+        d = make_dataset_dir(tmp_path / 'd')
+        first = load(build(d, tag_balance=True, reuse_metadata_cache=False))
+        digest = first.tag_repeat_table.digest()
+        close(first)
+        monkeypatch.setattr(dataset_module, 'read_caption_file', lambda *a, **k: pytest.fail('read a caption file'))
+        warm = build(d, tag_balance=True, reuse_metadata_cache=False)
+        warm.cache_metadata(trust_cache=True)
+        assert warm.tag_repeat_table.digest() == digest
+        close(warm)
+
+    def test_a_changed_caption_file_is_counted_after_a_rescan(self, tmp_path):
+        d = make_dataset_dir(tmp_path / 'd')
+        first = load(build(d, tag_balance=True, reuse_metadata_cache=False))
+        before = first.tag_repeat_table.digest()
+        close(first)
+        for i in range(10, 20):
+            (d / f'{i:03d}.txt').write_text('common, brand new')
+        again = build(d, tag_balance=True, reuse_metadata_cache=False)
+        again.cache_metadata(trust_cache=False)
+        assert again.tag_repeat_table.digest() != before
+        close(again)
+
+    def test_a_listing_that_was_removed_is_made_again(self, tmp_path):
+        import shutil
+        d = make_dataset_dir(tmp_path / 'd')
+        first = load(build(d, tag_balance=True, reuse_metadata_cache=False))
+        digest = first.tag_repeat_table.digest()
+        listing = first.cache_dir / 'metadata' / 'metadata_intermediate'
+        close(first)
+        for stored in tmp_path.rglob('tag_balance_*.parquet'):
+            stored.unlink()
+        shutil.rmtree(listing)
+        again = build(d, tag_balance=True, reuse_metadata_cache=False)
+        again.cache_metadata(trust_cache=True)
+        assert again.tag_repeat_table.digest() == digest
+        close(again)
+
+    def test_two_directories_counted_together(self, tmp_path):
+        from utils.dataset import Dataset
+        from test.test_text_encoding_on_the_fly import Model
+        a = make_dataset_dir(tmp_path / 'a', total=20, captions=['common, rare' if i < 3 else 'common' for i in range(20)])
+        b = make_dataset_dir(tmp_path / 'b', total=20, captions=['common, rare' if i < 3 else 'common' for i in range(20)])
+        config = {'resolutions': [64], 'enable_ar_bucket': False, 'tag_balance': True, 'tag_balance_scope': 'all',
+                  'reuse_metadata_cache': False,
+                  'directory': [{'path': str(p), 'num_repeats': 1, 'size_buckets': [[64, 64, 1]]} for p in (a, b)]}
+        ds = Dataset(config, Model(cache_text_embeddings=False), skip_dataset_validation=True)
+        ds.cache_metadata()
+        report = ds.directory_datasets[0].tag_repeat_table.report
+        assert report['images'] == 40
+        assert report['tags'] == 2

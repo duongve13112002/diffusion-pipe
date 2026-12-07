@@ -17,6 +17,14 @@ from test.test_text_encoding_on_the_fly import (  # noqa: F401  (local_workers i
 BALANCE = {'tag_balance': True, 'tag_balance_max_growth': 3.0}
 
 
+@pytest.fixture(autouse=True, params=[True, False], ids=['snapshot', 'legacy'])
+def metadata_cache(request):
+    """Every mode with the source snapshot (reuse_metadata_cache = true) and without it."""
+    BALANCE['reuse_metadata_cache'] = request.param
+    yield request.param
+    del BALANCE['reuse_metadata_cache']
+
+
 def tag_captions(total=24):
     return [', '.join(['common'] + (['mid'] if i < 12 else []) + (['rare'] if i < 4 else [])) for i in range(total)]
 
@@ -76,13 +84,14 @@ def test_latents_encoded_on_the_fly(tmp_path):
     assert all(batch['latents'].dtype == torch.float16 for batch in result)
 
 
-def test_only_what_is_cached_keeps_the_repeats_of_the_images_that_have_their_cache(tmp_path):
-    images = cached_only.full_caches(tmp_path, True, captions=tag_captions(), **BALANCE)
+def test_only_what_is_cached_keeps_the_repeats_of_the_images_that_have_their_cache(tmp_path, metadata_cache):
+    balance = {k: v for k, v in BALANCE.items() if k != 'reuse_metadata_cache'}
+    images = cached_only.full_caches(tmp_path, metadata_cache, captions=tag_captions(), **balance)
     model = cached_only.CountingModel()
-    ds = dataset_util.Dataset(cached_only.dataset_config(images, reuse_metadata_cache=True,
-                                                         use_cached_latents_only=True, **BALANCE), model)
-    cached_only.run_caching(model, ds, cached_only.dataset_config(images, reuse_metadata_cache=True,
-                                                                   use_cached_latents_only=True, **BALANCE))
+    config = cached_only.dataset_config(images, reuse_metadata_cache=metadata_cache, use_cached_latents_only=True,
+                                        **balance)
+    ds = dataset_util.Dataset(config, model)
+    cached_only.run_caching(model, ds, config)
     ds.restrict_to_cached()
     assert model.vae_calls == 0
     assert_rare_images_repeated(Counter(Path(name).stem for name in cached_only.trained_names(ds)))

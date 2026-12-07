@@ -322,6 +322,20 @@ def stable_hash(*parts):
     return digest.hexdigest()[:20]
 
 
+@dataclasses.dataclass
+class TagSource:
+    """The source captions of a directory, as the counting of tags sees them: `fingerprint` and `length` tell which
+    captions they are without reading them (so a stored table is found before any caption file is opened), and `load()`
+    reads them: a datasets.Dataset with the columns image_spec, caption (the captions as they are on disk, markers
+    intact), _caption_missing and _caption_sidecar."""
+    fingerprint: str
+    length: int
+    load: object
+
+    def __len__(self):
+        return self.length
+
+
 def image_keys(image_spec_column):
     """One string per image from a pyarrow list<string> column of [tar, file] pairs (tar is null for a plain file)."""
     import pyarrow.compute as pc

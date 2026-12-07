@@ -262,8 +262,16 @@ report in the file's metadata. They are written atomically (temporary file, fsyn
 interrupted run leaves no half-written table. A file that is not a table (cut short, other columns) is computed again; an
 I/O error while reading it is a volume problem and stops the run, nothing is renamed or deleted.
 
-With `reuse_metadata_cache = false` the metadata holds captions already shuffled, dropped and prefixed, so the source
-captions are not there to count: `tag_balance` is ignored with a warning. `online_captions` exists only with `reuse_metadata_cache = false`, so it is covered by the same rule.
+With `reuse_metadata_cache = false` the cached metadata holds captions already shuffled, dropped and prefixed (or, with
+`augment_at_runtime`, raw ones expanded `cache_shuffle_num` times), so the tags are not counted from it: the captions are
+read again from `captions.json` and the caption files, the same way the source snapshot of `reuse_metadata_cache = true`
+reads them, for the images the metadata keeps (an image that could not be opened, or that no bucket takes, is not counted).
+The tables are `tag_balance_<hash>.parquet` in a `tag_balance/` directory of the directory's cache directory. What a table is
+of is known from the metadata listing and the kept images alone, so a start that finds its table opens no caption file;
+the files are read (in threads, once) only to compute a table. A run without `--trust_cache` rescans and so reads
+them again (that is how an edited caption file is noticed here, as with `--regenerate_cache` for the snapshot), and
+`--trust_cache` keeps the stored table. `online_captions` (which exists only with `reuse_metadata_cache = false`) needs
+nothing more: the tags come from `captions.json` as for any other directory.
 
 Runtime: the captions are read from the source snapshot as Arrow columns (64-bit offsets, so a dataset of more than 2 GiB of
 caption text is fine) and split with Arrow; a 240 000-image subset of the Danbooru tags (8.2 million image-tag pairs) takes

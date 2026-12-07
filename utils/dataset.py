@@ -1299,7 +1299,7 @@ def load_tag_repeats(directory_datasets):
         if ds.tag_balance is not None and ds.tag_balance_scope == 'directory' and ds.tag_repeat_table is None:
             ds._load_tag_repeats()
     if pooled:
-        pool = [(ds, ds._load_source_snapshot()) for ds in pooled]
+        pool = [(ds, ds._tag_source()) for ds in pooled]
         for ds in pooled:
             ds._load_tag_repeats(pool)
 
@@ -2710,6 +2710,65 @@ class DirectoryDataset:
         os.replace(temporary, active)
         return datasets.load_from_disk(str(self.snapshot_path))
 
+    def _tag_source(self):
+        """The tag_balance.TagSource of this directory's captions."""
+        if not self.reuse_metadata_cache:
+            return self._legacy_tag_source()
+        snapshot = self._load_source_snapshot()
+        return tag_balance.TagSource(str(snapshot._fingerprint), len(snapshot), lambda: snapshot)
+
+    def _legacy_tag_source(self):
+        """The captions of reuse_metadata_cache = false: the images the metadata trains on, with their captions read
+        again from captions.json and the caption files, which is what the source snapshot of reuse_metadata_cache = true
+        is made of. The cached metadata is not read for them: it has the captions shuffled, dropped and prefixed
+        (raw only with `augment_at_runtime`), and the same reading serves every case. What the source is of is known
+        from the listing and the images alone, so a stored table is found without opening a caption file; only a
+        table that has to be computed reads them."""
+        listing = self._write_intermediate_metadata(False, True)
+        kept = pa.concat_arrays([
+            tag_balance.image_keys(bucket.metadata_dataset.select_columns(['image_spec']).with_format('arrow')[:].column(0))
+            for bucket in self.bucket_datasets()] or [pa.array([], type=pa.string())])
+        digest = hashlib.sha256()
+        for buffer in kept.buffers():
+            if buffer is not None:
+                digest.update(memoryview(buffer))
+        raw = datasets.load_from_disk(str(listing))
+        # The listing holds the names of the caption files, not what is in them: when it was written is what tells a
+        # rescan (every run without --trust_cache), which reads the captions again, from one that trusts the caches.
+        scanned = (Path(listing) / 'state.json').stat().st_mtime_ns
+        fingerprint = tag_balance.stable_hash(raw._fingerprint, scanned, len(raw), len(kept), digest.hexdigest())
+        features = datasets.Features({
+            'image_spec': datasets.Sequence(datasets.Value('string')),
+            'caption': datasets.Sequence(datasets.Value('string')),
+            '_caption_missing': datasets.Value('bool'),
+            '_caption_sidecar': datasets.Value('bool')})
+
+        def read_row(row):
+            captions = row.get('caption')
+            sidecar = bool(row.get('caption_file'))
+            missing = not captions and not sidecar
+            if captions is None and sidecar:
+                captions = read_caption_file(Path(row['caption_file']), False, True)
+            return {'image_spec': row['image_spec'], 'caption': captions or [''], '_caption_missing': missing,
+                    '_caption_sidecar': sidecar}
+
+        def load():
+            keys = tag_balance.image_keys(raw.select_columns(['image_spec']).with_format('arrow')[:].column(0))
+            rows = np.flatnonzero(pc.is_in(keys, value_set=kept).to_numpy(zero_copy_only=False))
+
+            def generate():
+                for start in range(0, len(rows), 1000):
+                    batch = raw.select(rows[start:start + 1000]).to_list()
+                    yield from _read_in_threads(read_row, batch)
+
+            if len(rows) == 0:
+                return datasets.Dataset.from_dict({name: [] for name in features}, features=features)
+            return datasets.Dataset.from_generator(
+                generate, features=features, keep_in_memory=True,
+                cache_dir=str(self.cache_dir / 'tag_balance' / 'arrow'), fingerprint=fingerprint)
+
+        return tag_balance.TagSource(fingerprint, len(kept), load)
+
     TAG_BALANCE_KEYS = ('tag_balance_scope', 'tag_balance_max_repeat', 'tag_balance_min_tag_count',
                         'tag_balance_target_percentile', 'tag_balance_max_growth')
 
@@ -2732,11 +2791,6 @@ class DirectoryDataset:
         if eval_dataset:
             warn_ignored(f'{directory_config["path"]}: tag_balance is ignored for an eval dataset: it sees the same '
                          'samples every time it runs.')
-            return None
-        if not self.reuse_metadata_cache:
-            warn_ignored(f'{directory_config["path"]}: tag_balance is ignored: it reads the source captions that the '
-                         'metadata snapshot of reuse_metadata_cache = true keeps, and this directory sets '
-                         'reuse_metadata_cache = false.')
             return None
         self.tag_balance_scope = setting('tag_balance_scope', 'directory')
         if self.tag_balance_scope not in ('directory', 'all'):
@@ -2761,19 +2815,21 @@ class DirectoryDataset:
                 self.require_non_latin_caption, self.layout_caption_format)
 
     def _tag_repeats_path(self, pool):
-        """Where the repeat table of this directory is kept: next to its source snapshot, so a change of caption
-        augmentation (which makes another caption profile) finds it again. `pool`: [(directory, its source snapshot)]
+        """Where the repeat table of this directory is kept: next to its source snapshot (with
+        reuse_metadata_cache = false, in the cache directory of the directory), so a change of caption augmentation (which
+        makes another caption profile) finds it again. `pool`: [(directory, its TagSource)]
         counted together (this directory alone with the default scope). Everything that decides the captions counted is
         in the name; the caches of latents and text embeddings are not, since a repeat only repeats a row of the
         iteration order."""
         key = tag_balance.stable_hash(
             self.tag_balance.key(), str(self.path), self._tag_caption_identity(),
-            *[(str(d.path), d._tag_caption_identity(), s._fingerprint, len(s)) for d, s in pool])
-        return self.snapshot_dir / 'tag_balance' / f'tag_balance_{key}.parquet'
+            *[(str(d.path), d._tag_caption_identity(), s.fingerprint, len(s)) for d, s in pool])
+        return (self.snapshot_dir if self.reuse_metadata_cache else self.cache_dir) / 'tag_balance' / f'tag_balance_{key}.parquet'
 
-    def _tag_rows(self, snapshot):
-        """(image keys, caption lists) of the images of `snapshot` that the caption profile keeps, as Arrow arrays with
-        64-bit offsets (millions of captions are more than 2 GiB of text)."""
+    def _tag_rows(self, source):
+        """(image keys, caption lists) of the images of `source` (a TagSource) that the caption profile keeps, as Arrow
+        arrays with 64-bit offsets (millions of captions are more than 2 GiB of text)."""
+        snapshot = source.load()
         large = pa.large_list(pa.large_string())
         profile_changes_rows = (self.multiline_captions or self.max_cached_captions is not None
                                 or self.require_non_latin_caption is not None or self.skip_empty_caption
@@ -2806,9 +2862,9 @@ class DirectoryDataset:
         return pa.concat_arrays(keys), pa.concat_arrays(captions)
 
     def _compute_tag_repeats(self, pool):
-        """The RepeatTable of every directory of `pool` ([(directory, snapshot)]), from the tags of all of them. An image
+        """The RepeatTable of every directory of `pool` ([(directory, TagSource)]), from the tags of all of them. An image
         that is in several directories counts once (its captions are the first directory's)."""
-        rows = [d._tag_rows(s) for d, s in pool]
+        rows = [d._tag_rows(source) for d, source in pool]
         keys = pa.concat_arrays([k for k, _ in rows])
         captions = pa.concat_arrays([c for _, c in rows])
         encoded = pc.dictionary_encode(keys)
@@ -2830,9 +2886,9 @@ class DirectoryDataset:
         return tables
 
     def _load_tag_repeats(self, pool=None):
-        """self.tag_repeat_table, from the stored table or computed now. `pool`: [(directory, snapshot)] that count their
+        """self.tag_repeat_table, from the stored table or computed now. `pool`: [(directory, TagSource)] that count their
         tags together, this directory among them; it is computed for all of them and stored for each."""
-        pool = [(self, self._load_source_snapshot())] if pool is None else pool
+        pool = [(self, self._tag_source())] if pool is None else pool
         path = self._tag_repeats_path(pool)
         if self.tag_repeat_table is not None and getattr(self, '_tag_repeats_path_loaded', None) == path:
             return
@@ -3234,13 +3290,10 @@ class DirectoryDataset:
                 return f'the cached metadata was grouped by other buckets than these ({key} is not one of them).'
         return None
 
-    def _get_ungrouped_metadata(self, regenerate_cache=False, trust_cache=False):
-        if self.reuse_metadata_cache:
-            return self._profile_metadata()
-        # This method caches some intermediate datasets so we don't have to enumerate all the files each time.
+    def _write_intermediate_metadata(self, regenerate_cache, trust_cache):
+        """The listing of the directory with the captions of captions.json (legacy, reuse_metadata_cache = false):
+        written unless it is there and trusted. Returns where it is."""
         metadata_cache_file_1 = self.cache_dir / 'metadata/metadata_intermediate'
-        metadata_cache_file_2 = self.cache_dir / f'metadata/metadata{self.caption_cache_suffix}.arrow'
-
         if regenerate_cache or not metadata_cache_file_1.exists() or not trust_cache:
             print('Intermediate metadata is not cached. Enumerating all files.')
             # One listing, and no stat per file: os.scandir tells files apart and the caption
@@ -3357,6 +3410,15 @@ class DirectoryDataset:
             # Need to delete and load from disk, or else the map() call below is extremely slow to launch worker processes
             # and they use huge amounts of memory. Probably because this dataset is in memory?
             del metadata_dataset
+
+        return metadata_cache_file_1
+
+    def _get_ungrouped_metadata(self, regenerate_cache=False, trust_cache=False):
+        if self.reuse_metadata_cache:
+            return self._profile_metadata()
+        # This method caches some intermediate datasets so we don't have to enumerate all the files each time.
+        metadata_cache_file_1 = self._write_intermediate_metadata(regenerate_cache, trust_cache)
+        metadata_cache_file_2 = self.cache_dir / f'metadata/metadata{self.caption_cache_suffix}.arrow'
 
         print('Loading intermediate metadata dataset.')
         metadata_dataset = datasets.load_from_disk(str(metadata_cache_file_1))

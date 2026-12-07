@@ -265,11 +265,14 @@ How it behaves:
   `use_cached_*_only` and `caption_sampling = "random_per_epoch"` (each copy draws its own caption). Adding or removing a
   folder changes only the tables of the directories that see it (every directory with the default scope counts its own
   tags; `tag_balance_scope = "all"` counts the directories that say `"all"` as one dataset, an image that is in two of them
-  once, and they need the same `tag_balance_*` settings). The tables are kept next to the directory's source snapshot and
+  once, and they need the same `tag_balance_*` settings). The tables are kept next to the directory's source snapshot (with `reuse_metadata_cache = false`, in its cache directory) and
   are computed again when the source scan (`--regenerate_cache`, files added or removed), the settings that decide which
   captions are counted or the `tag_balance_*` settings change.
-- It needs the source metadata snapshot of `reuse_metadata_cache = true` (the default); with `false` it is ignored with a
-  warning. It is ignored for eval datasets.
+- It works with `reuse_metadata_cache = true` (the default: the tags are counted from the source metadata snapshot) and with
+  `false` (the cached metadata has its captions shuffled, dropped and prefixed, so the captions are read again from
+  `captions.json` and the caption files, once, for the images the metadata trains on; a stored table is found at the next start
+  without opening a caption file, and a run without `--trust_cache`, which rescans, reads them again). `online_captions`
+  and `augment_at_runtime` follow the same rule. It is ignored for eval datasets.
 - Every rank loads or computes the same table (a digest is compared across ranks and the run stops if they differ), so it
   works on one GPU, many GPUs and many nodes; the scan takes seconds (3 s for a 240 000-image Danbooru subset) and is
   done once.

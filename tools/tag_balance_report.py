@@ -5,8 +5,9 @@
 
 Reads the dataset.toml of a training run (every [[directory]], with its tag_balance_* settings; tag_balance itself is
 taken as true here), scans the source captions the same way the run does (the source metadata snapshot of
-reuse_metadata_cache = true, made now if the run has not made it yet and reused by the run afterwards), and prints
-the report of each directory. The repeats are stored where the run reads them, so a run that starts with the same
+reuse_metadata_cache = true, made now if the run has not made it yet and reused by the run afterwards; with
+reuse_metadata_cache = false the metadata of the directory is made first, as the run makes it, and the captions are
+read from the files again), and prints the report of each directory. The repeats are stored where the run reads them, so a run that starts with the same
 settings does not compute them again. The options override the dataset.toml, to try other settings; a different
 setting gives another stored table, nothing the run uses is changed.
 
@@ -83,6 +84,11 @@ def main(argv=None):
             print(f'{directory["path"]}: tag_balance does not apply (see the warning above).')
             failed = True
             continue
+        if not ds.reuse_metadata_cache:
+            # Its captions are the ones of the media the metadata keeps: the metadata is made first (the run makes it
+            # too), and the counting of the tags is left to load_tag_repeats with the other directories.
+            ds._tag_pool_owned = True
+            ds.cache_metadata(trust_cache=True)
         directories.append(ds)
     print(f'geometry: round_to_multiple={args.round_to_multiple}, framerate={args.framerate}; reading the captions (the '
           'source scan of a directory the run has not scanned yet comes first)', file=sys.stderr, flush=True)

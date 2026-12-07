@@ -27,8 +27,9 @@ def _source(path):
     return path
 
 
-def _config(root, scope):
+def _config(root, scope, reuse_metadata_cache=True):
     return {'resolutions': [32], 'enable_ar_bucket': False, 'tag_balance': True, 'tag_balance_scope': scope,
+            'reuse_metadata_cache': reuse_metadata_cache,
             'tag_balance_max_growth': 3.0,
             'directory': [{'path': str(root / name), 'num_repeats': 1,
                            'size_buckets': [[w, h, 1] for w, h in BUCKETS]} for name in DIRECTORIES]}
@@ -86,7 +87,8 @@ def _worker(rank, init_file, out_dir, hosts, config, multi_node, fail_rank=None)
     again = dataset.Dataset(config, model)
     for directory in again.directory_datasets:
         directory._compute_tag_repeats = lambda pool: (_ for _ in ()).throw(AssertionError('computed again'))
-    again_manager = dataset.DatasetManager(model, multi_node=multi_node)
+    # With reuse_metadata_cache = false a start without --trust_cache rescans, and a rescan reads the captions again.
+    again_manager = dataset.DatasetManager(model, multi_node=multi_node, trust_cache=True)
     again_manager.register(again)
     again_manager.cache(unload_models=False)
     result['again'] = again.tag_repeat_digest
@@ -95,24 +97,25 @@ def _worker(rank, init_file, out_dir, hosts, config, multi_node, fail_rank=None)
         json.dump(result, f)
 
 
-def run(tmp_path, name, hosts, scope, multi_node, fail_rank=None):
+def run(tmp_path, name, hosts, scope, multi_node, fail_rank=None, reuse_metadata_cache=True):
     import shutil
     for directory in DIRECTORIES:
         shutil.copytree(tmp_path / 'source', tmp_path / name / directory)
     out = tmp_path / name / 'out'
     out.mkdir()
     mp.spawn(_worker, nprocs=len(hosts),
-             args=(str(tmp_path / name / 'init'), str(out), hosts, _config(tmp_path / name, scope), multi_node, fail_rank))
+             args=(str(tmp_path / name / 'init'), str(out), hosts, _config(tmp_path / name, scope, reuse_metadata_cache), multi_node, fail_rank))
     return [json.loads((out / f'{rank}.json').read_text()) for rank in range(len(hosts))]
 
 
+@pytest.mark.parametrize('reuse_metadata_cache', [True, False], ids=['snapshot', 'legacy'])
 @pytest.mark.parametrize('scope', ['directory', 'all'])
 @pytest.mark.parametrize('hosts, multi_node', [(['node-a', 'node-a'], False), (['node-a', 'node-b'], True),
                                                (['node-a', 'node-a', 'node-b'], True)])
-def test_every_rank_trains_the_same_rows(tmp_path, monkeypatch, scope, hosts, multi_node):
+def test_every_rank_trains_the_same_rows(tmp_path, monkeypatch, scope, hosts, multi_node, reuse_metadata_cache):
     monkeypatch.setenv('DIFFUSION_PIPE_NUM_PROC', '1')
     _source(tmp_path / 'source')
-    results = run(tmp_path, 'run', hosts, scope, multi_node)
+    results = run(tmp_path, 'run', hosts, scope, multi_node, reuse_metadata_cache=reuse_metadata_cache)
     first = results[0]
     for result in results[1:]:
         assert result['orders'] == first['orders'] and result['digests'] == first['digests']
