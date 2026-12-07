@@ -252,7 +252,8 @@ sampling settings do not configure the separate text-only distillation trainer.
 | --- | --- | --- | --- |
 | Any `tag_balance_*` setting | Computed again, the old table stays on disk | Reused; the repeats are applied to the rows when the run starts | Reused |
 | `cache_shuffle_num`, `shuffle_tags`, `tag_dropout_rate`, `caption_prefix`, `caption_dropout_rate` | Reused (it counts the source captions) | As before | As before |
-| `enable_remove_non_latin`, `multiline_captions`, `skip_empty_caption`, `require_non_latin_caption`, `max_cached_captions` | Computed again (they change which captions are counted: removed lines are not counted) | As before | As before |
+| `max_cached_captions` | Reused (every original caption is counted: a tag of a caption the limit drops is still in the image) | As before | As before |
+| `enable_remove_non_latin`, `multiline_captions`, `skip_empty_caption`, `require_non_latin_caption` | Computed again (they change which captions are counted: removed lines are not counted) | As before | As before |
 | `--regenerate_cache`, files added or removed | Computed again (a new source snapshot) | As before | As before |
 | `num_repeats` | Reused | Multiplies the repeats | Reused |
 
@@ -276,7 +277,7 @@ nothing more: the tags come from `captions.json` as for any other directory.
 Runtime: the captions are read from the source snapshot as Arrow columns (64-bit offsets, so a dataset of more than 2 GiB of
 caption text is fine) and split with Arrow; a 240 000-image subset of the Danbooru tags (8.2 million image-tag pairs) takes
 3 s, 788 000 YFCC images 1.5 s, one million images about 7 s and 3 GB. The repeats themselves cost under 0.3 s at 200 000
-images. A directory with `skip_empty_caption`, `require_non_latin_caption`, `multiline_captions`, `max_cached_captions` or
+images. A directory with `skip_empty_caption`, `require_non_latin_caption`, `multiline_captions` or
 `enable_remove_non_latin` is read image by image, which is slower (0.3 s per 200 000 images for the profile plus the Arrow
 conversion). The counts are of the images the caption profile keeps, not of the ones the run trains on after `use_cached_*_only`
 or a bucket that is dropped. All ranks need the same table, so each loads it (or computes it once if the caching process has

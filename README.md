@@ -255,8 +255,8 @@ How it behaves:
   tag, and the run warns when most tags look like that), lowercased and stripped; nothing is merged. An image with several
   tag captions has the union of their tags. Lines that `enable_remove_non_latin` removes are not counted. With `prefix_tag_caption` set, only the captions with the
   marker count (a prose caption is not a tag list); JSON captions (layout, boxes, palette) are skipped.
-- It multiplies `num_repeats`. The statistics are the source captions, before `cache_shuffle_num`, `shuffle_tags`,
-  `tag_dropout_rate` and `caption_prefix`, so none of those changes them (or makes them be computed again). The statistics
+- It multiplies `num_repeats`. The statistics are the original captions, before `max_cached_captions`, `cache_shuffle_num`, `shuffle_tags`,
+  `tag_dropout_rate` and `caption_prefix` (a tag of a caption the limit does not encode is still a tag of the image), so none of those changes them (or makes them be computed again). The statistics
   are of the images of the directory, not of the ones the run ends up training on: images that fit no bucket or that
   `use_cached_*_only` leaves out are still counted. With `batch_fill_strategy = "fill"` the copies of a repeated image are
   filled in as `num_repeats` copies are (masked), never as new samples.

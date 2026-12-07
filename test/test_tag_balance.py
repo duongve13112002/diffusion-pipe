@@ -605,7 +605,7 @@ class TestScopeAll:
 
     def test_the_same_path_in_two_entries_counts_its_images_once(self, tmp_path):
         config = self.two_directories(tmp_path, 'all')
-        config['directory'][1] = dict(config['directory'][0], max_cached_captions=1)
+        config['directory'][1] = dict(config['directory'][0], enable_remove_non_latin=True)
         ds = self.dataset(config)
         ds.cache_metadata()
         first, second = (d.tag_repeat_table for d in ds.directory_datasets)
@@ -789,3 +789,37 @@ class TestLegacyMetadata:
         report = ds.directory_datasets[0].tag_repeat_table.report
         assert report['images'] == 40
         assert report['tags'] == 2
+
+
+class TestOriginalCaptions:
+    """A tag of any original caption of an image counts, whatever max_cached_captions keeps for encoding."""
+
+    def captions(self):
+        lines = ['common, a', 'common, b', 'common, c', 'common, d']
+        return ['\n'.join(lines + ['common, rare' if i < 4 else 'common, e']) for i in range(30)]
+
+    @pytest.mark.parametrize('reuse', [True, False], ids=['snapshot', 'legacy'])
+    def test_a_tag_of_a_caption_the_limit_drops_is_still_counted(self, tmp_path, reuse):
+        # Two copies of the directory, so each is computed (a stored table would hide the difference). The limit keeps
+        # one of five lines per image: the four images that name `rare` on their last line almost surely lose it.
+        plain = build(make_dataset_dir(tmp_path / 'plain', total=30, captions=self.captions()), tag_balance=True,
+                      multiline_captions=True, reuse_metadata_cache=reuse)
+        plain.cache_metadata()
+        limited = build(make_dataset_dir(tmp_path / 'limited', total=30, captions=self.captions()), tag_balance=True,
+                        multiline_captions=True, max_cached_captions=1, reuse_metadata_cache=reuse)
+        limited.cache_metadata()
+        for table in (plain.tag_repeat_table, limited.tag_repeat_table):
+            assert table.report['tags'] == 7 and table.report['eligible_tags'] == 7
+        close(plain)
+        close(limited)
+
+    def test_changing_the_limit_reads_the_stored_table(self, tmp_path, monkeypatch):
+        d = make_dataset_dir(tmp_path / 'd', total=30, captions=self.captions())
+        first = load(build(d, tag_balance=True, multiline_captions=True))
+        digest = first.tag_repeat_table.digest()
+        close(first)
+        again = build(d, tag_balance=True, multiline_captions=True, max_cached_captions=1)
+        monkeypatch.setattr(again, '_compute_tag_repeats', lambda pool: pytest.fail('computed again'))
+        again.cache_metadata()
+        assert again.tag_repeat_table.digest() == digest
+        close(again)

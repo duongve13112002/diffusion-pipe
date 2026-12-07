@@ -2811,7 +2811,7 @@ class DirectoryDataset:
 
     def _tag_caption_identity(self):
         """What decides which captions an image has before the shuffling, dropout and prefix of the cached variants."""
-        return (self.multiline_captions, self.max_cached_captions, self.enable_remove_non_latin, self.skip_empty_caption,
+        return (self.multiline_captions, self.enable_remove_non_latin, self.skip_empty_caption,
                 self.require_non_latin_caption, self.layout_caption_format)
 
     def _tag_repeats_path(self, pool):
@@ -2831,9 +2831,8 @@ class DirectoryDataset:
         arrays with 64-bit offsets (millions of captions are more than 2 GiB of text)."""
         snapshot = source.load()
         large = pa.large_list(pa.large_string())
-        profile_changes_rows = (self.multiline_captions or self.max_cached_captions is not None
-                                or self.require_non_latin_caption is not None or self.skip_empty_caption
-                                or self.enable_remove_non_latin)
+        profile_changes_rows = (self.multiline_captions or self.require_non_latin_caption is not None
+                                or self.skip_empty_caption or self.enable_remove_non_latin)
         keys, captions = [], []
         if not profile_changes_rows:
             # The profile keeps every row and every caption (a missing caption has none, so no tags): the snapshot
@@ -2846,8 +2845,11 @@ class DirectoryDataset:
         for batch in snapshot.select_columns(columns).iter(batch_size=20000):
             batch_keys, batch_captions = [], []
             for i, spec in enumerate(batch['image_spec']):
+                # Not limited by max_cached_captions: that decides which captions are encoded, while the image
+                # shows every tag its captions name.
                 kept = self._profile_source_captions(
-                    batch['caption'][i], batch['_caption_missing'][i], batch['_caption_sidecar'][i], spec)
+                    batch['caption'][i], batch['_caption_missing'][i], batch['_caption_sidecar'][i], spec,
+                    limit=False)
                 if kept is None:
                     continue
                 if self.enable_remove_non_latin:
@@ -2935,7 +2937,7 @@ class DirectoryDataset:
             else:
                 print(text)
 
-    def _profile_source_captions(self, captions, missing, sidecar, image_spec):
+    def _profile_source_captions(self, captions, missing, sidecar, image_spec, limit=True):
         """The captions of one source row as the caption profile keeps them, before the shuffling, tag dropout and
         prefix of the cached variants: None for a row the profile drops (no caption with skip_empty_caption, or one
         that fails require_non_latin_caption)."""
@@ -2951,6 +2953,8 @@ class DirectoryDataset:
         if not caption_matches_non_latin_requirement(
                 captions, self.require_non_latin_caption, self.prefix_tag_caption):
             return None
+        if not limit:
+            return captions
         return limit_captions(captions, self.max_cached_captions,
                               seed_from_hash((self.path, image_spec, 'max_cached_captions')))
 
