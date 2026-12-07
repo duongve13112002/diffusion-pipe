@@ -252,20 +252,26 @@ sampling settings do not configure the separate text-only distillation trainer.
 | --- | --- | --- | --- |
 | Any `tag_balance_*` setting | Computed again, the old table stays on disk | Reused; the repeats are applied to the rows when the run starts | Reused |
 | `cache_shuffle_num`, `shuffle_tags`, `tag_dropout_rate`, `caption_prefix`, `caption_dropout_rate` | Reused (it counts the source captions) | As before | As before |
-| `enable_remove_non_latin`, `multiline_captions`, `skip_empty_caption`, `require_non_latin_caption`, `max_cached_captions` | Computed again (they change which captions an image has) | As before | As before |
+| `enable_remove_non_latin`, `multiline_captions`, `skip_empty_caption`, `require_non_latin_caption`, `max_cached_captions` | Computed again (they change which captions are counted: removed lines are not counted) | As before | As before |
 | `--regenerate_cache`, files added or removed | Computed again (a new source snapshot) | As before | As before |
 | `num_repeats` | Reused | Multiplies the repeats | Reused |
 
-The tables are `tag_balance_<hash>.parquet` in the directory's `metadata/` cache directory: one row per image (a key and its
-repeats) and the report in the file's metadata. They are written atomically (temporary file, fsync, rename, fsync of the
-directory), so an interrupted run leaves no half-written table; a table that cannot be read is computed again.
+The tables are `tag_balance_<hash>.parquet` in a `tag_balance/` directory next to the directory's `source_metadata`
+snapshot (so they are shared by every caption profile of that snapshot): one row per image (a key and its repeats) and the
+report in the file's metadata. They are written atomically (temporary file, fsync, rename, fsync of the directory), so an
+interrupted run leaves no half-written table. A file that is not a table (cut short, other columns) is computed again; an
+I/O error while reading it is a volume problem and stops the run, nothing is renamed or deleted.
 
 With `reuse_metadata_cache = false` the metadata holds captions already shuffled, dropped and prefixed, so the source
 captions are not there to count: `tag_balance` is ignored with a warning. `online_captions` exists only with `reuse_metadata_cache = false`, so it is covered by the same rule.
 
-Runtime: the captions are read from the source snapshot in batches and split with Arrow; a 240 000-image subset of the
-Danbooru tags (8.2 million image-tag pairs) takes 3 s, 788 000 YFCC images 1.5 s. The repeats themselves cost under
-0.3 s at 200 000 images. All ranks need the same table, so each loads it (or computes it once if the caching process has
+Runtime: the captions are read from the source snapshot as Arrow columns (64-bit offsets, so a dataset of more than 2 GiB of
+caption text is fine) and split with Arrow; a 240 000-image subset of the Danbooru tags (8.2 million image-tag pairs) takes
+3 s, 788 000 YFCC images 1.5 s, one million images about 7 s and 3 GB. The repeats themselves cost under 0.3 s at 200 000
+images. A directory with `skip_empty_caption`, `require_non_latin_caption`, `multiline_captions`, `max_cached_captions` or
+`enable_remove_non_latin` is read image by image, which is slower (0.3 s per 200 000 images for the profile plus the Arrow
+conversion). The counts are of the images the caption profile keeps, not of the ones the run trains on after `use_cached_*_only`
+or a bucket that is dropped. All ranks need the same table, so each loads it (or computes it once if the caching process has
 not) and the ranks compare a digest of it; a mismatch stops the run on every rank rather than let their batches drift apart.
 
 ## Validation

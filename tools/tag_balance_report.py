@@ -1,7 +1,7 @@
 """What tag_balance would do to a dataset, before a training run: how many images are repeated and how often.
 
-    python tools/tag_balance_report.py --dataset dataset.toml --model iris
-    python tools/tag_balance_report.py --dataset dataset.toml --model iris --max-repeat 4 --max-growth 1.5
+    python tools/tag_balance_report.py --dataset dataset.toml --model iris --round-to-multiple 16
+    python tools/tag_balance_report.py --dataset dataset.toml --model iris --round-to-multiple 16 --max-repeat 4 --max-growth 1.5
 
 Reads the dataset.toml of a training run (every [[directory]], with its tag_balance_* settings; tag_balance itself is
 taken as true here), scans the source captions the same way the run does (the source metadata snapshot of
@@ -10,7 +10,9 @@ the report of each directory. The repeats are stored where the run reads them, s
 settings does not compute them again. The options override the dataset.toml, to try other settings; a different
 setting gives another stored table, nothing the run uses is changed.
 
---model is the cache directory name of the model that will train (the model's name, lowercase).
+--model is the cache directory name of the model that will train (the model's name, lowercase). --round-to-multiple
+and --framerate must be the model's (see --help): the source snapshot, and the stored repeats with it, are kept per
+value, and the run reads the ones of its own model.
 """
 
 import argparse
@@ -41,9 +43,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--dataset', required=True, help='The dataset.toml of the run.')
     parser.add_argument('--model', required=True, help="Cache directory name of the model that trains (e.g. 'iris').")
-    parser.add_argument('--round-to-multiple', type=int, default=16, help="The model's pixel rounding multiple.")
-    parser.add_argument('--framerate', type=int, default=None, help="The model's framerate (video models).")
-    parser.add_argument('--max-repeat', type=float, default=None)
+    parser.add_argument('--round-to-multiple', type=int, required=True,
+                        help="The model's pixels_round_to_multiple (models/<model>.py: 16 for most, 32 for Beers, "
+                             'HunyuanImage, LTX-Video; Iris: its patch size). The snapshot and the tables are kept per '
+                             'value, so a wrong one scans the dataset again for nothing.')
+    parser.add_argument('--framerate', type=int, default=None,
+                        help="The model's framerate (the `framerate` of its class in models/<model>.py) for a video "
+                             'model; leave it out for an image model.')
+    parser.add_argument('--max-repeat', type=int, default=None)
     parser.add_argument('--min-tag-count', type=int, default=None)
     parser.add_argument('--target-percentile', type=float, default=None)
     parser.add_argument('--max-growth', type=float, default=None)
@@ -77,8 +84,8 @@ def main(argv=None):
             failed = True
             continue
         directories.append(ds)
-    print('reading the captions (the source scan of a directory the run has not scanned yet comes first)',
-          file=sys.stderr, flush=True)
+    print(f'geometry: round_to_multiple={args.round_to_multiple}, framerate={args.framerate}; reading the captions (the '
+          'source scan of a directory the run has not scanned yet comes first)', file=sys.stderr, flush=True)
     load_tag_repeats(directories)
     return 1 if failed else 0
 

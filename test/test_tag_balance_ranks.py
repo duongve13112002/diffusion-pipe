@@ -34,7 +34,7 @@ def _config(root, scope):
                            'size_buckets': [[w, h, 1] for w, h in BUCKETS]} for name in DIRECTORIES]}
 
 
-def _worker(rank, init_file, out_dir, hosts, config, multi_node):
+def _worker(rank, init_file, out_dir, hosts, config, multi_node, fail_rank=None):
     from datetime import timedelta
     import deepspeed
     import multiprocess
@@ -52,6 +52,28 @@ def _worker(rank, init_file, out_dir, hosts, config, multi_node):
     data = dataset.Dataset(config, model)
     manager = dataset.DatasetManager(model, multi_node=multi_node)
     manager.register(data)
+    if rank == fail_rank:
+        def broken(pool=None):
+            raise RuntimeError('this rank cannot read its tag balance')
+        for directory in data.directory_datasets:
+            directory._load_tag_repeats = broken
+        try:
+            manager.cache(unload_models=False)
+            outcome = 'no error'
+        except Exception as e:
+            outcome = str(e)
+        with open(f'{out_dir}/{rank}.json', 'w') as f:
+            json.dump({'outcome': outcome}, f)
+        return
+    if fail_rank is not None:
+        try:
+            manager.cache(unload_models=False)
+            outcome = 'no error'
+        except Exception as e:
+            outcome = str(e)
+        with open(f'{out_dir}/{rank}.json', 'w') as f:
+            json.dump({'outcome': outcome}, f)
+        return
     manager.cache(unload_models=False)
     orders = {}
     for directory in data.directory_datasets:
@@ -73,14 +95,14 @@ def _worker(rank, init_file, out_dir, hosts, config, multi_node):
         json.dump(result, f)
 
 
-def run(tmp_path, name, hosts, scope, multi_node):
+def run(tmp_path, name, hosts, scope, multi_node, fail_rank=None):
     import shutil
     for directory in DIRECTORIES:
         shutil.copytree(tmp_path / 'source', tmp_path / name / directory)
     out = tmp_path / name / 'out'
     out.mkdir()
     mp.spawn(_worker, nprocs=len(hosts),
-             args=(str(tmp_path / name / 'init'), str(out), hosts, _config(tmp_path / name, scope), multi_node))
+             args=(str(tmp_path / name / 'init'), str(out), hosts, _config(tmp_path / name, scope), multi_node, fail_rank))
     return [json.loads((out / f'{rank}.json').read_text()) for rank in range(len(hosts))]
 
 
@@ -106,3 +128,11 @@ def test_every_rank_trains_the_same_rows(tmp_path, monkeypatch, scope, hosts, mu
         # the images of the rare tag are repeated alike
         repeated = [counts[f'32x32_{i:02d}.png'] for i in range(4)]
         assert max(repeated) - min(repeated) <= 1
+
+
+def test_a_rank_that_cannot_load_its_table_stops_every_rank(tmp_path, monkeypatch):
+    monkeypatch.setenv('DIFFUSION_PIPE_NUM_PROC', '1')
+    _source(tmp_path / 'source')
+    results = run(tmp_path, 'run', ['node-a', 'node-a'], 'directory', False, fail_rank=1)
+    for result in results:
+        assert 'rank 1' in result['outcome'] and 'cannot read its tag balance' in result['outcome'], result

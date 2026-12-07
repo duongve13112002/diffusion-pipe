@@ -24,6 +24,7 @@ sys.path.insert(0, os.path.join(os.path.abspath(os.path.dirname(__file__)), '../
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 import torch
 from torch import nn
 from deepspeed.utils.logging import logger
@@ -196,6 +197,7 @@ from utils.captions import (
     caption_matches_non_latin_requirement,
     drop_tags,
     enumerate_captions,
+    has_non_latin_script,
     preprocess_caption,
     read_caption_file,
     shuffle_captions,
@@ -1278,19 +1280,24 @@ def agree_on_kept(masks):
     return [None if mask is None else next(agreed) for mask in masks]
 
 
-def load_tag_repeats(directory_datasets):
-    """The tag balance of every directory that has it: each on its own tags, and the directories with
-    tag_balance_scope = "all" counted together as one dataset."""
-    balanced = [ds for ds in directory_datasets if ds.tag_balance is not None]
-    for ds in balanced:
-        if ds.tag_balance_scope == 'directory':
-            ds._load_tag_repeats()
-    pooled = [ds for ds in balanced if ds.tag_balance_scope == 'all']
+def check_pooled_tag_balance(directory_datasets):
+    """The directories that count their tags together (tag_balance_scope = "all") must have the same settings."""
+    pooled = [ds for ds in directory_datasets if ds.tag_balance is not None and ds.tag_balance_scope == 'all']
     for ds in pooled[1:]:
         if ds.tag_balance != pooled[0].tag_balance:
             raise ValueError(f'tag_balance_scope = "all": {pooled[0].path} and {ds.path} have different tag_balance '
                              f'settings ({pooled[0].tag_balance} and {ds.tag_balance}); directories that count their tags '
                              'together must have the same settings, delimiter and prefix_tag_caption.')
+    return pooled
+
+
+def load_tag_repeats(directory_datasets):
+    """The tag balance of every directory that has it: each on its own tags, and the directories with
+    tag_balance_scope = "all" counted together as one dataset."""
+    pooled = check_pooled_tag_balance(directory_datasets)
+    for ds in directory_datasets:
+        if ds.tag_balance is not None and ds.tag_balance_scope == 'directory' and ds.tag_repeat_table is None:
+            ds._load_tag_repeats()
     if pooled:
         pool = [(ds, ds._load_source_snapshot()) for ds in pooled]
         for ds in pooled:
@@ -1309,9 +1316,10 @@ def agree_on_tag_repeats(digests):
     gathered = [None] * world
     torch.distributed.all_gather_object(gathered, list(digests), group=dist.get_world_group())
     if any(other != gathered[0] for other in gathered):
-        raise RuntimeError('The data parallel ranks computed different tag_balance repeats (their source captions or '
-                           'tag_balance settings differ): delete the tag_balance_*.parquet files of the dataset '
-                           'cache and start again.')
+        raise RuntimeError('The data parallel ranks computed different tag_balance repeats: they read different source '
+                           'captions or a different dataset config. Check that every node reads the same dataset and '
+                           'cache volume and the same dataset.toml; if they do, delete the tag_balance/ directory of the '
+                           'dataset cache (next to its source_metadata) and start again.')
 
 
 # The smallest unit of a dataset. Represents a single size bucket from a single folder of images
@@ -1888,21 +1896,26 @@ class ConcatenatedBatchedDataset:
         datasets.Dataset hands back a lazy view holding a reference to its parent.
         """
         self._latents_idx = []
+        self._caption_ids = []
         self._num_rows = []
         for ds in self.datasets:
             self._latents_idx.append(list(ds.iteration_order['latents_idx']))
+            numbers = 'caption_numbers' if 'caption_numbers' in ds.iteration_order.column_names else 'caption_number'
+            self._caption_ids.append([tuple(n) if isinstance(n, list) else n for n in ds.iteration_order[numbers]])
             self._num_rows.append(len(ds.iteration_order))
 
     def _row_id(self, entry):
-        """(sub-dataset, row) -- one row of one SizeBucketDataset, so one (image, caption) pair.
+        """(sub-dataset, latents_idx, caption number(s)) -- one (image, caption) pair of one SizeBucketDataset.
 
         j indexes SizeBucketDataset, whose __len__ is len(iteration_order) * num_repeats and
         whose __getitem__ takes idx % len(iteration_order). So the num_repeats copies of a row
         all collapse to the same row here, which is what makes a copy count as a repeat rather
-        than as a new sample.
+        than as a new sample. The copies tag_balance adds are rows of their own, with the same
+        image and caption numbers, so they are the same pair here.
         """
         dataset_idx = int(entry[0])
-        return (dataset_idx, int(entry[1]) % self._num_rows[dataset_idx])
+        row = int(entry[1]) % self._num_rows[dataset_idx]
+        return (dataset_idx, self._latents_idx[dataset_idx][row], self._caption_ids[dataset_idx][row])
 
     def _image_id(self, entry):
         """(sub-dataset, latents_idx) -- one image.
@@ -1911,8 +1924,8 @@ class ConcatenatedBatchedDataset:
         size bucket and latents_idx is local to each one, so image 0 of two directories would
         otherwise look like the same image.
         """
-        dataset_idx, row = self._row_id(entry)
-        return (dataset_idx, self._latents_idx[dataset_idx][row])
+        dataset_idx, latents_idx, _ = self._row_id(entry)
+        return (dataset_idx, latents_idx)
 
     def _fill_to_multiple_of(self, n):
         """Extend iteration_order so it is a multiple of n, instead of truncating to one.
@@ -2717,6 +2730,8 @@ class DirectoryDataset:
                 warn_ignored(f'{directory_config["path"]}: {", ".join(given)} ignored: tag_balance is not true.')
             return None
         if eval_dataset:
+            warn_ignored(f'{directory_config["path"]}: tag_balance is ignored for an eval dataset: it sees the same '
+                         'samples every time it runs.')
             return None
         if not self.reuse_metadata_cache:
             warn_ignored(f'{directory_config["path"]}: tag_balance is ignored: it reads the source captions that the '
@@ -2746,37 +2761,72 @@ class DirectoryDataset:
                 self.require_non_latin_caption, self.layout_caption_format)
 
     def _tag_repeats_path(self, pool):
-        """Where the repeat table of this directory is kept. `pool`: [(directory, its source snapshot)] counted together
-        (this directory alone with the default scope). Everything that decides the captions counted is in the name; the
-        caches of latents and text embeddings are not, since a repeat only repeats a row of the iteration order."""
+        """Where the repeat table of this directory is kept: next to its source snapshot, so a change of caption
+        augmentation (which makes another caption profile) finds it again. `pool`: [(directory, its source snapshot)]
+        counted together (this directory alone with the default scope). Everything that decides the captions counted is
+        in the name; the caches of latents and text embeddings are not, since a repeat only repeats a row of the
+        iteration order."""
         key = tag_balance.stable_hash(
-            self.tag_balance.key(), str(self.path),
+            self.tag_balance.key(), str(self.path), self._tag_caption_identity(),
             *[(str(d.path), d._tag_caption_identity(), s._fingerprint, len(s)) for d, s in pool])
-        return self.cache_dir / 'metadata' / f'tag_balance_{key}.parquet'
+        return self.snapshot_dir / 'tag_balance' / f'tag_balance_{key}.parquet'
 
     def _tag_rows(self, snapshot):
-        """(image keys, caption lists) of the images of `snapshot` that the caption profile keeps."""
+        """(image keys, caption lists) of the images of `snapshot` that the caption profile keeps, as Arrow arrays with
+        64-bit offsets (millions of captions are more than 2 GiB of text)."""
+        large = pa.large_list(pa.large_string())
+        profile_changes_rows = (self.multiline_captions or self.max_cached_captions is not None
+                                or self.require_non_latin_caption is not None or self.skip_empty_caption
+                                or self.enable_remove_non_latin)
         keys, captions = [], []
+        if not profile_changes_rows:
+            # The profile keeps every row and every caption (a missing caption has none, so no tags): the snapshot
+            # columns are the answer, with no Python objects per image.
+            column = snapshot.select_columns(['image_spec', 'caption']).with_format('arrow')[:]
+            return (tag_balance.image_keys(column.column('image_spec')),
+                    pa.chunked_array(column.column('caption').chunks, type=pa.list_(pa.string())).cast(large)
+                    .combine_chunks())
         columns = ['image_spec', 'caption', '_caption_missing', '_caption_sidecar']
         for batch in snapshot.select_columns(columns).iter(batch_size=20000):
+            batch_keys, batch_captions = [], []
             for i, spec in enumerate(batch['image_spec']):
                 kept = self._profile_source_captions(
                     batch['caption'][i], batch['_caption_missing'][i], batch['_caption_sidecar'][i], spec)
-                if kept is not None:
-                    keys.append(spec)
-                    captions.append(kept)
-        return (tag_balance.image_keys(pa.array(keys, type=pa.list_(pa.string()))),
-                pa.array(captions, type=pa.list_(pa.string())))
+                if kept is None:
+                    continue
+                if self.enable_remove_non_latin:
+                    kept = ['\n'.join(line for line in caption.split('\n') if not has_non_latin_script(line))
+                            for caption in kept]
+                batch_keys.append(spec)
+                batch_captions.append(kept)
+            keys.append(tag_balance.image_keys(pa.array(batch_keys, type=pa.list_(pa.string()))))
+            captions.append(pa.array(batch_captions, type=large))
+        if not keys:
+            return pa.array([], type=pa.string()), pa.array([], type=large)
+        return pa.concat_arrays(keys), pa.concat_arrays(captions)
 
     def _compute_tag_repeats(self, pool):
-        """The RepeatTable of every directory of `pool` ([(directory, snapshot)]), from the tags of all of them."""
+        """The RepeatTable of every directory of `pool` ([(directory, snapshot)]), from the tags of all of them. An image
+        that is in several directories counts once (its captions are the first directory's)."""
         rows = [d._tag_rows(s) for d, s in pool]
-        joint = tag_balance.build_table(pa.concat_arrays([keys for keys, _ in rows]),
-                                        pa.concat_arrays([captions for _, captions in rows]), self.tag_balance)
+        keys = pa.concat_arrays([k for k, _ in rows])
+        captions = pa.concat_arrays([c for _, c in rows])
+        encoded = pc.dictionary_encode(keys)
+        if isinstance(encoded, pa.ChunkedArray):
+            encoded = encoded.combine_chunks()
+        if len(encoded.dictionary) == len(keys):
+            repeats = tag_balance.build_table(keys, captions, self.tag_balance)
+            joint, repeats = repeats, repeats.repeats
+        else:
+            indices = encoded.indices.to_numpy(zero_copy_only=False)
+            _, first, inverse = np.unique(indices, return_index=True, return_inverse=True)
+            joint = tag_balance.build_table(keys.take(pa.array(first)), captions.take(pa.array(first)), self.tag_balance)
+            repeats = joint.repeats[inverse]
         tables, start = [], 0
-        for keys, _ in rows:
-            tables.append(tag_balance.RepeatTable(keys, joint.repeats[start:start + len(keys)], dict(joint.report)))
-            start += len(keys)
+        for member_keys, _ in rows:
+            tables.append(tag_balance.RepeatTable(member_keys, repeats[start:start + len(member_keys)],
+                                                  dict(joint.report)))
+            start += len(member_keys)
         return tables
 
     def _load_tag_repeats(self, pool=None):
@@ -2791,7 +2841,8 @@ class DirectoryDataset:
             try:
                 table = tag_balance.RepeatTable.load(path)
                 table.report.pop('seconds', None)
-            except pa.ArrowInvalid:
+            except (pa.ArrowInvalid, KeyError, ValueError):
+                # A file that is not a table (cut short, other columns): not a volume problem, which an OSError is.
                 table = None
         if table is None:
             start = time.time()
@@ -2810,7 +2861,9 @@ class DirectoryDataset:
 
     def _store_tag_repeats(self, pool, table):
         try:
-            table.save(self._tag_repeats_path(pool))
+            path = self._tag_repeats_path(pool)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            table.save(path)
         except OSError as e:
             logger.warning(f'{self.path}: could not keep the tag balance of this dataset ({e}); it is computed again '
                            'at the next start.')
@@ -3773,6 +3826,7 @@ class Dataset:
             )
             directory_dataset._tag_pool_owned = True
             self.directory_datasets.append(directory_dataset)
+        check_pooled_tag_balance(self.directory_datasets)
         if 'max_ar_crop' in dataset_config and not any(
                 getattr(directory, 'ar_range', None) is not None and directory.ar_range['num_ar_buckets'] is None
                 and not ('num_ar_buckets' in directory.directory_config or 'max_ar_crop' in directory.directory_config)

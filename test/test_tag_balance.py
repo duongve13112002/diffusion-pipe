@@ -106,6 +106,68 @@ class TestRepeats:
         assert set(table.repeats.tolist()) == {1}
 
 
+class TestSettings:
+    @pytest.mark.parametrize('name, value', [
+        ('max_repeat', 2.5), ('max_repeat', float('nan')), ('max_repeat', 0), ('max_repeat', True),
+        ('max_growth', float('nan')), ('max_growth', float('inf')), ('max_growth', 0.5),
+        ('target_percentile', float('nan')), ('target_percentile', 101), ('min_tag_count', 0),
+        ('min_tag_count', 2.0)])
+    def test_bad_values_are_refused(self, name, value):
+        with pytest.raises(ValueError, match=name):
+            tb.TagBalanceSettings(**{name: value}).validate()
+
+    def test_75_and_75_point_0_are_one_setting(self):
+        assert tb.TagBalanceSettings(target_percentile=75).key() == tb.TagBalanceSettings(target_percentile=75.0).key()
+        assert tb.TagBalanceSettings(max_growth=2).key() == tb.TagBalanceSettings(max_growth=2.0).key()
+        assert tb.TagBalanceSettings(max_growth=2).key() != tb.TagBalanceSettings(max_growth=3).key()
+
+    def test_no_image_is_repeated_more_than_max_repeat(self):
+        table = table_for(four_rare_images(), max_repeat=3, max_growth=10.0, target_percentile=100)
+        assert table.repeats.max() <= 3 and table.report['max_repeat_used'] <= 3
+
+
+class TestGrowthIsAHardBound:
+    def test_the_epoch_is_never_longer_than_max_growth_even_on_small_datasets(self):
+        rng = np.random.default_rng(0)
+        worst = 0.0
+        for trial in range(200):
+            images = int(rng.integers(8, 40))
+            captions = [[', '.join(f'tag{j}' for j in range(6) if rng.random() < 0.9 / (1 + j))] or ['tag0']
+                        for _ in range(images)]
+            table = tb.build_table(pa.array([f'{trial}/{i}' for i in range(images)]),
+                                   pa.array(captions, type=pa.list_(pa.string())),
+                                   tb.TagBalanceSettings(max_growth=1.2, min_tag_count=2))
+            worst = max(worst, table.repeats.sum() / images / 1.2)
+        assert worst <= 1.0 + 1e-9
+
+
+class TestCaptionReading:
+    def test_chunked_and_large_string_captions_give_the_same_tags(self):
+        captions = [['a, b'], ['b, c'], ['a, c, d']] * 5
+        settings = tb.TagBalanceSettings(min_tag_count=1)
+        plain = tb.build_incidence(captions, settings)
+        small = pa.array(captions, type=pa.list_(pa.string()))
+        chunked = pa.chunked_array([small.slice(0, 6), small.slice(6)])
+        large = pa.array(captions, type=pa.large_list(pa.large_string()))
+        for other in (chunked, large, small):
+            incidence = tb.build_incidence(other, settings)
+            assert incidence.indptr.tolist() == plain.indptr.tolist()
+            assert sorted(incidence.vocabulary.to_pylist()) == sorted(plain.vocabulary.to_pylist())
+
+    @pytest.mark.parametrize('marker', ['Tags:', 'tags:', ' TAGS: ', 'Straße:', 'İx:'])
+    def test_the_marker_is_matched_as_training_matches_it(self, marker):
+        from utils.captions import split_tag_prefix
+        captions = [f'{marker} a, b', f'{marker.upper()} a, b', f'{marker.lower()}a, b', 'a, b', 'x' + marker + 'a',
+                    f'{marker}']
+        incidence = tb.build_incidence([[c] for c in captions], tb.TagBalanceSettings(prefix_tag_caption=marker))
+        assert incidence.counted_captions == sum(split_tag_prefix(c, marker)[1] for c in captions)
+
+    def test_tags_separated_by_a_bare_comma_are_reported(self):
+        table = table_for([['a,b,c,d'] for _ in range(20)])
+        lines = tb.describe('x', table.report, tb.TagBalanceSettings())
+        assert any(warning and 'without the space' in text for warning, text in lines)
+
+
 class TestSpreadOrder:
     def test_repeats_are_spread_apart(self):
         repeats = np.ones(1000, dtype=np.int64)
@@ -153,6 +215,19 @@ class TestRepeatTable:
         spec = pa.array([[None, 'a.png'], ['t.tar', 'a.png']], type=pa.list_(pa.string()))
         keys = tb.image_keys(spec)
         assert keys[0].as_py() != keys[1].as_py()
+
+    def test_digest_changes_with_the_keys(self):
+        repeats = np.array([1, 2, 3])
+        a = tb.RepeatTable(pa.array(['a', 'b', 'c']), repeats, {})
+        assert a.digest() != tb.RepeatTable(pa.array(['a', 'b', 'd']), repeats, {}).digest()
+        assert a.digest() == tb.RepeatTable(pa.array(['a', 'b', 'c']), repeats.copy(), {}).digest()
+
+    def test_a_failed_save_leaves_no_file_behind(self, tmp_path, monkeypatch):
+        import pyarrow.parquet as pq
+        monkeypatch.setattr(pq, 'write_table', lambda *a, **k: (_ for _ in ()).throw(OSError('disk full')))
+        with pytest.raises(OSError):
+            table_for(four_rare_images()).save(tmp_path / 't.parquet')
+        assert list(tmp_path.iterdir()) == []
 
     def test_digest_changes_with_the_repeats(self):
         a = table_for(four_rare_images(), max_growth=3.0)
@@ -338,6 +413,68 @@ class TestDataset:
         with pytest.raises(ValueError, match='tag_balance must be'):
             build(d, tag_balance='yes')
 
+    def test_an_eval_dataset_says_it_is_not_balanced(self, tmp_path, capsys):
+        dataset_module.DirectoryDataset(
+            {'path': str(make_dataset_dir(tmp_path / 'd')), 'size_buckets': [[64, 64, 1]], 'num_repeats': 1,
+             'tag_balance': True}, {'resolutions': [64]}, 'tag_balance_test', skip_dataset_validation=True,
+            eval_dataset=True)
+        assert 'tag_balance is ignored for an eval dataset' in capsys.readouterr().out
+
+    def test_changing_caption_augmentation_reads_the_stored_table(self, tmp_path, monkeypatch):
+        first = load(build(make_dataset_dir(tmp_path / 'd'), tag_balance=True))
+        digest = first.tag_repeat_table.digest()
+        close(first)
+        for variant in ({'cache_shuffle_num': 2, 'shuffle_tags': True}, {'caption_prefix': 'photo, '},
+                        {'tag_dropout_rate': 0.3, 'cache_shuffle_num': 2}):
+            again = build(tmp_path / 'd', tag_balance=True, **variant)
+            monkeypatch.setattr(again, '_compute_tag_repeats', lambda pool: pytest.fail('computed again'))
+            again.cache_metadata()
+            assert again.tag_repeat_table.digest() == digest
+            close(again)
+
+    def test_a_table_that_is_not_a_table_is_computed_again_and_a_volume_error_stops_the_run(self, tmp_path, monkeypatch):
+        first = load(build(make_dataset_dir(tmp_path / 'd'), tag_balance=True))
+        digest = first.tag_repeat_table.digest()
+        close(first)
+        stored = list(tmp_path.rglob('tag_balance_*.parquet'))
+        assert len(stored) == 1
+        stored[0].write_bytes(b'not parquet')
+        again = build(tmp_path / 'd', tag_balance=True)
+        again.cache_metadata(trust_cache=True)
+        assert again.tag_repeat_table.digest() == digest
+        close(again)
+        broken = build(tmp_path / 'd', tag_balance=True)
+        monkeypatch.setattr(tb.RepeatTable, 'load', classmethod(lambda cls, path: (_ for _ in ()).throw(OSError('io'))))
+        with pytest.raises(OSError):
+            broken.cache_metadata(trust_cache=True)
+        assert stored[0].exists()
+
+    def test_a_table_that_cannot_be_kept_is_used_anyway(self, tmp_path, monkeypatch, caplog):
+        monkeypatch.setattr(tb.RepeatTable, 'save', lambda self, path: (_ for _ in ()).throw(OSError('read-only')))
+        ds = build(make_dataset_dir(tmp_path / 'd'), tag_balance=True)
+        ds.cache_metadata()
+        assert ds.tag_repeat_table is not None
+        close(ds)
+
+    def test_the_fast_and_the_slow_reading_of_the_captions_agree(self, tmp_path):
+        ds = build(make_dataset_dir(tmp_path / 'd'), tag_balance=True)
+        ds.cache_metadata()
+        snapshot = ds._load_source_snapshot()
+        fast_keys, fast_captions = ds._tag_rows(snapshot)
+        ds.skip_empty_caption = True
+        slow_keys, slow_captions = ds._tag_rows(snapshot)
+        assert fast_keys.to_pylist() == slow_keys.to_pylist()
+        assert [c for c in fast_captions.to_pylist()] == [c for c in slow_captions.to_pylist()]
+        close(ds)
+
+    def test_non_latin_lines_are_not_counted_when_training_removes_them(self, tmp_path):
+        captions = ['common, rare\nкошка, собака' if i < 4 else 'common' for i in range(20)]
+        ds = build(make_dataset_dir(tmp_path / 'd', total=20, captions=captions), tag_balance=True,
+                   enable_remove_non_latin=True)
+        ds.cache_metadata()
+        assert ds.tag_repeat_table.report['tags'] == 2
+        close(ds)
+
     def test_global_settings_apply_to_every_directory(self, tmp_path):
         ds = build(make_dataset_dir(tmp_path / 'd'), global_settings={'tag_balance': True,
                                                                       'tag_balance_max_repeat': 3})
@@ -445,6 +582,17 @@ class TestScopeAll:
         with pytest.raises(ValueError, match='different tag_balance settings'):
             self.dataset(config).cache_metadata()
 
+    def test_the_same_path_in_two_entries_counts_its_images_once(self, tmp_path):
+        config = self.two_directories(tmp_path, 'all')
+        config['directory'][1] = dict(config['directory'][0], max_cached_captions=1)
+        ds = self.dataset(config)
+        ds.cache_metadata()
+        first, second = (d.tag_repeat_table for d in ds.directory_datasets)
+        assert first.report['images'] == 20 and second.report['images'] == 20
+        assert first.repeats.tolist() == second.repeats.tolist()
+        paths = list((tmp_path / 'a').rglob('tag_balance_*.parquet'))
+        assert len(paths) == 2
+
     def test_scope_must_be_known(self, tmp_path):
         with pytest.raises(ValueError, match='tag_balance_scope'):
             self.dataset(self.two_directories(tmp_path, 'dataset'))
@@ -493,7 +641,8 @@ class TestReportTool:
         d = make_dataset_dir(tmp_path / 'd')
         config = tmp_path / 'dataset.toml'
         config.write_text(f"resolutions = [64]\n[[directory]]\npath = '{d}'\nnum_repeats = 1\nsize_buckets = [[64, 64, 1]]\n")
-        tag_balance_report.main(['--dataset', str(config), '--model', 'tag_balance_test', '--max-repeat', '2'])
+        tag_balance_report.main(['--dataset', str(config), '--model', 'tag_balance_test',
+                                  '--round-to-multiple', '32', '--max-repeat', '2'])
         assert 'up to 2x' in capsys.readouterr().out
 
     def test_a_directory_it_cannot_balance_is_reported(self, tmp_path, capsys):
@@ -504,7 +653,8 @@ class TestReportTool:
         config = tmp_path / 'dataset.toml'
         config.write_text(f"resolutions = [64]\n[[directory]]\npath = '{d}'\nnum_repeats = 1\nsize_buckets = [[64, 64, 1]]\n"
                           "reuse_metadata_cache = false\n")
-        assert tag_balance_report.main(['--dataset', str(config), '--model', 'tag_balance_test']) == 1
+        assert tag_balance_report.main(['--dataset', str(config), '--model', 'tag_balance_test',
+                                        '--round-to-multiple', '32']) == 1
 
 
 class TestRanks:

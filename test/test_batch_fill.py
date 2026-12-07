@@ -51,10 +51,11 @@ class FakeSizeBucket:
                  size_bucket=(64, 64, 1), tag=''):
         self.size_bucket = size_bucket
         self.num_repeats = num_repeats
-        latents = []
-        for _ in range(captions_per_image):
+        latents, numbers = [], []
+        for caption in range(captions_per_image):
             latents.extend(range(num_images))
-        self.iteration_order = datasets.Dataset.from_dict({'latents_idx': latents})
+            numbers.extend([caption] * num_images)
+        self.iteration_order = datasets.Dataset.from_dict({'latents_idx': latents, 'caption_number': numbers})
         self.tag = tag
 
     def __len__(self):
@@ -178,6 +179,17 @@ class TestTierOrder:
         # 30 rows, batch 16, so 2 slots needed; all 10 rows are already in the final batch.
         assert bucket.fill_report['num_added'] == 2
         assert bucket.fill_report['num_masked'] == 2
+
+    def test_tag_balance_copies_are_repeats_too(self):
+        """The rows tag_balance repeats are rows of their own with the same image and caption: masked, as with num_repeats."""
+        by_rows = FakeSizeBucket(10)
+        by_rows.iteration_order = datasets.Dataset.from_dict({'latents_idx': list(range(10)) * 3,
+                                                              'caption_number': [0] * 30})
+        rows = build_bucket([by_rows], 16, batch_fill_strategy='fill', min_real_fraction=0.1)
+        copies = build_bucket([FakeSizeBucket(10, num_repeats=3)], 16, batch_fill_strategy='fill',
+                              min_real_fraction=0.1)
+        assert rows.fill_report['num_added'] == copies.fill_report['num_added'] == 2
+        assert rows.fill_report['num_masked'] == copies.fill_report['num_masked'] == 2
 
     def test_image_identity_includes_the_sub_dataset(self):
         """Two directories in one bucket both number their images from zero."""
