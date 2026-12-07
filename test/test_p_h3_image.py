@@ -786,6 +786,7 @@ def test_edit_and_text_to_image_directories_never_share_a_batch(monkeypatch):
     monkeypatch.setattr(dataset_module, 'ConcatenatedBatchedDataset', Bucket)
     ds = object.__new__(dataset_module.Dataset)
     ds.batch_fill = None
+    ds.conversation_sources = []
     ds.dataset_config = {}
     ds._report_batch_fill = lambda: None
     ds.directory_datasets = [

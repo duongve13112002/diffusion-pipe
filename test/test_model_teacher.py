@@ -928,9 +928,9 @@ def test_models_that_cannot_reuse_load_diffusion_model_have_their_own_teacher_lo
     classes = pipeline_classes()
     own = {n for n in BASE_MODELS if own_definition(classes, n, 'load_teacher_denoiser')}
     assert own == {'FluxPipeline', 'HiDreamPipeline', 'Lumina2Pipeline', 'SDXLPipeline', 'IrisPipeline',
-                   'WanPipeline', 'CosmosPredict2Pipeline'}
+                   'WanPipeline', 'CosmosPredict2Pipeline', 'BeersPipeline'}
     # The ones that read another attribute than the config's key set it first, then use the generic loader.
-    for name in ('IrisPipeline', 'WanPipeline', 'CosmosPredict2Pipeline'):
+    for name in ('IrisPipeline', 'WanPipeline', 'CosmosPredict2Pipeline', 'BeersPipeline'):
         assert 'super().load_teacher_denoiser(path)' in own_definition(classes, name, 'load_teacher_denoiser')
     # The ones whose denoiser is read in the constructor, or next to a text encoder, build a clone of the shell
     # (or a whole pipeline) before assigning on it.

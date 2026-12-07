@@ -389,6 +389,14 @@ class BeersPipeline(BasePipeline):
             p.original_name = name
         self.transformer = model
 
+    def load_teacher_denoiser(self, path):
+        # The checkpoint folder is read by the constructor into checkpoint_dir and raw_config; on the teacher's copy
+        # of the pipeline they point at the teacher's folder before the generic loader runs load_diffusion_model.
+        self.checkpoint_dir = resolve_checkpoint(path)
+        with open(self.checkpoint_dir / 'config.json') as f:
+            self.raw_config = json.load(f)
+        super().load_teacher_denoiser(path)
+
     def load_and_fuse_adapter(self, path):
         super().load_and_fuse_adapter(path)
         self._load_heads(path)

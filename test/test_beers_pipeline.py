@@ -462,6 +462,19 @@ def test_the_loss_of_a_batch_without_answers_stays_in_the_graph_of_the_last_stag
     assert x.grad is not None
 
 
+def test_a_teacher_path_reads_the_teachers_checkpoint_on_a_copy_of_the_pipeline(ckpt, monkeypatch, tmp_path):
+    path, _ = ckpt
+    pipe = fx.make_pipeline(path, monkeypatch)
+    other = tmp_path / 'teacher'
+    fx.write_checkpoint(other, seed=7)
+    student_weight = pipe.transformer.lm.norm.weight.detach().clone()
+    layers = pipe.make_teacher_layers(str(other))
+    teacher_norm = layers[-1].norm.weight
+    assert pipe.checkpoint_dir == path and pipe.transformer.lm.norm.weight.equal(student_weight)
+    reference = fx.make_pipeline(other, monkeypatch).transformer.lm.norm.weight
+    assert teacher_norm.equal(reference) and not teacher_norm.equal(student_weight)
+
+
 def test_text_loss_false_with_a_conversations_dataset_is_ignored_with_a_warning(ckpt, monkeypatch, tmp_path, capsys):
     dataset = tmp_path / 'dataset.toml'
     dataset.write_text("[[directory]]\nconversations = 'x.jsonl'\n")
