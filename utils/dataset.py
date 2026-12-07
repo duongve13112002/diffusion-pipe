@@ -1278,6 +1278,25 @@ def agree_on_kept(masks):
     return [None if mask is None else next(agreed) for mask in masks]
 
 
+def load_tag_repeats(directory_datasets):
+    """The tag balance of every directory that has it: each on its own tags, and the directories with
+    tag_balance_scope = "all" counted together as one dataset."""
+    balanced = [ds for ds in directory_datasets if ds.tag_balance is not None]
+    for ds in balanced:
+        if ds.tag_balance_scope == 'directory':
+            ds._load_tag_repeats()
+    pooled = [ds for ds in balanced if ds.tag_balance_scope == 'all']
+    for ds in pooled[1:]:
+        if ds.tag_balance != pooled[0].tag_balance:
+            raise ValueError(f'tag_balance_scope = "all": {pooled[0].path} and {ds.path} have different tag_balance '
+                             f'settings ({pooled[0].tag_balance} and {ds.tag_balance}); directories that count their tags '
+                             'together must have the same settings, delimiter and prefix_tag_caption.')
+    if pooled:
+        pool = [(ds, ds._load_source_snapshot()) for ds in pooled]
+        for ds in pooled:
+            ds._load_tag_repeats(pool)
+
+
 def agree_on_tag_repeats(digests):
     """Every data parallel rank must repeat the same images, or the buckets differ in length and the batches drift
     apart. `digests`: the RepeatTable.digest() of each directory (None where it is not balanced). Normally every rank
@@ -2445,7 +2464,10 @@ class DirectoryDataset:
 
         online_captions = directory_config.get('online_captions', dataset_config.get('online_captions', False))
         self.reuse_metadata_cache = directory_config['reuse_metadata_cache']
+        self.tag_balance_scope = 'directory'
         self.tag_balance = self._tag_balance_settings(directory_config, dataset_config, eval_dataset)
+        # True for the directories of a Dataset: it loads the repeats of the directories that pool their tags together.
+        self._tag_pool_owned = False
         # tag_balance.RepeatTable of this directory's images, set by cache_metadata; the size buckets read it.
         self.tag_repeat_table = None
         if online_captions and not self.reuse_metadata_cache:
@@ -2675,8 +2697,8 @@ class DirectoryDataset:
         os.replace(temporary, active)
         return datasets.load_from_disk(str(self.snapshot_path))
 
-    TAG_BALANCE_KEYS = ('tag_balance_max_repeat', 'tag_balance_min_tag_count', 'tag_balance_target_percentile',
-                        'tag_balance_max_growth')
+    TAG_BALANCE_KEYS = ('tag_balance_scope', 'tag_balance_max_repeat', 'tag_balance_min_tag_count',
+                        'tag_balance_target_percentile', 'tag_balance_max_growth')
 
     def _tag_balance_settings(self, directory_config, dataset_config, eval_dataset):
         """The tag_balance.TagBalanceSettings of this directory, or None when it is not balanced (see utils/tag_balance.py)."""
@@ -2698,6 +2720,11 @@ class DirectoryDataset:
                          'metadata snapshot of reuse_metadata_cache = true keeps, and this directory sets '
                          'reuse_metadata_cache = false.')
             return None
+        self.tag_balance_scope = setting('tag_balance_scope', 'directory')
+        if self.tag_balance_scope not in ('directory', 'all'):
+            raise ValueError(f'{directory_config["path"]}: tag_balance_scope must be "directory" (the tags of this '
+                             f'directory) or "all" (the tags of every directory with tag_balance_scope = "all"), got '
+                             f'{self.tag_balance_scope!r}')
         settings = tag_balance.TagBalanceSettings(
             max_repeat=setting('tag_balance_max_repeat', tag_balance.DEFAULTS['max_repeat']),
             min_tag_count=setting('tag_balance_min_tag_count', tag_balance.DEFAULTS['min_tag_count']),
@@ -2710,17 +2737,22 @@ class DirectoryDataset:
             raise ValueError(f'{directory_config["path"]}: {e}') from None
         return settings
 
-    def _tag_repeats_path(self, snapshot):
-        """Where the repeat table of this snapshot and these settings is kept. Everything that decides which captions an
-        image has before the shuffling, dropout and prefix of the cached variants is in the name; the caches of
-        latents and text embeddings are not, since a repeat only repeats a row of the iteration order."""
+    def _tag_caption_identity(self):
+        """What decides which captions an image has before the shuffling, dropout and prefix of the cached variants."""
+        return (self.multiline_captions, self.max_cached_captions, self.enable_remove_non_latin, self.skip_empty_caption,
+                self.require_non_latin_caption, self.layout_caption_format)
+
+    def _tag_repeats_path(self, pool):
+        """Where the repeat table of this directory is kept. `pool`: [(directory, its source snapshot)] counted together
+        (this directory alone with the default scope). Everything that decides the captions counted is in the name; the
+        caches of latents and text embeddings are not, since a repeat only repeats a row of the iteration order."""
         key = tag_balance.stable_hash(
-            self.tag_balance.key(), snapshot._fingerprint, len(snapshot), str(self.path), self.multiline_captions,
-            self.max_cached_captions, self.enable_remove_non_latin, self.skip_empty_caption,
-            self.require_non_latin_caption, self.layout_caption_format)
+            self.tag_balance.key(), str(self.path),
+            *[(str(d.path), d._tag_caption_identity(), s._fingerprint, len(s)) for d, s in pool])
         return self.cache_dir / 'metadata' / f'tag_balance_{key}.parquet'
 
-    def _compute_tag_repeats(self, snapshot):
+    def _tag_rows(self, snapshot):
+        """(image keys, caption lists) of the images of `snapshot` that the caption profile keeps."""
         keys, captions = [], []
         columns = ['image_spec', 'caption', '_caption_missing', '_caption_sidecar']
         for batch in snapshot.select_columns(columns).iter(batch_size=20000):
@@ -2730,12 +2762,25 @@ class DirectoryDataset:
                 if kept is not None:
                     keys.append(spec)
                     captions.append(kept)
-        keys = tag_balance.image_keys(pa.array(keys, type=pa.list_(pa.string())))
-        return tag_balance.build_table(keys, pa.array(captions, type=pa.list_(pa.string())), self.tag_balance)
+        return (tag_balance.image_keys(pa.array(keys, type=pa.list_(pa.string()))),
+                pa.array(captions, type=pa.list_(pa.string())))
 
-    def _load_tag_repeats(self):
-        snapshot = self._load_source_snapshot()
-        path = self._tag_repeats_path(snapshot)
+    def _compute_tag_repeats(self, pool):
+        """The RepeatTable of every directory of `pool` ([(directory, snapshot)]), from the tags of all of them."""
+        rows = [d._tag_rows(s) for d, s in pool]
+        joint = tag_balance.build_table(pa.concat_arrays([keys for keys, _ in rows]),
+                                        pa.concat_arrays([captions for _, captions in rows]), self.tag_balance)
+        tables, start = [], 0
+        for keys, _ in rows:
+            tables.append(tag_balance.RepeatTable(keys, joint.repeats[start:start + len(keys)], dict(joint.report)))
+            start += len(keys)
+        return tables
+
+    def _load_tag_repeats(self, pool=None):
+        """self.tag_repeat_table, from the stored table or computed now. `pool`: [(directory, snapshot)] that count their
+        tags together, this directory among them; it is computed for all of them and stored for each."""
+        pool = [(self, self._load_source_snapshot())] if pool is None else pool
+        path = self._tag_repeats_path(pool)
         if self.tag_repeat_table is not None and getattr(self, '_tag_repeats_path_loaded', None) == path:
             return
         table = None
@@ -2747,21 +2792,32 @@ class DirectoryDataset:
                 table = None
         if table is None:
             start = time.time()
-            table = self._compute_tag_repeats(snapshot)
-            table.report['seconds'] = round(time.time() - start, 1)
-            try:
-                table.save(path)
-            except OSError as e:
-                logger.warning(f'{self.path}: could not keep the tag balance of this dataset ({e}); it is computed again '
-                               'at the next start.')
+            tables = self._compute_tag_repeats(pool)
+            for (directory, _), computed in zip(pool, tables):
+                computed.report['seconds'] = round(time.time() - start, 1)
+                directory._store_tag_repeats(pool, computed)
+                if directory is not self:
+                    directory.tag_repeat_table = computed
+                    directory._tag_repeats_path_loaded = directory._tag_repeats_path(pool)
+            table = next(computed for (directory, _), computed in zip(pool, tables) if directory is self)
         self.tag_repeat_table = table
         self._tag_repeats_path_loaded = path
-        self._report_tag_repeats()
+        if pool[0][0] is self:
+            self._report_tag_repeats(pool)
 
-    def _report_tag_repeats(self):
+    def _store_tag_repeats(self, pool, table):
+        try:
+            table.save(self._tag_repeats_path(pool))
+        except OSError as e:
+            logger.warning(f'{self.path}: could not keep the tag balance of this dataset ({e}); it is computed again '
+                           'at the next start.')
+
+    def _report_tag_repeats(self, pool=None):
         if not is_main_process():
             return
-        for warning, text in tag_balance.describe(self.path, self.tag_repeat_table.report, self.tag_balance):
+        label = str(self.path) if not pool or len(pool) == 1 else (
+            f'{len(pool)} directories ({", ".join(str(d.path) for d, _ in pool)}), tags counted together')
+        for warning, text in tag_balance.describe(label, self.tag_repeat_table.report, self.tag_balance):
             if warning:
                 warn_ignored(text)
             else:
@@ -2979,7 +3035,7 @@ class DirectoryDataset:
                 )
         if self.layout_rewriter is not None:
             self._report_layout_captions()
-        if self.tag_balance is not None:
+        if self.tag_balance is not None and (self.tag_balance_scope == 'directory' or not self._tag_pool_owned):
             self._load_tag_repeats()
 
     def _report_layout_captions(self):
@@ -3712,6 +3768,7 @@ class Dataset:
                 augment=augment,
                 eval_dataset=not augment,
             )
+            directory_dataset._tag_pool_owned = True
             self.directory_datasets.append(directory_dataset)
         if 'max_ar_crop' in dataset_config and not any(
                 getattr(directory, 'ar_range', None) is not None and directory.ar_range['num_ar_buckets'] is None
@@ -3891,6 +3948,7 @@ class Dataset:
     def cache_metadata(self, regenerate_cache=False, trust_cache=False):
         for ds in self.directory_datasets:
             ds.cache_metadata(regenerate_cache=regenerate_cache, trust_cache=trust_cache)
+        load_tag_repeats(self.directory_datasets)
 
     def cached_masks(self):
         """One list of bucket masks per directory (DirectoryDataset.cached_masks), flattened."""

@@ -16,7 +16,6 @@ setting gives another stored table, nothing the run uses is changed.
 import argparse
 import copy
 import sys
-import time
 from pathlib import Path
 
 import toml
@@ -56,12 +55,14 @@ def main(argv=None):
 
     print('importing torch, datasets and ComfyUI (can take a minute on network storage)', file=sys.stderr, flush=True)
     force_comfy_cpu_if_needed()
-    from utils import tag_balance
-    from utils.dataset import DirectoryDataset
+    import utils.dataset as dataset_module
+    from utils.dataset import DirectoryDataset, load_tag_repeats
 
+    # No process group here: this process is the only one.
+    dataset_module.is_main_process = lambda *a, **k: True
     overrides = {'tag_balance_max_repeat': args.max_repeat, 'tag_balance_min_tag_count': args.min_tag_count,
                  'tag_balance_target_percentile': args.target_percentile, 'tag_balance_max_growth': args.max_growth}
-    failed = False
+    directories, failed = [], False
     for directory in dataset_config['directory']:
         if 'path' not in directory:
             continue
@@ -75,15 +76,10 @@ def main(argv=None):
             print(f'{directory["path"]}: tag_balance does not apply (see the warning above).')
             failed = True
             continue
-        print(f'{directory["path"]}: reading the captions', file=sys.stderr, flush=True)
-        start = time.time()
-        snapshot = ds._load_source_snapshot()
-        path = ds._tag_repeats_path(snapshot)
-        table = ds._compute_tag_repeats(snapshot)
-        table.report['seconds'] = time.time() - start
-        table.save(path)
-        for warning, text in tag_balance.describe(directory['path'], table.report, ds.tag_balance):
-            print(('WARNING: ' if warning else '') + text)
+        directories.append(ds)
+    print('reading the captions (the source scan of a directory the run has not scanned yet comes first)',
+          file=sys.stderr, flush=True)
+    load_tag_repeats(directories)
     return 1 if failed else 0
 
 

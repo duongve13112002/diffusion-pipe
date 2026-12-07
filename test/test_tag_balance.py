@@ -258,7 +258,7 @@ class TestDataset:
         digest = first.tag_repeat_table.digest()
         close(first)
         again = build(tmp_path / 'd', tag_balance=True)
-        monkeypatch.setattr(again, '_compute_tag_repeats', lambda snapshot: pytest.fail('computed again'))
+        monkeypatch.setattr(again, '_compute_tag_repeats', lambda pool: pytest.fail('computed again'))
         load(again, trust_cache=True)
         assert again.tag_repeat_table.digest() == digest
         close(again)
@@ -269,7 +269,7 @@ class TestDataset:
         other = build(tmp_path / 'd', tag_balance=True, tag_balance_max_repeat=2)
         calls = []
         original = other._compute_tag_repeats
-        monkeypatch.setattr(other, '_compute_tag_repeats', lambda snapshot: calls.append(1) or original(snapshot))
+        monkeypatch.setattr(other, '_compute_tag_repeats', lambda pool: calls.append(1) or original(pool))
         other.cache_metadata(trust_cache=True)
         other.cache_latents(None, trust_cache=True)
         other.cache_text_embeddings(None, 0)
@@ -345,6 +345,90 @@ def _agree(rank, world, init_file, digests):
     Path(f'{init_file}.{rank}').write_text(outcome)
 
 
+class TestScopeAll:
+    """tag_balance_scope = "all": the directories count their tags together, through a Dataset."""
+
+    @staticmethod
+    def two_directories(tmp_path, scope):
+        # `rare` is on 4 images of the first directory only; the second has 40 images without it.
+        first = make_dataset_dir(tmp_path / 'a', total=20, captions=[
+            ', '.join(['common'] + (['rare'] if i < 4 else [])) for i in range(20)])
+        second = make_dataset_dir(tmp_path / 'b', total=40, captions=['common'] * 40)
+        config = {'resolutions': [64], 'enable_ar_bucket': False, 'tag_balance': True, 'tag_balance_scope': scope,
+                  'tag_balance_max_growth': 3.0,
+                  'directory': [{'path': str(first), 'num_repeats': 1, 'size_buckets': [[64, 64, 1]]},
+                                {'path': str(second), 'num_repeats': 1, 'size_buckets': [[64, 64, 1]]}]}
+        return config
+
+    @staticmethod
+    def dataset(config):
+        from test.test_text_encoding_on_the_fly import Model
+        return dataset_module.Dataset(config, Model(cache_text_embeddings=False), skip_dataset_validation=True)
+
+    def test_a_pooled_dataset_counts_a_tag_over_all_its_directories(self, tmp_path):
+        pooled = self.dataset(self.two_directories(tmp_path / 'p', 'all'))
+        pooled.cache_metadata()
+        separate = self.dataset(self.two_directories(tmp_path / 's', 'directory'))
+        separate.cache_metadata()
+        # Alone, `rare` (4 of 20 images) is the rarest tag of the first directory; pooled the first directory has more
+        # reason to repeat it, the second directory has nothing to repeat either way.
+        pooled_first, pooled_second = (d.tag_repeat_table for d in pooled.directory_datasets)
+        separate_first, separate_second = (d.tag_repeat_table for d in separate.directory_datasets)
+        assert pooled_first.report == pooled_second.report
+        assert pooled_first.report['images'] == 60 and separate_first.report['images'] == 20
+        assert set(pooled_second.repeats.tolist()) == {1}
+        assert pooled_first.repeats[:4].min() >= separate_first.repeats[:4].min()
+        assert len(pooled_first.repeats) == 20 and len(pooled_second.repeats) == 40
+
+    def test_a_second_start_reads_every_directorys_stored_table(self, tmp_path, monkeypatch):
+        config = self.two_directories(tmp_path, 'all')
+        first = self.dataset(config)
+        first.cache_metadata()
+        digests = first.tag_repeat_digest
+        again = self.dataset(config)
+        for directory in again.directory_datasets:
+            monkeypatch.setattr(directory, '_compute_tag_repeats', lambda pool: pytest.fail('computed again'))
+        again.cache_metadata(trust_cache=True)
+        assert again.tag_repeat_digest == digests
+
+    def test_regenerating_after_a_source_change_computes_a_new_table(self, tmp_path):
+        config = self.two_directories(tmp_path, 'all')
+        first = self.dataset(config)
+        first.cache_metadata()
+        (tmp_path / 'b' / '000.txt').write_text('common, rare, other')
+        config = self.two_directories(tmp_path, 'all')
+        # the source files changed: a new snapshot is a new table, the old one stays where it was
+        second = self.dataset(config)
+        second.cache_metadata(regenerate_cache=True)
+        assert second.directory_datasets[0].tag_repeat_table.report['images'] == 60
+
+    def test_directories_that_pool_need_the_same_settings(self, tmp_path):
+        config = self.two_directories(tmp_path, 'all')
+        config['directory'][1]['tag_balance_max_repeat'] = 3
+        with pytest.raises(ValueError, match='different tag_balance settings'):
+            self.dataset(config).cache_metadata()
+
+    def test_scope_must_be_known(self, tmp_path):
+        with pytest.raises(ValueError, match='tag_balance_scope'):
+            self.dataset(self.two_directories(tmp_path, 'dataset'))
+
+    def test_a_directory_on_its_own_with_scope_all_is_balanced_alone(self, tmp_path):
+        ds = load(build(make_dataset_dir(tmp_path / 'd'), tag_balance=True, tag_balance_scope='all'))
+        assert ds.tag_repeat_table is not None
+        close(ds)
+
+    def test_the_report_tool_pools_them_too(self, tmp_path, capsys):
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'tools'))
+        import tag_balance_report
+        import toml
+        config = self.two_directories(tmp_path, 'all')
+        file = tmp_path / 'dataset.toml'
+        file.write_text(toml.dumps(config))
+        assert tag_balance_report.main(['--dataset', str(file), '--model', 'fake', '--round-to-multiple', '16']) == 0
+        assert '2 directories' in capsys.readouterr().out
+
+
 class TestReportTool:
     def test_the_report_is_what_a_run_with_the_same_settings_reads(self, tmp_path, capsys, monkeypatch):
         import sys
@@ -358,8 +442,9 @@ class TestReportTool:
                                         '--round-to-multiple', '32']) == 0
         out = capsys.readouterr().out
         assert '30 images' in out and 'repeated' in out
+        assert 'from the cache' not in out
         run = build(d, tag_balance=True, tag_balance_max_growth=3.0)
-        monkeypatch.setattr(run, '_compute_tag_repeats', lambda snapshot: pytest.fail('computed again'))
+        monkeypatch.setattr(run, '_compute_tag_repeats', lambda pool: pytest.fail('computed again'))
         run.cache_metadata(trust_cache=True)
         assert run.tag_repeat_table.report['images'] == 30 and 'seconds' not in run.tag_repeat_table.report
         close(run)
