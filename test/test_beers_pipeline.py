@@ -370,3 +370,106 @@ def test_an_untied_output_projection_is_carried_into_a_save_without_a_text_loss(
     index = json.loads((out / 'model.safetensors.index.json').read_text())
     assert 'lm_head.weight' in index['weight_map']
     fx.make_pipeline(out, monkeypatch, text_loss=False)
+
+
+def test_head_size_keys_on_a_beers_checkpoint_do_not_resize_its_heads(ckpt, monkeypatch, capsys):
+    path, _ = ckpt
+    pipe = fx.make_pipeline(path, monkeypatch, head_adaln_dim=16, head_high_layers=3)
+    assert pipe.beers_config.head.adaln_dim == fx.RAW['transfusion_config']['adaln_dim']
+    assert pipe.beers_config.head.frequency_embedding_size == fx.RAW['transfusion_config']['frequency_embedding_size']
+    out = capsys.readouterr().out
+    assert 'head_adaln_dim' in out and 'head_high_layers' in out
+
+
+def test_merged_adapters_leave_a_full_fine_tune_trainable(ckpt, monkeypatch, tmp_path):
+    path, _ = ckpt
+    pipe = fx.make_pipeline(path, monkeypatch)
+    adapter = {'type': 'lora', 'rank': 4, 'alpha': 4, 'dropout': 0.0, 'dtype': torch.float32}
+    pipe.config['adapter'] = adapter
+    pipe.configure_adapter(dict(adapter))
+    save = tmp_path / 'adapter'
+    save.mkdir()
+    state = {p.original_name.replace('.default', '').replace('.modules_to_save', ''): p.detach().clone()
+             for p in pipe.transformer.parameters() if p.requires_grad}
+    pipe.save_adapter(save, state)
+    merged = fx.make_pipeline(path, monkeypatch, merge_adapters=[str(save)])
+    frozen = [n for n, p in merged.transformer.named_parameters() if not p.requires_grad]
+    assert frozen and all('deepstack_merger_list' in n for n in frozen)
+
+
+def test_a_conversation_that_lost_its_answer_still_backpropagates(ckpt, monkeypatch, capsys):
+    path, _ = ckpt
+    pipe = fx.make_pipeline(path, monkeypatch, text_loss=True, max_length=24)
+    fragments = [('text', 'q' * 100, False), ('text', 'the answer', True)]
+    item = bd.conversation_item(pipe.encoder, {'fragments': fragments, 'images': [], 'sizes': []}, pipe.build_settings)
+    features, label = bd.collate([item])
+    assert not (features[6] != -100).any() if features[6].shape[1] else True
+    loss = pipe.get_loss_fn()(fx.run_layers(pipe.to_layers(), features), (*label, None))
+    loss.backward()
+    assert float(loss) == 0.0 and 'lost all of its answer' in capsys.readouterr().out
+
+
+def test_a_text_row_longer_than_max_length_trains_a_random_piece(ckpt, monkeypatch, capsys):
+    path, _ = ckpt
+    pipe = fx.make_pipeline(path, monkeypatch, text_loss=True, max_length=10)
+    seen = set()
+    for _ in range(40):
+        item = bd.conversation_item(pipe.encoder, {'text': 'abcdefghijklmnopqrstuvwxyz'}, pipe.build_settings)
+        assert len(item.seq) <= 10
+        seen.add(tuple(item.seq.ids))
+    assert len(seen) == 3
+    assert 'longer than max_length' in capsys.readouterr().out
+
+
+def test_every_stage_boundary_output_of_the_embedding_layer_has_a_gradient_path(ckpt, monkeypatch, tmp_path):
+    """An adapter run freezes the embeddings and the ViT's patch embedding: the layer's floating outputs must still be
+    part of a graph (DeepSpeed runs backward on each of them), for every kind of batch."""
+    path, _ = ckpt
+    pipe = fx.make_pipeline(path, monkeypatch, text_loss=True)
+    adapter = {'type': 'lora', 'rank': 4, 'alpha': 4, 'dropout': 0.0, 'dtype': torch.float32}
+    pipe.config['adapter'] = adapter
+    pipe.configure_adapter(dict(adapter))
+    first = pipe.to_layers()[0]
+    fragments = [('image', None, False), ('text', 'q', False), ('text', 'a', True)]
+    batches = [
+        pipe.prepare_inputs({'latents': u8(2, 3, 64, 64), 'caption': ['a', 'b'], 'mask': None})[0],
+        pipe.prepare_inputs({'conversation': [{'fragments': fragments, 'images': [u8(3, 64, 64)], 'sizes': [(64, 64)]}]},
+                            )[0],
+        pipe.prepare_inputs({'conversation': [{'text': 'hello'}]})[0],
+    ]
+    for features in batches:
+        out = first(features)
+        for index in (0, 6, 7, 8):
+            assert out[index].requires_grad, index
+
+
+def test_text_loss_false_with_a_conversations_dataset_is_ignored_with_a_warning(ckpt, monkeypatch, tmp_path, capsys):
+    dataset = tmp_path / 'dataset.toml'
+    dataset.write_text("[[directory]]\nconversations = 'x.jsonl'\n")
+    path, _ = ckpt
+    config = {'model': {'type': 'beers', 'transformer_path': str(path), 'dtype': torch.float32, 'text_loss': False},
+              'optimizer': {'lr': 1e-4}, 'reentrant_activation_checkpointing': False, 'dataset': str(dataset)}
+    monkeypatch.setattr('transformers.AutoTokenizer', fx.FakeTokenizer, raising=False)
+    pipe = beers.BeersPipeline(config)
+    assert pipe.has_text_loss is True and 'text_loss = false is ignored' in capsys.readouterr().out
+    config['dataset'] = str(tmp_path / 'missing.toml')
+    with pytest.raises(OSError):
+        beers.BeersPipeline(config)
+
+
+def test_an_evaluation_pass_never_drops_prompts_and_repeats_exactly(ckpt, monkeypatch):
+    path, _ = ckpt
+    pipe = fx.make_pipeline(path, monkeypatch, cfg_drop_rate=0.99, generation_instruction=True)
+    batch = {'latents': u8(4, 3, 64, 64), 'caption': ['a cat', 'b dog', 'c bird', 'd fox'], 'mask': None}
+
+    def build(seed):
+        torch.manual_seed(seed)
+        random.seed(seed)
+        features, label = pipe.prepare_inputs(dict(batch), timestep_quantile=0.5)
+        return features, label
+
+    a, b = build(0), build(0)
+    assert all(torch.equal(x, y) for x, y in zip(a[0], b[0])) and torch.equal(a[1][0], b[1][0])
+    assert all(len(set(row)) > 1 for row in a[0][0].tolist())
+    ids = a[0][0]
+    assert (ids[:, 0] == bm.IM_START_ID).all()

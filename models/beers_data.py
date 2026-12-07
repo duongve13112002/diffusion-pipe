@@ -29,6 +29,7 @@ NOISE_REF_TOKENS = 256
 NOISE_MAX_SCALE = 4.0
 SIGMA_LOSS_FLOOR = 0.05
 GRID_STEPS = 1000
+DEFAULT_UND_MAX_PIXELS = 4194304
 
 USER_ROLES = {'user', 'human'}
 ASSISTANT_ROLES = {'assistant', 'gpt', 'bot'}
@@ -72,9 +73,9 @@ def image_size(path, min_pixels, max_pixels):
 class DataSettings:
     """The [model] keys that shape what the data side builds."""
     und_min_pixels: int = 50176
-    und_max_pixels: int = 1048576
+    und_max_pixels: int = DEFAULT_UND_MAX_PIXELS
     max_length: int = 8192
-    text_chunk_chars: int = 32768
+    text_chunk_chars: int = 8192
 
 
 def _split_images(content, images_available):
@@ -213,8 +214,8 @@ class ConversationBucket:
         assert self.global_batch_size % data_parallel_world_size == 0
         self.batch_size = self.global_batch_size // data_parallel_world_size
         order = list(range(len(self.entries)))
-        repeats = max(1, int(self.num_repeats))
-        order = order * repeats
+        # As an image directory repeats its rows: int(rows * num_repeats) of them, the list read round again.
+        order = [order[i % len(order)] for i in range(max(1, int(len(order) * self.num_repeats)))]
         random.Random(0).shuffle(order)
         usable = len(order) // self.global_batch_size * self.global_batch_size
         if usable == 0 and int(os.environ.get('RANK', 0)) == 0:
@@ -417,11 +418,24 @@ def sampling_item(enc, tokens, grid, sigma, prompt='', instruction='', reference
     return item
 
 
+_WARNED = set()
+
+
+def _warn_once(message):
+    if message not in _WARNED:
+        _WARNED.add(message)
+        if int(os.environ.get('RANK', 0)) == 0:
+            print('WARNING:', message, flush=True)
+
+
 def conversation_item(enc, sample, settings):
     """An Item from a conversation sample of ConversationBucket (no diffusion target)."""
     if 'text' in sample:
         chunks = bs.text_chunks(enc, sample['text'], settings.max_length)
-        return Item(chunks[0])
+        if len(chunks) > 1:
+            _warn_once('a text row is longer than max_length tokens: each pass trains one random piece of it. Lower '
+                       'text_chunk_chars (characters per row) so that a row fits.')
+        return Item(random.choice(chunks))
     fragments = []
     sizes = iter(sample['sizes'])
     for kind, value, assistant in sample['fragments']:
@@ -431,6 +445,9 @@ def conversation_item(enc, sample, settings):
         else:
             fragments.append((kind, value, assistant))
     seq = bs.conversation(enc, fragments, settings.max_length, time=settings.und_time_token)
+    if not any(seq.trained):
+        _warn_once('a conversation lost all of its answer to max_length (the question and its images fill the sequence): '
+                   'it trains nothing. Raise max_length or lower und_max_pixels.')
     item = Item(seq)
     images = [image for image in sample['images']]
     for block, image in zip(seq.blocks, images):

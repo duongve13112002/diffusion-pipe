@@ -4428,6 +4428,8 @@ def describe_buckets(dataset):
         lines.append(f'{directory.path}: {total} files in {len(buckets)} buckets')
         for bucket in buckets:
             lines.append(f'  {_bucket_name(bucket)}: {len(bucket.metadata_dataset)}')
+    for source in getattr(dataset, 'conversation_sources', []):
+        lines.append(f'{source.name}: {len(source.entries)} conversation rows (not cached: read while training)')
     return lines
 
 

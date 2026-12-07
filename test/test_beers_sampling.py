@@ -90,3 +90,10 @@ def test_swapping_pixels_keeps_the_multiset_of_pixels():
     assert not torch.equal(tokens, swapped)
     assert torch.allclose(tokens.sum(), swapped.sum(), atol=1e-3)
     assert torch.equal(torch.sort(tokens.flatten()).values, torch.sort(swapped.flatten()).values)
+
+
+def test_image_guidance_alone_still_runs_both_branches():
+    out = run(cond=constant(0.3), uncond_fn=constant(-0.3), image_only_fn=constant(0.0), cfg_scale=1.0,
+              image_cfg_scale=1.5)
+    # uncond + image_cfg (image - uncond) + cfg (cond - image) = -0.3 + 1.5 * 0.3 + 1 * 0.3
+    torch.testing.assert_close(out, torch.full_like(out, 0.45), atol=1e-6, rtol=0)

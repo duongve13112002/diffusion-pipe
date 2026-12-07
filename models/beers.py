@@ -15,6 +15,7 @@ is cached, and cache_latents / cache_text_embeddings are off whatever the config
 """
 
 import copy
+import dataclasses
 import json
 import os
 import random
@@ -103,11 +104,8 @@ def dataset_files_of(config):
 def dataset_has_text_loss(config):
     """Whether a dataset of the run (training or eval) has a conversations directory."""
     for file in dataset_files_of(config):
-        try:
-            with open(file) as f:
-                data = toml.load(f)
-        except OSError:
-            continue
+        with open(file) as f:
+            data = toml.load(f)
         if any('conversations' in directory for directory in data.get('directory', [])):
             return True
     return False
@@ -184,12 +182,13 @@ class BeersPipeline(BasePipeline):
                            ('head_qk_norm', 'diffusion_head_qk_norm'), ('head_hi_bottleneck_dim', 'hi_bottleneck_dim')):
             if key in model_config:
                 head_overrides[field] = model_config[key]
-        if head_overrides and self.raw_config.get('model_type') == 'cheers_v2':
-            warn_ignored(f'[model] {", ".join(k for k in model_config if k.startswith("head_") and k.endswith(("layers", "dim", "norm")))}'
-                         ' are ignored: this checkpoint has its heads; they size the heads of a plain Qwen3-VL one.')
-            head_overrides = {}
         if 'head_adaln_dim' in model_config:
             head_overrides['frequency_embedding_size'] = model_config['head_adaln_dim']
+        if head_overrides and self.raw_config.get('model_type') == 'cheers_v2':
+            given = sorted(k for k in model_config if k.startswith('head_') and k != 'head_init_seed' and k != 'head_lr')
+            warn_ignored(f'[model] {", ".join(given)} are ignored: this checkpoint has its heads; they size the heads of '
+                         'a plain Qwen3-VL one.')
+            head_overrides = {}
         self.beers_config = bm.parse_config(self.raw_config, head_overrides)
         from transformers import AutoTokenizer
         self.tokenizer = AutoTokenizer.from_pretrained(str(self.checkpoint_dir))
@@ -216,14 +215,18 @@ class BeersPipeline(BasePipeline):
         self.text_loss_weight = float(model_config.get('text_loss_weight', 1.0))
         self.data_settings = bd.DataSettings(
             und_min_pixels=int(model_config.get('und_min_pixels', 50176)),
-            und_max_pixels=int(model_config.get('und_max_pixels', 1048576)),
+            und_max_pixels=int(model_config.get('und_max_pixels', bd.DEFAULT_UND_MAX_PIXELS)),
             max_length=self.build_settings.max_length,
-            text_chunk_chars=int(model_config.get('text_chunk_chars', 32768)),
+            text_chunk_chars=int(model_config.get('text_chunk_chars', self.build_settings.max_length)),
         )
         has_text = model_config.get('text_loss', 'auto')
         if has_text == 'auto':
             has_text = dataset_has_text_loss(config)
         self.has_text_loss = bool(has_text)
+        if not self.has_text_loss and dataset_has_text_loss(config):
+            warn_ignored('[model] text_loss = false is ignored: the dataset has a conversations directory, which trains the '
+                         'language-model loss.')
+            self.has_text_loss = True
         self.ce_chunk = int(model_config.get('text_loss_chunk', 2048))
 
         if adapter_targets := model_config.get('adapter_target_modules'):
@@ -380,6 +383,9 @@ class BeersPipeline(BasePipeline):
                     p.data = p.data.to(transformer_dtype)
         model.train()
         for name, p in model.named_parameters():
+            # Merging an adapter through peft freezes every parameter; a full fine-tune that starts from the merge trains
+            # them all (an adapter run freezes them again in configure_adapter).
+            p.requires_grad_('deepstack_merger_list' not in name)
             p.original_name = name
         self.transformer = model
 
@@ -481,18 +487,22 @@ class BeersPipeline(BasePipeline):
             return features, (*label, None)
         pixels = inputs['latents']
         count = len(pixels)
+        if timestep_quantile is not None:
+            # An evaluation pass sees every image in the same state each time: no dropped prompts, the first instruction.
+            settings = dataclasses.replace(settings, cfg_drop_rate=0.0, editing_cfg_drop_rate=0.0)
         sigmas = bd.draw_sigmas(count, settings, timestep_quantile)
         captions = inputs['caption']
         keys = [key for key in CONTROL_KEYS if key in inputs]
         items = []
         for i in range(count):
+            rng = random if timestep_quantile is None else random.Random(i)
             target = pixels[i]
             if keys:
                 references = [inputs[key][i] for key in keys]
                 items.append(bd.editing_item(self.encoder, target, references, captions[i], settings,
-                                             float(sigmas[i]), random))
+                                             float(sigmas[i]), rng))
             else:
-                items.append(bd.generation_item(self.encoder, target, captions[i], settings, float(sigmas[i]), random))
+                items.append(bd.generation_item(self.encoder, target, captions[i], settings, float(sigmas[i]), rng))
         mask = inputs.get('mask')
         if mask is not None:
             height, width = pixels[0].shape[-2:]

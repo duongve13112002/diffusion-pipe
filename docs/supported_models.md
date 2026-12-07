@@ -1526,7 +1526,7 @@ To try a trained model: [`tools/beers_inference.py`](#inference).
 
 Supported: LoRA, LoKr, DoRA, OPLoRA and full fine-tuning; all of `[fp8_training]` (Linear layers of the language model and
 the ViT, and attention; the heads, the time embedders and the mergers stay bf16); FlashAttention-3/4 (`attention`);
-buckets; block swap (adapters only, the language model's blocks); per-component learning rates; eval; sample previews;
+buckets; block swap (adapters only, the language model's blocks); per-component learning rates; eval (every prompt kept, the same instruction each time); `--test_sample`;
 pipeline parallelism (any split), data parallel, multi-node. Beers takes pixels and text as they are, so latents and text
 embeddings are never cached; `cache_latents`, `cache_text_embeddings`, `vae_path`, `flux_shift`, `sigmoid_scale` and the
 other keys that cannot apply are ignored with a warning naming them.
@@ -1558,8 +1558,17 @@ run PyTorch SDPA and are counted in the startup report.
 - `cfg_drop_rate`: with this probability a text-to-image prompt is dropped (the sequence is the bare image).
   `editing_cfg_drop_rate`: all text of an edit is dropped. They make classifier-free guidance work when sampling.
 - An edit target is written twice (noisy copy, clean copy), as in Beers; the clean copy shares the noisy one's positions.
-- An understanding image has a `<time>` token at sigma 0 (Beers-base, Beers-CPT) or none (Beers-SFT, plain Qwen3-VL):
-  `und_time_token`.
+- An understanding image has a `<time>` token at sigma 0 (what Beers' own inference does for every checkpoint, and the
+  default here) or none (the plain Qwen3-VL layout): `und_time_token`. Inference reads the same layout from the
+  checkpoint's kind (a Beers checkpoint: `<time>`; a plain Qwen3-VL: none), whatever the folder is called;
+  `--und-time-token` overrides it. Train and ask with the same one.
+- Loss balance: Beers divides each task's summed loss by its own fixed number of rows per step G (its `batch_schedule`:
+  stages 2 to 4 and SFT have 128 text / understanding rows and 384 text-to-image rows, stage 4's editing mix 128, 128 and 256
+  editing rows), so its weights act per row as `w / G`. Here every row of a step counts the same whatever its task, so copying
+  Beers' weights over-weights the images 2 to 3 times. To get Beers' balance between the tasks, make the weights proportional
+  to `w_beers / G`: text 1 : text to image 1 for stages 2 to 4 and SFT (`text_loss_weight = 1`, `diff_loss_weight = 1`), and
+  text 1 : text to image 5 : editing 2.5 for the editing stage (`diff_loss_weight = 5`, `edit_diff_loss_weight = 2.5`).
+  Only the ratios matter; the examples use the editing stage's.
 
 ### Pipeline parallelism, multi-GPU
 The embedding layer (token embeddings, the ViT, the time embedders) is the first stage's first layer, every decoder block
@@ -1582,7 +1591,7 @@ python -m tools.beers_inference edit --model ... --adapter /data/run/epoch10 --i
 python -m tools.beers_inference chat --model ... --image in.png --prompt "What is in this picture?"
 torchrun --nproc_per_node 4 -m tools.beers_inference t2i --model ... --prompts-file prompts.txt --output out/
 ```
-`--steps` (75), `--shift` (3), `--kappa` (0.35), `--cfg` (4), `--image-cfg` (edit, 1), `--ssg` (Self-Scheduled Guidance, 1 = off),
+`--steps` (75), `--shift` (3; 6 for an edit), `--kappa` (0.35), `--cfg` (4; 6 for an edit), `--image-cfg` (edit only, 1.25), `--ssg` (Self-Scheduled Guidance, 1 = off),
 `--seed`, `--num-images`. Text answers re-run the sequence for each token (no KV cache), which is fine for a short answer.
 
 ### All `[model]` options
@@ -1592,17 +1601,17 @@ torchrun --nproc_per_node 4 -m tools.beers_inference t2i --model ... --prompts-f
 | `dtype`, `transformer_dtype` | | Compute dtype; `transformer_dtype` stores the language model's and ViT's Linear weights in another (fp8 needs an adapter). Embeddings, the heads and norms stay in `dtype`. |
 | `generation_instruction` | `true` | The instruction before a text-to-image prompt: `true` (one of Beers' 22, at random), a string, or `false`. |
 | `cfg_drop_rate`, `editing_cfg_drop_rate` | `0.1`, `0.1` | See above. |
-| `diff_loss_weight`, `edit_diff_loss_weight`, `text_loss_weight` | `1`, `1`, `1` | Beers' stages use 3 or 5, 5, 1. |
+| `diff_loss_weight`, `edit_diff_loss_weight`, `text_loss_weight` | `1`, `1`, `1` | Weights of the text-to-image, editing and text losses; see the loss balance above (Beers' own yaml numbers do not carry over). |
 | `sigma_mean`, `sigma_std` | `0.8`, `0.8` | The noise-level distribution. |
 | `und_time_token` | `true` | `<time>` token on understanding images. |
-| `und_min_pixels`, `und_max_pixels` | `50176`, `1048576` | Scaling range of understanding images. |
+| `und_min_pixels`, `und_max_pixels` | `50176`, `4194304` | Scaling range of understanding images (Beers' stages used 4194304 as the upper limit). |
 | `max_length` | `8192` | Tokens of a sequence; conversations are cut there. |
-| `text_chunk_chars` | `32768` | Plain-text rows are cut into pieces of this many characters. |
-| `text_loss` | `'auto'` | Whether the run has a text loss (`auto`: a `conversations` directory exists in `dataset` or `eval_datasets`). It decides whether the output projection joins the last stage. |
+| `text_chunk_chars` | `max_length` | Plain-text rows are cut into pieces of this many characters. A piece that still has more than `max_length` tokens trains one random part of it each pass (a warning says so): lower this for text with few characters per token (code, Chinese). |
+| `text_loss` | `'auto'` | Whether the run has a text loss (`auto`: a `conversations` directory exists in `dataset` or `eval_datasets`; `false` with such a directory is ignored with a warning). It decides whether the output projection joins the last stage. |
 | `text_loss_chunk` | `2048` | Tokens of the cross entropy computed at once (the logits of a chunk are recomputed in backward). |
-| `language_model_lr`, `vision_lr`, `head_lr`, `lm_head_lr` | `lr` | Learning rate of each part (0 freezes it, and drops its optimizer state). `lm_head_lr` defaults to `language_model_lr`. |
+| `language_model_lr`, `vision_lr`, `head_lr`, `lm_head_lr` | `lr` | Learning rate of each part (0 freezes it, and drops its optimizer state). `lm_head_lr` defaults to `language_model_lr`. Beers' own stages trained the ViT at `1e-5` with `1e-4` for the rest (heads only, `1e-3`, in stage 1); the default is not that, set `vision_lr` for a full fine-tune. |
 | `head_low_layers`, `head_high_layers`, `head_post_layers`, `head_adaln_dim`, `head_qk_norm`, `head_hi_bottleneck_dim`, `head_init_seed` | | Size and seed of the new heads of a plain Qwen3-VL (a Beers checkpoint has its own: ignored with a warning). |
-| `sample_steps`, `sample_shift`, `sample_kappa`, `sample_cfg` | `75`, `3`, `0.35`, `4` | The sampler of `--test_sample` and previews. |
+| `sample_steps`, `sample_shift`, `sample_kappa`, `sample_cfg` | `75`, `3`, `0.35`, `4` | The sampler of `--test_sample` (text to image; `train.py` makes no other preview). |
 | `merge_adapters` | | Adapter folders merged into the weights at load. |
 | `adapter_target_modules` | `TextDecoderLayer`, `VisionBlock` | Module classes the adapter wraps. |
 | `allow_cudnn_attention` | `false` | cuDNN SDPA is off (its backward gave NaN for pixel-space transformers on H200). |

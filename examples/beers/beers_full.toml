@@ -24,9 +24,8 @@ dataloader_workers = 4
 type = 'beers'
 transformer_path = 'ernie-research/Beers-SFT'
 dtype = 'bfloat16'
-diff_loss_weight = 3.0
-edit_diff_loss_weight = 5.0
-und_time_token = false
+diff_loss_weight = 5.0
+edit_diff_loss_weight = 2.5
 # Beers' own learning rates: 1e-4 for the language model and the heads, 1e-5 for the ViT (0 freezes a group).
 language_model_lr = 1e-4
 vision_lr = 1e-5

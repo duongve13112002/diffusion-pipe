@@ -35,15 +35,15 @@ dtype = 'bfloat16'
 #generation_instruction = true
 cfg_drop_rate = 0.1            # text to image: the whole prompt is dropped (Beers: 0.1)
 editing_cfg_drop_rate = 0.1    # editing: all text is dropped, only the images stay
-# Loss weights: Beers uses 3 (stages 2, 3, SFT) or 5 (stage 4) for text to image, 5 for editing, 1 for text.
-diff_loss_weight = 3.0
-edit_diff_loss_weight = 5.0
+# Loss weights, in Beers' editing-stage balance (text 1 : text to image 5 : editing 2.5; see docs/supported_models.md#beers).
+diff_loss_weight = 5.0
+edit_diff_loss_weight = 2.5
 text_loss_weight = 1.0
-# Understanding images: with a <time> token (Beers-base / CPT) or as plain Qwen3-VL (Beers-SFT).
-und_time_token = false
-und_min_pixels = 50176
-und_max_pixels = 1048576
-# sample previews (--test_sample, eval images): Euler steps, shift, kappa and guidance of Beers' sampler
+# Understanding images carry a <time> token at sigma 0, as in Beers' own inference (false: plain Qwen3-VL layout).
+#und_time_token = true
+#und_min_pixels = 50176
+#und_max_pixels = 4194304
+# --test_sample (text to image): Euler steps, shift, kappa and guidance of Beers' sampler
 #sample_steps = 75
 #sample_shift = 3.0
 #sample_kappa = 0.35

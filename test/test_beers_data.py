@@ -220,3 +220,12 @@ def test_a_missing_conversation_file_or_an_empty_one_is_refused(tmp_path):
     (tmp_path / 'e.jsonl').write_text('\n')
     with pytest.raises(ValueError, match='no rows'):
         bd.ConversationBucket({'conversations': str(tmp_path / 'e.jsonl')}, {}, bd.DataSettings())
+
+
+@pytest.mark.parametrize('repeats, rows', [(1, 4), (0.5, 2), (2.5, 10)])
+def test_num_repeats_may_be_fractional_as_for_image_directories(tmp_path, repeats, rows):
+    file = tmp_path / 'rows.jsonl'
+    file.write_text('\n'.join(json.dumps({'text': f'row {i}'}) for i in range(4)) + '\n')
+    bucket = bd.ConversationBucket({'conversations': str(file), 'num_repeats': repeats}, {}, bd.DataSettings())
+    bucket.post_init(0, {None: 1}, 0, 1)
+    assert len(bucket.order) == rows

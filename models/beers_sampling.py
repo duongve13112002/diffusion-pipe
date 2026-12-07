@@ -47,10 +47,12 @@ def sample(cond_fn, h_patches, w_patches, generator, device, steps=DEFAULT_STEPS
     references and drops the text. Returns the final tokens [1, N, 768] in [-1, 1] (clamped)."""
     x = initial_noise(h_patches, w_patches, generator, device)
     sigmas = cheers_sigmas(steps, shift, kappa)
-    use_cfg = not math.isclose(cfg_scale, 1.0, abs_tol=1e-6)
+    # Guidance is on when either scale is not 1 (image guidance alone, with cfg_scale 1, still needs its two branches).
+    use_cfg = (not math.isclose(cfg_scale, 1.0, abs_tol=1e-6)
+               or (image_only_fn is not None and not math.isclose(image_cfg_scale, 1.0, abs_tol=1e-6)))
     use_ssg = not math.isclose(ssg_scale, 1.0, abs_tol=1e-6)
     if use_cfg and uncond_fn is None:
-        raise ValueError('cfg_scale != 1 needs the unconditional prediction')
+        raise ValueError('guidance needs the unconditional prediction (uncond_fn)')
     for index, sigma in enumerate(sigmas):
         t = torch.full((1,), sigma * 1000.0, device=device)
         cond = cond_fn(x, t)

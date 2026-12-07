@@ -25,6 +25,18 @@ def tie(out, *unused):
     return out
 
 
+def anchor_to(reference, *tensors):
+    """`tensors` with a zero that carries `reference`'s graph added to each that has none, so each is an output with a
+    gradient path. DeepSpeed runs backward on every floating output of a pipeline stage, and an output built from frozen
+    weights and data (an adapter run's embeddings, the ViT's patch embeddings, the constants of a batch without a target
+    image) would raise "does not require grad" there."""
+    zero = reference.reshape(-1)[:0].sum()
+    out = []
+    for tensor in tensors:
+        out.append(tensor if tensor.requires_grad or not torch.is_floating_point(tensor) else tensor + zero.to(tensor.dtype))
+    return out[0] if len(out) == 1 else tuple(out)
+
+
 class InitialLayer(nn.Module):
     """input_ids, positions, mask, pixels, grid, times, ce labels, ... -> hidden states and what the final layer reads."""
 
@@ -40,6 +52,9 @@ class InitialLayer(nn.Module):
     def forward(self, inputs):
         ids, position, mask, pixels, grid, times, ce, gen_idx, gen_hw, gen_block = inputs
         batch = ids.shape[0]
+        if torch.is_grad_enabled() and not pixels.requires_grad:
+            # The data is a leaf without a graph; the outputs below are anchored to it (see anchor_to).
+            pixels = pixels.detach().requires_grad_(True)
         emb = self.embed_tokens(ids)
         grid_list = grid.tolist()
         rows, vit_grid, spans = [], [], {}
@@ -82,6 +97,8 @@ class InitialLayer(nn.Module):
         else:
             t_low = t_high = emb.new_zeros(batch, self.cfg.head.adaln_dim)
             patch_feats = emb.new_zeros(batch, 0, width)
+        if torch.is_grad_enabled():
+            emb, patch_feats, t_low, t_high = anchor_to(pixels, emb, patch_feats, t_low, t_high)
         return make_contiguous(emb, position, mask, ce, gen_idx, gen_hw, patch_feats, t_low, t_high)
 
 
@@ -156,6 +173,11 @@ class FinalLayer(nn.Module):
         if int(count) > 0:
             ce_sum = chunked_cross_entropy(x[selected], self.lm_head_weight, ce[selected], self.ce_chunk)
         else:
-            ce_sum = x.new_zeros((), dtype=torch.float32)
+            # Still in the graph: a batch whose answers were all cut away (or a batch of images) has a loss that is a
+            # constant otherwise, and backward would refuse it.
+            ce_sum = x.reshape(-1)[:0].sum().float()
+        # The loss always reads ce_sum, so what the embedding layer sent and this layer does not otherwise consume gets
+        # its (zero) gradient through it, whichever kind of batch this is.
+        ce_sum = tie(ce_sum, t_low, t_high, patch_feats)
         pred = tie(pred, t_low, t_high, patch_feats)
         return pred, ce_sum.reshape(1).float(), count.reshape(1).float()

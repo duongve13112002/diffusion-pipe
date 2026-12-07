@@ -190,3 +190,15 @@ def test_the_last_stage_gets_the_first_stages_targets_for_every_task(tmp_path):
         assert a['x0'] == b['x0'] and a['weights'] == b['weights']
     assert any(any(w > 0 for row in a['weights'] for w in row) for a in first[:2])
     assert all(w == 0 for row in first[2]['weights'] for w in row)
+
+
+def test_metadata_only_lists_the_conversation_files(pipe, tmp_path):
+    images = make_images(tmp_path / 'images', 2)
+    file = write_rows(tmp_path / 'chat.jsonl', [{'text': 'abc'}, {'text': 'def'}])
+    config = {'resolutions': [64], 'enable_ar_bucket': False,
+              'directory': [{'path': str(images), 'num_repeats': 1, 'size_buckets': [[96, 64, 1]]},
+                            {'conversations': str(file), 'num_repeats': 1}]}
+    ds = dataset_util.Dataset(config, pipe)
+    ds.cache_metadata()
+    lines = dataset_util.describe_buckets(ds)
+    assert any('chat.jsonl: 2 conversation rows' in line for line in lines)

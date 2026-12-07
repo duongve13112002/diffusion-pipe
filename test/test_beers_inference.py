@@ -79,13 +79,37 @@ def test_answer_matches_the_full_forward(ckpt):
     assert first == (r.tokenizer.decode([token]) if token != inference.bm.IM_END_ID else '')
 
 
-def test_the_layout_of_understanding_images_follows_the_checkpoint_name(tmp_path, monkeypatch):
+def test_the_layout_of_understanding_images_follows_the_checkpoint_kind_not_its_name(tmp_path, monkeypatch):
     fx.write_checkpoint(tmp_path / 'Beers-SFT')
-    fx.write_checkpoint(tmp_path / 'Beers-CPT')
+    fx.write_checkpoint(tmp_path / 'qwen', raw=fx.raw_config(plain=True), heads=False)
     monkeypatch.setattr('transformers.AutoTokenizer', fx.FakeTokenizer, raising=False)
-    assert runner(tmp_path / 'Beers-SFT').und_time_token is False
-    assert runner(tmp_path / 'Beers-CPT').und_time_token is True
-    assert runner(tmp_path / 'Beers-SFT', und_time_token=True).und_time_token is True
+    assert runner(tmp_path / 'Beers-SFT').und_time_token is True
+    assert runner(tmp_path / 'qwen').und_time_token is False
+    assert runner(tmp_path / 'Beers-SFT', und_time_token=False).und_time_token is False
+
+
+def test_edits_and_text_to_image_default_to_their_own_sampler_settings(ckpt, monkeypatch):
+    r = runner(ckpt)
+    seen = []
+    real = inference.beers_sampling.sample
+
+    def spy(*args, **kwargs):
+        seen.append(kwargs)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(inference.beers_sampling, 'sample', spy)
+    r.generate_image('x', width=32, height=32, steps=1)
+    r.generate_image('x', [Image.new('RGB', (32, 32))], steps=1)
+    r.generate_image('x', [Image.new('RGB', (32, 32))], steps=1, shift=2.0, cfg=3.0, image_cfg=1.0)
+    keys = ('shift', 'cfg_scale', 'image_cfg_scale')
+    assert [tuple(k[x] for x in keys) for k in seen] == [(3.0, 4.0, 1.0), (6.0, 6.0, 1.25), (2.0, 3.0, 1.0)]
+
+
+def test_a_text_answer_stops_at_end_of_text_as_well(ckpt, monkeypatch):
+    r = runner(ckpt)
+    tokens = iter([1065, 151643, 1066, 1067])
+    monkeypatch.setattr(inference, 'pick_token', lambda *a, **k: next(tokens))
+    assert r.answer('x', max_new_tokens=4) == r.tokenizer.decode([1065])
 
 
 def test_an_adapter_is_merged_with_its_heads(ckpt, tmp_path, monkeypatch):
@@ -145,3 +169,31 @@ def test_an_edit_runs_the_image_only_branch_and_a_text_to_image_does_not(ckpt, m
     r.generate_image('x', width=32, height=32, steps=1)
     r.generate_image('x', [Image.new('RGB', (32, 32))], steps=1)
     assert seen[0]['image_only_fn'] is None and seen[1]['image_only_fn'] is not None
+
+
+def test_loading_needs_no_process_group(ckpt, tmp_path, monkeypatch):
+    """The tool runs without DeepSpeed's process group: asking it for a rank would fail."""
+    import models.base
+    import utils.common
+
+    def no_backend(*args, **kwargs):
+        raise AssertionError('DeepSpeed backend not set')
+
+    monkeypatch.setattr(utils.common, 'get_rank', no_backend)
+    monkeypatch.setattr(beers, 'is_main_process', utils.common.is_main_process)
+    monkeypatch.setattr(models.base, 'is_main_process', utils.common.is_main_process)
+    adapter = {'type': 'lora', 'rank': 4, 'alpha': 4, 'dropout': 0.0, 'dtype': torch.float32}
+    # an adapter saved by a pipeline built under the patched rank
+    monkeypatch.setattr(beers, 'is_main_process', lambda *a, **k: False)
+    monkeypatch.setattr(models.base, 'is_main_process', lambda *a, **k: False)
+    trained = fx.make_pipeline(ckpt, monkeypatch)
+    trained.config['adapter'] = adapter
+    trained.configure_adapter(dict(adapter))
+    save = tmp_path / 'adapter'
+    save.mkdir()
+    state = {p.original_name.replace('.default', '').replace('.modules_to_save', ''): p.detach().clone()
+             for p in trained.transformer.parameters() if p.requires_grad}
+    trained.save_adapter(save, state)
+    monkeypatch.setattr(beers, 'is_main_process', utils.common.is_main_process)
+    monkeypatch.setattr(models.base, 'is_main_process', utils.common.is_main_process)
+    runner(ckpt, adapter=save)

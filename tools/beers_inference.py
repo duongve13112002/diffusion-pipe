@@ -34,14 +34,26 @@ sys.path.insert(0, str(ROOT))
 
 from models import beers, beers_data as bd, beers_modeling as bm, beers_sampling  # noqa: E402
 
+EDIT_MAX_PIXELS = 1048576
+EDIT_DEFAULTS = {'shift': 6.0, 'cfg': 6.0, 'image_cfg': 1.25}
 DTYPES = {'bf16': torch.bfloat16, 'fp16': torch.float16, 'fp32': torch.float32}
+
+
+def use_launcher_rank():
+    """The loading code asks `is_main_process()`, which needs DeepSpeed's process group; the tool runs without one (each
+    torchrun process works alone), so it asks the launcher's environment instead."""
+    import models.base
+    from utils.common import launcher_rank
+    for module in (beers, models.base):
+        module.is_main_process = lambda: launcher_rank() == 0
 
 
 class Runner:
     """A Beers model on one device and the three things it does."""
 
     def __init__(self, model, adapter=None, device='cuda', dtype=torch.bfloat16, instruction=True, und_time_token=None,
-                 max_length=8192, und_min_pixels=50176, und_max_pixels=1048576):
+                 max_length=8192, und_min_pixels=50176, und_max_pixels=bd.DEFAULT_UND_MAX_PIXELS):
+        use_launcher_rank()
         config = {'model': {'type': 'beers', 'transformer_path': str(model), 'dtype': dtype, 'text_loss': False,
                             'generation_instruction': instruction, 'max_length': max_length,
                             'und_min_pixels': und_min_pixels, 'und_max_pixels': und_max_pixels,
@@ -60,10 +72,10 @@ class Runner:
         self.tokenizer = self.pipe.tokenizer
         self.settings = self.pipe.build_settings
         self.data = self.pipe.data_settings
-        name = str(model).lower()
-        # The supervised fine-tuning stage reads understanding images in the plain Qwen3-VL layout; the earlier stages
-        # put a <time> token (at 0) in front of every image.
-        self.und_time_token = ('sft' not in name) if und_time_token is None else und_time_token
+        # Beers' own inference puts a <time> token (at 0) in front of every understanding image; a plain Qwen3-VL has no
+        # trained time embedder, so it reads its images as Qwen does. Training uses the same rule ([model] und_time_token).
+        trained_heads = self.pipe.raw_config.get('model_type') == 'cheers_v2'
+        self.und_time_token = trained_heads if und_time_token is None else und_time_token
         tied = self.pipe.beers_config.text.tie_word_embeddings
         self.lm_head = (self.pipe.transformer.lm.embed_tokens if tied else self.pipe.transformer.lm_head).weight
 
@@ -97,16 +109,22 @@ class Runner:
         return torch.frombuffer(bytearray(image.tobytes()), dtype=torch.uint8).view(h, w, 3).permute(2, 0, 1).contiguous()
 
     def generate_image(self, prompt, references=(), width=None, height=None, seed=0, steps=beers_sampling.DEFAULT_STEPS,
-                       shift=beers_sampling.DEFAULT_SHIFT, kappa=beers_sampling.DEFAULT_KAPPA,
-                       cfg=beers_sampling.DEFAULT_CFG, image_cfg=1.0, ssg=1.0, callback=None):
+                       shift=None, kappa=beers_sampling.DEFAULT_KAPPA, cfg=None, image_cfg=None, ssg=1.0, callback=None):
         """One image: text to image without references, editing with them. Returns a PIL image.
 
         cfg guides toward the prompt; for an edit it is applied against the prediction that keeps only the references,
         and image_cfg > 1 adds guidance toward the references against the bare prediction (InstructPix2Pix's two scales).
-        ssg > 1 turns on Self-Scheduled Guidance (the prediction is pushed away from the one for a pixel-swapped image)."""
-        # As in training, the references are scaled to fit the target's area (they are never enlarged).
-        limit = width * height if width and height else self.data.und_max_pixels
+        ssg > 1 turns on Self-Scheduled Guidance (the prediction is pushed away from the one for a pixel-swapped image).
+        shift, cfg and image_cfg left out are Beers' own defaults for the task: 3, 4 (and no image guidance) for text to
+        image, 6, 6 and 1.25 for editing."""
+        # As in training, the references are scaled to fit the target's area (they are never enlarged); the target's own
+        # size, when not given, is the first reference's within the generation range.
+        limit = width * height if width and height else EDIT_MAX_PIXELS
         references = [self.load_reference(r, 0, limit) for r in references]
+        edit = bool(references)
+        shift = shift if shift is not None else (EDIT_DEFAULTS['shift'] if edit else beers_sampling.DEFAULT_SHIFT)
+        cfg = cfg if cfg is not None else (EDIT_DEFAULTS['cfg'] if edit else beers_sampling.DEFAULT_CFG)
+        image_cfg = image_cfg if image_cfg is not None else (EDIT_DEFAULTS['image_cfg'] if edit else 1.0)
         if references and (width is None or height is None):
             height, width = references[0].shape[-2:]
         height, width = height or 1024, width or 1024
@@ -120,7 +138,6 @@ class Runner:
             return self._predict(lambda x, sigma: bd.sampling_item(
                 self.encoder, x, (hp, wp), sigma, prompt, instruction, references, drop=drop))
 
-        edit = bool(references)
         tokens = beers_sampling.sample(
             branch('none'), hp, wp, generator, 'cpu', steps=steps, shift=shift, kappa=kappa, cfg_scale=cfg,
             uncond_fn=branch('all'), image_only_fn=branch('text') if edit else None, image_cfg_scale=image_cfg,
@@ -133,7 +150,7 @@ class Runner:
         images = [self.load_reference(i, self.data.und_min_pixels, self.data.und_max_pixels) for i in images]
         generator = torch.Generator().manual_seed(seed)
         item = bd.prompt_item(self.encoder, prompt, images, time=self.und_time_token, max_length=self.settings.max_length)
-        stop = {bm.IM_END_ID}
+        stop = {bm.IM_END_ID, bd.PAD_ID}
         produced = []
         for _ in range(max_new_tokens):
             out, final = self._run([item])
@@ -190,10 +207,10 @@ def build_parser():
     parser.add_argument('--width', type=int, help='multiple of 32; for an edit the first image\'s width by default')
     parser.add_argument('--height', type=int)
     parser.add_argument('--steps', type=int, default=beers_sampling.DEFAULT_STEPS)
-    parser.add_argument('--shift', type=float, default=beers_sampling.DEFAULT_SHIFT)
+    parser.add_argument('--shift', type=float, help='default: 3 for t2i, 6 for edit')
     parser.add_argument('--kappa', type=float, default=beers_sampling.DEFAULT_KAPPA)
-    parser.add_argument('--cfg', type=float, default=beers_sampling.DEFAULT_CFG)
-    parser.add_argument('--image-cfg', type=float, default=1.0, help='edit: guidance toward the reference images')
+    parser.add_argument('--cfg', type=float, help='guidance toward the prompt. default: 4 for t2i, 6 for edit')
+    parser.add_argument('--image-cfg', type=float, help='edit: guidance toward the reference images (default 1.25)')
     parser.add_argument('--ssg', type=float, default=1.0, help='Self-Scheduled Guidance scale (1 = off)')
     parser.add_argument('--no-instruction', action='store_true',
                         help='t2i: leave the generation instruction ("Generate an image: ...") out of the prompt')
@@ -201,7 +218,8 @@ def build_parser():
     parser.add_argument('--temperature', type=float, default=0.0, help='chat: 0 is greedy')
     parser.add_argument('--top-p', type=float, default=1.0)
     parser.add_argument('--und-time-token', choices=['auto', 'yes', 'no'], default='auto',
-                        help='chat: images with a <time> token (Beers-base/CPT) or the plain Qwen layout (Beers-SFT)')
+                        help='chat: images with a <time> token (default for a Beers checkpoint) or the plain Qwen3-VL layout (default for a '
+                             'plain Qwen3-VL). Use what the model was trained with.')
     return parser
 
 
