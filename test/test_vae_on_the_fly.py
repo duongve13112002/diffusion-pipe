@@ -465,6 +465,28 @@ def test_random_flip_is_the_mirror_image_of_each_sample_and_flips_the_mask_too(t
     assert flips == {True, False}
 
 
+def test_an_image_with_a_json_caption_is_never_flipped_or_cropped(tmp_path, capsys):
+    images = make_images(tmp_path / 'images', 4)
+    boxes = '{"summary": {"caption": "a cat"}, "items": [{"bbox": [0, 0, 10, 10]}], "color_palette": ["#ff0000"]}'
+    (images / '0.txt').write_text(boxes)
+    (images / '1.txt').write_text(boxes.replace('cat', 'dog'))
+    seen = {}
+    for epoch in range(1, 15):
+        ds = dataset_util.Dataset(dataset_config(images, random_crop=True, random_flip=True), Model(cache_latents=False))
+        ds.cache_metadata()
+        ds.cache_latents(None)
+        ds.post_init(0, 1, {None: 4}, 1, {None: 4})
+        ds.set_epoch(epoch)
+        batch = ds[0]
+        for caption, pixels in zip(batch['caption'], batch[PIXELS_KEY]):
+            seen.setdefault(caption, []).append(pixels)
+    for caption, versions in seen.items():
+        same = all(torch.equal(v, versions[0]) for v in versions)
+        assert same is caption.startswith('{'), caption
+    assert sum(c.startswith('{') for c in seen) == 2
+    assert 'not applied to an image that has a JSON caption' in capsys.readouterr().out
+
+
 def test_a_mask_is_flipped_with_its_image(tmp_path):
     images = make_images(tmp_path / 'images', 2)
     masks = tmp_path / 'masks'

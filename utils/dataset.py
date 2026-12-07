@@ -1157,6 +1157,22 @@ class OnTheFlyMediaDataset:
     def __getitem__(self, idx):
         return self.sample(idx, idx)
 
+    def _has_json_caption(self, idx, row):
+        """Whether one of the captions the image can be trained with is a JSON object (a layout caption with boxes, a
+        palette, a region list...). A crop or a flip would change the picture without changing what the JSON says about
+        it, so that image is never augmented, whatever the model: said once."""
+        flags = self.__dict__.setdefault('_json_caption_flags', {})
+        flag = flags.get(idx)
+        if flag is None:
+            captions = row['caption']
+            captions = [captions] if isinstance(captions, str) else (captions or [])
+            flag = flags[idx] = any(is_layout_caption(c) for c in captions)
+            if flag:
+                warn_ignored('random_crop / random_flip are not applied to an image that has a JSON caption (boxes, '
+                             'a color palette or any other structured description): the caption would no longer '
+                             'describe the cropped or mirrored picture.')
+        return flag
+
     def _rng(self, image_spec, draw):
         # One per (image, epoch, draw): the same on every rank and after a resume, different on every pass.
         digest = hashlib.md5(repr((tuple(image_spec), self.epoch, int(draw))).encode()).digest()
@@ -1170,7 +1186,7 @@ class OnTheFlyMediaDataset:
             # Nothing of this sample is read here but its caption: the latents come from another stage.
             return {PIXELS_KEY: torch.zeros(1, dtype=torch.uint8), 'mask': None,
                     'image_spec': row['image_spec'], 'caption': row['caption']}
-        rng = self._rng(row['image_spec'], draw) if self.augments else None
+        rng = self._rng(row['image_spec'], draw) if self.augments and not self._has_json_caption(idx, row) else None
         crop = rng is not None and self.random_crop and hasattr(self.media_loader, 'centering')
         if crop:
             self.media_loader.centering = (rng.random(), rng.random())
