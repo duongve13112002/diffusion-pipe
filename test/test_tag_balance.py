@@ -62,6 +62,12 @@ class TestRepeats:
         assert table.repeats.mean() <= 1.5 + 0.02
         assert table.repeats.max() <= 8
 
+    def test_a_tag_counts_an_image_once_however_often_it_is_written(self):
+        # `rare` is on 3 images, written three times in each: still fewer than min_tag_count images
+        captions = [['rare, rare, rare, common', 'rare, common'] if i < 3 else ['common'] for i in range(20)]
+        table = table_for(captions, min_tag_count=4)
+        assert table.report['eligible_tags'] == 1 and set(table.repeats.tolist()) == {1}
+
     def test_the_epoch_does_not_depend_on_the_order_of_the_images(self):
         captions = four_rare_images()
         order = list(range(len(captions)))[::-1]
@@ -426,8 +432,12 @@ class TestScopeAll:
         config = self.two_directories(tmp_path, 'all')
         # the source files changed: a new snapshot is a new table, the old one stays where it was
         second = self.dataset(config)
+        computed = []
+        for directory in second.directory_datasets:
+            original = directory._compute_tag_repeats
+            directory._compute_tag_repeats = lambda pool, original=original: computed.append(1) or original(pool)
         second.cache_metadata(regenerate_cache=True)
-        assert second.directory_datasets[0].tag_repeat_table.report['images'] == 60
+        assert computed and second.directory_datasets[0].tag_repeat_table.report['images'] == 60
 
     def test_directories_that_pool_need_the_same_settings(self, tmp_path):
         config = self.two_directories(tmp_path, 'all')
