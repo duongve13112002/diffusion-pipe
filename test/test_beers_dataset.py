@@ -143,6 +143,16 @@ def test_conversation_directory_with_images_and_text(pipe, tmp_path):
         assert features[7].shape[1] == 0
 
 
+def test_a_conversations_table_says_it_ignores_tag_balance(pipe, tmp_path, capsys):
+    file = write_rows(tmp_path / 'chat.jsonl', [{'conversations': [{'role': 'user', 'content': 'hi'},
+                                                                  {'role': 'assistant', 'content': 'hello there'}]}])
+    config = {'directory': [{'conversations': str(file), 'num_repeats': 1, 'tag_balance': True,
+                             'tag_balance_max_repeat': 4}], 'global_batch_size_image': 1}
+    read_batches(pipe, config)
+    out = capsys.readouterr().out
+    assert 'tag_balance, tag_balance_max_repeat ignored' in out and 'no tag captions' in out
+
+
 def test_the_three_kinds_of_directory_together(pipe, tmp_path):
     images = make_images(tmp_path / 'images', 2)
     file = write_rows(tmp_path / 'chat.jsonl', [{'text': 'abc def ghi'}, {'text': 'jkl mno'}])

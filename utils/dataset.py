@@ -3862,6 +3862,10 @@ class Dataset:
                 if make_source is None:
                     raise ValueError(f"the directory with conversations = {directory_config['conversations']!r}: "
                                      f'{self.model_name} has no conversation (understanding / text) training')
+                given = [k for k in ('tag_balance', *DirectoryDataset.TAG_BALANCE_KEYS) if k in directory_config]
+                if given:
+                    warn_ignored(f"{directory_config['conversations']}: {', '.join(given)} ignored: a conversations "
+                                 'table has no tag captions to balance.')
                 self.conversation_sources.append(make_source(directory_config, dataset_config))
                 continue
             directory_dataset = DirectoryDataset(
