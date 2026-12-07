@@ -81,6 +81,34 @@ def test_text_to_image_directory(pipe, tmp_path):
         assert features[7].shape[1] == 6
 
 
+def test_random_flip_is_drawn_again_every_epoch_and_is_off_by_default(pipe, tmp_path):
+    images = make_images(tmp_path / 'images', 8)
+    directory = {'path': str(images), 'num_repeats': 1, 'size_buckets': [[96, 64, 1]]}
+    encoder = VaeOnTheFly(pipe, 1)
+
+    def epoch_pixels(config, epoch):
+        ds, _ = read_batches(pipe, config)
+        ds.set_epoch(epoch)
+        return torch.cat([encoder(ds[k])['latents'] for k in range(len(ds))])
+
+    plain = {'resolutions': [64], 'enable_ar_bucket': False, 'directory': [dict(directory)]}
+    assert torch.equal(epoch_pixels(plain, 1), epoch_pixels(plain, 2))
+    flipped = {'resolutions': [64], 'enable_ar_bucket': False, 'directory': [dict(directory, random_flip=True)]}
+    first, second = epoch_pixels(flipped, 1), epoch_pixels(flipped, 2)
+    assert not torch.equal(first, second)
+    assert all(torch.equal(a, b) or torch.equal(a, b.flip(-1)) for a, b in zip(first, second))
+
+
+def test_random_flip_is_ignored_with_a_warning_for_editing_directories(pipe, tmp_path, capsys):
+    images = make_images(tmp_path / 'images', 4)
+    references = make_images(tmp_path / 'refs', 4, size=(32, 64), seed=1, captions=False)
+    config = {'resolutions': [64], 'enable_ar_bucket': False,
+              'directory': [{'path': str(images), 'control_path': str(references), 'num_repeats': 1,
+                             'size_buckets': [[96, 64, 1]], 'random_flip': True}]}
+    ds, _ = read_batches(pipe, config)
+    assert not ds.buckets[0].augments_pixels and 'random_flip ignored' in capsys.readouterr().out
+
+
 def test_editing_directory_reads_the_references_at_their_own_size(pipe, tmp_path):
     images = make_images(tmp_path / 'images', 4)
     references = make_images(tmp_path / 'refs', 4, size=(32, 64), seed=1, captions=False)
