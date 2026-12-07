@@ -3523,7 +3523,17 @@ class Dataset:
         # cache_text_embeddings = false on a model that cannot encode its captions itself.
         encode_text_in_loader = encodes_text_in_loader(model)
         self.directory_datasets = []
+        # [[directory]] tables with `conversations = "rows.jsonl"` (image understanding and text data, for a model that
+        # trains on them) are not image directories: the model builds their batches itself.
+        self.conversation_sources = []
         for directory_config in dataset_config['directory']:
+            if 'conversations' in directory_config:
+                make_source = getattr(model, 'conversation_source', None)
+                if make_source is None:
+                    raise ValueError(f"the directory with conversations = {directory_config['conversations']!r}: "
+                                     f'{self.model_name} has no conversation (understanding / text) training')
+                self.conversation_sources.append(make_source(directory_config, dataset_config))
+                continue
             directory_dataset = DirectoryDataset(
                 directory_config,
                 dataset_config,
@@ -3572,6 +3582,7 @@ class Dataset:
         self.buckets = []
         for datasets in datasets_by_size_bucket.values():
             self.buckets.append(ConcatenatedBatchedDataset(datasets))
+        self.buckets.extend(self.conversation_sources)
 
         for bucket in self.buckets:
             bucket.post_init(global_batch_size, global_batch_size_image, data_parallel_rank,

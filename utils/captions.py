@@ -291,6 +291,9 @@ def enumerate_captions(dataset_config, apply_num_repeats=False, apply_shuffle=Tr
 
     captions = []
     for directory_config in dataset_config['directory']:
+        if 'conversations' in directory_config:
+            continue  # understanding / text rows, not a directory of captioned images
+
         def setting(key, default):
             return directory_config.get(key, dataset_config.get(key, default))
 

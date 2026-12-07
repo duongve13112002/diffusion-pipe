@@ -33,6 +33,7 @@ IM_END_ID = 151645
 EOS_ID = 151645
 PIXEL_TOKEN_DIM = 3 * 16 * 16
 SIGMA_MIN = 0.003 / 1.002
+HEAD_PREFIXES = ('time_token.', 'cheers_time_embeddings.', 'diffusion_head_', 'cheers_hi_gate.')
 
 
 @dataclass
@@ -484,6 +485,15 @@ class DoubleTimestepEmbedder(nn.Module):
         self.low_fc2 = nn.Linear(size, size)
         self.high_fc1 = nn.Linear(size, size)
         self.high_fc2 = nn.Linear(size, size)
+        self.reset_parameters()
+
+    def reset_parameters(self):
+        for fc in (self.low_fc1, self.high_fc1):
+            nn.init.normal_(fc.weight, std=0.02)
+            nn.init.zeros_(fc.bias)
+        for fc in (self.low_fc2, self.high_fc2):
+            nn.init.zeros_(fc.weight)
+            nn.init.zeros_(fc.bias)
 
     def forward(self, t):
         freq = timestep_embedding(t.reshape(-1), self.size, self.max_period).to(self.low_fc1.weight.dtype)
@@ -672,7 +682,46 @@ class BeersModel(nn.Module):
         return self.model.visual
 
     def head_parameter_prefixes(self):
-        return ('time_token.', 'cheers_time_embeddings.', 'diffusion_head_', 'cheers_hi_gate.')
+        return HEAD_PREFIXES
+
+    @torch.no_grad()
+    def init_heads(self, seed=0):
+        """The initial values of heads a plain Qwen3-VL checkpoint does not have: normal(0, 0.02) weights and zero
+        biases in the linear layers (the time embedders' and the gate's own zero-initialised outputs kept), ones in
+        the norms. With the zero-initialised gate the first outputs depend on the low head alone."""
+        generator = torch.Generator().manual_seed(seed)
+        for prefix in self.head_parameter_prefixes():
+            for name, module in self.named_modules():
+                if not (name + '.').startswith(prefix):
+                    continue
+                if isinstance(module, nn.Linear):
+                    module.weight.copy_(torch.randn(module.weight.shape, generator=generator) * 0.02)
+                    if module.bias is not None:
+                        module.bias.zero_()
+                elif isinstance(module, (HeadRMSNorm, nn.LayerNorm)):
+                    module.weight.fill_(1.0)
+                    if getattr(module, 'bias', None) is not None:
+                        module.bias.zero_()
+        for module in (self.cheers_time_embeddings, self.cheers_hi_gate):
+            for fc in ('low_fc2', 'high_fc2', 'gate_fc2'):
+                if hasattr(module, fc):
+                    getattr(module, fc).weight.zero_()
+
+    def predict_pixels(self, tokens, patch_features, t_low, t_high, grid):
+        """x0 prediction of the two-level head. tokens: [B, M, D] language-model outputs (after the final norm) at the
+        merged positions of B images of the same raw patch grid (h, w), M = h * w / 4 in merge-block order;
+        patch_features: [B, h * w, vit width] ViT patch embeddings of the noisy patches in raster order;
+        t_low, t_high: [B, adaln_dim]. Returns [B, h * w, 768] in raster order."""
+        h, w = grid
+        b = tokens.shape[0]
+        width = self.cfg.head.high_embed_dim
+        low = self.diffusion_head_low(tokens, t_low, (h // 2, w // 2))
+        low = low.reshape(b, h // 2, w // 2, width, 2, 2).permute(0, 1, 4, 2, 5, 3).reshape(b, h * w, width)
+        fused = self.cheers_hi_gate(low, patch_features.to(low.dtype))
+        out = self.diffusion_head_high(fused, t_high, (h, w))
+        if self.diffusion_head_high_post is not None:
+            out = self.diffusion_head_high_post(out, (h, w))
+        return out
 
 
 def un_merge_block(tokens, grid):

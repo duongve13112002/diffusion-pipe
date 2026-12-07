@@ -568,6 +568,9 @@ if __name__ == '__main__':
     elif model_type == 'moss_image':
         from models import moss_image
         model = moss_image.MossImagePipeline(config)
+    elif model_type == 'beers':
+        from models import beers
+        model = beers.BeersPipeline(config)
     else:
         raise NotImplementedError(f'Model type {model_type} is not implemented')
     # vae_dtype / latent_cache_dtype: a wrong value, or a model they do not apply to, stops here.

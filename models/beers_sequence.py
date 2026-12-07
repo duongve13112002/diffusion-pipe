@@ -64,6 +64,7 @@ class Block:
     boi: int
     grid: tuple  # raw patch grid (height, width) in units of 16 px
     twin: int = -1  # for a CLEAN copy of a target, the index of the NOISE block whose positions it shares
+    time: bool = True  # whether the block has a <time> token (the Qwen layout of understanding images has none)
 
     @property
     def pads(self):
@@ -71,11 +72,11 @@ class Block:
 
     @property
     def pad_start(self):
-        return self.boi + 2
+        return self.boi + 1 + self.time
 
     @property
     def eoi(self):
-        return self.boi + 2 + self.pads
+        return self.pad_start + self.pads
 
 
 @dataclass
@@ -91,13 +92,13 @@ class Sequence:
         self.ids.extend(ids)
         self.trained.extend([trained] * len(ids))
 
-    def add_block(self, kind, grid, twin=-1):
+    def add_block(self, kind, grid, twin=-1, time=True):
         if grid[0] % 2 or grid[1] % 2:
             raise ValueError(f'an image of {grid[0]}x{grid[1]} patches of 16 px does not fill 2x2 merges: its sides '
                              'must be multiples of 32 px')
-        block = Block(kind, len(self.ids), tuple(grid), twin)
+        block = Block(kind, len(self.ids), tuple(grid), twin, time)
         self.blocks.append(block)
-        self.add([BOI_ID, TIME_TOKEN_ID] + [IMG_PAD_ID] * block.pads + [EOI_ID])
+        self.add([BOI_ID] + [TIME_TOKEN_ID] * time + [IMG_PAD_ID] * block.pads + [EOI_ID])
         return len(self.blocks) - 1
 
 
@@ -148,16 +149,18 @@ def generation(enc, prompt, grid, instruction='', cfg_drop=False, struct=None):
     return seq
 
 
-def editing(enc, items, target_grid, cfg_drop=False):
+def editing(enc, items, target_grid, cfg_drop=False, clean_copy=True):
     """Image editing with one target. items: the user side in order, each ('text', str) or ('image', grid) (a
-    reference). The target is written twice: a noisy copy the model denoises and a clean copy later turns read."""
+    reference). The target is written twice: a noisy copy the model denoises and a clean copy later turns read.
+    clean_copy=False (sampling) leaves the clean copy and the closing token out: nothing after the noisy copy can reach it."""
     seq = Sequence()
     if cfg_drop:
         for kind, value in items:
             if kind == 'image':
                 seq.add_block(REF, value)
         noise = seq.add_block(NOISE, target_grid)
-        seq.add_block(CLEAN, target_grid, twin=noise)
+        if clean_copy:
+            seq.add_block(CLEAN, target_grid, twin=noise)
         return seq
     seq.add([IM_START_ID] + enc.user + enc.nl)
     for kind, value in items:
@@ -167,16 +170,19 @@ def editing(enc, items, target_grid, cfg_drop=False):
             seq.add(enc.encode(value))
     seq.add([IM_END_ID] + enc.nl + [IM_START_ID] + enc.assistant + enc.nl)
     noise = seq.add_block(NOISE, target_grid)
-    seq.add_block(CLEAN, target_grid, twin=noise)
-    seq.add([IM_END_ID])
+    if clean_copy:
+        seq.add_block(CLEAN, target_grid, twin=noise)
+        seq.add([IM_END_ID])
     return seq
 
 
-def conversation(enc, fragments, max_length=None):
+def conversation(enc, fragments, max_length=None, time=True):
     """Image understanding and chat. fragments: (kind, value, assistant) in order: kind 'text' (a string) or 'image'
     (a patch grid); assistant False for the user side (no loss), True for the answer (the loss). Role headers
     are inserted wherever the side changes, as the Beers task encoder does for fragments without a chat template.
-    The <|im_end|> that closes the whole conversation is trained when it ends on the assistant side."""
+    The <|im_end|> that closes the whole conversation is trained when it ends on the assistant side.
+    time: the images carry a <time> token (the pretraining layout, with bidirectional attention inside an image); false
+    is the plain Qwen3-VL layout (no <time> token, causal attention) of the supervised fine-tuning stage."""
     seq = Sequence()
     role = None
     for kind, value, assistant in fragments:
@@ -184,13 +190,13 @@ def conversation(enc, fragments, max_length=None):
             continue
         want = 'assistant' if assistant else 'user'
         if kind == 'image':
-            extra = (2 + (value[0] // 2) * (value[1] // 2) + 1)
+            extra = 1 + time + (value[0] // 2) * (value[1] // 2) + 1
             opener = [] if role == want else (enc.header(want) if role is None else enc.switch(want))
             if max_length is not None and len(seq) + len(opener) + extra + 1 > max_length:
                 break
             seq.add(opener)
             role = want
-            seq.add_block(UND, value)
+            seq.add_block(UND, value, time=time)
             continue
         opener = [] if role == want else (enc.header(want) if role is None else enc.switch(want))
         ids = enc.encode(value)
@@ -244,8 +250,9 @@ def position_ids(seq):
             i = end + 1
             continue
         pos[:, i] = p
-        pos[:, i + 1] = p + 1
-        p += 2
+        if block.time:
+            pos[:, i + 1] = p + 1
+        p += 1 + block.time
         rows, cols = block.grid[0] // 2, block.grid[1] // 2
         r = torch.arange(rows).repeat_interleave(cols)
         c = torch.arange(cols).repeat(rows)
@@ -267,7 +274,8 @@ def attention_mask(seq):
     copied = {block.twin for block in seq.blocks if block.kind == CLEAN and block.twin >= 0}
     for index, block in enumerate(seq.blocks):
         a, b = block.pad_start, block.eoi
-        mask[a:b, a:b] = True
+        if block.time:
+            mask[a:b, a:b] = True
         if index in copied:
             mask[b + 1:, block.boi:b + 1] = False
     return mask
