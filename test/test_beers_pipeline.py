@@ -7,6 +7,7 @@ import random
 import pytest
 import safetensors.torch
 import torch
+from utils.ema import ParameterEMA
 
 from models import beers
 from models import beers_data as bd
@@ -473,6 +474,60 @@ def test_a_teacher_path_reads_the_teachers_checkpoint_on_a_copy_of_the_pipeline(
     assert pipe.checkpoint_dir == path and pipe.transformer.lm.norm.weight.equal(student_weight)
     reference = fx.make_pipeline(other, monkeypatch).transformer.lm.norm.weight
     assert teacher_norm.equal(reference) and not teacher_norm.equal(student_weight)
+
+
+def make_saver(pipe, tmp_path, monkeypatch, ema, is_adapter):
+    import types
+    from utils import saver as saver_util
+    monkeypatch.setattr(saver_util, 'is_main_process', lambda: True)
+    module = torch.nn.ModuleList(pipe.to_layers())
+    averaged = ParameterEMA(module.named_parameters(), decay=0.5, is_adapter=is_adapter) if ema else None
+    with torch.no_grad():
+        for p in module.parameters():
+            if p.requires_grad:
+                p.add_(torch.randn_like(p) * 0.1)
+    if averaged is not None:
+        averaged.update(1)
+    grid = types.SimpleNamespace(get_data_parallel_rank=lambda: 0, get_pipe_parallel_rank=lambda: 0)
+    config_file = tmp_path / 'train.toml'
+    config_file.write_text('')
+    saver = saver_util.Saver(types.SimpleNamespace(config=str(config_file)), {}, is_adapter, tmp_path / 'run', pipe, None,
+                             types.SimpleNamespace(grid=grid, num_stages=1), module, ema=averaged)
+    return saver, averaged
+
+
+def test_ema_of_a_full_fine_tune_is_a_loadable_beers_checkpoint(ckpt, tmp_path, monkeypatch):
+    path, _ = ckpt
+    pipe = fx.make_pipeline(path, monkeypatch)
+    saver, averaged = make_saver(pipe, tmp_path, monkeypatch, True, False)
+    saver.save_model('epoch1')
+    reloaded = fx.make_pipeline(tmp_path / 'run' / 'epoch1' / 'ema', monkeypatch)
+    raw = fx.make_pipeline(tmp_path / 'run' / 'epoch1', monkeypatch)
+    trained = dict(pipe.transformer.named_parameters())
+    frozen = [n for n, p in pipe.transformer.named_parameters() if n not in averaged.shadow]
+    assert frozen and all('deepstack_merger_list' in n for n in frozen)
+    for name, p in reloaded.transformer.named_parameters():
+        expected = averaged.shadow[name] if name in averaged.shadow else trained[name]
+        torch.testing.assert_close(p, expected)
+        torch.testing.assert_close(dict(raw.transformer.named_parameters())[name], trained[name])
+    assert not torch.equal(reloaded.transformer.lm.norm.weight, raw.transformer.lm.norm.weight)
+
+
+def test_ema_of_an_adapter_run_saves_the_averaged_adapter_and_the_averaged_heads(ckpt, tmp_path, monkeypatch):
+    import safetensors.torch
+    path, _ = ckpt
+    pipe = fx.make_pipeline(path, monkeypatch)
+    adapter = {'type': 'lora', 'rank': 4, 'alpha': 4, 'dropout': 0.0, 'dtype': torch.float32}
+    pipe.config['adapter'] = adapter
+    pipe.configure_adapter(dict(adapter))
+    saver, averaged = make_saver(pipe, tmp_path, monkeypatch, True, True)
+    saver.save_model('epoch1')
+    for folder in (tmp_path / 'run' / 'epoch1', tmp_path / 'run' / 'epoch1' / 'ema'):
+        assert (folder / 'adapter_model.safetensors').exists() and (folder / 'heads' / 'beers_heads.safetensors').exists()
+    raw_heads = safetensors.torch.load_file(tmp_path / 'run' / 'epoch1' / 'heads' / 'beers_heads.safetensors')
+    ema_heads = safetensors.torch.load_file(tmp_path / 'run' / 'epoch1' / 'ema' / 'heads' / 'beers_heads.safetensors')
+    assert raw_heads.keys() == ema_heads.keys() and raw_heads
+    assert all(not torch.equal(raw_heads[k], ema_heads[k]) for k in raw_heads if raw_heads[k].is_floating_point())
 
 
 def test_text_loss_false_with_a_conversations_dataset_is_ignored_with_a_warning(ckpt, monkeypatch, tmp_path, capsys):

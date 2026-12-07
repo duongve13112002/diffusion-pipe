@@ -1619,3 +1619,17 @@ torchrun --nproc_per_node 4 -m tools.beers_inference t2i --model ... --prompts-f
 Limits worth knowing: dense Qwen3-VL only (Qwen3-VL-MoE is not supported); one noisy target per sample and one turn of
 editing (no interleaved image-and-text generation, no masked editing); the patch embedding stays the Conv3d of the
 checkpoint (applied as a linear map on the two stacked frames) so the saved model loads in the Beers code unchanged.
+
+### Fine-tuning on a small dataset
+Beers' own learning rates (`1e-4` for the language model and the heads, `1e-5` for the ViT) come from training on a large
+mixture; a few hundred to a few thousand samples overfit and drift from the base model at that rate. Starting points to
+tune with short runs (not measured on Beers):
+- Full fine-tune: `language_model_lr = 1e-5`, `vision_lr = 5e-6` (`0` freezes the ViT), `head_lr = 2e-5` to `5e-5`,
+  `warmup_steps` 50 to 100, `weight_decay = 0`, `gradient_clipping = 1.0`; stop on the eval loss.
+- Adapter: `lr = 1e-4`, rank 16 to 64; the pixel heads train densely next to it, so `head_lr = 2e-5` keeps them steady.
+- EMA (top-level `ema_decay`, see the main example config) works for both: the full model or the adapter and the heads
+  are averaged and each save also writes `<save dir>/ema/` in the same layout. A few hundred steps are too few for
+  `0.9999`: use `0.99` to `0.999` and `ema_update_every = 1` for an adapter.
+- `[fp8_training]` (`recipe = 'block'`, `'current'`, or `'mxfp8'` on data-center Blackwell) covers the Linear layers of the
+  language model and the ViT. It saves memory and time and does not change the data needs; it is tested on the CPU with
+  a stand-in for Transformer Engine, so run `tools/check_fp8_training.py` on the GPU first.

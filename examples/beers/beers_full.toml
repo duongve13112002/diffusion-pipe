@@ -20,6 +20,12 @@ save_dtype = 'bfloat16'
 steps_per_print = 1
 dataloader_workers = 4
 
+# A small dataset (hundreds to a few thousand samples) overfits at these rates: see docs/supported_models.md,
+# "Fine-tuning on a small dataset" (full fine-tune: language_model_lr 1e-5, vision_lr 5e-6, head_lr 2e-5).
+# EMA of the trained weights; each save also writes <save dir>/ema/ (0.99-0.999 for a short run):
+#ema_decay = 0.999
+#ema_update_every = 1
+
 [model]
 type = 'beers'
 transformer_path = 'ernie-research/Beers-SFT'
