@@ -345,6 +345,46 @@ def _agree(rank, world, init_file, digests):
     Path(f'{init_file}.{rank}').write_text(outcome)
 
 
+class TestReportTool:
+    def test_the_report_is_what_a_run_with_the_same_settings_reads(self, tmp_path, capsys, monkeypatch):
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'tools'))
+        import tag_balance_report
+        d = make_dataset_dir(tmp_path / 'd')
+        config = tmp_path / 'dataset.toml'
+        config.write_text(f"resolutions = [64]\n[[directory]]\npath = '{d}'\nnum_repeats = 1\n"
+                          "size_buckets = [[64, 64, 1]]\ntag_balance_max_growth = 3.0\n")
+        assert tag_balance_report.main(['--dataset', str(config), '--model', 'tag_balance_test',
+                                        '--round-to-multiple', '32']) == 0
+        out = capsys.readouterr().out
+        assert '30 images' in out and 'repeated' in out
+        run = build(d, tag_balance=True, tag_balance_max_growth=3.0)
+        monkeypatch.setattr(run, '_compute_tag_repeats', lambda snapshot: pytest.fail('computed again'))
+        run.cache_metadata(trust_cache=True)
+        assert run.tag_repeat_table.report['images'] == 30 and 'seconds' not in run.tag_repeat_table.report
+        close(run)
+
+    def test_overrides_give_another_table(self, tmp_path, capsys):
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'tools'))
+        import tag_balance_report
+        d = make_dataset_dir(tmp_path / 'd')
+        config = tmp_path / 'dataset.toml'
+        config.write_text(f"resolutions = [64]\n[[directory]]\npath = '{d}'\nnum_repeats = 1\nsize_buckets = [[64, 64, 1]]\n")
+        tag_balance_report.main(['--dataset', str(config), '--model', 'tag_balance_test', '--max-repeat', '2'])
+        assert 'up to 2x' in capsys.readouterr().out
+
+    def test_a_directory_it_cannot_balance_is_reported(self, tmp_path, capsys):
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'tools'))
+        import tag_balance_report
+        d = make_dataset_dir(tmp_path / 'd')
+        config = tmp_path / 'dataset.toml'
+        config.write_text(f"resolutions = [64]\n[[directory]]\npath = '{d}'\nnum_repeats = 1\nsize_buckets = [[64, 64, 1]]\n"
+                          "reuse_metadata_cache = false\n")
+        assert tag_balance_report.main(['--dataset', str(config), '--model', 'tag_balance_test']) == 1
+
+
 class TestRanks:
     def test_ranks_that_agree_pass(self, tmp_path):
         torch.multiprocessing.spawn(_agree, args=(2, str(tmp_path / 'i'), [[['a']], [['a']]]), nprocs=2)

@@ -367,3 +367,31 @@ def build_table(keys, captions, settings):
     report.update(captions=incidence.counted_captions, skipped_json=incidence.skipped_json,
                   skipped_untagged=incidence.skipped_untagged, long_tag_fraction=incidence.long_tag_fraction)
     return RepeatTable(keys, repeats, report)
+
+
+def describe(path, report, settings):
+    """What the table of directory `path` does, as (is_warning, text) lines for the log."""
+    r = report
+    if not r.get('eligible_tags'):
+        return [(True, f'{path}: tag_balance found no tag with {settings.min_tag_count} images or more ({r.get("tags", 0)} '
+                       f'tags in {r.get("captions", 0)} tag captions): nothing is repeated. Mark the tag captions with '
+                       'prefix_tag_caption if the dataset also has prose captions.')]
+    took = f'{r["seconds"]:.1f}s' if 'seconds' in r else 'from the cache'
+    limit = f', lowered to fit max_growth {settings.max_growth:g}' if r['target'] < r['ceiling'] - 1e-6 else ''
+    lines = [(False,
+              f'{path}: tag_balance: {r["images"]} images, {r["tags"]} tags ({r["eligible_tags"]} with at least '
+              f'{settings.min_tag_count} images). Every tag is raised towards {r["target"]:.1f} images (the '
+              f'p{settings.target_percentile:g} of the tag counts is {r["ceiling"]:.1f}{limit}); {r["repeated_images"]} images repeated, up to {r["max_repeat_used"]}x, the epoch '
+              f'is x{r["growth"]:.2f} as long. Share of the target the tags reach on average: {r["fill_before"]:.0%} -> '
+              f'{r["fill_after"]:.0%} (the rarest tenth: {r["fill_p10_before"]:.0%} -> {r["fill_p10_after"]:.0%}) [{took}].')]
+    if r.get('skipped_json'):
+        lines.append((False, f'{path}: tag_balance skipped {r["skipped_json"]} JSON captions (layout captions are not '
+                             'tag lists).'))
+    if r.get('skipped_untagged'):
+        lines.append((False, f'{path}: tag_balance skipped {r["skipped_untagged"]} captions without the '
+                             'prefix_tag_caption marker.'))
+    if r.get('long_tag_fraction', 0) > 0.2:
+        lines.append((True, f'{path}: {r["long_tag_fraction"]:.0%} of what tag_balance reads as tags are longer than 40 '
+                            'characters: these captions look like sentences, not tag lists. Set prefix_tag_caption to '
+                            'mark the tag captions, and the others are left alone.'))
+    return lines

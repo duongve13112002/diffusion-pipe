@@ -2742,6 +2742,7 @@ class DirectoryDataset:
         if path.exists():
             try:
                 table = tag_balance.RepeatTable.load(path)
+                table.report.pop('seconds', None)
             except pa.ArrowInvalid:
                 table = None
         if table is None:
@@ -2760,28 +2761,11 @@ class DirectoryDataset:
     def _report_tag_repeats(self):
         if not is_main_process():
             return
-        r = self.tag_repeat_table.report
-        if not r.get('eligible_tags'):
-            warn_ignored(f'{self.path}: tag_balance found no tag with {self.tag_balance.min_tag_count} images or more '
-                         f'({r.get("tags", 0)} tags in {r.get("captions", 0)} tag captions): nothing is repeated. Mark '
-                         'the tag captions with prefix_tag_caption if the dataset also has prose captions.')
-            return
-        print(f'{self.path}: tag_balance: {r["images"]} images, {r["tags"]} tags ({r["eligible_tags"]} with at least '
-              f'{self.tag_balance.min_tag_count} images). Every tag is raised towards {r["target"]:.1f} images '
-              f'(at most the p{self.tag_balance.target_percentile:g} of the tag counts, {r.get("ceiling", 0):.1f}; '
-              f'lowered to fit max_growth {self.tag_balance.max_growth:g}); '
-              f'{r["repeated_images"]} images repeated, up to {r["max_repeat_used"]}x, the epoch is x{r["growth"]:.2f} '
-              f'as long. Share of the target the tags reach on average: {r["fill_before"]:.0%} -> {r["fill_after"]:.0%} '
-              f'(the rarest tenth: {r["fill_p10_before"]:.0%} -> {r["fill_p10_after"]:.0%}) '
-              f'[{"%.1fs" % r["seconds"] if "seconds" in r else "from the cache"}].')
-        if r.get('skipped_json'):
-            print(f'{self.path}: tag_balance skipped {r["skipped_json"]} JSON captions (layout captions are not tag lists).')
-        if r.get('skipped_untagged'):
-            print(f'{self.path}: tag_balance skipped {r["skipped_untagged"]} captions without the prefix_tag_caption marker.')
-        if r.get('long_tag_fraction', 0) > 0.2:
-            warn_ignored(f'{self.path}: {r["long_tag_fraction"]:.0%} of what tag_balance reads as tags are longer than 40 '
-                         'characters: these captions look like sentences, not tag lists. Set prefix_tag_caption to mark '
-                         'the tag captions, and the others are left alone.')
+        for warning, text in tag_balance.describe(self.path, self.tag_repeat_table.report, self.tag_balance):
+            if warning:
+                warn_ignored(text)
+            else:
+                print(text)
 
     def _profile_source_captions(self, captions, missing, sidecar, image_spec):
         """The captions of one source row as the caption profile keeps them, before the shuffling, tag dropout and
