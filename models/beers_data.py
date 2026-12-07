@@ -444,6 +444,34 @@ def conversation_item(enc, sample, settings):
     return item
 
 
+def prompt_item(enc, text, images_u8, time=True, max_length=None):
+    """The prompt of a text answer: the user turn (the images where <image> stands in `text`, or in front of it) and the
+    assistant header the answer follows. Returns the Item and its sequence length."""
+    fragments, grids, count = [], [], 0
+    pieces = _split_images(text, images_u8)
+    placed = sum(1 for kind, _ in pieces if kind == 'image')
+    if placed == 0 and images_u8:
+        pieces = [('image', None)] * len(images_u8) + pieces
+        placed = len(images_u8)
+    if placed != len(images_u8):
+        raise ValueError(f'{placed} <image> placeholders but {len(images_u8)} images')
+    for kind, value in pieces:
+        if kind == 'image':
+            image = images_u8[count]
+            count += 1
+            grids.append(image)
+            fragments.append(('image', (image.shape[-2] // 16, image.shape[-1] // 16), False))
+        else:
+            fragments.append(('text', value, False))
+    seq = bs.conversation(enc, fragments, max_length, time=time)
+    seq.add(enc.nl + enc.header('assistant'))
+    item = Item(seq)
+    for block, image in zip(seq.blocks, grids):
+        item.pixels.append(image_block(image)[0])
+        item.times.append(0.0 if block.time else -1.0)
+    return item
+
+
 def collate(items):
     """Features and label of a micro-batch of Items, every tensor batch-first.
 

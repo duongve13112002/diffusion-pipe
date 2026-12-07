@@ -42,6 +42,9 @@ class FakeTokenizer:
     def encode(self, text, add_special_tokens=False):
         return [1000 + ord(c) % 500 for c in text]
 
+    def decode(self, ids, skip_special_tokens=True):
+        return ''.join(chr((i - 1000) % 500 + 32) for i in ids)
+
     @classmethod
     def from_pretrained(cls, *args, **kwargs):
         return cls()
