@@ -1,0 +1,37 @@
+# Beers trains three things, which can share one run: text to image, image editing, and image understanding / text.
+# Every kind is a [[directory]]; a micro-batch holds one kind of target (images to denoise, or text).
+# Images are decoded and noised while training (nothing is cached: Beers has no VAE and no text encoder).
+
+# Pixels per image are bucketed as for any model. Beers' pixel patches are 16 px and the language model merges 2x2
+# of them, so image sides are multiples of 32 (diffusion-pipe rounds the buckets for you).
+resolutions = [512, 1024]
+enable_ar_bucket = true
+min_ar = 0.5
+max_ar = 2.0
+num_ar_buckets = 9
+
+# Text to image: <name>.png with <name>.txt next to it. The prompt is dropped on 10% of the samples for classifier-free
+# guidance by the model itself ([model] cfg_drop_rate), so leave caption_dropout_rate out.
+[[directory]]
+path = '/data/datasets/t2i'
+num_repeats = 1
+
+# Image editing: the target images in `path`, the images they were edited from in `control_path` (same file names;
+# control_path_2, control_path_3, ... for more references, up to 9). The caption is the instruction; write <image> in it
+# to say where a reference goes ("replace <image> with the dog of <image>"), otherwise the references come first.
+# References keep their own size (scaled to fit the target's area).
+[[directory]]
+path = '/data/datasets/edit/targets'
+control_path = '/data/datasets/edit/sources'
+num_repeats = 1
+
+# Image understanding, chat and plain text: one JSON object per line of a .jsonl file.
+#   {"images": ["cat.jpg"], "conversations": [{"from": "human", "value": "<image>\nWhat is this?"},
+#                                             {"from": "gpt", "value": "A cat on a sofa."}]}
+#   {"messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello!"}]}
+#   {"text": "Any text to train the language model on."}
+# Only the assistant side is trained. Image paths are relative to `path` (default: the folder of the file).
+# resolutions / buckets do not apply to it: its images are scaled by [model] und_min_pixels / und_max_pixels.
+[[directory]]
+conversations = 'examples/beers/conversations_example.jsonl'
+num_repeats = 1

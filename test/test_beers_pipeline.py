@@ -338,3 +338,35 @@ def test_sampling_runs_through_the_layers(ckpt, monkeypatch):
     assert image.shape == (1, 64, 64, 3) and torch.isfinite(image).all()
     again = pipe.sample(w=64, h=64, steps=3, seed=1)
     assert torch.equal(image, again)
+
+
+def test_the_heads_are_told_the_targets_time_and_see_the_targets_patches_in_an_edit(ckpt, monkeypatch):
+    """In an edit the target is the second image block: the head's time and the ViT features it gets are the target's."""
+    path, _ = ckpt
+    pipe = fx.make_pipeline(path, monkeypatch)
+    item = bd.editing_item(pipe.encoder, u8(3, 64, 64), [u8(3, 32, 64, seed=1)], 'x', pipe.build_settings, 0.37,
+                           random.Random(0))
+    features, _ = bd.collate([item])
+    first = pipe.to_layers()[0]
+    with torch.no_grad():
+        out = first(features)
+        t_low, t_high = pipe.transformer.cheers_time_embeddings(torch.tensor([370.0]))
+        torch.testing.assert_close(out[7], t_low)
+        torch.testing.assert_close(out[8], t_high)
+        target_rows = item.pixels[item.gen]
+        _, patch = pipe.transformer.visual(target_rows, [[1, 4, 4]])
+    torch.testing.assert_close(out[6][0], bm.un_merge_block(patch, [[1, 4, 4]]), rtol=1e-5, atol=1e-6)
+
+
+def test_an_untied_output_projection_is_carried_into_a_save_without_a_text_loss(tmp_path, monkeypatch):
+    fx.write_checkpoint(tmp_path / 'src', raw=fx.raw_config(tie=False))
+    pipe = fx.make_pipeline(tmp_path / 'src', monkeypatch, text_loss=False)
+    layers = pipe.to_layers()
+    held = {p.original_name: p.detach() for layer in layers for p in layer.parameters()}
+    assert 'lm_head.weight' not in held
+    out = tmp_path / 'out'
+    out.mkdir()
+    pipe.save_model(out, held)
+    index = json.loads((out / 'model.safetensors.index.json').read_text())
+    assert 'lm_head.weight' in index['weight_map']
+    fx.make_pipeline(out, monkeypatch, text_loss=False)

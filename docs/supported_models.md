@@ -40,6 +40,7 @@ See [source snapshots and cache profiles](caption-processing.md#source-snapshots
 |Iris-3B         |✅    |✅              |❌                |
 |MOSS-Image      |✅    |✅              |✅                |
 |MiniMax-H3-Image|✅    |✅              |✅                |
+|Beers           |✅    |✅              |✅                |
 
 The models loaded from ComfyUI files (Z-Image, HunyuanVideo-1.5, Flux 2, Ernie-Image, LTX 2.3,
 Ideogram4, Krea 2, MiniMax H3, MiniMax-H3-Image, P-H3-Image, Qwen-Image-2.1, MOSS-Image) encode captions as ComfyUI encodes a
@@ -1496,3 +1497,116 @@ deepspeed --num_gpus=8 train.py --deepspeed --config examples/iris/turbo/iris_3b
 ```
 Distill a fine-tune of the base model rather than fine-tuning `iris-3b/turbo` itself: training
 erodes Turbo's few-step sampling, and diffusion-pipe warns when it loads a Turbo checkpoint.
+
+
+## Beers
+[Beers](https://github.com/ernie-research/Beers) (Cheers-V2, checkpoints `ernie-research/Beers-base`, `Beers-CPT`,
+`Beers-SFT`) is a Qwen3-VL language model that also draws: there is no VAE and no separate text encoder. The picture is
+16 x 16 patches of RGB pixels (768 values per patch); the ViT of Qwen3-VL reads the noisy patches, the language model
+processes them next to the text, and two small heads (a low one on the language model's width, a high one on the ViT's,
+joined by a gate) predict the clean pixels (x0). The same network answers questions about images and writes text, so one
+run can train three things:
+
+1. text to image (stages 1 to 4 and SFT of Beers),
+2. image understanding, chat and plain text (the language-model loss on the answers),
+3. image editing (one or more reference images and an instruction, one target).
+
+```
+[model]
+type = 'beers'
+# A Beers checkpoint (folder or Hugging Face id), a fine-tune diffusion-pipe saved, or a dense Qwen3-VL folder
+# (2B / 4B / 8B / 32B): the pixel heads of a plain Qwen3-VL start new.
+transformer_path = 'ernie-research/Beers-SFT'
+dtype = 'bfloat16'
+```
+Example configs ([examples/beers](../examples/beers)): [LoRA](../examples/beers/beers_lora.toml),
+[full fine-tune on 8 GPUs with pipeline stages](../examples/beers/beers_full.toml), [stage 1 heads only from a plain
+Qwen3-VL](../examples/beers/beers_stage1_heads.toml), [dataset with the three kinds](../examples/beers/beers_dataset.toml).
+To try a trained model: [`tools/beers_inference.py`](#inference).
+
+Supported: LoRA, LoKr, DoRA, OPLoRA and full fine-tuning; all of `[fp8_training]` (Linear layers of the language model and
+the ViT, and attention; the heads, the time embedders and the mergers stay bf16); FlashAttention-3/4 (`attention`);
+buckets; block swap (adapters only, the language model's blocks); per-component learning rates; eval; sample previews;
+pipeline parallelism (any split), data parallel, multi-node. Beers takes pixels and text as they are, so latents and text
+embeddings are never cached; `cache_latents`, `cache_text_embeddings`, `vae_path`, `flux_shift`, `sigmoid_scale` and the
+other keys that cannot apply are ignored with a warning naming them.
+
+FlashAttention-3/4 and fp8 attention take the calls they can: the ViT's attention (one image at a time, no mask) goes
+through them, but the language model's attention has a mask that is not causal (images are read in both directions, an
+edit's noisy copy is hidden from what follows it) and only a batch without images (plain text) is causal, so the other calls
+run PyTorch SDPA and are counted in the startup report.
+
+### Data
+- Text to image: image files with a `.txt` caption, as for any model.
+- Editing: `control_path` (and `control_path_2` ... up to 9) with the images the target was made from, same file names as
+  the targets. `<image>` in the caption places a reference ("put <image> into the scene of <image>"); without it the
+  references come first. They keep their own size, scaled to fit the target's area.
+- Understanding, chat and text: `[[directory]] conversations = 'rows.jsonl'`, one object per line:
+  `{"images": [...], "conversations": [{"from": "human", "value": "<image>..."}, {"from": "gpt", "value": "..."}]}`
+  (`messages` / `role` / `content` work too), or `{"text": "..."}` for plain text (cut into `text_chunk_chars`). Only the
+  assistant side is trained. Images are scaled to `und_min_pixels` .. `und_max_pixels`; buckets do not apply. The
+  incomplete last batch of such a source is dropped.
+- A micro-batch holds one kind of target (images to denoise, or text), so `pipeline_stages` and `micro_batch_size_per_gpu`
+  work as for any model; text rows and image-understanding rows may share a batch.
+
+### How a sample is trained (Beers' recipe)
+- The noise level is `sigma = sigmoid(0.8 + 0.8 eps)` (`sigma_mean`, `sigma_std`), the noisy image `(1 - sigma) x0 +
+  sigma s eps` with the noise scaled by `s = min(sqrt(patches / 256), 4)`; the model is told `sigma * 1000` through its
+  `<time>` token. Loss: the squared x0 error weighted by `1 / max(sigma, 0.05)^2`, averaged over the 768 values and the
+  image's tokens, times `diff_loss_weight` (text to image) or `edit_diff_loss_weight`; next-token cross entropy on the
+  answer tokens, times `text_loss_weight`.
+- `cfg_drop_rate`: with this probability a text-to-image prompt is dropped (the sequence is the bare image).
+  `editing_cfg_drop_rate`: all text of an edit is dropped. They make classifier-free guidance work when sampling.
+- An edit target is written twice (noisy copy, clean copy), as in Beers; the clean copy shares the noisy one's positions.
+- An understanding image has a `<time>` token at sigma 0 (Beers-base, Beers-CPT) or none (Beers-SFT, plain Qwen3-VL):
+  `und_time_token`.
+
+### Pipeline parallelism, multi-GPU
+The embedding layer (token embeddings, the ViT, the time embedders) is the first stage's first layer, every decoder block
+is a layer, the final layer holds the norm, the pixel heads and the text loss; the loss needs no logits across stages. The
+first stage draws the noise level and the noise; the last stage receives the target (`x0`, the loss weights) from it, as
+for any diffusion model, and only the first stage decodes the images the model reads. With a tied output projection (the
+default of the 2B / 4B models) and more than one stage and a text loss, the last stage trains its own copy of the
+projection, and the saved model says `tie_word_embeddings = false`.
+
+### Saving and resuming
+A full fine-tune saves a Beers folder (`config.json` as `cheers_v2`, sharded `model-0000N-of-0000M.safetensors`, the
+index, the tokenizer files) that `transformer_path` and `tools/beers_inference.py` read. An adapter run saves
+`adapter_model.safetensors` (the LoRA / LoKr weights) and `heads/beers_heads.safetensors` (the pixel heads, the time
+embedders and the gate, trained densely next to the adapter). `merge_adapters` merges both.
+
+### Inference
+```
+python -m tools.beers_inference t2i  --model ernie-research/Beers-SFT --prompt "a red fox" --width 1024 --height 1024
+python -m tools.beers_inference edit --model ... --adapter /data/run/epoch10 --image in.png --prompt "make the sky orange"
+python -m tools.beers_inference chat --model ... --image in.png --prompt "What is in this picture?"
+torchrun --nproc_per_node 4 -m tools.beers_inference t2i --model ... --prompts-file prompts.txt --output out/
+```
+`--steps` (75), `--shift` (3), `--kappa` (0.35), `--cfg` (4), `--image-cfg` (edit, 1), `--ssg` (Self-Scheduled Guidance, 1 = off),
+`--seed`, `--num-images`. Text answers re-run the sequence for each token (no KV cache), which is fine for a short answer.
+
+### All `[model]` options
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `transformer_path` | required | Beers or Qwen3-VL folder, or a Hugging Face repo id. |
+| `dtype`, `transformer_dtype` | | Compute dtype; `transformer_dtype` stores the language model's and ViT's Linear weights in another (fp8 needs an adapter). Embeddings, the heads and norms stay in `dtype`. |
+| `generation_instruction` | `true` | The instruction before a text-to-image prompt: `true` (one of Beers' 22, at random), a string, or `false`. |
+| `cfg_drop_rate`, `editing_cfg_drop_rate` | `0.1`, `0.1` | See above. |
+| `diff_loss_weight`, `edit_diff_loss_weight`, `text_loss_weight` | `1`, `1`, `1` | Beers' stages use 3 or 5, 5, 1. |
+| `sigma_mean`, `sigma_std` | `0.8`, `0.8` | The noise-level distribution. |
+| `und_time_token` | `true` | `<time>` token on understanding images. |
+| `und_min_pixels`, `und_max_pixels` | `50176`, `1048576` | Scaling range of understanding images. |
+| `max_length` | `8192` | Tokens of a sequence; conversations are cut there. |
+| `text_chunk_chars` | `32768` | Plain-text rows are cut into pieces of this many characters. |
+| `text_loss` | `'auto'` | Whether the run has a text loss (`auto`: a `conversations` directory exists in `dataset` or `eval_datasets`). It decides whether the output projection joins the last stage. |
+| `text_loss_chunk` | `2048` | Tokens of the cross entropy computed at once (the logits of a chunk are recomputed in backward). |
+| `language_model_lr`, `vision_lr`, `head_lr`, `lm_head_lr` | `lr` | Learning rate of each part (0 freezes it, and drops its optimizer state). `lm_head_lr` defaults to `language_model_lr`. |
+| `head_low_layers`, `head_high_layers`, `head_post_layers`, `head_adaln_dim`, `head_qk_norm`, `head_hi_bottleneck_dim`, `head_init_seed` | | Size and seed of the new heads of a plain Qwen3-VL (a Beers checkpoint has its own: ignored with a warning). |
+| `sample_steps`, `sample_shift`, `sample_kappa`, `sample_cfg` | `75`, `3`, `0.35`, `4` | The sampler of `--test_sample` and previews. |
+| `merge_adapters` | | Adapter folders merged into the weights at load. |
+| `adapter_target_modules` | `TextDecoderLayer`, `VisionBlock` | Module classes the adapter wraps. |
+| `allow_cudnn_attention` | `false` | cuDNN SDPA is off (its backward gave NaN for pixel-space transformers on H200). |
+
+Limits worth knowing: dense Qwen3-VL only (Qwen3-VL-MoE is not supported); one noisy target per sample and one turn of
+editing (no interleaved image-and-text generation, no masked editing); the patch embedding stays the Conv3d of the
+checkpoint (applied as a linear map on the two stacked frames) so the saved model loads in the Beers code unchanged.

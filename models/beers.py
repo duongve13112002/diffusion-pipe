@@ -63,6 +63,16 @@ IGNORED_MODEL_KEYS = {
 
 SHARD_BYTES = 5 * 1024 ** 3
 
+# Every [model] key Beers reads itself (docs/supported_models.md#beers lists them); `type` and `dtype` are train.py's.
+MODEL_KEYS = frozenset({
+    'transformer_path', 'transformer_dtype', 'generation_instruction', 'cfg_drop_rate', 'editing_cfg_drop_rate',
+    'diff_loss_weight', 'edit_diff_loss_weight', 'text_loss_weight', 'sigma_mean', 'sigma_std', 'und_time_token',
+    'und_min_pixels', 'und_max_pixels', 'max_length', 'text_chunk_chars', 'text_loss', 'text_loss_chunk',
+    'language_model_lr', 'vision_lr', 'head_lr', 'lm_head_lr', 'head_low_layers', 'head_high_layers', 'head_post_layers',
+    'head_adaln_dim', 'head_qk_norm', 'head_hi_bottleneck_dim', 'head_init_seed', 'sample_steps', 'sample_shift',
+    'sample_kappa', 'sample_cfg', 'merge_adapters', 'adapter_target_modules', 'allow_cudnn_attention',
+})
+
 PROMPT_FILES = ('tokenizer.json', 'tokenizer_config.json', 'vocab.json', 'merges.txt', 'chat_template.json',
                 'generation_config.json', 'preprocessor_config.json')
 

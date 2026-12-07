@@ -1,0 +1,3 @@
+{"images": ["cat.jpg"], "conversations": [{"from": "human", "value": "<image>\nWhat is in this picture?"}, {"from": "gpt", "value": "A cat sleeping on a sofa."}]}
+{"messages": [{"role": "user", "content": "Name three primary colors."}, {"role": "assistant", "content": "Red, yellow and blue."}]}
+{"text": "Plain text for the language model, cut into pieces of text_chunk_chars characters."}

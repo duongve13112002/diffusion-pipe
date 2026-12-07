@@ -1,0 +1,45 @@
+# Beers full fine-tune across 8 GPUs: 2 pipeline stages x 4 data-parallel replicas.
+#   deepspeed --num_gpus=8 train.py --deepspeed --config examples/beers/beers_full.toml
+# Several nodes: the same command on every node with --hostfile (or torchrun); see the README's multi-node section.
+# A one-GPU run needs pipeline_stages = 1 (and enough memory: use [adapter] or blocks_to_swap otherwise).
+output_dir = '/data/diffusion_pipe_training_runs/beers_full'
+dataset = 'examples/beers/beers_dataset.toml'
+
+epochs = 20
+micro_batch_size_per_gpu = 1
+pipeline_stages = 2
+gradient_accumulation_steps = 8
+gradient_clipping = 1.0
+warmup_steps = 200
+
+save_every_n_epochs = 2
+checkpoint_every_n_minutes = 120
+activation_checkpointing = true
+partition_method = 'parameters'
+save_dtype = 'bfloat16'
+steps_per_print = 1
+dataloader_workers = 4
+
+[model]
+type = 'beers'
+transformer_path = 'ernie-research/Beers-SFT'
+dtype = 'bfloat16'
+diff_loss_weight = 3.0
+edit_diff_loss_weight = 5.0
+und_time_token = false
+# Beers' own learning rates: 1e-4 for the language model and the heads, 1e-5 for the ViT (0 freezes a group).
+language_model_lr = 1e-4
+vision_lr = 1e-5
+head_lr = 1e-4
+#lm_head_lr = 1e-4     # the output projection; defaults to language_model_lr
+
+[optimizer]
+type = 'adamw_optimi'
+lr = 1e-4
+betas = [0.9, 0.95]
+weight_decay = 0.0
+eps = 1e-8
+
+# fp8 training of the language model's and the ViT's Linear layers and attention (Hopper / Blackwell, Transformer Engine):
+#[fp8_training]
+#enabled = true

@@ -130,3 +130,18 @@ def test_each_process_takes_every_world_size_th_prompt(ckpt, tmp_path, monkeypat
     inference.main(['t2i', '--model', str(ckpt), '--prompt', 'a', '--prompt', 'b', '--prompt', 'c', '--output', str(out),
                     '--width', '32', '--height', '32', '--steps', '1', '--device', 'cpu', '--dtype', 'fp32'])
     assert [p.name for p in out.glob('*.png')] == ['0001_s0.png']
+
+
+def test_an_edit_runs_the_image_only_branch_and_a_text_to_image_does_not(ckpt, monkeypatch):
+    r = runner(ckpt)
+    seen = []
+    real = inference.beers_sampling.sample
+
+    def spy(*args, **kwargs):
+        seen.append(kwargs)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(inference.beers_sampling, 'sample', spy)
+    r.generate_image('x', width=32, height=32, steps=1)
+    r.generate_image('x', [Image.new('RGB', (32, 32))], steps=1)
+    assert seen[0]['image_only_fn'] is None and seen[1]['image_only_fn'] is not None

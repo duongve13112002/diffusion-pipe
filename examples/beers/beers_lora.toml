@@ -1,0 +1,70 @@
+# Beers (ernie-research/Beers-SFT) LoRA: text to image, editing and understanding in one run.
+# See docs/supported_models.md#beers for every option. Launch: deepspeed --num_gpus=N train.py --deepspeed --config ...
+output_dir = '/data/diffusion_pipe_training_runs/beers_lora'
+dataset = 'examples/beers/beers_dataset.toml'
+
+epochs = 100
+micro_batch_size_per_gpu = 1
+pipeline_stages = 1
+gradient_accumulation_steps = 4
+gradient_clipping = 1.0
+warmup_steps = 100
+
+eval_every_n_epochs = 1
+eval_micro_batch_size_per_gpu = 1
+eval_gradient_accumulation_steps = 1
+
+save_every_n_epochs = 5
+checkpoint_every_n_minutes = 120
+activation_checkpointing = true
+partition_method = 'parameters'
+save_dtype = 'bfloat16'
+steps_per_print = 1
+dataloader_workers = 4
+# Swap language-model blocks to CPU for a smaller GPU (adapters only).
+#blocks_to_swap = 8
+
+[model]
+type = 'beers'
+# A Beers checkpoint folder or Hugging Face repo id: ernie-research/Beers-base | Beers-CPT | Beers-SFT, a fine-tune saved
+# by diffusion-pipe, or a dense Qwen3-VL folder (Qwen/Qwen3-VL-2B-Instruct, -4B-, -8B-, -32B-: the pixel heads start new,
+# see beers_stage1_heads.toml).
+transformer_path = 'ernie-research/Beers-SFT'
+dtype = 'bfloat16'
+# Prompts get one of Beers' generation instructions ("Generate an image: ..."); a string uses that one, false none.
+#generation_instruction = true
+cfg_drop_rate = 0.1            # text to image: the whole prompt is dropped (Beers: 0.1)
+editing_cfg_drop_rate = 0.1    # editing: all text is dropped, only the images stay
+# Loss weights: Beers uses 3 (stages 2, 3, SFT) or 5 (stage 4) for text to image, 5 for editing, 1 for text.
+diff_loss_weight = 3.0
+edit_diff_loss_weight = 5.0
+text_loss_weight = 1.0
+# Understanding images: with a <time> token (Beers-base / CPT) or as plain Qwen3-VL (Beers-SFT).
+und_time_token = false
+und_min_pixels = 50176
+und_max_pixels = 1048576
+# sample previews (--test_sample, eval images): Euler steps, shift, kappa and guidance of Beers' sampler
+#sample_steps = 75
+#sample_shift = 3.0
+#sample_kappa = 0.35
+#sample_cfg = 4.0
+
+[adapter]
+type = 'lora'
+rank = 64
+dtype = 'bfloat16'
+# LoKr or DoRA work too:
+#type = 'lokr' (with decompose_factor = 8)
+#use_dora = true
+# The pixel heads, the time embedders and the ViT-to-LM glue are trained densely next to the adapter and saved in
+# <save dir>/heads/beers_heads.safetensors; tools/beers_inference.py --adapter reads both.
+
+[optimizer]
+type = 'adamw_optimi'
+lr = 1e-4
+betas = [0.9, 0.95]
+weight_decay = 0.0
+eps = 1e-8
+
+[monitoring]
+enable_wandb = false
