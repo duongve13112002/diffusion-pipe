@@ -1,7 +1,7 @@
 # diffusion-pipe
 A pipeline parallel training script for diffusion models.
 
-Models supported: SDXL, Flux, LTX-Video, HunyuanVideo (t2v), Cosmos, Lumina Image 2.0, Wan2.1 (t2v and i2v), Chroma, HiDream, Stable Diffusion 3, Cosmos-Predict2, OmniGen2, Flux Kontext, Wan2.2, Qwen-Image, Qwen-Image-Edit, HunyuanImage-2.1, AuraFlow, Z-Image, HunyuanVideo-1.5, Flux 2 (Dev and Klein), Anima, Ernie-Image, LTX 2.3, Ideogram4, Krea 2, MiniMax H3, MiniMax-H3-Image, P-H3-Image, Qwen-Image-2.1, Iris-3B, MOSS-Image, Beers.
+Models supported: SDXL, Flux, LTX-Video, HunyuanVideo (t2v), Cosmos, Lumina Image 2.0, Wan2.1 (t2v and i2v), Chroma, HiDream, Stable Diffusion 3, Cosmos-Predict2, OmniGen2, Flux Kontext, Wan2.2, Qwen-Image, Qwen-Image-Edit, HunyuanImage-2.1, AuraFlow, Z-Image, HunyuanVideo-1.5, Flux 2 (Dev and Klein), Anima, Ernie-Image, LTX 2.3, Ideogram4, Ideogram 4.6, Krea 2, MiniMax H3, MiniMax-H3-Image, P-H3-Image, Qwen-Image-2.1, Iris-3B, MOSS-Image, Beers.
 
 ## Features
 - Pipeline parallelism, for training models larger than can fit on a single GPU
@@ -14,6 +14,11 @@ Models supported: SDXL, Flux, LTX-Video, HunyuanVideo (t2v), Cosmos, Lumina Imag
 - Optional OPLoRA (orthogonal projection LoRA) to reduce catastrophic forgetting when training LoRAs
 
 ## Recent changes
+
+- 2026-12-09
+  - Support Ideogram 4.6 (`type = 'ideogram46'`, [ideogram-ai/Ideogram-4.6-dev-Comfy](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy)): text to image and image editing in one model, with every adapter type, full fine-tune, `[fp8_training]`, block swap, cached or on-the-fly text embeddings and latents, and multi-GPU/multi-node. Editing: a `[[directory]]` with `control_path` (the image to edit, cropped to the target's bucket) and `control_path_2` ... `control_path_9` (further reference images, scaled to the target's pixel area); the layers pad references of different sizes. Timesteps follow the model's 12-step sampling schedule (`schedule_mu` / `schedule_std` / `schedule_alpha`), its latents use Ideogram's own statistics (`comfy.latent_formats.Ideogram46`). `type = 'ideogram4'` refuses a 4.6 checkpoint and the other way round. `--test_sample` previews with `sample_reference_images` edit. Example: `examples/ideogram46.toml`.
+  - ComfyUI submodule updated (56af7a596). Its Ideogram 4 transformer was rewritten (packed `[text, references, image]` sequence, no `_image_position_ids`); the Ideogram 4 layers follow it and share their code with 4.6.
+  - Ideogram 4.6 edit captions (JSON with `instruction_caption`) pass through the caption pipeline as layout captions: no box rewrite, `caption_prefix` goes in front of `high_level_instruction`.
 - 2026-12-07
   - Beers (Cheers-V2, `ernie-research/Beers-base` / `-CPT` / `-SFT`, or any dense Qwen3-VL 2B / 4B / 8B / 32B with new pixel heads): `type = 'beers'`. A Qwen3-VL language model that draws pixels directly (no VAE, no text encoder) and answers about images. One run trains text to image, image editing (`control_path`, `control_path_2`, ...) and image understanding / chat / text (`[[directory]] conversations = 'rows.jsonl'`), with Beers' own noise schedule, loss weights, classifier-free-guidance drops and edit layout. LoRA / LoKr / DoRA / OPLoRA (the pixel heads train densely next to the adapter) and full fine-tuning, per-component learning rates, `[fp8_training]`, FlashAttention, block swap, eval, `--test_sample`, pipeline parallelism, data parallel, multi-node. A full fine-tune saves a Beers folder. `tools/beers_inference.py` runs text to image, editing and text answers from a base model, an adapter or a fine-tune, on one or several GPUs. See [Beers](docs/supported_models.md#beers) and [examples/beers](examples/beers).
 - 2026-12-06
@@ -734,7 +739,7 @@ depends on the model:
 |---|---|---|
 | Wan, Cosmos-Predict2 / Anima, Iris, MOSS-Image | Inside the model's own pipeline: the whole batch (see below) is tokenized and encoded at once on the GPU. Iris and MOSS-Image default to `false`. | Latent caching only. |
 | SDXL | Always encoded inside its pipeline (its text encoders can be trained); text embeddings are never cached. | Latent caching only. |
-| Every other model (Flux, Flux2, Chroma, HiDream, SD3, Lumina 2, OmniGen2, Cosmos, LTX-Video, LTX-2, HunyuanVideo, HunyuanVideo-1.5, HunyuanImage, Qwen-Image, Qwen-Image-2.1, AuraFlow, Z-Image, ERNIE-Image, Ideogram4, Krea2, MiniMax H3) | Each batch is encoded before the model sees it, with the same functions that fill the cache (`utils/text_encoding.py`). | Latent caching, and how many captions are encoded together: a batch is split into groups of `caching_batch_size` (a value above the batch size encodes the whole batch at once). |
+| Every other model (Flux, Flux2, Chroma, HiDream, SD3, Lumina 2, OmniGen2, Cosmos, LTX-Video, LTX-2, HunyuanVideo, HunyuanVideo-1.5, HunyuanImage, Qwen-Image, Qwen-Image-2.1, AuraFlow, Z-Image, ERNIE-Image, Ideogram4, Ideogram 4.6, Krea2, MiniMax H3) | Each batch is encoded before the model sees it, with the same functions that fill the cache (`utils/text_encoding.py`). | Latent caching, and how many captions are encoded together: a batch is split into groups of `caching_batch_size` (a value above the batch size encodes the whole batch at once). |
 
 The "batch" encoded per step is `micro_batch_size_per_gpu` x `gradient_accumulation_steps`
 captions on each GPU. For example, with a micro batch of 16 (and no gradient accumulation) and
@@ -821,7 +826,7 @@ when the buckets or the VAE change.
   (its boxes are written for the centered, unflipped image) and, for `random_crop`, for a model whose
   preprocessing is not the stock one. A flip also mirrors left and right in the picture, not in the
   caption.
-- **ComfyUI VAEs** (Flux.2, Qwen-Image 2.1, Z-Image, ERNIE, Ideogram 4, Krea 2, LTX-2, HunyuanVideo 1.5,
+- **ComfyUI VAEs** (Flux.2, Qwen-Image 2.1, Z-Image, ERNIE, Ideogram 4, Ideogram 4.6, Krea 2, LTX-2, HunyuanVideo 1.5,
   MiniMax-H3 and its image variants, P-H3-Image, MOSS-Image) are moved to the GPU by ComfyUI on every
   call. If the GPU has no room for them ComfyUI encodes in tiles, which gives slightly different
   latents than the cache did, and it can push a ComfyUI-managed text encoder (`cache_text_embeddings =

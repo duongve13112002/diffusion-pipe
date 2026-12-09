@@ -87,7 +87,11 @@ def scale_to_area(image, pixels):
     size = tuple(max(REFERENCE_PIXELS, int(side * scale) // REFERENCE_PIXELS * REFERENCE_PIXELS) for side in (height, width))
     if size == (height, width):
         return image
-    return F.interpolate(image.float(), size=size, mode='bicubic', align_corners=False, antialias=True).clamp(0.0, 1.0)
+    # PIL, not torch: the dataset's worker processes are forked after torch has started its threads, and a torch
+    # operation in such a child can wait forever. A float channel keeps the precision; PIL's bicubic is antialiased.
+    channels = [np.array(Image.fromarray(channel, mode='F').resize((size[1], size[0]), Image.BICUBIC))
+                for channel in image[0].float().numpy()]
+    return torch.from_numpy(np.stack(channels))[None].clamp(0.0, 1.0)
 
 
 def load_image(path):

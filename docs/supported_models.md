@@ -32,6 +32,7 @@ See [source snapshots and cache profiles](caption-processing.md#source-snapshots
 |Anima Refiner   |✅    |✅              |✅                |
 |LTX 2.3         |✅    |❌              |✅                |
 |Ideogram4       |✅    |✅              |✅                |
+|Ideogram 4.6    |✅    |✅              |✅                |
 |Krea 2          |✅    |✅              |✅                |
 |MiniMax H3      |✅    |✅              |✅                |
 |MiniMax-H3-Image|✅    |✅              |✅                |
@@ -43,7 +44,7 @@ See [source snapshots and cache profiles](caption-processing.md#source-snapshots
 |Beers           |✅    |✅              |✅                |
 
 The models loaded from ComfyUI files (Z-Image, HunyuanVideo-1.5, Flux 2, Ernie-Image, LTX 2.3,
-Ideogram4, Krea 2, MiniMax H3, MiniMax-H3-Image, P-H3-Image, Qwen-Image-2.1, MOSS-Image) encode captions as ComfyUI encodes a
+Ideogram4, Ideogram 4.6, Krea 2, MiniMax H3, MiniMax-H3-Image, P-H3-Image, Qwen-Image-2.1, MOSS-Image) encode captions as ComfyUI encodes a
 prompt, so a LoRA trains on the embeddings it is sampled with in ComfyUI. Several official
 pipelines cut long prompts (Z-Image and Flux 2 at 512 tokens, Krea 2 at 507, LTX 2.3 at 1024,
 HunyuanVideo-1.5 at 1000, Ernie-Image and Ideogram4 at 2048) where ComfyUI keeps them whole.
@@ -730,6 +731,35 @@ timestep_sample_method = 'logit_normal'
 shift = 3
 ```
 This configuration should train a LoRA with 24GB VRAM. Models are saved in ComfyUI format.
+
+## Ideogram 4.6
+```
+[model]
+type = 'ideogram46'
+diffusion_model = '/data/models/Ideogram-4.6-dev-Comfy/diffusion_models/ideogram_4.6_bf16.safetensors'
+vae = '/data/models/Ideogram-4.6-dev-Comfy/vae/flux2-vae.safetensors'
+text_encoders = [
+    {path = '/data/models/Ideogram-4.6-dev-Comfy/text_encoders/qwen3vl_8b_bf16.safetensors', type = 'ideogram4'}
+]
+dtype = 'bfloat16'
+diffusion_model_dtype = 'float8'
+```
+Ideogram 4.6 is the Ideogram 4 backbone with reference images: one model for text to image and editing. Files: [ideogram-ai/Ideogram-4.6-dev-Comfy](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy) (bf16 or int8_convrot diffusion model and text encoder, the Flux.2 VAE); models are saved in ComfyUI format. `type = 'ideogram4'` refuses a 4.6 checkpoint (it has `ref_latent_proj`) and `type = 'ideogram46'` an Ideogram 4 one. Config: `examples/ideogram46.toml`, `examples/ideogram46_dataset.toml`.
+
+Text to image: a `[[directory]]` of images and captions (plain text or Ideogram's JSON prompt).
+
+Editing: a `[[directory]]` with `path` (the target images), `control_path` (the image to edit, the same file name) and the instruction as the caption: the JSON edit caption (`{"instruction_caption": {"high_level_instruction": "...", "content_change_instructions": [...], "content_that_stay_the_same": [...], ...}}`) or plain text. The model reads the references as clean latent tokens between the text and the image:
+- `control_path` is the first reference: cropped to the target's bucket, so it stays aligned with the target. `control_path_2`, ..., `control_path_9` are further references (a subject, a product, a style), each scaled to the target's pixel area with its own aspect ratio, sides a multiple of 32. A directory has the same number of references for all its samples; edit and text-to-image directories are batched separately, so one run can have both.
+- Bucket sides are multiples of 32 (a reference token covers 32 x 32 pixels, and an edit comes out at the size of its image). References of different sizes in a batch are padded and masked.
+- With references the prompt is read without the template's last three tokens (`<|im_start|>assistant\n`), as ComfyUI does: the cached text embeddings are the same as for Ideogram 4 and are cut in the batch.
+- Latents are normalised with Ideogram's own statistics (`comfy.latent_formats.Ideogram46`), not the Flux.2 VAE's.
+- Caption dropout works with references (the empty prompt keeps them). Text embedding and latent caching, `cache_latents = false` and `latent_cache_dtype` behave as for the other models. `random_crop` / `random_flip` are ignored with a warning, as for Ideogram 4: its JSON captions have boxes written for the centered, unflipped image.
+
+Training timesteps follow the model's 12-step sampling schedule: `sigma = sigmoid(mu + alpha * ln(pixels / 512^2) + std * N(0, 1))`, clipped as ComfyUI's schedule is, with `schedule_mu = 1.25`, `schedule_std = 2.25`, `schedule_alpha = 0.25`. `timestep_sample_method = 'logit_normal'` or `'uniform'` (with `shift`, ...) gives the Ideogram 4 behaviour; `shift` / `flux_shift` / `sigmoid_scale` with the default method and `schedule_*` with another one are ignored with a warning. The released model is a 12-step, CFG-free distillation: a LoRA trained on it keeps that sampling.
+
+`deepspeed ... --test_sample` samples a preview with the model's schedule (`sample_steps = 12`, no CFG). `sample_reference_images = ['a.png', ...]` in `[model]` makes it an edit: the first image sets the output size (sides floored to 32), the others are scaled to that area.
+
+Captions: the JSON edit caption passes the caption pipeline as a layout caption (no boxes to rewrite; `caption_prefix` goes in front of `high_level_instruction`; tag shuffling, tag dropout and multiline splitting skip it). `tools/ideogram46_magic_prompt.py` writes captions for a folder with ComfyUI's Magic Prompt (Qwen3-VL with the magic prompt LoRA).
 
 ## Krea 2
 ```

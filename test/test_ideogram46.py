@@ -40,7 +40,9 @@ def test_reference_positions_follow_each_other_from_the_text():
 
 
 def test_sigmas_are_comfyuis_ideogram4_scheduler():
-    nodes = pytest.importorskip('comfy_extras.nodes_ideogram4')
+    from tools.ideogram46_magic_prompt import magic_prompt_node
+    magic_prompt_node()
+    import comfy_extras.nodes_ideogram4 as nodes
     for steps, width, height in [(12, 1024, 1024), (12, 640, 1536), (20, 512, 512), (1, 1024, 1024)]:
         actual = ideogram46.ideogram46_sigmas(steps, width, height)
         expected = nodes.ideogram4_sigmas(steps, width, height, 1.25, 2.25, 0.25)
@@ -359,3 +361,132 @@ def test_the_example_configs_are_accepted(monkeypatch):
     pipe = ideogram46.Ideogram46Pipeline(config)
     pipe.model_specific_dataset_config_validation(toml.load(examples / 'ideogram46_dataset.toml'))
     assert config['model']['type'] == 'ideogram46'
+
+
+def test_the_dataset_gives_the_first_reference_the_bucket_and_the_others_their_own_shape(tmp_path, monkeypatch):
+    import utils.dataset as dataset_util
+    from test.test_control_references import ReferenceModel, make_controls
+    from test.test_text_encoding_on_the_fly import CAPTIONS, batches, dataset_config, make_images
+
+    class Model(ReferenceModel):
+        pixels_round_to_multiple = 32
+
+        def get_preprocess_media_file_fn(self):
+            return ideogram46.ImagePreprocess({}, support_video=False, round_height=32, round_width=32)
+
+    monkeypatch.setattr(dataset_util, 'NUM_PROC', 1)
+    images = make_images(tmp_path / 'images', CAPTIONS[:3])
+    first = make_controls(tmp_path / 'ref1', 3, (96, 64))
+    second = make_controls(tmp_path / 'ref2', 3, (200, 100))
+    config = dataset_config(images, control_path=str(first), control_path_2=str(second))
+    config['directory'][0]['size_buckets'] = [[64, 64, 1]]
+    result, _ = batches(Model(), config)
+    batch = result[0]
+    # the first reference is the bucket (64 x 64), the second has the bucket's area at its own aspect ratio, sides a multiple of 32
+    assert batch['control_latents'].shape == (3, 1, 64, 64)
+    assert batch['control_latents_2'].shape == (3, 1, 32, 64)
+
+
+class ScriptedClip:
+    """Stands in for the Qwen3-VL clip: decode() answers with the next scripted text; the prompts it was given are kept."""
+
+    def __init__(self, answers):
+        self.answers = list(answers)
+        self.calls = []
+
+    def tokenize(self, text, images=None, system_prompt=None, min_length=1):
+        self.calls.append({'text': text, 'images': images, 'system': system_prompt})
+        return text
+
+    def generate(self, tokens, **kwargs):
+        self.calls[-1]['seed'] = kwargs['seed']
+        return tokens
+
+    def decode(self, tokens):
+        return self.answers.pop(0)
+
+
+def magic_options(**overrides):
+    import argparse
+    return argparse.Namespace(**{'max_length': 64, 'temperature': 0.7, 'top_k': 20, 'top_p': 0.8, **overrides})
+
+
+def write_magic_inputs(tmp_path, names=('a', 'b')):
+    prompts = tmp_path / 'prompts'
+    prompts.mkdir()
+    for name in names:
+        (prompts / f'{name}.txt').write_text(f'make {name} red\n')
+    return prompts
+
+
+def make_png_folder(path, names, size):
+    from PIL import Image
+    path.mkdir()
+    for name in names:
+        Image.new('RGB', size, (10, 20, 30)).save(path / f'{name}.png')
+    return path
+
+
+EDIT_ANSWER = ('Sure: {"instruction_caption": {"high_level_instruction": "x", "content_change_instructions": '
+               '[{"type": "obj", "desc": "red", "bbox": [0, 0, 1, 1]}], "target_canvas": "ignored", "other": 1}}')
+
+
+def test_the_magic_prompt_tool_writes_an_edit_caption_for_each_prompt(tmp_path):
+    import json
+    from tools import ideogram46_magic_prompt as tool
+    prompts = write_magic_inputs(tmp_path)
+    control = make_png_folder(tmp_path / 'control', ['a', 'b'], (96, 64))
+    rows = tool.plan(prompts, None, [control])
+    clip = ScriptedClip([EDIT_ANSWER, EDIT_ANSWER])
+    written, skipped, failed = tool.run(clip, rows, tmp_path / 'out', 5, magic_options())
+    assert (written, skipped, failed) == (2, 0, [])
+    caption = json.loads((tmp_path / 'out' / 'a.txt').read_text())
+    # ComfyUI's node keeps only the instruction caption and, of each entry, its type and desc
+    assert caption == {'instruction_caption': {'high_level_instruction': 'x', 'content_change_instructions': [{'type': 'obj', 'desc': 'red'}]}}
+    assert 'make a red' in clip.calls[0]['text'] and 'image 1: 3:2' in clip.calls[0]['text']
+    assert len(clip.calls[0]['images']) == 1
+    # one seed per name, the same for the same run
+    assert clip.calls[0]['seed'] == tool.seed_for(5, 'a') != clip.calls[1]['seed']
+
+
+def test_the_magic_prompt_tool_runs_both_steps_of_text_to_image_with_the_images_aspect_ratio(tmp_path):
+    import json
+    from tools import ideogram46_magic_prompt as tool
+    prompts = write_magic_inputs(tmp_path, ['a'])
+    images = make_png_folder(tmp_path / 'images', ['a'], (192, 64))
+    rows = tool.plan(prompts, images, [])
+    clip = ScriptedClip(['{"prompt": "a long brief"}', '{"aspect_ratio": "3:1", "summary": "s"}'])
+    assert tool.run(clip, rows, tmp_path / 'out', 0, magic_options()) == (1, 0, [])
+    assert 'Aspect ratio: 3:1' in clip.calls[0]['text'] and 'Prompt: a long brief' in clip.calls[1]['text']
+    assert json.loads((tmp_path / 'out' / 'a.txt').read_text()) == {'summary': 's'}
+
+
+def test_the_magic_prompt_tool_skips_what_exists_and_reports_what_failed(tmp_path):
+    from tools import ideogram46_magic_prompt as tool
+    prompts = write_magic_inputs(tmp_path, ['a', 'b', 'c'])
+    control = make_png_folder(tmp_path / 'control', ['a', 'b', 'c'], (64, 64))
+    rows = tool.plan(prompts, None, [control])
+    out = tmp_path / 'out'
+    out.mkdir()
+    (out / 'a.txt').write_text('kept')
+    clip = ScriptedClip(['no json at all', '{"instruction_caption": {"high_level_instruction": "s"}}'])
+    written, skipped, failed = tool.run(clip, rows, out, 0, magic_options())
+    assert (written, skipped, failed) == (1, 1, ['b'])
+    # a reply with none of the caption's keys comes out as an empty caption: reported, not written
+    assert tool.run(ScriptedClip(['{"instruction_caption": {"other": 1}}']), rows[1:2], out, 0, magic_options()) == (0, 0, ['b'])
+    assert not (out / 'b.txt').exists()
+    assert (out / 'a.txt').read_text() == 'kept' and not (out / 'b.txt').exists() and (out / 'c.txt').exists()
+    assert not list(out.glob('*.tmp'))
+    # --overwrite redoes the existing one
+    assert tool.run(ScriptedClip([EDIT_ANSWER]), rows[:1], out, 0, magic_options(), overwrite=True)[0] == 1
+    assert (out / 'a.txt').read_text() != 'kept'
+
+
+def test_the_magic_prompt_tool_names_a_missing_reference(tmp_path):
+    from tools import ideogram46_magic_prompt as tool
+    prompts = write_magic_inputs(tmp_path, ['a', 'b'])
+    control = make_png_folder(tmp_path / 'control', ['a'], (64, 64))
+    with pytest.raises(ValueError, match='no reference image b in'):
+        tool.plan(prompts, None, [control])
+    with pytest.raises(ValueError, match='has no .txt prompts'):
+        tool.plan(tmp_path / 'control', None, [])
