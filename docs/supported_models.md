@@ -759,7 +759,7 @@ Training timesteps follow the model's 12-step sampling schedule: `sigma = sigmoi
 
 `deepspeed ... --test_sample` samples a preview with the model's schedule (`sample_steps = 12`, no CFG). `sample_reference_images = ['a.png', ...]` in `[model]` makes it an edit: the first image sets the output size (sides floored to 32), the others are scaled to that area.
 
-Captions: the JSON edit caption passes the caption pipeline as a layout caption (no boxes to rewrite; `caption_prefix` goes in front of `high_level_instruction`; tag shuffling, tag dropout and multiline splitting skip it). `tools/ideogram46_magic_prompt.py` writes captions for a folder with ComfyUI's Magic Prompt (Qwen3-VL with the magic prompt LoRA).
+Captions: the JSON edit caption passes the caption pipeline as a layout caption (no boxes to rewrite; `caption_prefix` goes in front of `high_level_instruction`; tag shuffling, tag dropout and multiline splitting skip it). `tools/ideogram46_magic_prompt.py` writes captions for a folder with ComfyUI's Magic Prompt (Qwen3-VL-8B with the magic prompt LoRA): one `<name>.txt` of short text per image, for edits the image being edited and further references in `--control` folders (same file names), the caption is written to `--output/<name>.txt`. A reply that is no valid caption is reported and skipped (run again with another `--seed`); existing captions are kept unless `--overwrite`. See the header of the file for the full usage.
 
 ## Krea 2
 ```
