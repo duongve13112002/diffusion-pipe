@@ -294,23 +294,29 @@ def tiny_batch(seed=0):
     return (latents, t, text, mask, ref_tokens, grids), (target, torch.empty(0))
 
 
+def plain_batch(seed=1):
+    """A text-to-image micro batch: the inputs have no reference tokens and no grids."""
+    (latents, t, text, mask, _, _), label = tiny_batch(seed)
+    return (latents, t, text, mask), label
+
+
 LR = 0.1
 
 
-def _expected_weights():
+def _expected_weights(mixed=False):
     model = tiny_ideogram46()
     pipe = bare_pipeline(ideogram46.Ideogram46Pipeline, model)
     layers = pipe.to_layers()
-    inputs, label = tiny_batch()
-    out = inputs
-    for layer in layers:
-        out = layer(out)
-    loss = pipe.get_loss_fn()(out, label)
-    loss.backward()
+    batches = [tiny_batch(), plain_batch()] if mixed else [tiny_batch()]
+    for inputs, label in batches:
+        out = inputs
+        for layer in layers:
+            out = layer(out)
+        (pipe.get_loss_fn()(out, label) / len(batches)).backward()
     return {name: (p - LR * p.grad if p.grad is not None else p).detach() for name, p in model.named_parameters()}
 
 
-def _engine_worker(rank, world_size, num_stages, init_file, out_dir):
+def _engine_worker(rank, world_size, num_stages, init_file, out_dir, mixed=False):
     import json
     import os
     import deepspeed
@@ -336,25 +342,28 @@ def _engine_worker(rank, world_size, num_stages, init_file, out_dir):
     params = [p for p in module.parameters() if p.requires_grad]
     engine, *_ = deepspeed.initialize(
         model=module, model_parameters=params, optimizer=torch.optim.SGD(params, lr=LR),
-        config={'train_micro_batch_size_per_gpu': 2, 'gradient_accumulation_steps': 1,
+        config={'train_micro_batch_size_per_gpu': 2, 'gradient_accumulation_steps': 2 if mixed else 1,
                 'gradient_clipping': 0.0, 'steps_per_print': 10**9})
     engine._support_torch_style_backward = True
     from utils.dataset import split_batch
-    engine.train_batch(iter(list(split_batch(tiny_batch(), 1))))
+    batches = [tiny_batch(), plain_batch()] if mixed else [tiny_batch()]
+    engine.train_batch(iter([micro for batch in batches for micro in split_batch(batch, 1)]))
     if engine.grid.get_data_parallel_rank() == 0:
         weights = {name: p.detach().tolist() for name, p in module.named_parameters()}
         with open(f'{out_dir}/{rank}.json', 'w') as f:
             json.dump({'weights': weights}, f)
 
 
-@pytest.mark.parametrize('world_size, num_stages', [(2, 2), (2, 1)], ids=['pp2', 'dp2'])
-def test_a_training_step_through_the_pipeline_engine(world_size, num_stages, tmp_path):
+@pytest.mark.parametrize('world_size, num_stages, mixed', [(2, 2, False), (2, 1, False), (2, 2, True), (2, 1, True)],
+                         ids=['pp2', 'dp2', 'pp2-edit-and-text-to-image', 'dp2-edit-and-text-to-image'])
+def test_a_training_step_through_the_pipeline_engine(world_size, num_stages, mixed, tmp_path):
     """The layers split over pipeline stages pass the references, their grids and the bool mask from stage to stage and
-    step as one process does; with data parallelism every rank steps on the same gradient."""
+    step as one process does; with data parallelism every rank steps on the same gradient. `mixed`: one step of two micro
+    batches, an edit one (references) and a text-to-image one (none), as a run with both kinds of directories has."""
     import json
     import torch.multiprocessing as mp
-    mp.spawn(_engine_worker, args=(world_size, num_stages, str(tmp_path / 'init'), str(tmp_path)), nprocs=world_size)
-    expected = _expected_weights()
+    mp.spawn(_engine_worker, args=(world_size, num_stages, str(tmp_path / 'init'), str(tmp_path), mixed), nprocs=world_size)
+    expected = _expected_weights(mixed)
     model = tiny_ideogram46()
     layers = bare_pipeline(ideogram46.Ideogram46Pipeline, model).to_layers()
     names = {}
