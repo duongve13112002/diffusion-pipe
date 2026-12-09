@@ -549,16 +549,17 @@ def sampling_pipeline(monkeypatch, tmp_path, sizes, **model_config):
 
 
 def test_sampling_an_edit_gives_the_first_reference_the_size_of_the_output(monkeypatch, tmp_path):
-    # 1000 x 1010 pixels: the output is 992 x 992 and so is the reference, as in training (not one 32 step smaller)
-    pipe, seen = sampling_pipeline(monkeypatch, tmp_path, [(1000, 1010), (640, 1536)])
+    # 720 x 1100 pixels (H x W): the output is 704 x 1088 and so is the reference, as in training (the area-scaled
+    # reference would come out a 32 step smaller)
+    pipe, seen = sampling_pipeline(monkeypatch, tmp_path, [(720, 1100), (640, 1536)])
     img = pipe.sample(seed=0)
-    assert img.shape == (1, 128, 62, 62)
+    assert img.shape == (1, 128, 44, 68)
     assert len(seen) == 2
     x, t, text, mask, tokens, grids = seen[0]
-    area_grid = ideogram46.scale_to_area(torch.zeros(1, 3, 640, 1536), 992 * 992).shape[-2:]
+    area_grid = ideogram46.scale_to_area(torch.zeros(1, 3, 640, 1536), 704 * 1088).shape[-2:]
     second = (area_grid[0] // 32, area_grid[1] // 32)
-    assert grids.tolist() == [[[31, 31], list(second)]]
-    assert tokens.shape == (1, 31 * 31 + second[0] * second[1], 512)
+    assert grids.tolist() == [[[22, 34], list(second)]]
+    assert tokens.shape == (1, 22 * 34 + second[0] * second[1], 512)
 
 
 def test_sampling_without_references_floors_the_size(monkeypatch, tmp_path):
