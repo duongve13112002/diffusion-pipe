@@ -7,7 +7,7 @@ from torch import nn
 import torch.nn.functional as F
 
 from models.base import ComfyPipeline, make_contiguous
-from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift
+from utils.common import AUTOCAST_DTYPE, get_lin_function, is_main_process, time_shift, warn_ignored
 from utils.offloading import ModelOffloader
 import comfy.latent_formats
 import comfy.ldm.common_dit
@@ -33,10 +33,57 @@ class Ideogram4Pipeline(ComfyPipeline):
     # per bucket: see utils/layout_captions.py.
     layout_caption_format = 'ideogram4'
 
+    # Per-component learning rates of [model]: the parameters whose name has the segment, and the keys an adapter leaves
+    # without effect (its base weights are frozen; only the blocks carry the adapter).
+    LR_COMPONENTS = {
+        'blocks_lr': ('layers',),
+        'text_projection_lr': ('llm_cond_norm', 'llm_cond_proj'),
+        'patch_embed_lr': ('input_proj',),
+        'reference_lr': ('ref_latent_proj', 'reference_latent_indicator'),
+        'head_lr': ('final_layer',),
+    }
+    FROZEN_WITH_ADAPTER = ('text_projection_lr', 'patch_embed_lr', 'reference_lr', 'head_lr')
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self.refuse_unsupported_checkpoint()
+        self.check_lr_keys()
         self.latent_format = comfy.latent_formats.Flux2()
         self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
+
+    def check_lr_keys(self):
+        for key in self.LR_COMPONENTS:
+            if key in self.model_config and (not isinstance(self.model_config[key], (int, float)) or self.model_config[key] < 0):
+                raise ValueError(f'[model] {key} must be a learning rate (0 freezes the component), got {self.model_config[key]!r}')
+        if not self.takes_references and 'reference_lr' in self.model_config:
+            warn_ignored('[model] reference_lr is ignored: Ideogram 4 has no reference-image path (type = ideogram46 has).')
+        if 'adapter' in self.config and (keys := [k for k in self.FROZEN_WITH_ADAPTER if k in self.model_config]):
+            warn_ignored(f'[model] {", ".join(keys)} are ignored: they set the learning rate of weights an adapter leaves '
+                         'frozen (blocks_lr does apply).')
+
+    def get_param_groups(self, parameters):
+        if not any(key in self.model_config for key in self.LR_COMPONENTS):
+            return super().get_param_groups(parameters)
+        lr = self.config['optimizer']['lr']
+        lrs = {key: self.model_config.get(key, lr) for key in self.LR_COMPONENTS}
+        groups = {key: [] for key in lrs}
+        other = []
+        for p in parameters:
+            segments = p.original_name.split('.')
+            key = next((k for k, names in self.LR_COMPONENTS.items() if any(n in segments for n in names)), None)
+            (groups[key] if key else other).append(p)
+        param_groups = []
+        for key, params in groups.items():
+            if lrs[key] == 0:
+                for p in params:
+                    p.requires_grad_(False)
+            elif params:
+                param_groups.append({'params': params, 'lr': lrs[key]})
+        if other:
+            param_groups.append({'params': other, 'lr': lr})
+        if is_main_process():
+            print(f'{self.name} param groups: ' + ', '.join(f'{k}: {len(v)} tensors @ lr={lrs[k]}' for k, v in groups.items() if v))
+        return param_groups
 
     # True for Ideogram 4.6 (models/ideogram46.py), whose checkpoint has the reference path; the other refuses it.
     takes_references = False

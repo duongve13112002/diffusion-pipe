@@ -632,6 +632,10 @@ Z_IMAGE = {'cap_embedder.1.weight': (3840, 1)}
     ('minimax_h3', 'MinimaxH3Pipeline', ['blocks.0.weight'], {'config': '{"transformer": {"pdd_steps": 4}}'}, None, 'PDD'),
     ('ltx2', 'LTX2Pipeline', ['transformer_blocks.0.prompt_scale_shift_table'], None, None, None),
     ('ltx2', 'LTX2Pipeline', ['transformer_blocks.0.scale_shift_table'], None, None, 'Only LTX 2.3'),
+    ('ideogram4', 'Ideogram4Pipeline', ['layers.0.attention.qkv.weight'], None, None, None),
+    ('ideogram4', 'Ideogram4Pipeline', ['layers.0.attention.qkv.weight', 'ref_latent_proj.weight'], None, None, "type = 'ideogram46'"),
+    ('ideogram46', 'Ideogram46Pipeline', ['layers.0.attention.qkv.weight', 'ref_latent_proj.weight'], None, None, None),
+    ('ideogram46', 'Ideogram46Pipeline', ['layers.0.attention.qkv.weight'], None, None, "type = 'ideogram4'"),
 ])
 def test_unsupported_checkpoints_are_refused_before_the_dataset_is_cached(
         tmp_path, module, cls, names, metadata, shapes, refused):

@@ -41,6 +41,8 @@ ASSISTANT_PROMPT_TOKENS = 3
 # A reference token covers 32x32 pixels.
 REFERENCE_PIXELS = 32
 MAX_REFERENCES = 9
+# Reference tokens per sample the official pipeline accepts (ai-toolkit refuses more); the released model saw no more.
+MAX_REFERENCE_TOKENS = 20480
 # The Ideogram 4.6 preset of ComfyUI's Ideogram4Scheduler (12 steps).
 SAMPLE_STEPS = 12
 SCHEDULE_MU = 1.25
@@ -94,6 +96,12 @@ def scale_to_area(image, pixels):
     return torch.from_numpy(np.stack(channels))[None].clamp(0.0, 1.0)
 
 
+def center_crop(image, height, width):
+    """[1, 3, H, W] -> its central height x width."""
+    top, left = (image.shape[-2] - height) // 2, (image.shape[-1] - width) // 2
+    return image[..., top:top + height, left:left + width]
+
+
 def load_image(path):
     """[1, 3, H, W] in 0..1, decoded as the dataset decodes the same file (convert_to_rgb)."""
     with Image.open(path) as img:
@@ -132,6 +140,8 @@ class Ideogram46Pipeline(Ideogram4Pipeline):
     pixels_round_to_multiple = REFERENCE_PIXELS
     vae_latent_keys = ('latents',) + CONTROL_KEYS
     max_control_images = MAX_REFERENCES
+    # where --test_sample samples; the tests of sampling put it on the CPU
+    sample_device = 'cuda'
     # the latent cache of a directory with references records how they are sized
     control_sizing = 'own_size'
 
@@ -192,7 +202,12 @@ class Ideogram46Pipeline(Ideogram4Pipeline):
             tokens, sample_grids = zip(*[ref_to_tokens(inputs[key][i].float().to(device)) for key in keys])
             rows.append(torch.cat(tokens))
             grids.append(sample_grids)
-        packed = rows[0].new_zeros(bs, max(r.shape[0] for r in rows), rows[0].shape[1])
+        longest = max(r.shape[0] for r in rows)
+        if longest > MAX_REFERENCE_TOKENS:
+            warn_ignored(f'a sample has {longest} reference tokens ({longest * REFERENCE_PIXELS ** 2 // 1024} megapixels of references at 32 pixels '
+                         f'per token); the official Ideogram 4.6 pipeline accepts {MAX_REFERENCE_TOKENS} at most, and the released model was '
+                         'not trained on more. Training goes on; fewer references or a smaller bucket keeps it within that.')
+        packed = rows[0].new_zeros(bs, longest, rows[0].shape[1])
         for i, r in enumerate(rows):
             packed[i, :r.shape[0]] = r
         return packed, torch.tensor(grids, dtype=torch.long, device=device)
@@ -226,30 +241,38 @@ class Ideogram46Pipeline(Ideogram4Pipeline):
                 self.unconds = trimmed(self.unconds)
 
     @torch.no_grad()
+    def sample_reference_inputs(self, w, h):
+        """(reference inputs of the model, h, w) of a sample: without sample_reference_images () and the requested size
+        floored to 32. With them the first image sets the output size (its sides floored to 32) and is cropped to it, as
+        training crops control_path to the target's bucket; the others are scaled to that area."""
+        paths = self.sample_references()
+        if not paths:
+            return (), h // REFERENCE_PIXELS * REFERENCE_PIXELS, w // REFERENCE_PIXELS * REFERENCE_PIXELS
+        images = [load_image(path) for path in paths]
+        h, w = (side // REFERENCE_PIXELS * REFERENCE_PIXELS for side in images[0].shape[-2:])
+        if min(h, w) == 0:
+            raise ValueError(f'sample_reference_images: {paths[0]} is smaller than {REFERENCE_PIXELS} pixels on a side')
+        images[0] = center_crop(images[0], h, w)
+        images[1:] = [scale_to_area(image, w * h) for image in images[1:]]
+        latents = [self.vae_encode(image.to(self.sample_device, self.comfy_vae_pixel_dtype), None)[0] for image in images]
+        tokens, grids = zip(*[ref_to_tokens(latent.float()) for latent in latents])
+        return (torch.cat(tokens)[None].to(self.sample_device), torch.tensor([grids], dtype=torch.long, device=self.sample_device)), h, w
+
+    @torch.no_grad()
     def sample(self, w=1024, h=1024, seed=0):
         """The model's 12 steps on its schedule, Euler, no CFG (cfg > 1 in prepare_sample_test turns it on, for a LoRA
         trained with caption dropout), as ComfyUI samples it. With sample_reference_images in [model] it edits: the first
         image sets the output size (its sides floored to 32), the others are scaled to that area."""
         self.vae.load_model_if_needed()
-        refs = ()
-        paths = self.sample_references()
-        if paths:
-            images = [load_image(path) for path in paths]
-            h, w = (side // REFERENCE_PIXELS * REFERENCE_PIXELS for side in images[0].shape[-2:])
-            latents = [
-                self.vae_encode(scale_to_area(image, w * h).to('cuda', self.comfy_vae_pixel_dtype), None)[0] for image in images]
-            tokens, grids = zip(*[ref_to_tokens(latent.float()) for latent in latents])
-            refs = (torch.cat(tokens)[None].cuda(), torch.tensor([grids], dtype=torch.long).cuda())
-        else:
-            h, w = h // REFERENCE_PIXELS * REFERENCE_PIXELS, w // REFERENCE_PIXELS * REFERENCE_PIXELS
+        refs, h, w = self.sample_reference_inputs(w, h)
         steps = int(self.model_config.get('sample_steps', SAMPLE_STEPS))
         sigmas = ideogram46_sigmas(steps, w, h, self.model_config.get('schedule_mu', SCHEDULE_MU),
                                    self.model_config.get('schedule_std', SCHEDULE_STD), self.model_config.get('schedule_alpha', SCHEDULE_ALPHA))
-        generator = torch.Generator(device='cuda').manual_seed(seed)
-        x = torch.randn((1, self.channels, h // self.spatial_compression, w // self.spatial_compression), device='cuda', generator=generator)
+        generator = torch.Generator(device=self.sample_device).manual_seed(seed)
+        x = torch.randn((1, self.channels, h // self.spatial_compression, w // self.spatial_compression), device=self.sample_device, generator=generator)
         x = x * sigmas[0]
         for sigma, sigma_next in tqdm(list(zip(sigmas[:-1], sigmas[1:])), desc='Sampling'):
-            t = torch.tensor([float(sigma)], device='cuda')
+            t = torch.tensor([float(sigma)], device=self.sample_device)
             v = self.pipeline_model((x, t, *self.conds, *refs)).float()
             if self.sample_cfg > 1:
                 v_uncond = self.pipeline_model((x, t, *self.unconds, *refs)).float()

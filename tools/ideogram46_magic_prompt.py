@@ -47,9 +47,11 @@ def files_by_stem(folder, extensions):
 
 
 def read_image(path):
-    """[1, H, W, 3] in 0..1, as ComfyUI's LoadImage hands an RGB image to a node."""
+    """[1, H, W, 3] in 0..1, as ComfyUI's LoadImage hands an RGB image to a node; transparency is composited as the
+    dataset does (convert_to_rgb), so the model reads the picture training shows as the reference."""
+    from models.base import convert_to_rgb
     with Image.open(path) as img:
-        array = np.array(img.convert('RGB')).astype(np.float32) / 255.0
+        array = np.array(convert_to_rgb(img)).astype(np.float32) / 255.0
     return torch.from_numpy(array)[None]
 
 

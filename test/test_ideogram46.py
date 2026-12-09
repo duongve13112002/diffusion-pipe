@@ -103,6 +103,23 @@ def test_each_pipeline_refuses_the_other_ones_checkpoint():
     assert "type = 'ideogram4'" in six.unsupported_checkpoint(v4, {})
 
 
+@pytest.mark.parametrize('cls, names, refused', [
+    (ideogram4.Ideogram4Pipeline, ['layers.0.x', 'ref_latent_proj.weight'], "type = 'ideogram46'"),
+    (ideogram46.Ideogram46Pipeline, ['layers.0.x'], "type = 'ideogram4'"),
+])
+def test_creating_a_pipeline_refuses_the_other_ones_checkpoint_before_anything_is_cached(tmp_path, monkeypatch, cls, names, refused):
+    from models.base import ComfyPipeline
+    from test.test_comfy_equivalence import write_checkpoint_header
+
+    def base_init(self, config):
+        self.config = config
+        self.model_config = config['model']
+    monkeypatch.setattr(ComfyPipeline, '__init__', base_init)
+    path = write_checkpoint_header(tmp_path / 'model.safetensors', names)
+    with pytest.raises(NotImplementedError, match=refused):
+        cls({'model': {'diffusion_model': path}})
+
+
 def test_the_text_of_a_sample_with_references_loses_its_generation_prompt():
     pipe = pipeline()
     embeds = [torch.arange(7.0).view(7, 1).expand(7, 24), torch.arange(5.0).view(5, 1).expand(5, 24)]
@@ -178,6 +195,8 @@ def test_the_pipeline_declares_what_the_dataset_reads():
     assert pipe.vae_latent_keys[:3] == ('latents', 'control_latents', 'control_latents_2')
     assert 'ref_latent_proj' in pipe.keep_in_high_precision and 'ref_latent_proj' not in ideogram4.Ideogram4Pipeline.keep_in_high_precision
     assert pipe.takes_references and not ideogram4.Ideogram4Pipeline.takes_references
+    # the boxes of a JSON caption are rewritten for each bucket as for Ideogram 4
+    assert pipe.layout_caption_format == ideogram4.Ideogram4Pipeline.layout_caption_format == 'ideogram4'
 
 
 class StubVAE:
@@ -222,10 +241,19 @@ def test_the_vae_encodes_the_references_at_their_own_sizes_with_ideograms_statis
     assert pipe.get_call_vae_fn(StubVAE())(images, images.flip(0))['control_latents'][0].shape == (128, 4, 6)
 
 
-def test_the_pipeline_uses_ideograms_latent_format():
-    from utils.common import AUTOCAST_DTYPE  # noqa: F401  (the pipeline module imports without a GPU)
-    source = open(ideogram46.__file__).read()
-    assert 'self.latent_format = comfy.latent_formats.Ideogram46()' in source
+def test_the_pipeline_uses_ideograms_latent_format(tmp_path, monkeypatch):
+    from models.base import ComfyPipeline
+    from test.test_comfy_equivalence import write_checkpoint_header
+
+    def base_init(self, config):
+        self.config, self.model_config = config, config['model']
+    monkeypatch.setattr(ComfyPipeline, '__init__', base_init)
+    path = write_checkpoint_header(tmp_path / 'model.safetensors', ['layers.0.x', 'ref_latent_proj.weight'])
+    six = ideogram46.Ideogram46Pipeline({'model': {'diffusion_model': path}})
+    assert type(six.latent_format) is comfy.latent_formats.Ideogram46
+    four_path = write_checkpoint_header(tmp_path / 'four.safetensors', ['layers.0.x'])
+    four = ideogram4.Ideogram4Pipeline({'model': {'diffusion_model': four_path}})
+    assert type(four.latent_format) is comfy.latent_formats.Flux2
 
 
 def test_prepare_inputs_with_references():
@@ -349,6 +377,7 @@ def test_a_training_step_through_the_pipeline_engine(world_size, num_stages, tmp
 
 def test_the_example_configs_are_accepted(monkeypatch):
     import pathlib
+    import re
     import toml
     import models.base
     examples = pathlib.Path(__file__).resolve().parent.parent / 'examples'
@@ -356,11 +385,18 @@ def test_the_example_configs_are_accepted(monkeypatch):
     def base_init(self, config):
         self.config, self.model_config = config, config['model']
 
-    monkeypatch.setattr(models.ideogram4.Ideogram4Pipeline, '__init__', base_init)
+    monkeypatch.setattr(models.base.ComfyPipeline, '__init__', base_init)
+    monkeypatch.setattr(models.ideogram4.Ideogram4Pipeline, 'refuse_unsupported_checkpoint', lambda self: None)
     config = toml.load(examples / 'ideogram46.toml')
     pipe = ideogram46.Ideogram46Pipeline(config)
-    pipe.model_specific_dataset_config_validation(toml.load(examples / 'ideogram46_dataset.toml'))
     assert config['model']['type'] == 'ideogram46'
+    # the edit directory of the dataset example is commented out: with it switched on, the dataset must accept it
+    text = (examples / 'ideogram46_dataset.toml').read_text()
+    dataset = toml.loads(re.sub(r'^#(\[\[directory\]\]|path |control_path\w* )', r'\1', text, flags=re.M))
+    edit = dataset['directory'][1]
+    extras = [key for key in edit if re.fullmatch(r'control_path_\d+', key)]
+    assert 'control_path' in edit and 1 + len(extras) <= pipe.max_control_images
+    pipe.model_specific_dataset_config_validation(dataset)
 
 
 def test_the_dataset_gives_the_first_reference_the_bucket_and_the_others_their_own_shape(tmp_path, monkeypatch):
@@ -490,3 +526,171 @@ def test_the_magic_prompt_tool_names_a_missing_reference(tmp_path):
         tool.plan(prompts, None, [control])
     with pytest.raises(ValueError, match='has no .txt prompts'):
         tool.plan(tmp_path / 'control', None, [])
+
+
+def sampling_pipeline(monkeypatch, tmp_path, sizes, **model_config):
+    """A pipeline that samples on the CPU with stand-ins for the VAE and the model; `seen` collects what the model is given."""
+    import types
+    paths = []
+    for n, (height, width) in enumerate(sizes):
+        paths.append(str(tmp_path / f'ref{n}.png'))
+        Image.fromarray(np.random.default_rng(n).integers(0, 256, (height, width, 3), dtype=np.uint8)).save(paths[-1])
+    pipe = pipeline(sample_reference_images=paths, sample_steps=2, **model_config)
+    pipe.sample_device = 'cpu'
+    pipe.vae = types.SimpleNamespace(load_model_if_needed=lambda: None)
+    pipe.vae_encode = lambda img, vae=None: torch.zeros(1, 128, img.shape[-2] // 16, img.shape[-1] // 16)
+    pipe.vae_decode = lambda latents: latents
+    pipe.conds = (torch.zeros(1, 5, 24), torch.ones(1, 5, dtype=torch.bool))
+    pipe.sample_cfg = 1
+    seen = []
+    pipe.pipeline_model = lambda inputs: seen.append(inputs) or torch.zeros_like(inputs[0])
+    monkeypatch.setattr(comfy.model_management, 'unload_all_models', lambda: None)
+    return pipe, seen
+
+
+def test_sampling_an_edit_gives_the_first_reference_the_size_of_the_output(monkeypatch, tmp_path):
+    # 1000 x 1010 pixels: the output is 992 x 992 and so is the reference, as in training (not one 32 step smaller)
+    pipe, seen = sampling_pipeline(monkeypatch, tmp_path, [(1000, 1010), (640, 1536)])
+    img = pipe.sample(seed=0)
+    assert img.shape == (1, 128, 62, 62)
+    assert len(seen) == 2
+    x, t, text, mask, tokens, grids = seen[0]
+    area_grid = ideogram46.scale_to_area(torch.zeros(1, 3, 640, 1536), 992 * 992).shape[-2:]
+    second = (area_grid[0] // 32, area_grid[1] // 32)
+    assert grids.tolist() == [[[31, 31], list(second)]]
+    assert tokens.shape == (1, 31 * 31 + second[0] * second[1], 512)
+
+
+def test_sampling_without_references_floors_the_size(monkeypatch, tmp_path):
+    pipe, seen = sampling_pipeline(monkeypatch, tmp_path, [])
+    pipe.model_config['sample_reference_images'] = []
+    assert pipe.sample(w=1000, h=520, seed=0).shape == (1, 128, 32, 62)
+    assert len(seen[0]) == 4
+
+
+def test_the_conds_of_an_edit_sample_lose_the_generation_prompt(monkeypatch, tmp_path):
+    from models.base import ComfyPipeline
+    pipe, _ = sampling_pipeline(monkeypatch, tmp_path, [(64, 64)])
+
+    def prepare(self, prompt, negative_prompt='', cfg=1):
+        self.conds = (torch.zeros(1, 9, 24), torch.ones(1, 9, dtype=torch.long))
+        self.unconds = (torch.zeros(1, 7, 24), torch.ones(1, 7, dtype=torch.long))
+        self.sample_cfg = cfg
+    monkeypatch.setattr(ComfyPipeline, 'prepare_sample_test', prepare)
+    pipe.prepare_sample_test('p', 'n', cfg=3)
+    assert pipe.conds[0].shape[1] == 6 and pipe.unconds[0].shape[1] == 4 and pipe.conds[1].shape[1] == 6
+    # without references the text stays whole
+    pipe.model_config['sample_reference_images'] = []
+    pipe.prepare_sample_test('p', 'n', cfg=1)
+    assert pipe.conds[0].shape[1] == 9
+
+
+def test_a_sample_with_too_many_reference_tokens_warns(capsys):
+    utils.common._warned.clear()
+    pipe = pipeline()
+    big = {'control_latents': [torch.zeros(128, 2 * 80, 2 * 80)], 'control_latents_2': [torch.zeros(128, 2 * 80, 2 * 80)],
+           'control_latents_3': [torch.zeros(128, 2 * 80, 2 * 80)],
+           'control_latents_4': [torch.zeros(128, 2 * 80, 2 * 80)]}
+    pipe.reference_inputs(big, 1, torch.device('cpu'))
+    assert f'{4 * 80 * 80} reference tokens' in capsys.readouterr().out
+    utils.common._warned.clear()
+    pipe.reference_inputs({'control_latents': [torch.zeros(128, 8, 8)]}, 1, torch.device('cpu'))
+    assert 'reference tokens' not in capsys.readouterr().out
+
+
+def named_parameters_of(pipe):
+    params = []
+    for name, p in pipe.diffusion_model.named_parameters():
+        p.original_name = name
+        p.requires_grad_(True)
+        params.append(p)
+    return params
+
+
+def test_per_component_learning_rates_group_the_parameters_by_name(monkeypatch):
+    monkeypatch.setattr(ideogram4, 'is_main_process', lambda: True)
+    pipe = pipeline(blocks_lr=1e-5, head_lr=2e-5, reference_lr=3e-5, patch_embed_lr=0)
+    pipe.config['optimizer'] = {'lr': 1e-3}
+    params = named_parameters_of(pipe)
+    groups = pipe.get_param_groups(params)
+    by_lr = {}
+    for g in groups:
+        by_lr.setdefault(g['lr'], set()).update(p.original_name.split('.')[0] for p in g['params'])
+    assert by_lr[1e-5] == {'layers'}
+    assert by_lr[2e-5] == {'final_layer'}
+    assert by_lr[3e-5] == {'ref_latent_proj', 'reference_latent_indicator'}
+    # what no key names stays at the optimizer's learning rate; text_projection_lr was not set, so it stays there too
+    assert {'t_embedding', 'adaln_proj', 'embed_image_indicator', 'llm_cond_proj'} <= by_lr[1e-3]
+    assert not any(p.requires_grad for p in params if p.original_name.startswith('input_proj'))
+    assert all(p.requires_grad for p in params if p.original_name.startswith('layers'))
+    # no key: the base class's single group
+    plain = pipeline()
+    plain.config['optimizer'] = {'lr': 1e-3}
+    assert len(plain.get_param_groups(named_parameters_of(plain))) == 1
+
+
+def test_per_component_learning_rates_of_an_adapter_run(monkeypatch):
+    monkeypatch.setattr(ideogram4, 'is_main_process', lambda: True)
+    # an adapter's parameters are named after the layer they wrap
+    pipe = pipeline(blocks_lr=5e-5, head_lr=1e-4)
+    pipe.config['optimizer'] = {'lr': 1e-3}
+    lora = [torch.nn.Parameter(torch.zeros(2)) for _ in range(2)]
+    lora[0].original_name = 'base_model.model.layers.3.attention.qkv.lora_A.default.weight'
+    lora[1].original_name = 'base_model.model.layers.4.attention.qkv.lora_B.default.weight'
+    groups = pipe.get_param_groups(lora)
+    assert [(g['lr'], len(g['params'])) for g in groups] == [(5e-5, 2)]
+
+
+def test_learning_rate_keys_are_checked_and_the_ones_that_do_not_apply_warn(tmp_path, monkeypatch, capsys):
+    from models.base import ComfyPipeline
+    from test.test_comfy_equivalence import write_checkpoint_header
+
+    def base_init(self, config):
+        self.config, self.model_config = config, config['model']
+    monkeypatch.setattr(ComfyPipeline, '__init__', base_init)
+    six = write_checkpoint_header(tmp_path / 'six.safetensors', ['layers.0.x', 'ref_latent_proj.weight'])
+    four = write_checkpoint_header(tmp_path / 'four.safetensors', ['layers.0.x'])
+    utils.common._warned.clear()
+    ideogram46.Ideogram46Pipeline({'model': {'diffusion_model': six, 'head_lr': 1e-5, 'reference_lr': 1e-5, 'blocks_lr': 1e-5}, 'adapter': {}})
+    out = capsys.readouterr().out
+    assert 'reference_lr, head_lr are ignored' in out and 'blocks_lr' not in out.split('are ignored')[0]
+    utils.common._warned.clear()
+    ideogram4.Ideogram4Pipeline({'model': {'diffusion_model': four, 'reference_lr': 1e-5}})
+    assert 'reference_lr is ignored' in capsys.readouterr().out
+    with pytest.raises(ValueError, match='blocks_lr must be a learning rate'):
+        ideogram46.Ideogram46Pipeline({'model': {'diffusion_model': six, 'blocks_lr': -1}})
+
+
+def test_the_magic_prompt_tool_reads_a_transparent_reference_as_the_dataset_does(tmp_path):
+    from tools import ideogram46_magic_prompt as tool
+    path = tmp_path / 'cutout.png'
+    Image.fromarray(np.zeros((8, 8, 4), dtype=np.uint8)).save(path)  # black, fully transparent
+    image = tool.read_image(path)
+    assert image.shape == (1, 8, 8, 3)
+    expected = ideogram46.load_image(path).permute(0, 2, 3, 1)
+    torch.testing.assert_close(image, expected)
+    assert image.min() > 0.9  # composited onto white, not the black under the alpha
+
+
+@pytest.mark.parametrize('adapter_type', ['lora', 'lokr'])
+def test_an_adapter_goes_on_the_blocks_and_trains_through_the_references(adapter_type):
+    import peft
+    model = tiny_ideogram46()
+    pipe = bare_pipeline(ideogram46.Ideogram46Pipeline, model)
+    targets = pipe.get_target_modules(model)
+    assert targets and all(name.startswith('layers.') for name in targets)
+    config = (peft.LoraConfig(r=4, lora_alpha=4, target_modules=targets) if adapter_type == 'lora'
+              else peft.LoKrConfig(r=4, alpha=4, target_modules=targets))
+    wrapped = peft.get_peft_model(model, config)
+    for name, p in model.named_parameters():
+        p.original_name = name
+    layers = pipe.to_layers()
+    inputs, label = tiny_batch()
+    out = inputs
+    for layer in layers:
+        out = layer(out)
+    pipe.get_loss_fn()(out, label).backward()
+    trained = [p for p in wrapped.parameters() if p.requires_grad]
+    assert trained and all(p.grad is not None for p in trained)
+    # nothing but the adapters trains: the reference path stays frozen (full fine-tuning is what trains it)
+    assert not any(p.requires_grad for n, p in model.named_parameters() if 'ref_latent_proj' in n or 'reference_latent_indicator' in n)
