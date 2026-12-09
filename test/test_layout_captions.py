@@ -595,6 +595,26 @@ class TestIdeogramBoxes:
                                'compositional_deconstruction': {'elements': []}})
 
 
+    EDIT = {'instruction_caption': {'high_level_instruction': 'make the coat green',
+                                    'content_change_instructions': [{'type': 'obj', 'desc': 'coat'}],
+                                    'content_that_stay_the_same': [{'type': 'obj', 'desc': 'face'}]}}
+
+    def test_an_ideogram46_edit_caption_is_used_as_it_is(self):
+        caption = json.dumps(self.EDIT, separators=(',', ':'))
+        assert rewrite_layout_caption(caption, 'ideogram4', (120, 80), (64, 64)) == caption
+
+    def test_the_prefix_of_an_edit_caption_goes_in_front_of_its_instruction(self):
+        caption = json.dumps(self.EDIT, indent=2)
+        out = json.loads(rewrite_layout_caption(caption, 'ideogram4', (120, 80), (64, 64), caption_prefix='trigger, '))
+        assert out['instruction_caption']['high_level_instruction'] == 'trigger, make the coat green'
+        assert 'high_level_description' not in out
+        assert out['instruction_caption']['content_that_stay_the_same'] == self.EDIT['instruction_caption']['content_that_stay_the_same']
+
+    def test_an_edit_caption_without_an_instruction_cannot_take_a_prefix(self):
+        caption = json.dumps({'instruction_caption': {'content_change_instructions': []}})
+        with pytest.raises(ValueError, match='high_level_instruction'):
+            rewrite_layout_caption(caption, 'ideogram4', (64, 64), (64, 64), caption_prefix='x ')
+
 class TestRewriter:
     def test_plain_captions_pass_through(self, tmp_path):
         rewriter = LayoutCaptionRewriter('moss_image', 'sks, ')

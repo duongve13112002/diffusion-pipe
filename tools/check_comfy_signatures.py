@@ -117,6 +117,14 @@ def run_checks():
            accepts(ideo.Ideogram4FinalLayer.forward, 'x') and accepts(ideo.Ideogram4FinalLayer.forward, 'c'))
     record('ideogram4.Ideogram4TransformerBlock.forward keeps transformer_options optional',
            has_default(ideo.Ideogram4TransformerBlock.forward, 'transformer_options'))
+    # Ideogram 4.6: models/ideogram46.py builds the reference tokens and their positions itself.
+    record('ideogram4.Ideogram4Transformer2DModel takes ref_in_channels',
+           accepts(ideo.Ideogram4Transformer2DModel.__init__, 'ref_in_channels'))
+    record('ideogram4.Ideogram4Transformer2DModel has _ref_to_tokens and _grid_position_ids',
+           all(callable(getattr(ideo.Ideogram4Transformer2DModel, n, None)) for n in ('_ref_to_tokens', '_grid_position_ids', '_img_to_tokens', '_tokens_to_img')))
+    record('ideogram4.ASSISTANT_PROMPT_TOKENS is 3', getattr(ideo, 'ASSISTANT_PROMPT_TOKENS', None) == 3)
+    import comfy.latent_formats as latent_formats
+    record('latent_formats.Ideogram46 exists', hasattr(latent_formats, 'Ideogram46'))
     from comfy.text_encoders.llama import precompute_freqs_cis
     record('llama.precompute_freqs_cis accepts head_dim/position_ids/theta + rope_dims/interleaved_mrope',
            all(accepts(precompute_freqs_cis, n)

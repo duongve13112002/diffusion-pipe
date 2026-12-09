@@ -139,6 +139,63 @@ def test_ideogram4_layers_match_comfyui():
     check_backward(layers, (x, t, text, mask), model)
 
 
+def tiny_ideogram46():
+    from comfy.ldm.ideogram4.model import Ideogram4Transformer2DModel
+    model = Ideogram4Transformer2DModel(
+        in_channels=128, num_layers=2, num_attention_heads=2, attention_head_dim=32, intermediate_size=64,
+        adaln_dim=16, llm_features_dim=24, rope_theta=5000000, mrope_section=(6, 5, 5), ref_in_channels=512,
+        dtype=torch.float32, operations=comfy.ops.manual_cast)
+    return randomize(model)
+
+
+def ideogram46_sample(seed, text_len, ref_sizes, h=4, w=6):
+    """One sample: (latents, timestep, text features, reference latents in ComfyUI's packed layout)."""
+    g = torch.Generator().manual_seed(seed)
+    x = torch.randn(1, 128, h, w, generator=g)
+    t = torch.rand(1, generator=g)
+    text = torch.randn(1, text_len, 24, generator=g)
+    refs = [torch.randn(1, 128, rh, rw, generator=g) for rh, rw in ref_sizes]
+    return x, t, text, refs
+
+
+def test_ideogram46_layers_match_comfyui_with_references_of_different_sizes():
+    # Two samples of one batch with texts of different lengths and references of different sizes (padded and masked in
+    # the layers). Each must come out as ComfyUI computes it for that sample alone, which also puts a sample's
+    # references after its own text, not after the batch's longest.
+    from models import ideogram46
+    model = tiny_ideogram46()
+    pipe = bare_pipeline(ideogram46.Ideogram46Pipeline, model)
+    pipe.model_config['timestep_sample_method'] = 'logit_normal'
+    layers = pipe.to_layers()
+    samples = [ideogram46_sample(1, 9, [(4, 6), (2, 4)]), ideogram46_sample(2, 7, [(6, 4), (3, 3)])]
+    expected = [model(x, t, context=text, attention_mask=None, ref_latents=refs) for x, t, text, refs in samples]
+
+    inputs = {
+        'latents': torch.cat([s[0] for s in samples]),
+        'text_embeds_0': [s[2][0] for s in samples],
+        'attention_mask_0': [torch.ones(s[2].shape[1], dtype=torch.int64) for s in samples],
+        'control_latents': [s[3][0][0] for s in samples],
+        'control_latents_2': [s[3][1][0] for s in samples],
+    }
+    context, mask = pipe.get_conds(inputs)
+    refs = pipe.reference_inputs(inputs, 2, torch.device('cpu'))
+    layer_inputs = (inputs['latents'], torch.cat([s[1] for s in samples]), context, mask, *refs)
+    actual = run_layers(layers, layer_inputs)
+    for i in range(2):
+        assert_close(actual[i:i + 1], expected[i], atol=2e-5)
+    check_backward(layers, layer_inputs, model)
+
+
+def test_ideogram46_layers_without_references_match_comfyui():
+    from models import ideogram46
+    model = tiny_ideogram46()
+    pipe = bare_pipeline(ideogram46.Ideogram46Pipeline, model)
+    layers = pipe.to_layers()
+    x, t, text, mask = ideogram4_inputs()
+    expected = model(x, t, context=text, attention_mask=mask)
+    assert_close(run_layers(layers, (x, t, text, mask)), expected)
+
+
 def tiny_z_image():
     from comfy.ldm.lumina.model import NextDiT
     model = NextDiT(

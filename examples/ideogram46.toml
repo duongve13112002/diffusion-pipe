@@ -1,0 +1,69 @@
+# Ideogram 4.6 (ideogram-ai/Ideogram-4.6-dev, text to image and image editing): a LoRA.
+# Weights in ComfyUI format: https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy
+#
+# One GPU:
+#   deepspeed --num_gpus=1 train.py --deepspeed --config examples/ideogram46.toml
+# One node, 8 GPUs:
+#   deepspeed --num_gpus=8 train.py --deepspeed --config examples/ideogram46.toml
+# Several nodes: README "Multi-node training".
+
+output_dir = '/data/training_runs/ideogram46'
+dataset = 'examples/ideogram46_dataset.toml'
+
+epochs = 100
+micro_batch_size_per_gpu = 1
+pipeline_stages = 1
+gradient_accumulation_steps = 4
+gradient_clipping = 1.0
+warmup_steps = 50
+
+eval_every_n_epochs = 1
+eval_before_first_step = true
+eval_micro_batch_size_per_gpu = 1
+
+save_every_n_epochs = 1
+checkpoint_every_n_minutes = 120
+keep_last_n_checkpoints = 3
+save_dtype = 'bfloat16'
+
+activation_checkpointing = true
+# At most the number of blocks minus 2; lowers VRAM at some speed cost.
+#blocks_to_swap = 20
+caching_batch_size = 1
+steps_per_print = 1
+
+[model]
+type = 'ideogram46'
+# bf16 or int8_convrot (the int8 file loads as the bf16 one for a LoRA; diffusion_model_dtype = 'float8' below
+# makes a bf16 file take 24 GB cards).
+diffusion_model = '/data/models/Ideogram-4.6-dev-Comfy/diffusion_models/ideogram_4.6_bf16.safetensors'
+vae = '/data/models/Ideogram-4.6-dev-Comfy/vae/flux2-vae.safetensors'
+text_encoders = [
+    {path = '/data/models/Ideogram-4.6-dev-Comfy/text_encoders/qwen3vl_8b_bf16.safetensors', type = 'ideogram4'}
+]
+dtype = 'bfloat16'
+#diffusion_model_dtype = 'float8'
+# Timesteps are drawn from the model's own 12-step sampling schedule: sigma = sigmoid(mu + alpha * ln(pixels / 512^2)
+# + std * N(0, 1)). These are its numbers (ComfyUI's Ideogram 4.6 scheduler preset); change them to move the training
+# towards more noise (larger mu) or spread it (larger std).
+#schedule_mu = 1.25
+#schedule_std = 2.25
+#schedule_alpha = 0.25
+# Or the Ideogram 4 way: timestep_sample_method = 'logit_normal' (or 'uniform') with shift = 3 (schedule_* then do nothing).
+#
+# Previews of a test run (deepspeed ... --test_sample) use the schedule above, 12 steps, no CFG. Reference images
+# make it an edit, at the first image's size:
+#sample_reference_images = ['/data/images/edit/control/0001.png']
+#sample_steps = 12
+
+[adapter]
+type = 'lora'
+rank = 32
+dtype = 'bfloat16'
+
+[optimizer]
+type = 'adamw_optimi'
+lr = 1e-4
+betas = [0.9, 0.99]
+weight_decay = 0.01
+eps = 1e-8

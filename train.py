@@ -547,6 +547,9 @@ if __name__ == '__main__':
     elif model_type == 'ideogram4':
         from models import ideogram4
         model = ideogram4.Ideogram4Pipeline(config)
+    elif model_type == 'ideogram46':
+        from models import ideogram46
+        model = ideogram46.Ideogram46Pipeline(config)
     elif model_type == 'krea2':
         from models import krea2
         model = krea2.Krea2Pipeline(config)

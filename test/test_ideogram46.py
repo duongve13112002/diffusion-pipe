@@ -1,0 +1,361 @@
+"""Ideogram 4.6: reference tokens and positions, the training schedule, checkpoint detection, reference sizing."""
+
+import math
+
+import numpy as np
+import pytest
+import torch
+from PIL import Image
+
+import comfy.latent_formats
+import utils.common
+from models import ideogram4, ideogram46
+from test.test_comfy_equivalence import bare_pipeline, tiny_ideogram46
+
+
+def pipeline(**model_config):
+    model = tiny_ideogram46()
+    pipe = bare_pipeline(ideogram46.Ideogram46Pipeline, model, model_config)
+    return pipe
+
+
+@pytest.mark.parametrize('size', [(6, 8), (5, 7), (2, 2), (1, 3)])
+def test_ref_to_tokens_is_comfyuis(size):
+    model = tiny_ideogram46()
+    ref = torch.randn(1, 128, *size)
+    tokens, grid = ideogram4.ref_to_tokens(ref[0])
+    expected, rh, rw = model._ref_to_tokens(ref)
+    assert grid == (rh, rw)
+    assert torch.equal(tokens, expected[0])
+
+
+def test_reference_positions_follow_each_other_from_the_text():
+    positions = ideogram4.reference_position_ids([(2, 3), (4, 1)], start=10)
+    first, second = positions[:6], positions[6:]
+    assert positions.shape == (10, 3)
+    # (t, h, w) all carry the grid's start, as ComfyUI's _grid_position_ids adds its offset
+    assert first[:, 0].eq(10).all() and first[:, 1].tolist() == [10, 10, 10, 11, 11, 11] and first[:, 2].tolist() == [10, 11, 12] * 2
+    # the second grid starts one past the extent (the longer side) of the first
+    assert second[0].tolist() == [14, 14, 14] and second[:, 1].tolist() == [14, 15, 16, 17]
+
+
+def test_sigmas_are_comfyuis_ideogram4_scheduler():
+    nodes = pytest.importorskip('comfy_extras.nodes_ideogram4')
+    for steps, width, height in [(12, 1024, 1024), (12, 640, 1536), (20, 512, 512), (1, 1024, 1024)]:
+        actual = ideogram46.ideogram46_sigmas(steps, width, height)
+        expected = nodes.ideogram4_sigmas(steps, width, height, 1.25, 2.25, 0.25)
+        torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-6)
+        assert actual[0] > actual[1] > 0 or steps == 1 and actual[-1] == 0
+
+
+def test_the_default_timesteps_follow_the_sampling_schedule():
+    pipe = pipeline()
+    torch.manual_seed(0)
+    t = pipe.sample_timesteps(20000, 64, 64, torch.device('cpu'))
+    # sigma = sigmoid(mean + std * z), mean = mu + alpha * ln(pixels / 512^2) = 1.25 + 0.25 * ln(4) at 1024 x 1024
+    mean = 1.25 + 0.25 * math.log(4)
+    logit = torch.logit(t.double())
+    assert abs(logit.mean().item() - mean) < 0.06
+    assert abs(logit.std().item() - 2.25) < 0.06
+    assert t.min() >= ideogram46.SIGMA_MIN and t.max() <= ideogram46.SIGMA_MAX
+    # a quantile is the median of the draw at 0.5, and ordered
+    quantiles = [pipe.sample_timesteps(1, 64, 64, torch.device('cpu'), q).item() for q in (0.1, 0.5, 0.9)]
+    assert quantiles[0] < quantiles[1] < quantiles[2]
+    assert quantiles[1] == pytest.approx(1 / (1 + math.exp(-mean)), rel=1e-5)
+
+
+def test_the_schedule_numbers_and_the_other_methods_can_be_chosen():
+    shifted = pipeline(schedule_mu=3.0, schedule_std=0.5)
+    t = shifted.sample_timesteps(1, 32, 32, torch.device('cpu'), 0.5).item()
+    assert t == pytest.approx(1 / (1 + math.exp(-(3.0 + 0.25 * math.log(1)))), rel=1e-5)
+    uniform = pipeline(timestep_sample_method='uniform')
+    assert 0 <= uniform.sample_timesteps(4, 32, 32, torch.device('cpu')).min()
+
+
+def test_config_checks_and_warnings(capsys):
+    config = lambda **kw: {'model': kw}
+    with pytest.raises(ValueError, match='timestep_sample_method'):
+        ideogram46.Ideogram46Pipeline(config(timestep_sample_method='cosine'))
+    with pytest.raises(ValueError, match='schedule_mu must be a number'):
+        ideogram46.Ideogram46Pipeline(config(schedule_mu='x'))
+    with pytest.raises(ValueError, match='sample_reference_images'):
+        ideogram46.Ideogram46Pipeline(config(sample_reference_images='a.png'))
+    utils.common._warned.clear()
+    with pytest.raises(Exception):
+        # shift is ignored with the default method, and says so (the pipeline cannot finish without ComfyUI files)
+        ideogram46.Ideogram46Pipeline(config(shift=3, text_encoders=[]))
+    assert 'shift is ignored' in capsys.readouterr().out
+    utils.common._warned.clear()
+    with pytest.raises(Exception):
+        ideogram46.Ideogram46Pipeline(config(timestep_sample_method='logit_normal', schedule_std=1.0, text_encoders=[]))
+    assert 'schedule_std is ignored' in capsys.readouterr().out
+
+
+def test_each_pipeline_refuses_the_other_ones_checkpoint():
+    four = bare_pipeline(ideogram4.Ideogram4Pipeline, None)
+    six = bare_pipeline(ideogram46.Ideogram46Pipeline, None)
+    v4 = {'layers.0.attention.qkv.weight': [1]}
+    v46 = {**v4, 'ref_latent_proj.weight': [1], 'reference_latent_indicator.weight': [1]}
+    assert four.unsupported_checkpoint(v4, {}) is None and six.unsupported_checkpoint(v46, {}) is None
+    assert "type = 'ideogram46'" in four.unsupported_checkpoint(v46, {})
+    assert "type = 'ideogram4'" in six.unsupported_checkpoint(v4, {})
+
+
+def test_the_text_of_a_sample_with_references_loses_its_generation_prompt():
+    pipe = pipeline()
+    embeds = [torch.arange(7.0).view(7, 1).expand(7, 24), torch.arange(5.0).view(5, 1).expand(5, 24)]
+    masks = [torch.ones(7, dtype=torch.int64), torch.ones(5, dtype=torch.int64)]
+    inputs = {'text_embeds_0': embeds, 'attention_mask_0': masks}
+    text, mask = pipe.get_conds({**inputs, 'control_latents': [torch.zeros(128, 2, 2)] * 2})
+    assert text.shape == (2, 4, 24) and mask.sum(1).tolist() == [4, 2]
+    assert text[0, :, 0].tolist() == [0.0, 1.0, 2.0, 3.0] and text[1, :2, 0].tolist() == [0.0, 1.0] and text[1, 2:].eq(0).all()
+    # a batch without references keeps the whole text
+    text, mask = pipe.get_conds(inputs)
+    assert text.shape == (2, 7, 24) and mask.sum(1).tolist() == [7, 5]
+
+
+def test_padded_text_of_an_on_the_fly_batch_is_cut_at_its_real_length():
+    embeds = torch.arange(24.0).view(2, 12, 1).expand(2, 12, 3)
+    mask = torch.zeros(2, 12, dtype=torch.int64)
+    mask[0, :10] = 1
+    mask[1, :6] = 1
+    kept, masks = ideogram46.drop_assistant_tokens(embeds, mask)
+    assert [k.shape[0] for k in kept] == [7, 3] and [m.sum().item() for m in masks] == [7, 3]
+    assert torch.equal(kept[0], embeds[0, :7])
+    # a text of 3 tokens or fewer is left alone
+    kept, _ = ideogram46.drop_assistant_tokens([torch.zeros(3, 2)], [torch.ones(3, dtype=torch.int64)])
+    assert kept[0].shape[0] == 3
+
+
+def test_reference_inputs_pad_to_the_longest_sample():
+    pipe = pipeline()
+    sizes = [[(6, 8), (2, 4)], [(4, 4), (2, 2)]]
+    inputs = {
+        'control_latents': [torch.randn(128, *s[0]) for s in sizes],
+        'control_latents_2': [torch.randn(128, *s[1]) for s in sizes],
+    }
+    tokens, grids = pipe.reference_inputs(inputs, 2, torch.device('cpu'))
+    assert grids.tolist() == [[[3, 4], [1, 2]], [[2, 2], [1, 1]]]
+    assert tokens.shape == (2, 14, 512)
+    assert tokens[1, 5:].eq(0).all() and tokens[1, :5].abs().sum() > 0
+    assert pipe.reference_inputs({}, 2, torch.device('cpu')) == ()
+
+
+def write_image(path, width, height, seed=0):
+    rng = np.random.default_rng(seed)
+    Image.fromarray(rng.integers(0, 255, (height, width, 3), dtype=np.uint8)).save(path)
+
+
+def test_the_first_reference_is_cropped_to_the_bucket_and_the_others_scaled_to_its_area(tmp_path):
+    write_image(tmp_path / 'a.png', 200, 120)
+    write_image(tmp_path / 'b.png', 300, 100)
+    pre = ideogram46.ImagePreprocess({}, support_video=False, round_height=32, round_width=32)
+    bucket = (128, 96, 1)
+    first = pre.preprocess_control(tmp_path / 'a.png', bucket, 0)
+    assert first.shape == (3, 96, 128)
+    second = pre.preprocess_control(tmp_path / 'b.png', bucket, 1)
+    # the area of the bucket (12288) at the aspect 3:1, sides floored to 32: 192 x 64 is 12288, 96 x 32 scaled
+    assert second.shape[0] == 3 and second.shape[1] % 32 == 0 and second.shape[2] % 32 == 0
+    assert second.shape[1] * second.shape[2] <= 128 * 96
+    assert second.min() >= 0 and second.max() <= 1
+    assert second.shape[2] / second.shape[1] >= 2.9
+
+
+def test_scale_to_area_leaves_a_fitting_image_alone():
+    image = torch.rand(1, 3, 64, 96)
+    assert ideogram46.scale_to_area(image, 64 * 96) is image
+    assert ideogram46.scale_to_area(image, 32 * 32).shape == (1, 3, 32, 32)
+    assert ideogram46.scale_to_area(image, 4 * 64 * 96).shape == (1, 3, 128, 192)
+    assert ideogram46.scale_to_area(image, 1).shape == (1, 3, 32, 32)
+
+
+def test_the_pipeline_declares_what_the_dataset_reads():
+    pipe = ideogram46.Ideogram46Pipeline
+    assert pipe.max_control_images == ideogram46.MAX_REFERENCES == 9
+    assert pipe.control_sizing == 'own_size' and pipe.pixels_round_to_multiple == 32
+    assert pipe.vae_latent_keys[:3] == ('latents', 'control_latents', 'control_latents_2')
+    assert 'ref_latent_proj' in pipe.keep_in_high_precision and 'ref_latent_proj' not in ideogram4.Ideogram4Pipeline.keep_in_high_precision
+    assert pipe.takes_references and not ideogram4.Ideogram4Pipeline.takes_references
+
+
+class StubVAE:
+    """ComfyUI's Flux.2 VAE as far as the pipeline sees it: [B, H, W, 3] pixels -> [B, 128, H/16, W/16]."""
+
+    def __init__(self):
+        self.batch_sizes = []
+
+    def encode(self, pixels):
+        self.batch_sizes.append(pixels.shape[0])
+        b, h, w, _ = pixels.shape
+        return pixels.mean(dim=(1, 2, 3)).view(b, 1, 1, 1) + torch.zeros(b, 128, h // 16, w // 16)
+
+
+def _cpu_to(original):
+    # The pipeline moves pixels to 'cuda'; the tests run on CPU.
+    def to(self, *args, **kwargs):
+        args = tuple('cpu' if a == 'cuda' else a for a in args)
+        if kwargs.get('device') == 'cuda':
+            kwargs['device'] = 'cpu'
+        return original(self, *args, **kwargs)
+    return to
+
+
+def test_the_vae_encodes_the_references_at_their_own_sizes_with_ideograms_statistics(monkeypatch):
+    monkeypatch.setattr(torch.Tensor, 'to', _cpu_to(torch.Tensor.to))
+    pipe = pipeline()
+    pipe.latent_format = comfy.latent_formats.Ideogram46()
+    images = torch.rand(3, 3, 64, 96)
+    samples = [[images[i], torch.rand(3, 32, 64)] for i in range(3)]
+    result = pipe.get_call_vae_fn(StubVAE())(images, samples)
+    assert result['latents'].shape == (3, 128, 4, 6)
+    assert [c.shape for c in result['control_latents']] == [(128, 4, 6)] * 3
+    assert [c.shape for c in result['control_latents_2']] == [(128, 2, 4)] * 3
+    # the statistics are Ideogram 4.6's, not Flux.2's (which leave a latent as it is)
+    raw = StubVAE().encode(images[:1].movedim(1, -1))
+    expected = pipe.latent_format.process_in(raw)
+    assert not torch.equal(expected, raw)
+    torch.testing.assert_close(result['latents'][:1], expected)
+    assert 'control_latents' not in pipe.get_call_vae_fn(StubVAE())(images)
+    # one reference per sample as a batch tensor
+    assert pipe.get_call_vae_fn(StubVAE())(images, images.flip(0))['control_latents'][0].shape == (128, 4, 6)
+
+
+def test_the_pipeline_uses_ideograms_latent_format():
+    from utils.common import AUTOCAST_DTYPE  # noqa: F401  (the pipeline module imports without a GPU)
+    source = open(ideogram46.__file__).read()
+    assert 'self.latent_format = comfy.latent_formats.Ideogram46()' in source
+
+
+def test_prepare_inputs_with_references():
+    pipe = pipeline()
+    torch.manual_seed(0)
+    inputs = {
+        'latents': torch.randn(2, 128, 4, 6),
+        'mask': None,
+        'text_embeds_0': [torch.randn(9, 24), torch.randn(6, 24)],
+        'attention_mask_0': [torch.ones(9, dtype=torch.int64), torch.ones(6, dtype=torch.int64)],
+        'control_latents': [torch.randn(128, 4, 6), torch.randn(128, 4, 6)],
+        'control_latents_2': [torch.randn(128, 2, 4), torch.randn(128, 6, 2)],
+    }
+    (noisy, t, text, mask, tokens, grids), (target, label_mask) = pipe.prepare_inputs(inputs)
+    assert noisy.shape == target.shape == (2, 128, 4, 6) and label_mask is None
+    assert t.shape == (2,) and (t > 0).all() and (t < 1).all()
+    assert text.shape == (2, 6, 24) and mask.sum(1).tolist() == [6, 3]
+    assert grids.tolist() == [[[2, 3], [1, 2]], [[2, 3], [3, 1]]]
+    assert tokens.shape == (2, 9, 512)
+    # without references the batch has no reference inputs
+    plain = {k: v for k, v in inputs.items() if not k.startswith('control')}
+    model_inputs, _ = pipe.prepare_inputs(plain)
+    assert len(model_inputs) == 4 and model_inputs[2].shape == (2, 9, 24)
+
+
+def tiny_batch(seed=0):
+    g = torch.Generator().manual_seed(seed)
+    latents = torch.randn(2, 128, 4, 6, generator=g)
+    t = torch.tensor([0.3, 0.8])
+    text = torch.randn(2, 6, 24, generator=g)
+    mask = torch.ones(2, 6, dtype=torch.bool)
+    mask[1, 4:] = False
+    text[~mask] = 0
+    ref_tokens = torch.randn(2, 9, 512, generator=g)
+    ref_tokens[1, 5:] = 0
+    grids = torch.tensor([[[2, 3], [1, 2]], [[2, 2], [1, 1]]])
+    target = torch.randn(2, 128, 4, 6, generator=g)
+    return (latents, t, text, mask, ref_tokens, grids), (target, torch.empty(0))
+
+
+LR = 0.1
+
+
+def _expected_weights():
+    model = tiny_ideogram46()
+    pipe = bare_pipeline(ideogram46.Ideogram46Pipeline, model)
+    layers = pipe.to_layers()
+    inputs, label = tiny_batch()
+    out = inputs
+    for layer in layers:
+        out = layer(out)
+    loss = pipe.get_loss_fn()(out, label)
+    loss.backward()
+    return {name: (p - LR * p.grad if p.grad is not None else p).detach() for name, p in model.named_parameters()}
+
+
+def _engine_worker(rank, world_size, num_stages, init_file, out_dir):
+    import json
+    import os
+    import deepspeed
+    import comfy.model_management
+    os.environ['LOCAL_RANK'] = str(rank)
+    comfy.model_management.in_training = True
+    deepspeed.init_distributed('gloo', auto_mpi_discovery=False, init_method=f'file://{init_file}',
+                               rank=rank, world_size=world_size, verbose=False)
+    from utils.patches import apply_patches
+    from utils.pipeline import ManualPipelineModule
+    apply_patches()
+    import sys
+    import comfy.ldm.modules.attention as attention
+    for module in list(sys.modules.values()):
+        for name in ('optimized_attention', 'optimized_attention_masked'):
+            if getattr(module, name, None) is attention.attention_sub_quad:
+                setattr(module, name, attention.attention_pytorch)
+    model = tiny_ideogram46()
+    pipe = bare_pipeline(ideogram46.Ideogram46Pipeline, model)
+    layers = pipe.to_layers()
+    module = ManualPipelineModule(layers=layers, num_stages=num_stages, partition_method='uniform',
+                                  manual_partition_split=[len(layers) / num_stages], loss_fn=pipe.get_loss_fn(), dynamic_shape=True)
+    params = [p for p in module.parameters() if p.requires_grad]
+    engine, *_ = deepspeed.initialize(
+        model=module, model_parameters=params, optimizer=torch.optim.SGD(params, lr=LR),
+        config={'train_micro_batch_size_per_gpu': 2, 'gradient_accumulation_steps': 1,
+                'gradient_clipping': 0.0, 'steps_per_print': 10**9})
+    engine._support_torch_style_backward = True
+    from utils.dataset import split_batch
+    engine.train_batch(iter(list(split_batch(tiny_batch(), 1))))
+    if engine.grid.get_data_parallel_rank() == 0:
+        weights = {name: p.detach().tolist() for name, p in module.named_parameters()}
+        with open(f'{out_dir}/{rank}.json', 'w') as f:
+            json.dump({'weights': weights}, f)
+
+
+@pytest.mark.parametrize('world_size, num_stages', [(2, 2), (2, 1)], ids=['pp2', 'dp2'])
+def test_a_training_step_through_the_pipeline_engine(world_size, num_stages, tmp_path):
+    """The layers split over pipeline stages pass the references, their grids and the bool mask from stage to stage and
+    step as one process does; with data parallelism every rank steps on the same gradient."""
+    import json
+    import torch.multiprocessing as mp
+    mp.spawn(_engine_worker, args=(world_size, num_stages, str(tmp_path / 'init'), str(tmp_path)), nprocs=world_size)
+    expected = _expected_weights()
+    model = tiny_ideogram46()
+    layers = bare_pipeline(ideogram46.Ideogram46Pipeline, model).to_layers()
+    names = {}
+    for i, layer in enumerate(layers):
+        for name, p in layer.named_parameters():
+            for model_name, q in model.named_parameters():
+                if q is p:
+                    names[f'{i}.{name}'] = model_name
+    trained = {}
+    for path in tmp_path.glob('*.json'):
+        trained.update(json.loads(path.read_text())['weights'])
+    assert trained
+    covered = set()
+    for name, value in trained.items():
+        model_name = names[name]
+        covered.add(model_name)
+        torch.testing.assert_close(torch.tensor(value), expected[model_name], atol=2e-5, rtol=1e-4, msg=model_name)
+    assert covered == set(expected), sorted(set(expected) - covered)[:5]
+
+
+def test_the_example_configs_are_accepted(monkeypatch):
+    import pathlib
+    import toml
+    import models.base
+    examples = pathlib.Path(__file__).resolve().parent.parent / 'examples'
+
+    def base_init(self, config):
+        self.config, self.model_config = config, config['model']
+
+    monkeypatch.setattr(models.ideogram4.Ideogram4Pipeline, '__init__', base_init)
+    config = toml.load(examples / 'ideogram46.toml')
+    pipe = ideogram46.Ideogram46Pipeline(config)
+    pipe.model_specific_dataset_config_validation(toml.load(examples / 'ideogram46_dataset.toml'))
+    assert config['model']['type'] == 'ideogram46'

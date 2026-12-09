@@ -1,0 +1,28 @@
+# Dataset for Ideogram 4.6 (examples/ideogram46.toml).
+
+resolutions = [1024]
+
+enable_ar_bucket = true
+min_ar = 0.5
+max_ar = 2.0
+num_ar_buckets = 9
+
+num_repeats = 1
+
+# Text to image: images and their captions (plain text, or Ideogram's JSON prompt, whose boxes are rewritten for each bucket).
+[[directory]]
+path = '/data/images/t2i'
+
+# Editing: the target images (what the model learns to produce) in path, the image to edit in control_path under the
+# same name, and the instruction as the caption: Ideogram 4.6's edit caption, JSON with an instruction_caption
+# ({"instruction_caption": {"high_level_instruction": "make the coat green", "content_change_instructions": [...],
+# "content_that_stay_the_same": [...], ...}}), or plain text. The control image is the first reference: cropped to the
+# target's bucket, so it stays aligned. Further reference images (a subject, a product, a style): control_path_2, ...
+# up to control_path_9, the same file name in each directory, each scaled to the target's pixel area with its own aspect
+# ratio. A directory has the same number of references for all its samples. Text to image and edit images go in
+# different directories; they are batched separately (a run can have both).
+# Sizes are multiples of 32 (one reference token is 32 x 32 pixels, and an edit comes out at the size of its image).
+#[[directory]]
+#path = '/data/images/edit/target'
+#control_path = '/data/images/edit/control'
+#control_path_2 = '/data/images/edit/subject'

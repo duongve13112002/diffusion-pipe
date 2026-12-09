@@ -10,14 +10,15 @@ from models.base import ComfyPipeline, make_contiguous
 from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift
 from utils.offloading import ModelOffloader
 import comfy.latent_formats
+import comfy.ldm.common_dit
 from comfy.text_encoders.llama import precompute_freqs_cis
 from comfy.ldm.ideogram4.model import _split_half_rope_matrix
 
 
 SEQUENCE_PADDING_INDICATOR = -1
-OUTPUT_IMAGE_INDICATOR = 2
-LLM_TOKEN_INDICATOR = 3
 IMAGE_POSITION_OFFSET = 65536
+AE_CHANNELS = 32
+PATCH_SIZE = 2
 
 
 class Ideogram4Pipeline(ComfyPipeline):
@@ -36,6 +37,19 @@ class Ideogram4Pipeline(ComfyPipeline):
         super().__init__(*args, **kwargs)
         self.latent_format = comfy.latent_formats.Flux2()
         self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
+
+    # True for Ideogram 4.6 (models/ideogram46.py), whose checkpoint has the reference path; the other refuses it.
+    takes_references = False
+
+    def unsupported_checkpoint(self, shapes, metadata):
+        has_references = 'ref_latent_proj.weight' in shapes
+        if has_references and not self.takes_references:
+            return ("this is an Ideogram 4.6 checkpoint (it has ref_latent_proj, the reference-image path): "
+                    "train it with type = 'ideogram46'")
+        if not has_references and self.takes_references:
+            return ("this is not an Ideogram 4.6 checkpoint (it has no ref_latent_proj, the reference-image path): "
+                    "an Ideogram 4 checkpoint trains with type = 'ideogram4'")
+        return None
 
     def to_layers(self):
         diffusion_model = self.diffusion_model
@@ -63,19 +77,8 @@ class Ideogram4Pipeline(ComfyPipeline):
         attention_mask = attention_mask.to(torch.bool)
         return text_embeds, attention_mask
 
-    def prepare_inputs(self, inputs, timestep_quantile=None):
-        latents = inputs['latents'].float()
-        mask = inputs['mask']
-
-        conds = self.get_conds(inputs)
-
-        bs, c, h, w = latents.shape
-        device = latents.device
-
-        if mask is not None:
-            mask = mask.unsqueeze(1)  # make mask (bs, 1, img_h, img_w)
-            mask = F.interpolate(mask, size=(h, w), mode='nearest-exact')  # resize to latent spatial dimension
-
+    def sample_timesteps(self, bs, h, w, device, timestep_quantile=None):
+        """The noise level of each sample (1 = pure noise); h, w the latent's size."""
         timestep_sample_method = self.model_config.get('timestep_sample_method', 'logit_normal')
 
         if timestep_sample_method == 'logit_normal':
@@ -100,13 +103,33 @@ class Ideogram4Pipeline(ComfyPipeline):
         elif self.model_config.get('flux_shift', False):
             mu = get_lin_function(y1=0.5, y2=1.15)((h // 2) * (w // 2))
             t = time_shift(mu, 1.0, t)
+        return t
+
+    def reference_inputs(self, inputs, bs, device):
+        """What the layers take after the text for a batch's reference images (none for Ideogram 4)."""
+        return ()
+
+    def prepare_inputs(self, inputs, timestep_quantile=None):
+        latents = inputs['latents'].float()
+        mask = inputs['mask']
+
+        conds = self.get_conds(inputs)
+
+        bs, c, h, w = latents.shape
+        device = latents.device
+
+        if mask is not None:
+            mask = mask.unsqueeze(1)  # make mask (bs, 1, img_h, img_w)
+            mask = F.interpolate(mask, size=(h, w), mode='nearest-exact')  # resize to latent spatial dimension
+
+        t = self.sample_timesteps(bs, h, w, device, timestep_quantile)
 
         noise = torch.randn_like(latents)
         t_expanded = t.view(-1, 1, 1, 1)
         noisy_latents = (1 - t_expanded) * latents + t_expanded * noise
         target = noise - latents
 
-        return (noisy_latents, t, *conds), (target, mask)
+        return (noisy_latents, t, *conds, *self.reference_inputs(inputs, bs, device)), (target, mask)
 
     def enable_block_swap(self, blocks_to_swap):
         diffusion_model = self.diffusion_model
@@ -136,7 +159,35 @@ class Ideogram4Pipeline(ComfyPipeline):
         self.offloader.prepare_block_devices_before_forward()
 
 
+def ref_to_tokens(ref):
+    """One reference latent [C, h, w] (ComfyUI's packed 128-channel layout at 1/16 of the pixels) -> ([N, 512] tokens,
+    (grid height, grid width)): a token is a 4x4 patch of the /8 VAE latent, 2x2 cells of the packed one, laid out
+    (patch row, patch col, c) exactly as Ideogram4Transformer2DModel._ref_to_tokens lays it out (an odd side is
+    padded as it pads it)."""
+    ref = comfy.ldm.common_dit.pad_to_patch_size(ref[None], (2, 2))
+    _, c, h, w = ref.shape
+    ref = ref.view(1, AE_CHANNELS, PATCH_SIZE, PATCH_SIZE, h // 2, 2, w // 2, 2)
+    ref = ref.permute(0, 4, 6, 5, 2, 7, 3, 1)
+    return ref.reshape((h // 2) * (w // 2), c * 4), (h // 2, w // 2)
+
+
+def reference_position_ids(grids, start):
+    """(t, h, w) positions of one sample's reference tokens: each grid starts one position past the previous grid's
+    extent, the first at `start` (right after the sample's text), as Ideogram4Transformer2DModel._forward places them."""
+    blocks = []
+    for gh, gw in grids:
+        h_idx = torch.arange(gh).view(-1, 1).expand(gh, gw).reshape(-1)
+        w_idx = torch.arange(gw).view(1, -1).expand(gh, gw).reshape(-1)
+        blocks.append(torch.stack([torch.zeros_like(h_idx), h_idx, w_idx], dim=1) + start)
+        start += max(gh, gw) + 1
+    return torch.cat(blocks)
+
+
 class InitialLayer(nn.Module):
+    """The packed sequence [text, references, image] of ComfyUI's Ideogram4Transformer._backbone, for a batch whose
+    samples may have text of different lengths and (Ideogram 4.6) references of different sizes: the shorter ones are
+    padded, each padding in a segment of its own that nothing else attends to."""
+
     def __init__(self, model):
         super().__init__()
         self.input_proj = model.input_proj
@@ -145,6 +196,8 @@ class InitialLayer(nn.Module):
         self.llm_cond_norm = model.llm_cond_norm
         self.llm_cond_proj = model.llm_cond_proj
         self.embed_image_indicator = model.embed_image_indicator
+        self.ref_latent_proj = model.ref_latent_proj
+        self.reference_latent_indicator = model.reference_latent_indicator
         self.model = [model]
 
     def __getattr__(self, name):
@@ -156,77 +209,88 @@ class InitialLayer(nn.Module):
         for item in inputs:
             if torch.is_floating_point(item):
                 item.requires_grad_(True)
-        x_chunk, timesteps, context_chunk, attn_mask_chunk = inputs
-        t_chunk = 1.0 - timesteps
-        bs, c, gh, gw = x_chunk.shape
-
-        # This is only the conditional pathway
-        B = x_chunk.shape[0]
+        # (image latents, timesteps, text features, text mask[, reference tokens [B, R, 512], reference grids [B, N, 2]])
+        x_chunk, timesteps, context_chunk, text_mask, *refs = inputs
+        t = 1.0 - timesteps
+        B, c, gh, gw = x_chunk.shape
         device = x_chunk.device
         img_tokens = self._img_to_tokens(x_chunk)
         L_img = img_tokens.shape[1]
         L_text = context_chunk.shape[1]
-        L = L_text + L_img
-        latent_dim = img_tokens.shape[-1]
+        text_valid = text_mask.to(torch.bool)
+        text_m = text_valid.to(x_chunk.dtype).unsqueeze(-1)
 
-        x_full = torch.zeros(B, L, latent_dim, dtype=img_tokens.dtype, device=device)
-        x_full[:, L_text:] = img_tokens
-
-        text_pos = torch.arange(L_text, device=device).view(-1, 1).expand(L_text, 3)
-        img_pos = self._image_position_ids(gh, gw, device)
-        position_ids = torch.cat([text_pos, img_pos], dim=0).unsqueeze(0).expand(B, L, 3)
-
-        indicator = torch.empty(B, L, dtype=torch.long, device=device)
-        indicator[:, :L_text] = LLM_TOKEN_INDICATOR
-        indicator[:, L_text:] = OUTPUT_IMAGE_INDICATOR
-
-        segment_ids = torch.ones(B, L, dtype=torch.long, device=device)
-        pad = (attn_mask_chunk == 0)
-        segment_ids[:, :L_text][pad] = SEQUENCE_PADDING_INDICATOR
-        indicator[:, :L_text][pad] = 0
-        # Block-diagonal mask from segment ids: (B, 1, L, L), True = attend.
-        attn_mask = (segment_ids.unsqueeze(2) == segment_ids.unsqueeze(1)).unsqueeze(1)
-
-        # backbone
-        llm_features = context_chunk
-        x = x_full
-        t = t_chunk
-
-        indicator = indicator.to(torch.long)
-        output_image_mask = (indicator == OUTPUT_IMAGE_INDICATOR).to(x.dtype).unsqueeze(-1)
-
-        x = x * output_image_mask
-        h = self.input_proj(x) * output_image_mask
-
-        t_cond = self.t_embedding(t, dtype=x.dtype)
+        t_cond = self.t_embedding(t, dtype=x_chunk.dtype)
         if t.dim() == 1:
             t_cond = t_cond.unsqueeze(1)
         adaln_input = F.silu(self.adaln_proj(t_cond))
 
-        # h is zero on the text rows (content lives only on image rows), add writes the text features in place
-        if llm_features is not None:
-            L_text = llm_features.shape[1]
-            text_mask = (indicator[:, :L_text] == LLM_TOKEN_INDICATOR).to(x.dtype).unsqueeze(-1)
-            llm = self.llm_cond_norm(llm_features * text_mask)
-            llm = self.llm_cond_proj(llm) * text_mask
-            h[:, :L_text] = h[:, :L_text] + llm
+        parts = [self.llm_cond_proj(self.llm_cond_norm(context_chunk * text_m)) * text_m]
+        R = 0
+        ref_valid = None
+        if refs:
+            if self.ref_latent_proj is None:
+                raise ValueError('this checkpoint has no reference path (ref_latent_proj): it is not an Ideogram 4.6 checkpoint')
+            ref_tokens, ref_grids = refs
+            R = ref_tokens.shape[1]
+            counts = (ref_grids[..., 0] * ref_grids[..., 1]).sum(dim=1)
+            ref_valid = torch.arange(R, device=device).unsqueeze(0) < counts.unsqueeze(1)
+            ref_m = ref_valid.to(x_chunk.dtype).unsqueeze(-1)
+            parts.append(self.ref_latent_proj(ref_tokens.to(x_chunk.dtype) * ref_m) * ref_m)
+        parts.append(self.input_proj(img_tokens))
+        h = torch.cat(parts, dim=1)
+        L_cond = L_text + R
+        L = L_cond + L_img
 
-        h = h + self.embed_image_indicator((indicator == OUTPUT_IMAGE_INDICATOR).to(torch.long), out_dtype=h.dtype)
+        is_image = torch.zeros(L, dtype=torch.long, device=device)
+        is_image[L_cond:] = 1
+        h = h + self.embed_image_indicator(is_image, out_dtype=h.dtype)
+        if self.reference_latent_indicator is not None:
+            # Ideogram 4.6 adds it to every token, index 0 off the references, also in a batch without any
+            is_ref = torch.zeros(B, L, dtype=torch.long, device=device)
+            if refs:
+                is_ref[:, L_text:L_cond] = ref_valid.long()
+            h = h + self.reference_latent_indicator(is_ref, out_dtype=h.dtype)
 
-        # Qwen3-VL interleaved MRoPE; position_ids (B, L, 3) -> (3, L) (same across batch).
+        # Qwen3-VL interleaved MRoPE. Text sits at 0, 1, 2, ...; the image on its own grid far from the text; a sample's
+        # references right after its own text, so with references the positions differ per sample.
+        image_pos = self._grid_position_ids(gh, gw, IMAGE_POSITION_OFFSET, device)
+        text_pos = torch.arange(L_text, device=device).view(-1, 1).expand(L_text, 3)
+        if refs:
+            position_ids = torch.zeros(B, L, 3, dtype=torch.long, device=device)
+            position_ids[:, :L_text] = text_pos
+            position_ids[:, L_cond:] = image_pos
+            text_lengths = text_valid.sum(dim=1).tolist()
+            grids = ref_grids.tolist()
+            for i in range(B):
+                n = int(counts[i])
+                position_ids[i, L_text:L_text + n] = reference_position_ids(
+                    [tuple(g) for g in grids[i] if g[0] * g[1]], text_lengths[i]).to(device)
+            flat = position_ids.reshape(B * L, 3).transpose(0, 1)
+        else:
+            flat = torch.cat([text_pos, image_pos], dim=0).transpose(0, 1)
         freqs_cis = precompute_freqs_cis(
-            self.head_dim, position_ids[0].transpose(0, 1), self.rope_theta,
-            rope_dims=self.mrope_section, interleaved_mrope=True, device=position_ids.device,
+            self.head_dim, flat, self.rope_theta,
+            rope_dims=self.mrope_section, interleaved_mrope=True, device=device,
         )
         # The blocks take one rotation-matrix tensor, as ComfyUI's forward builds it (not the
         # (cos, sin, -sin) tuple precompute_freqs_cis returns).
         freqs_cis = _split_half_rope_matrix(freqs_cis)
+        if refs:
+            freqs_cis = freqs_cis.reshape(B, L, *freqs_cis.shape[2:])
+
+        # Block-diagonal mask from segment ids: padding is a segment of its own, (B, 1, L, L), True = attend.
+        segment_ids = torch.ones(B, L, dtype=torch.long, device=device)
+        segment_ids[:, :L_text][~text_valid] = SEQUENCE_PADDING_INDICATOR
+        if refs:
+            segment_ids[:, L_text:L_cond][~ref_valid] = SEQUENCE_PADDING_INDICATOR
+        attn_mask = (segment_ids.unsqueeze(2) == segment_ids.unsqueeze(1)).unsqueeze(1)
 
         # The mask travels as bool (no gradient, half the memory); every TransformerLayer turns it into the additive
         # float mask. A float constant in the tuple would reach a stage's backward without a graph (pipeline_stages > 1).
         freqs_cis.requires_grad_(True)
 
-        sizes = torch.tensor([L_text, gh, gw], device=h.device)
+        sizes = torch.tensor([L_cond, gh, gw], device=h.device)
 
         return make_contiguous(h, attn_mask, adaln_input, sizes, freqs_cis)
 
@@ -264,8 +328,8 @@ class FinalLayer(nn.Module):
     def forward(self, inputs):
         h, attn_mask, adaln_input, sizes, freqs_cis = inputs
         out = self.final_layer(h, adaln_input)
-        L_text, gh, gw = sizes
-        out = -self._tokens_to_img(out[:, L_text:], gh, gw)
+        L_cond, gh, gw = sizes
+        out = -self._tokens_to_img(out[:, L_cond:], gh, gw)
         return out
 
 

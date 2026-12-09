@@ -36,6 +36,9 @@ Formats (MossImagePipeline.layout_caption_format / Ideogram4Pipeline.layout_capt
                {"elements": [{"bbox": [ymin, xmin, ymax, xmax], ...}]}}
               Boxes are integers in 0..1000 of the image, origin at the top left. A zero-height
               or zero-width box (which ComfyUI's bounding box nodes can write) is allowed.
+              Ideogram 4.6's edit caption ({"instruction_caption": {"high_level_instruction": ...,
+              "content_change_instructions": [...], ...}}) has no boxes and is used as it is;
+              caption_prefix goes in front of its high_level_instruction.
 
 A rewritten caption keeps the caption's own JSON formatting: compact (what MOSS-Image's
 compiler and json.dumps(..., separators=(",", ":"), ensure_ascii=False) write), ComfyUI's
@@ -399,7 +402,10 @@ def rewrite_layout_caption(caption, layout_format, src_size, dst_size, caption_p
     elif layout_format == 'ideogram4':
         changed = _ideogram_boxes(obj, geometry, source)
         if caption_prefix:
-            if 'high_level_description' not in obj:
+            if 'instruction_caption' in obj and 'high_level_description' not in obj:
+                # Ideogram 4.6's edit caption: the instruction is what the prefix goes in front of.
+                _insert_prefix(obj, ('instruction_caption', 'high_level_instruction'), caption_prefix, source)
+            elif 'high_level_description' not in obj:
                 # BuildJsonPromptIdeogram leaves out an empty description; the prefix becomes
                 # it, in the place that node puts the key (first).
                 obj = {'high_level_description': caption_prefix.strip().rstrip(',').strip(), **obj}

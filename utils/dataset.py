@@ -3166,7 +3166,7 @@ class DirectoryDataset:
         if layout:
             field = {'moss_image': 'summary.caption (gen_brief in the scene/element schema)',
                      'moss_image_centered': 'summary.caption (gen_brief in the scene/element schema)',
-                     'ideogram4': 'high_level_description'}[self.layout_caption_format]
+                     'ideogram4': 'high_level_description (high_level_instruction in an Ideogram 4.6 edit caption)'}[self.layout_caption_format]
             print(f'{self.path}: {layout} of {total} images have {self.layout_caption_format} layout (JSON) captions: '
                   f'their boxes are rewritten for each bucket, caption_prefix goes into {field}, and tag '
                   f'shuffling, tag dropout, multiline splitting and non-Latin line removal skip them.')
