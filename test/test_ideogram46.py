@@ -719,3 +719,29 @@ def test_the_teacher_of_distillation_runs_the_references_and_stays_frozen():
     # the loss gets the teacher term from the label hooks' output
     loss = model_teacher.wrap_loss_fn(pipe.get_loss_fn(), teacher)
     assert callable(loss)
+
+
+ADAPTER_MODULES = ('adaln_modulation', 'attention.o', 'attention.qkv', 'feed_forward.w1', 'feed_forward.w2', 'feed_forward.w3')
+
+
+def test_the_training_adapter_of_ostris_merges_by_comfyuis_key_mapping():
+    # ostris/ideogram_4_training_adapter: a rank 32 LoRA on layers.N.{adaln_modulation, attention.o, attention.qkv,
+    # feed_forward.w1..w3} with keys diffusion_model.layers.N.<module>.lora_A/lora_B.weight, which merge_adapters
+    # hands to comfy.sd.load_lora_for_models; its key map is built from the state dict like this
+    import comfy.lora
+    model = tiny_ideogram46()
+    modules = dict(model.named_modules())
+    lora, key_map = {}, {}
+    for name in modules:
+        if name.startswith('layers.') and name.count('.') >= 2 and name.split('.', 2)[2] in ADAPTER_MODULES:
+            weight = modules[name].weight
+            lora[f'diffusion_model.{name}.lora_A.weight'] = torch.randn(4, weight.shape[1])
+            lora[f'diffusion_model.{name}.lora_B.weight'] = torch.randn(weight.shape[0], 4)
+            key_map[f'diffusion_model.{name}'] = f'diffusion_model.{name}.weight'
+    layers = len(model.layers)
+    assert len(lora) == 2 * layers * len(ADAPTER_MODULES)
+    loaded = comfy.lora.load_lora(lora, key_map)
+    assert len(loaded) == layers * len(ADAPTER_MODULES)
+    # the same keys of a state dict, as model_lora_keys_unet reads them
+    state_keys = {f'diffusion_model.{k}' for k in model.state_dict()}
+    assert all(target in state_keys for target in key_map.values())

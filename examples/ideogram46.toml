@@ -43,6 +43,12 @@ text_encoders = [
 ]
 dtype = 'bfloat16'
 #diffusion_model_dtype = 'float8'
+# The released model is a 12-step distillation, and training it erodes that. Ostris's training adapter (a LoRA that
+# undoes the distillation, merged into the weights before training) lets the LoRA learn on the undistilled model; use
+# your LoRA on the original model in ComfyUI, without the adapter. The previews and eval of the run are of the merged
+# model, so they do not look like the distilled result.
+# https://huggingface.co/ostris/ideogram_4_training_adapter (ideogram46_training_adapter_v1.safetensors)
+#merge_adapters = ['/data/models/Ideogram-4.6-dev-Comfy/loras/ideogram46_training_adapter_v1.safetensors']
 # Timesteps are drawn from the model's own 12-step sampling schedule: sigma = sigmoid(mu + alpha * ln(pixels / 512^2)
 # + std * N(0, 1)). These are its numbers (ComfyUI's Ideogram 4.6 scheduler preset); change them to move the training
 # towards more noise (larger mu) or spread it (larger std).
