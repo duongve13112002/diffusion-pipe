@@ -695,3 +695,27 @@ def test_an_adapter_goes_on_the_blocks_and_trains_through_the_references(adapter
     assert trained and all(p.grad is not None for p in trained)
     # nothing but the adapters trains: the reference path stays frozen (full fine-tuning is what trains it)
     assert not any(p.requires_grad for n, p in model.named_parameters() if 'ref_latent_proj' in n or 'reference_latent_indicator' in n)
+
+
+def test_the_teacher_of_distillation_runs_the_references_and_stays_frozen():
+    # [teacher] keeps a LoRA / full fine-tune of the distilled model close to what the starting model predicts
+    from utils import model_teacher
+    pipe = pipeline()
+    student = pipe.to_layers()
+    teacher = model_teacher.build_teacher(pipe, model_teacher.ModelTeacherConfig(0.5, 'none', 10, None), torch.device('cpu'))
+    inputs, label = tiny_batch()
+    out = inputs
+    for layer in student:
+        out = layer(out)
+    (teacher_out,) = teacher.run(inputs)
+    torch.testing.assert_close(teacher_out, out.detach())
+    # the student moves, the teacher does not
+    with torch.no_grad():
+        for p in pipe.diffusion_model.parameters():
+            p.add_(0.1)
+    (still,) = teacher.run(inputs)
+    torch.testing.assert_close(still, teacher_out)
+    assert not any(p.requires_grad for layer in teacher.layers for p in layer.parameters())
+    # the loss gets the teacher term from the label hooks' output
+    loss = model_teacher.wrap_loss_fn(pipe.get_loss_fn(), teacher)
+    assert callable(loss)
