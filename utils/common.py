@@ -3,8 +3,11 @@ import gc
 import time
 import math
 from pathlib import Path
+import importlib.abc
+import importlib.util
 import os
 import socket
+import sys
 
 import torch
 import deepspeed.comm.comm as dist
@@ -25,6 +28,29 @@ for x in imageio.config.video_extensions:
     VIDEO_EXTENSIONS.add(x.extension)
     VIDEO_EXTENSIONS.add(x.extension.upper())
 AUTOCAST_DTYPE = None
+
+
+class ComfyUtilsFallback(importlib.abc.MetaPathFinder):
+    """ComfyUI's own modules import its top-level `utils` package (`from utils.json_util import ...` in
+    comfy_extras/nodes_ideogram4.py and nodes_string.py, `utils.install_util` and others under app/). This repo has a
+    `utils` package too, which hides it, so those imports failed with ModuleNotFoundError. This finder sits last on
+    sys.meta_path: a `utils.<name>` this repo does not have, but ComfyUI's utils/ does, is loaded from ComfyUI.
+    The repo's own modules always win; test_comfy_utils_fallback.py checks that no name is in both."""
+
+    COMFY_UTILS = Path(__file__).resolve().parent.parent / 'submodules' / 'ComfyUI' / 'utils'
+
+    def find_spec(self, fullname, path=None, target=None):
+        parent, _, name = fullname.rpartition('.')
+        if parent != 'utils' or '.' in name:
+            return None
+        file = self.COMFY_UTILS / f'{name}.py'
+        if not file.is_file():
+            return None
+        return importlib.util.spec_from_file_location(fullname, file)
+
+
+if not any(isinstance(finder, ComfyUtilsFallback) for finder in sys.meta_path):
+    sys.meta_path.append(ComfyUtilsFallback())
 
 
 def get_rank():

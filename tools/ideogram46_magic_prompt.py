@@ -94,14 +94,7 @@ def caption_for(node, clip, prompt, seed, image, references, options):
 
 
 def magic_prompt_node():
-    """ComfyUI's Ideogram46MagicPrompt. Its module does `from utils.json_util import ...` and `utils` is this repo's package,
-    so ComfyUI's json_util is registered under that name first."""
-    import importlib.util
-    if 'utils.json_util' not in sys.modules:
-        spec = importlib.util.spec_from_file_location('utils.json_util', ROOT / 'submodules' / 'ComfyUI' / 'utils' / 'json_util.py')
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        sys.modules['utils.json_util'] = module
+    """ComfyUI's Ideogram46MagicPrompt (its module imports ComfyUI's utils.json_util: utils.common makes that work)."""
     from comfy_extras.nodes_ideogram4 import Ideogram46MagicPrompt
     return Ideogram46MagicPrompt
 
