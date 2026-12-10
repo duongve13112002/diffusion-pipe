@@ -72,6 +72,8 @@ def pixels_from_uint8(tensor):
 
 
 def _control_from_uint8(control):
+    if control is None:
+        return None
     if torch.is_tensor(control):
         return pixels_from_uint8(control)
     return [_control_from_uint8(c) for c in control]

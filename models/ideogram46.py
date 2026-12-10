@@ -140,6 +140,7 @@ class Ideogram46Pipeline(Ideogram4Pipeline):
     pixels_round_to_multiple = REFERENCE_PIXELS
     vae_latent_keys = ('latents',) + CONTROL_KEYS
     max_control_images = MAX_REFERENCES
+    optional_control_images = True
     # where --test_sample samples; the tests of sampling put it on the CPU
     sample_device = 'cuda'
     # the latent cache of a directory with references records how they are sized
@@ -181,7 +182,8 @@ class Ideogram46Pipeline(Ideogram4Pipeline):
                     control_images = [[image] for image in control_images]
                 for n in range(len(control_images[0])):
                     result[control_key(n)] = [
-                        self.vae_encode(sample[n][None].to('cuda', self.comfy_vae_pixel_dtype), vae)[0] for sample in control_images]
+                        None if sample[n] is None else self.vae_encode(sample[n][None].to('cuda', self.comfy_vae_pixel_dtype), vae)[0]
+                        for sample in control_images]
             return result
         return fn
 
@@ -191,6 +193,10 @@ class Ideogram46Pipeline(Ideogram4Pipeline):
             inputs = {**inputs, 'text_embeds_0': embeds, 'attention_mask_0': masks}
         return super().get_conds(inputs)
 
+    @staticmethod
+    def no_reference_tokens(device):
+        return torch.zeros(0, 512, device=device)
+
     def reference_inputs(self, inputs, bs, device):
         """(reference tokens [B, R, 512], reference grids [B, N, 2]) of a batch: each sample's references one after the
         other, zero-padded to the longest; or () for a batch without references."""
@@ -199,7 +205,9 @@ class Ideogram46Pipeline(Ideogram4Pipeline):
             return ()
         rows, grids = [], []
         for i in range(bs):
-            tokens, sample_grids = zip(*[ref_to_tokens(inputs[key][i].float().to(device)) for key in keys])
+            # An image without that reference (allow_missing_controls) has no tokens and a grid of 0 x 0.
+            tokens, sample_grids = zip(*[(ref_to_tokens(inputs[key][i].float().to(device)) if inputs[key][i] is not None
+                                          else (self.no_reference_tokens(device), (0, 0))) for key in keys])
             rows.append(torch.cat(tokens))
             grids.append(sample_grids)
         longest = max(r.shape[0] for r in rows)

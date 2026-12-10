@@ -19,7 +19,10 @@ path = '/data/images/t2i'
 # "content_that_stay_the_same": [...], ...}}), or plain text. The control image is the first reference: cropped to the
 # target's bucket, so it stays aligned. Further reference images (a subject, a product, a style): control_path_2, ...
 # up to control_path_9, the same file name in each directory, each scaled to the target's pixel area with its own aspect
-# ratio. A directory has the same number of references for all its samples. Text to image and edit images go in
+# ratio. By default a directory has the same number of references for all its samples.
+# allow_missing_controls = true lets an image lack its file in control_path_2, ... (it trains with the references it has;
+# control_path is always needed). The scan prints how many images lack each one. Without it a missing file is an error.
+# Text to image and edit images go in
 # different directories; they are batched separately (a run can have both).
 # Sizes are multiples of 32 (one reference token is 32 x 32 pixels, and an edit comes out at the size of its image).
 #[[directory]]

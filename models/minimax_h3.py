@@ -582,12 +582,16 @@ def pack_references(references, bs):
     """The references of a batch (for each reference a [B, 24, 1, h, w] tensor, or a list of B such latents of their own
     sizes) -> ([B, R, 96] their noise-augmented patch rows one after the other, zero-padded to the longest sample,
     [B, N, 2] their latent heights and widths)."""
-    samples = [[reference[i].float() for reference in references] for i in range(bs)]
+    samples = [[None if reference[i] is None else reference[i].float() for reference in references] for i in range(bs)]
     rows = []
-    shapes = torch.zeros(bs, len(references), 2, dtype=torch.long, device=samples[0][0].device)
+    device = next(latent.device for sample in samples for latent in sample if latent is not None)
+    shapes = torch.zeros(bs, len(references), 2, dtype=torch.long, device=device)
     for i, sample in enumerate(samples):
         parts = []
         for n, latent in enumerate(sample):
+            if latent is None:
+                # an image without that reference (allow_missing_controls): no rows, a size of 0 x 0
+                continue
             # ComfyUI's visual condition noise augmentation.
             latent = VISUAL_COND_TIMESTEP * latent + (1.0 - VISUAL_COND_TIMESTEP) * torch.randn_like(latent)
             parts.append(patchify_video(latent[None]))
@@ -654,7 +658,7 @@ class InitialLayer(nn.Module):
             payload["text_token_tags"] = token_tags.view(-1)
         if ref_rows is not None:
             # the reference images, packed after the text in their order as ComfyUI's minimax_refs places them
-            sizes = ref_shapes[0].tolist()
+            sizes = [size for size in ref_shapes[0].tolist() if size[0] * size[1]]
             payload["refs"] = [{"kind": "image", "latent_h": h, "latent_w": w} for h, w in sizes]
             ref_rows = ref_rows[0, :sum(h // 2 * (w // 2) for h, w in sizes)].detach()
         device = video_x.device

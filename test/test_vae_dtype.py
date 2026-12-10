@@ -381,3 +381,28 @@ def test_a_cache_with_no_recorded_identity_is_rebuilt_only_once_a_key_is_set(tmp
                         reuse_metadata_cache=reuse_metadata_cache, restrict=False)
     assert rebuilt.vae_calls > 0
     assert all(x.dtype == torch.float16 for x in latents_of(ds))
+
+
+@pytest.mark.parametrize('settings', [{'latent_cache_dtype': 'int8_rot'}, {'latent_cache_dtype': 'float16'}, {}])
+def test_a_reference_no_image_of_the_batch_has_leaves_the_entries_of_every_batch_the_same(settings):
+    """allow_missing_controls: the batches of one caching run are concatenated, so a batch in which nobody has the
+    second reference must carry the same entries (and, int8_rot, the same companions) as one where somebody has."""
+    from utils.embedding_dtype import decode_row
+    keys = ('latents', 'control_latents', 'control_latents_2')
+
+    def fn(everyone_lacks_it):
+        def call(x, control=None):
+            second = [None] * len(x) if everyone_lacks_it else [torch.randn(4, 6, 6), None][:len(x)]
+            return {'latents': torch.randn(len(x), 4, 8, 8), 'control_latents': [torch.randn(4, 8, 8) for _ in x],
+                    'control_latents_2': second}
+        return call
+
+    dtypes_ = vd.LatentDtypes(settings)
+    some, none = (vd.wrap_call_vae_fn(fn(lacks), dtypes_, keys, lambda dtype: None)(torch.zeros(2, 3, 8, 8)) for lacks in (False, True))
+    assert set(some) == set(none)
+    if dtypes_.int8:
+        row = {key: value[0] for key, value in none.items()}
+        decoded = decode_row(row)
+        assert decoded['control_latents_2'] is None and decoded['control_latents'].shape == (4, 8, 8)
+        assert decode_row({key: value[1] for key, value in some.items()})['control_latents_2'] is None
+        assert decode_row({key: value[0] for key, value in some.items()})['control_latents_2'].shape == (4, 6, 6)

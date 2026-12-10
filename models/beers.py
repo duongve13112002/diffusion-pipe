@@ -142,6 +142,7 @@ class BeersPipeline(BasePipeline):
     pixels_round_to_multiple = 32
     control_sizing = 'own_size'
     max_control_images = MAX_REFERENCES
+    optional_control_images = True
     vae_dtype_refusal = 'Beers has no VAE: its pixels are read as they are'
     vae_latent_keys = ('latents',) + CONTROL_KEYS
     adapter_target_modules = ['TextDecoderLayer', 'VisionBlock']
@@ -297,7 +298,7 @@ class BeersPipeline(BasePipeline):
                 if torch.is_tensor(control_images):
                     control_images = [[image] for image in control_images]
                 for n in range(len(control_images[0])):
-                    result[control_key(n)] = [pixels_to_uint8(sample[n]) for sample in control_images]
+                    result[control_key(n)] = [None if sample[n] is None else pixels_to_uint8(sample[n]) for sample in control_images]
             return result
         return fn
 
@@ -506,7 +507,7 @@ class BeersPipeline(BasePipeline):
             rng = random if timestep_quantile is None else random.Random(i)
             target = pixels[i]
             if keys:
-                references = [inputs[key][i] for key in keys]
+                references = [inputs[key][i] for key in keys if inputs[key][i] is not None]
                 items.append(bd.editing_item(self.encoder, target, references, captions[i], settings,
                                              float(sigmas[i]), rng))
             else:

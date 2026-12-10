@@ -137,6 +137,7 @@ class PH3ImagePipeline(MinimaxH3Pipeline):
         self.edit_prompt_prefix = edit_prompt_prefix
 
     max_control_images = MAX_REFERENCES
+    optional_control_images = True
 
     def model_specific_dataset_config_validation(self, dataset_config):
         directories = dataset_config.get('directory', [])
@@ -210,7 +211,8 @@ class PH3ImagePipeline(MinimaxH3Pipeline):
                 if torch.is_tensor(control_images):
                     control_images = [[image] for image in control_images]
                 for n in range(len(control_images[0])):
-                    result[control_key(n)] = [self.encode_images(sample[n][None], vae)[0] for sample in control_images]
+                    result[control_key(n)] = [None if sample[n] is None else self.encode_images(sample[n][None], vae)[0]
+                                              for sample in control_images]
             return result
         return fn
 

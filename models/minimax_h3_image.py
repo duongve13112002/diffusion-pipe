@@ -125,6 +125,7 @@ class MiniMaxH3ImagePipeline(MinimaxH3Pipeline):
         return (output,)
     vae_latent_keys = ('latents',) + CONTROL_KEYS
     max_control_images = MAX_REFERENCES
+    optional_control_images = True
     # the latent cache of a directory with references records how they are sized (a cache made with the references
     # at the target's size is rebuilt)
     control_sizing = 'own_size'
@@ -308,7 +309,8 @@ class MiniMaxH3ImagePipeline(MinimaxH3Pipeline):
                 if torch.is_tensor(control_images):
                     control_images = [[image] for image in control_images]
                 for n in range(len(control_images[0])):
-                    result[control_key(n)] = [self.encode_images(sample[n][None], vae)[0] for sample in control_images]
+                    result[control_key(n)] = [None if sample[n] is None else self.encode_images(sample[n][None], vae)[0]
+                                              for sample in control_images]
             return result
         return fn
 
@@ -530,7 +532,7 @@ class ImageInitialLayer(nn.Module):
         dtype = context.dtype  # compute dtype
         refs = None
         if ref_latents is not None:
-            sizes = ref_shapes[0].tolist()
+            sizes = [size for size in ref_shapes[0].tolist() if size[0] * size[1]]
             refs = [{'kind': 'image', 'latent_h': h, 'latent_w': w} for h, w in sizes]
             ref_rows = ref_latents[0, :sum(h // 2 * (w // 2) for h, w in sizes)].detach()
         latent_t, lat_h, lat_w = video_x.shape[2], video_x.shape[3], video_x.shape[4]

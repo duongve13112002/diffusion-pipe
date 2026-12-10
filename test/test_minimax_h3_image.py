@@ -1296,3 +1296,47 @@ def test_pdd_grid_replaces_the_continuous_sampling_keys(tmp_path, capsys, monkey
     pipe = image_pipeline(None, {'diffusion_model': str(tmp_path / 'comfy.safetensors'), 'timestep_sample_method': 'pdd_grid'})
     with pytest.raises(ValueError, match="'pdd_grid' needs the PDD bank"):
         pipe.refuse_unsupported_checkpoint()
+
+
+def test_prepare_inputs_leaves_out_a_reference_an_image_lacks():
+    torch.manual_seed(0)
+    pipe = image_pipeline(None, {'timestep_sample_method': 'uniform'})
+    bs = 2
+    first = [torch.randn(24, 1, 4, 6), torch.randn(24, 1, 2, 8)]
+    second = [torch.randn(24, 1, 4, 4), None]
+    lengths = (5, 4)
+    inputs = {'latents': torch.randn(bs, 24, 1, LATENT_H, LATENT_W), 'mask': None, 'control_latents': first,
+              'control_latents_2': second, 'text_embeds_0': [torch.randn(n, 40) for n in lengths],
+              'attention_mask_0': [torch.ones(n, dtype=torch.int64) for n in lengths]}
+    model_inputs, _ = pipe.prepare_inputs(inputs)
+    refs, shapes = model_inputs[5:]
+    assert shapes.tolist() == [[[4, 6], [4, 4]], [[2, 8], [0, 0]]]
+    assert refs.shape == (bs, 10, 96) and refs[1, 4:].eq(0).all() and not refs[1, :4].eq(0).any()
+
+
+def test_an_image_without_the_second_reference_gets_the_output_it_gets_alone():
+    model, _ = tiny_pair()
+    layers = image_pipeline(model).to_layers()
+    g = torch.Generator().manual_seed(8)
+    both_refs = [torch.randn(24, 1, 4, 4, generator=g), torch.randn(24, 1, 2, 4, generator=g)]
+    only = [torch.randn(24, 1, 2, 6, generator=g)]
+    video, t, text, mask, tags, _, _ = image_inputs([7, 7], [(1, 3), (1, 3)], [0.4, 0.4])
+    rows_a, shapes_a = pad_refs([both_refs])
+    rows_b, shapes_b = pad_refs([only])
+    rows = torch.zeros(2, rows_a.shape[1], rows_a.shape[2])
+    rows[0], rows[1, :rows_b.shape[1]] = rows_a[0], rows_b[0]
+    shapes = torch.cat([shapes_a, torch.cat([shapes_b, torch.zeros(1, 1, 2, dtype=torch.long)], dim=1)])
+    out = run_layers(layers, (video, t, text, mask, tags, rows, shapes))
+    alone = run_layers(layers, (video[1:], t[1:], text[1:], mask[1:], tags[1:], *pad_refs([only])))
+    assert_close(out[1:], alone)
+
+
+def test_the_vae_gives_none_for_a_reference_an_image_lacks(monkeypatch):
+    monkeypatch.setattr(torch.Tensor, 'to', _cpu_to(torch.Tensor.to))
+    pipe = image_pipeline(None, {'dtype': torch.float32})
+    pipe.__dict__['_vae_dtypes'] = types.SimpleNamespace(encode=None)
+    vae = StubVAE()
+    images = torch.rand(2, 3, 64, 96)
+    result = pipe.get_call_vae_fn(vae)(images, [[torch.rand(3, 32, 48), torch.rand(3, 64, 32)], [torch.rand(3, 48, 48), None]])
+    assert vae.batch_sizes == [1] * 5
+    assert result['control_latents_2'][1] is None and result['control_latents_2'][0].shape == (24, 1, 4, 2)

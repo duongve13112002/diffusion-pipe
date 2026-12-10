@@ -24,6 +24,9 @@ num_repeats = 1
 # control_path_2, control_path_3, ... for more references, up to 9). The caption is the instruction; write <image> in it
 # to say where a reference goes ("replace <image> with the dog of <image>"), otherwise the references come first.
 # References keep their own size (scaled to fit the target's area).
+# allow_missing_controls = true (in the [[directory]]) lets an image lack its file in control_path_2, ...: it trains with the
+# references it has (control_path is always needed) and the scan prints how many images lack each one. Put one <image> in the
+# caption per reference the image has; with another number the references come first.
 [[directory]]
 path = '/data/datasets/edit/targets'
 control_path = '/data/datasets/edit/sources'

@@ -560,3 +560,34 @@ def test_an_evaluation_pass_never_drops_prompts_and_repeats_exactly(ckpt, monkey
     assert all(len(set(row)) > 1 for row in a[0][0].tolist())
     ids = a[0][0]
     assert (ids[:, 0] == bm.IM_START_ID).all()
+
+
+def test_an_image_without_a_second_reference_is_an_edit_with_the_first(ckpt, monkeypatch):
+    path, _ = ckpt
+    pipe = fx.make_pipeline(path, monkeypatch)
+    targets, first, second = u8(2, 3, 64, 64), u8(2, 3, 32, 64, seed=1), u8(3, 64, 32, seed=2)
+    seen = []
+    real = bd.editing_item
+
+    def spy(enc, target, references, *args, **kwargs):
+        seen.append([tuple(r.shape) for r in references])
+        return real(enc, target, references, *args, **kwargs)
+
+    monkeypatch.setattr(bd, 'editing_item', spy)
+    batch = {'latents': targets, 'caption': ['red', 'blue'], 'mask': None, 'control_latents': [first[0], first[1]],
+             'control_latents_2': [second, None]}
+    features, label = pipe.prepare_inputs(batch)
+    assert seen == [[(3, 32, 64), (3, 64, 32)], [(3, 32, 64)]]
+    # the batch runs, the image with one reference padded next to the one with two
+    with torch.no_grad():
+        pred, _, _ = fx.run_layers(pipe.to_layers(), features)
+    assert pred.shape[0] == 2 and torch.isfinite(pred).all()
+
+
+def test_the_pixels_of_a_reference_an_image_lacks_are_none(ckpt, monkeypatch):
+    path, _ = ckpt
+    pipe = fx.make_pipeline(path, monkeypatch)
+    images = torch.rand(2, 3, 64, 64)
+    result = pipe.get_call_vae_fn(None)(images, [[torch.rand(3, 32, 64), torch.rand(3, 64, 32)], [torch.rand(3, 32, 64), None]])
+    assert result['control_latents_2'][1] is None and result['control_latents_2'][0].dtype == torch.uint8
+    assert all(c.dtype == torch.uint8 for c in result['control_latents'])

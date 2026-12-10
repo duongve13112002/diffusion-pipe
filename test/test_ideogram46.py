@@ -754,3 +754,48 @@ def test_the_training_adapter_of_ostris_merges_by_comfyuis_key_mapping():
     # the same keys of a state dict, as model_lora_keys_unet reads them
     state_keys = {f'diffusion_model.{k}' for k in model.state_dict()}
     assert all(target in state_keys for target in key_map.values())
+
+
+def test_a_sample_without_a_reference_has_none_of_its_tokens_and_a_grid_of_zero():
+    pipe = pipeline()
+    inputs = {'control_latents': [torch.randn(128, 4, 6), torch.randn(128, 4, 4)],
+              'control_latents_2': [torch.randn(128, 2, 4), None]}
+    tokens, grids = pipe.reference_inputs(inputs, 2, torch.device('cpu'))
+    assert grids.tolist() == [[[2, 3], [1, 2]], [[2, 2], [0, 0]]]
+    assert tokens.shape == (2, 8, 512) and tokens[1, 4:].eq(0).all() and tokens[1, :4].abs().sum() > 0
+    alone, alone_grids = pipe.reference_inputs({'control_latents': [inputs['control_latents'][1]]}, 1, torch.device('cpu'))
+    torch.testing.assert_close(tokens[1, :4], alone[0])
+    assert alone_grids.tolist() == [[[2, 2]]]
+
+
+def test_the_vae_gives_none_for_a_reference_an_image_lacks(monkeypatch):
+    monkeypatch.setattr(torch.Tensor, 'to', _cpu_to(torch.Tensor.to))
+    pipe = pipeline()
+    pipe.latent_format = comfy.latent_formats.Ideogram46()
+    images = torch.rand(2, 3, 64, 96)
+    result = pipe.get_call_vae_fn(StubVAE())(images, [[images[0], torch.rand(3, 32, 64)], [images[1], None]])
+    assert result['control_latents_2'][1] is None and result['control_latents_2'][0].shape == (128, 2, 4)
+    assert all(c is not None for c in result['control_latents'])
+
+
+def test_an_image_without_the_second_reference_trains_as_it_would_alone():
+    """Batched with an image that has two, the image with one reference gets the output it gets by itself."""
+    model = tiny_ideogram46()
+    pipe = bare_pipeline(ideogram46.Ideogram46Pipeline, model)
+    layers = pipe.to_layers()
+    (latents, t, text, mask, _, _), _ = tiny_batch()
+    g = torch.Generator().manual_seed(3)
+    first = [torch.randn(128, 2, 2, generator=g), torch.randn(128, 2, 2, generator=g)]
+    second = [torch.randn(128, 2, 4, generator=g), None]
+    tokens, grids = pipe.reference_inputs({'control_latents': first, 'control_latents_2': second}, 2, torch.device('cpu'))
+    alone_tokens, alone_grids = pipe.reference_inputs({'control_latents': first[1:]}, 1, torch.device('cpu'))
+
+    def run(inputs):
+        with torch.no_grad():
+            for layer in layers:
+                inputs = layer(inputs)
+        return inputs
+
+    both = run((latents, t, text, mask, tokens, grids))
+    single = run((latents[1:], t[1:], text[1:], mask[1:], alone_tokens, alone_grids))
+    torch.testing.assert_close(both[1:], single, rtol=1e-4, atol=1e-4)

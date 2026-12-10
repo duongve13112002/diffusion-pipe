@@ -223,3 +223,104 @@ def test_metadata_with_another_number_of_references_than_the_config_is_refused()
         check(metadata([['x'], ['y']]), directory_dataset([Path('r2'), Path('r3')]))
     # a directory without control images has nothing to check
     check(datasets.Dataset.from_dict({'image_file': ['a']}), directory_dataset([]))
+
+
+class OptionalReferenceModel(ReferenceModel):
+    """A model whose images may lack some of the further references (allow_missing_controls): the VAE function is given
+    None for them."""
+    optional_control_images = True
+
+    def get_call_vae_fn(self, vae):
+        def fn(images, control_images=None):
+            result = {'latents': images.mean(dim=1, keepdim=True)}
+            for n in range(len(control_images[0])):
+                key = 'control_latents' if n == 0 else f'control_latents_{n + 1}'
+                result[key] = [None if sample[n] is None else sample[n].mean(dim=0, keepdim=True) for sample in control_images]
+            return result
+        return fn
+
+
+def missing_reference_directory(tmp_path, **directory):
+    """Three images; the second reference of the image '2' and the third of '1' and '2' are missing."""
+    images = make_images(tmp_path / 'images', CAPTIONS[:3])
+    first = make_controls(tmp_path / 'ref1', 3, (32, 32))
+    second = make_controls(tmp_path / 'ref2', 3, (64, 48))
+    third = make_controls(tmp_path / 'ref3', 3, (16, 48))
+    (second / '2.png').unlink()
+    (third / '1.png').unlink()
+    (third / '2.png').unlink()
+    return dataset_config(images, control_path=str(first), control_path_2=str(second), control_path_3=str(third), **directory)
+
+
+@pytest.mark.parametrize('cache_text_embeddings', [True, False])
+def test_an_image_without_some_references_is_trained_with_the_others(tmp_path, cache_text_embeddings, capsys):
+    config = missing_reference_directory(tmp_path, allow_missing_controls=True)
+    result, _ = batches(OptionalReferenceModel(cache_text_embeddings), config)
+    batch = result[0]
+    names = [Path(spec[1]).name for spec in batch['image_spec']]
+    by_name = {name: i for i, name in enumerate(names)}
+    second, third = batch['control_latents_2'], batch['control_latents_3']
+    assert [second[by_name[f'{i}.png']] is None for i in range(3)] == [False, False, True]
+    assert [third[by_name[f'{i}.png']] is None for i in range(3)] == [False, True, True]
+    assert second[by_name['0.png']].shape == (1, 48, 64) and third[by_name['0.png']].shape == (1, 48, 16)
+    assert batch['control_latents'].shape == (3, 1, 32, 32)
+    # the text encoder is given the files an image has, a lone first reference as a plain path
+    expected = {'0.png': ['ref1/0.png', 'ref2/0.png', 'ref3/0.png'], '1.png': ['ref1/1.png', 'ref2/1.png'], '2.png': ['ref1/2.png']}
+    assert {name: batch['control_names'][i] for name, i in by_name.items()} == expected
+    # a missing file is never silent: how many images lack each reference is printed
+    assert 'control_path_2: 1' in capsys.readouterr().out
+
+
+def test_the_report_of_missing_references_counts_each_one(tmp_path, capsys):
+    batches(OptionalReferenceModel(), missing_reference_directory(tmp_path, allow_missing_controls=True))
+    assert 'control_path_2: 1, control_path_3: 2 of 3' in capsys.readouterr().out
+
+
+def test_without_the_option_a_missing_reference_is_still_an_error(tmp_path):
+    with pytest.raises(RuntimeError, match=r'No control_path_\d file exists for image'):
+        batches(OptionalReferenceModel(), missing_reference_directory(tmp_path))
+    with pytest.raises(RuntimeError, match=r'No control_path_\d file exists for image'):
+        batches(OptionalReferenceModel(), missing_reference_directory(tmp_path / 'other', allow_missing_controls=False))
+
+
+def test_a_model_that_wants_every_reference_ignores_the_option_with_a_warning(tmp_path, capsys):
+    with pytest.raises(RuntimeError, match=r'No control_path_\d file exists for image'):
+        batches(ReferenceModel(), missing_reference_directory(tmp_path, allow_missing_controls=True))
+    assert 'allow_missing_controls ignored' in capsys.readouterr().out
+
+
+def test_the_option_without_further_references_is_ignored_with_a_warning(tmp_path, capsys):
+    images = make_images(tmp_path / 'images', CAPTIONS[:3])
+    first = make_controls(tmp_path / 'ref1', 3, (32, 32))
+    result, _ = batches(OptionalReferenceModel(), dataset_config(images, control_path=str(first), allow_missing_controls=True))
+    assert 'has no control_path_2' in capsys.readouterr().out
+    assert result[0]['control_latents'].shape == (3, 1, 32, 32)
+
+
+def test_the_option_must_be_true_or_false(tmp_path):
+    with pytest.raises(ValueError, match='allow_missing_controls .* must be true or false'):
+        batches(OptionalReferenceModel(), missing_reference_directory(tmp_path, allow_missing_controls='yes'))
+
+
+def test_switching_the_option_changes_the_metadata_snapshot(tmp_path):
+    config = missing_reference_directory(tmp_path, allow_missing_controls=True)
+    on = dataset_util.Dataset(config, OptionalReferenceModel()).directory_datasets[0].snapshot_geometry()
+    strict = missing_reference_directory(tmp_path / 'again')
+    off = dataset_util.Dataset(strict, OptionalReferenceModel()).directory_datasets[0].snapshot_geometry()
+    assert on['allow_missing_controls'] is True and 'allow_missing_controls' not in off
+
+
+def test_every_model_that_takes_several_references_takes_images_without_some_of_them():
+    """A model that reads control_path_2, ... must also be given None for the ones an image lacks (allow_missing_controls).
+    The source is read, not imported: importing every model puts submodules/flow on sys.path, whose test.py hides this
+    package from the processes other tests spawn."""
+    import re
+    several, optional = set(), set()
+    for path in (REPO / 'models').glob('*.py'):
+        text = path.read_text()
+        if re.search(r'^\s+max_control_images\s*=\s*(?!1\b)', text, flags=re.M):
+            several.add(path.stem)
+        if re.search(r'^\s+optional_control_images\s*=\s*True\b', text, flags=re.M):
+            optional.add(path.stem)
+    assert several >= {'ideogram46', 'beers', 'minimax_h3_image', 'p_h3_image'}
+    assert several == optional

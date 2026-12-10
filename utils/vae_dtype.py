@@ -106,6 +106,10 @@ def _is_output(value):
         isinstance(value, (list, tuple)) and any(torch.is_tensor(x) for x in value))
 
 
+def _is_all_none(value):
+    return isinstance(value, (list, tuple)) and len(value) > 0 and all(x is None for x in value)
+
+
 def _take(value, index, batch):
     if _rows(value, batch):
         return value[index.to(value.device)]
@@ -210,7 +214,11 @@ def wrap_call_vae_fn(fn, dtypes, keys, fallback_fn, store_latents=True):
         if dtypes.int8:
             # Read back in the dtype the VAE made them in; float32 where a wider dtype encoded some image.
             originals = {k: _original_dtype(result[k]) if tried == dtypes.encode else torch.float32 for k in present}
-            return encode_latents({**result, **work}, originals, present)
+            # A reference no image of this batch has (allow_missing_controls) is None for all of them; it still gets its
+            # companions, as every batch of one caching run must have the same entries to be concatenated.
+            absent = [k for k in keys if _is_all_none(result.get(k))]
+            originals.update({k: torch.float32 for k in absent})
+            return encode_latents({**result, **work}, originals, present + absent)
         for k in present:
             stored = _to(work[k], store)
             if _finite(work[k]) and not _finite(stored):

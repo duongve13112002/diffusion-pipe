@@ -749,7 +749,7 @@ Ideogram 4.6 is the Ideogram 4 backbone with reference images: one model for tex
 Text to image: a `[[directory]]` of images and captions (plain text or Ideogram's JSON prompt).
 
 Editing: a `[[directory]]` with `path` (the target images), `control_path` (the image to edit, the same file name) and the instruction as the caption: the JSON edit caption (`{"instruction_caption": {"high_level_instruction": "...", "content_change_instructions": [...], "content_that_stay_the_same": [...], ...}}`) or plain text. The model reads the references as clean latent tokens between the text and the image:
-- `control_path` is the first reference: cropped to the target's bucket, so it stays aligned with the target. `control_path_2`, ..., `control_path_9` are further references (a subject, a product, a style), each scaled to the target's pixel area with its own aspect ratio, sides a multiple of 32. A directory has the same number of references for all its samples; edit and text-to-image directories are batched separately, so one run can have both.
+- `control_path` is the first reference: cropped to the target's bucket, so it stays aligned with the target. `control_path_2`, ..., `control_path_9` are further references (a subject, a product, a style), each scaled to the target's pixel area with its own aspect ratio, sides a multiple of 32. By default a directory has the same number of references for all its samples; edit and text-to-image directories are batched separately, so one run can have both. `allow_missing_controls = true` in the `[[directory]]` lets an image lack its file in `control_path_2`, ...: it trains with the references it has (`control_path` is always needed). The scan prints how many images lack each one, so a misspelled file name is not silent; without the option a missing file is an error naming it.
 - Bucket sides are multiples of 32 (a reference token covers 32 x 32 pixels, and an edit comes out at the size of its image). References of different sizes in a batch are padded and masked.
 - With references the prompt is read without the template's last three tokens (`<|im_start|>assistant\n`), as ComfyUI does: the cached text embeddings have the content they have for Ideogram 4 and are cut in the batch (4.6 builds its own caches, under its own model name: an Ideogram 4 cache is not reused, and its latents could not be, the statistics differ).
 - Latents are normalised with Ideogram's own statistics (`comfy.latent_formats.Ideogram46`), not the Flux.2 VAE's.
@@ -859,9 +859,10 @@ See [examples/minimax_h3_image.toml](../examples/minimax_h3_image.toml) and its 
   not cropped or shrunk to the target's bucket, so a small training bucket still gets references of the size the model
   sees at inference), packed after the text in the order of the pictures, noise-augmented to t = 0.999 and pinned there.
   A reference below 1024 on its short edge is scaled up. Samples of a batch may have references of different sizes: their
-  sequences are padded at the end and the padding is masked, which changes nothing in the others' output. A directory
-  has the same number of references for all its samples (a file missing from `control_path_N` is an error naming it), and
-  directories with another number of references are batched separately.
+  sequences are padded at the end and the padding is masked, which changes nothing in the others' output. By default a directory
+  has the same number of references for all its samples (a file missing from `control_path_N` is an error naming it);
+  `allow_missing_controls = true` in the `[[directory]]` lets an image lack its file in `control_path_2`, ...: it trains with the references it has (`control_path` is always needed). The scan prints how many images lack each one, so a misspelled file name is not silent; without the option a missing file is an error naming it. Directories with another number of references
+  are batched separately.
 - The latent fingerprint of a directory with `control_path` records that the references are encoded at their own size
   (`control_sizing = own_size`; a text-to-image directory is not affected): the latent cache of an edit directory made
   before this, with references at the target's size, is rebuilt on the next run (kept, as with any fingerprint change,
@@ -945,9 +946,9 @@ See [examples/p_h3_image.toml](../examples/p_h3_image.toml) and its dataset.
   (at 0 / 0 it uses 2912 x 2912, so set them to the size you trained at), then packed after the text in
   the order of the pictures. Every picture is also shown to Qwen3-VL at most 1 MP. The caption gets
   `"Edit <Picture 1>. "` once. Samples of a batch may have pictures of different sizes: their sequences
-  are padded at the end and the padding is masked, which changes nothing in the others' output. A
-  directory has the same number of pictures for all its samples (a file missing from
-  `control_path_N` is an error naming it), and directories with another number are batched
+  are padded at the end and the padding is masked, which changes nothing in the others' output. By
+  default a directory has the same number of pictures for all its samples (a file missing from
+  `control_path_N` is an error naming it); `allow_missing_controls = true` in the `[[directory]]` lets an image lack its file in `control_path_2`, ...: it trains with the references it has (`control_path` is always needed). The scan prints how many images lack each one, so a misspelled file name is not silent; without the option a missing file is an error naming it. Directories with another number are batched
   separately. A directory with one `control_path` keeps its latent cache (the first picture is
   encoded as before); one with `control_path_2` has its own cache, and `--trust_cache` with a metadata
   cache scanned before `control_path_2` was added is refused with a message to scan again.
@@ -1579,7 +1580,7 @@ run PyTorch SDPA and are counted in the startup report.
 - Text to image: image files with a `.txt` caption, as for any model.
 - Editing: `control_path` (and `control_path_2` ... up to 9) with the images the target was made from, same file names as
   the targets. `<image>` in the caption places a reference ("put <image> into the scene of <image>"); without it the
-  references come first. They keep their own size, scaled to fit the target's area.
+  references come first. They keep their own size, scaled to fit the target's area. `allow_missing_controls = true` in the `[[directory]]` lets an image lack its file in `control_path_2`, ...: it trains with the references it has (`control_path` is always needed). The scan prints how many images lack each one, so a misspelled file name is not silent; without the option a missing file is an error naming it. A caption with `<image>` tags should have one per reference the image has; with another number the references come first and the tags are removed.
 - Understanding, chat and text: `[[directory]] conversations = 'rows.jsonl'`, one object per line:
   `{"images": [...], "conversations": [{"from": "human", "value": "<image>..."}, {"from": "gpt", "value": "..."}]}`
   (`messages` / `role` / `content` work too), or `{"text": "..."}` for plain text (cut into `text_chunk_chars`). Only the

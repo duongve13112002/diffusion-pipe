@@ -2,7 +2,7 @@ from pathlib import Path
 import os.path
 import random
 import re
-from collections import OrderedDict, defaultdict, deque
+from collections import Counter, OrderedDict, defaultdict, deque
 import math
 import os
 import hashlib
@@ -139,6 +139,9 @@ def _files_by_stem(directory):
         return {Path(entry.name).stem: directory / entry.name for entry in entries if _is_file(entry)}
 
 
+ABSENT_CONTROL = ''  # in control_extra_file: this sample has no file for that control_path_N (allow_missing_controls)
+
+
 def extra_control_paths(directory_config):
     """The directories of control_path_2, control_path_3, ... in order (a directory's further reference images,
     which a model that takes several reads). They continue control_path without gaps."""
@@ -180,7 +183,7 @@ def text_encoder_control_files(row):
     """What a text encoder is given for a metadata row: its control image's path, or the list of all its reference
     images' paths when the directory has more than one (None without any)."""
     first = row.get('control_file')
-    extras = row.get('control_extra_file')
+    extras = [path for path in row.get('control_extra_file') or [] if path != ABSENT_CONTROL]
     return first if not extras else [first, *extras]
 
 
@@ -1210,7 +1213,7 @@ class OnTheFlyMediaDataset:
         out = {PIXELS_KEY: self._ship(tensor, flip), 'mask': mask if mask is None or not flip else mask.flip(-1),
                'image_spec': row['image_spec'], 'caption': row['caption']}
         if control is not None:
-            out[CONTROL_KEY] = ([self._ship(c, flip) for c in control] if isinstance(control, list)
+            out[CONTROL_KEY] = ([None if c is None else self._ship(c, flip) for c in control] if isinstance(control, list)
                                 else self._ship(control, flip))
         out[AUDIO_KEY] = audio
         return out
@@ -1226,7 +1229,8 @@ class OnTheFlyMediaDataset:
         size_bucket = row['size_bucket']
         files = [row['control_file']] + list(row.get('control_extra_file') or [])
         if self.preprocess_control is not None:
-            return [self.preprocess_control(file, size_bucket, n) for n, file in enumerate(files)]
+            return [None if file == ABSENT_CONTROL else self.preprocess_control(file, size_bucket, n)
+                    for n, file in enumerate(files)]
         items = self.media_loader((None, files[0]), None, size_bucket)
         assert len(items) == 1
         return items[0][0]
@@ -2331,6 +2335,7 @@ class DirectoryDataset:
         self.mask_path = Path(self.directory_config['mask_path']) if 'mask_path' in self.directory_config else None
         self.control_path = Path(self.directory_config['control_path']) if 'control_path' in self.directory_config else None
         self.control_extra_paths = extra_control_paths(self.directory_config)
+        self.allow_missing_controls = bool(self.directory_config.get('allow_missing_controls', False))
         # How the model sizes the control images it encodes (a name, e.g. 'own_size'); None: at the size bucket. It is part
         # of the latent fingerprint of a directory with control images, so a cache made with another sizing is rebuilt.
         self.control_sizing = control_sizing if self.control_path is not None else None
@@ -2569,6 +2574,8 @@ class DirectoryDataset:
         if self.control_extra_paths:
             # Only when there are some: the geometry (and so the snapshot) of every other directory stays.
             geometry['control_extra_paths'] = [str(path) for path in self.control_extra_paths]
+            if self.allow_missing_controls:
+                geometry['allow_missing_controls'] = True
         if self.use_size_buckets and not self.size_buckets_matched_before:
             # A snapshot of these size buckets from before the matching fix has media in the
             # wrong buckets, or none at all: make a new one.
@@ -3341,6 +3348,7 @@ class DirectoryDataset:
             mask_files = []
             control_files = []
             control_extra_files = []
+            absent = Counter()
             for file in tqdm(files):
                 for image_spec in process_file(file):
                     image_file = Path(image_spec[1])
@@ -3367,11 +3375,20 @@ class DirectoryDataset:
                         control_files.append(str(control_file_stems[image_file.stem]))
                         extras = []
                         for number, stems in enumerate(control_extra_stems, 2):
-                            if image_file.stem not in stems:
+                            if image_file.stem in stems:
+                                extras.append(str(stems[image_file.stem]))
+                            elif self.allow_missing_controls:
+                                extras.append(ABSENT_CONTROL)
+                                absent[number] += 1
+                            else:
                                 raise RuntimeError(f'No control_path_{number} file exists for image {image_file}')
-                            extras.append(str(stems[image_file.stem]))
                         control_extra_files.append(extras)
             assert len(image_specs) > 0, f'Directory {self.path} had no images/videos!'
+            if absent:
+                # A typo in a file name would otherwise quietly turn a reference off, so say how many are missing.
+                left_out = ', '.join(f'control_path_{number}: {count}' for number, count in sorted(absent.items()))
+                print(f'{self.path}: images without a reference file (trained with fewer references): {left_out} '
+                      f'of {len(image_specs)}')
 
             d = {'image_spec': image_specs, 'caption_file': caption_files, 'mask_file': mask_files}
             if self.control_path:
@@ -3840,6 +3857,8 @@ class Dataset:
                     raise ValueError(f"{', '.join(sorted(extras))} in the directory {directory_config.get('path')}: "
                                      f"{self.model_name} takes at most {max_controls} control images per sample")
                 extra_control_paths(directory_config)
+                if 'allow_missing_controls' in directory_config:
+                    self._check_allow_missing_controls(directory_config, extras)
 
         on_the_fly_media = None
         if getattr(self.model, 'load_media_on_the_fly', False):
@@ -3904,6 +3923,23 @@ class Dataset:
             raise ValueError('max_ar_crop at the top level of the dataset config applies to no [[directory]]: each '
                              'one has enable_ar_bucket off, ar_buckets, size_buckets, or its own num_ar_buckets or '
                              'max_ar_crop')
+
+    def _check_allow_missing_controls(self, directory_config, extras):
+        """allow_missing_controls lets an image lack its file in control_path_2, ...: it is trained with the references it
+        has. Without such a directory, or for a model that always wants every reference, it is ignored with a warning."""
+        where = f"the directory {directory_config.get('path')}"
+        flag = directory_config['allow_missing_controls']
+        if not isinstance(flag, bool):
+            raise ValueError(f'allow_missing_controls in {where} must be true or false, not {flag!r}')
+        if not flag:
+            return
+        if not extras:
+            warn_ignored(f'allow_missing_controls ignored in {where}: it has no control_path_2, ...; the first reference '
+                         '(control_path) is needed by every image')
+            directory_config['allow_missing_controls'] = False
+        elif not getattr(self.model, 'optional_control_images', False):
+            warn_ignored(f'allow_missing_controls ignored in {where}: {self.model_name} wants every reference of every image')
+            directory_config['allow_missing_controls'] = False
 
     def post_init(self, data_parallel_rank, data_parallel_world_size, per_device_batch_size: dict, gradient_accumulation_steps, per_device_batch_size_image: dict):
         self.data_parallel_rank = data_parallel_rank
@@ -4291,7 +4327,8 @@ def _cache_stage(datasets, queue, preprocess_media_file_fn, num_text_encoders, r
                 if own_size_controls:
                     # The model sizes each reference itself; the images of a batch may differ in size, so a
                     # sample's references are a list.
-                    control_tensors_and_masks.append([preprocess_control(file, size_bucket, n) for n, file in enumerate(control_files)])
+                    control_tensors_and_masks.append([None if file == ABSENT_CONTROL else preprocess_control(file, size_bucket, n)
+                                                      for n, file in enumerate(control_files)])
                 else:
                     control_items = preprocess_media_file_fn((None, control_files[0]), None, size_bucket)
                     assert len(control_items) == 1

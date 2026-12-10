@@ -837,3 +837,50 @@ def test_resuming_with_reset_dataloader_rebuilds_the_workers_for_the_epoch(tmp_p
     assert torch.equal(from_workers, ds[0][PIXELS_KEY])
     ds.set_epoch(1)
     assert not torch.equal(from_workers, ds[0][PIXELS_KEY])
+
+
+class OptionalReferences(Model):
+    max_control_images = 3
+    optional_control_images = True
+
+    def __init__(self, cache_latents, **model_config):
+        super().__init__(cache_latents=cache_latents, control=True, own_size=True, **model_config)
+
+    def get_call_vae_fn(self, vae):
+        def fn(tensor, controls):
+            result = {'latents': tensor.mean(dim=1, keepdim=True).to(torch.float16)}
+            for n in range(len(controls[0])):
+                key = 'control_latents' if n == 0 else f'control_latents_{n + 1}'
+                result[key] = [None if sample[n] is None else sample[n].mean(dim=0, keepdim=True).to(torch.float16)
+                               for sample in controls]
+            return result
+        return fn
+
+
+@pytest.mark.parametrize('latent_cache_dtype', [None, 'float8_e4m3fn', 'int8_rot'])
+def test_images_without_some_references_encode_the_same_cached_and_on_the_fly(tmp_path, latent_cache_dtype):
+    images = make_images(tmp_path / 'images', 4)
+    first = make_controls(tmp_path / 'control', 4, 1)
+    second = make_controls(tmp_path / 'control2', 4, 2)
+    third = make_controls(tmp_path / 'control3', 4, 3)
+    for name in ('1', '3'):
+        (second / f'{name}.png').unlink()
+    (third / '2.png').unlink()
+    config = dataset_config(images, control_path=str(first), control_path_2=str(second), control_path_3=str(third),
+                            allow_missing_controls=True)
+    extra = {} if latent_cache_dtype is None else {'latent_cache_dtype': latent_cache_dtype}
+    cached, _ = batches(OptionalReferences(True, **extra), config)
+    on_the_fly, _ = batches(OptionalReferences(False), config)
+    assert len(cached) == len(on_the_fly)
+    for a, b in zip(cached, on_the_fly):
+        names = [Path(spec[1]).name for spec in a['image_spec']]
+        assert names == [Path(spec[1]).name for spec in b['image_spec']]
+        for key, absent in (('control_latents_2', {'1.png', '3.png'}), ('control_latents_3', {'2.png'})):
+            assert [x is None for x in a[key]] == [x is None for x in b[key]] == [n in absent for n in names], key
+            for x, y in zip(a[key], b[key]):
+                if x is not None:
+                    assert x.shape == y.shape
+                    if latent_cache_dtype is None:
+                        assert torch.equal(x, y)
+                    else:
+                        assert torch.allclose(x.float(), y.float(), atol=0.1)

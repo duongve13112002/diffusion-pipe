@@ -818,3 +818,25 @@ def test_the_vision_image_is_decoded_as_the_reference_latent_is(tmp_path):
         assert vision.shape == (1, 64, 96, 3), name
         assert torch.equal(vision[0], torch.from_numpy(expected)), name
     assert load_vision_image(tmp_path / 'alpha.png')[0, :16].eq(1).all()
+
+
+def test_a_reference_an_image_lacks_is_none_from_the_vae(monkeypatch):
+    monkeypatch.setattr(torch.Tensor, 'to', _cpu_to(torch.Tensor.to))
+    pipe = ph3_pipeline(None, {'dtype': torch.float32})
+    images = torch.rand(2, 3, 64, 96)
+    result = pipe.get_call_vae_fn(StubVAE())(images, [[images[0], torch.rand(3, 32, 64)], [images[1], None]])
+    assert result['control_latents_2'][1] is None and result['control_latents_2'][0].shape == (24, 1, 2, 4)
+
+
+def test_a_reference_an_image_lacks_has_no_rows():
+    torch.manual_seed(0)
+    pipe = ph3_pipeline(None, {'timestep_sample_method': 'uniform'})
+    bs = 2
+    inputs = {'latents': torch.randn(bs, 24, 1, LATENT_H, LATENT_W), 'mask': None,
+              'control_latents': torch.randn(bs, 24, 1, LATENT_H, LATENT_W),
+              'control_latents_2': [torch.randn(24, 1, 2, 4), None], 'text_embeds_0': [torch.randn(4, 40)] * bs,
+              'attention_mask_0': [torch.ones(4, dtype=torch.int64)] * bs, 'token_tags_0': [torch.ones(4, dtype=torch.long)] * bs}
+    (*_, rows, shapes), _ = pipe.prepare_inputs(inputs)
+    assert shapes.tolist() == [[[LATENT_H, LATENT_W], [2, 4]], [[LATENT_H, LATENT_W], [0, 0]]]
+    # 6 + 2 patch rows for the first image, 6 for the second, zero-padded
+    assert rows.shape == (bs, 8, 96) and rows[1, 6:].abs().max() == 0 and rows[1, :6].abs().min(dim=1).values.max() > 0
