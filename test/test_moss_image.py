@@ -935,6 +935,26 @@ def test_pipeline_stages_pass_gradients_across_the_cut(cut):
         assert_grad_close(p.grad, expected[name], name)
 
 
+@pytest.mark.parametrize('cut', [1, 2])
+def test_a_frozen_model_still_gives_every_float_output_of_the_first_layer_a_graph(cut):
+    """With an adapter the blocks are frozen: DeepSpeed backpropagates every floating output that crosses a stage cut,
+    so none may leave the first layers without a graph (the layer before InitialLayer marks them, as upstream's fix for
+    pipeline parallelism does at the end of InitialLayer)."""
+    pipe = loaded_pipeline(tiny_reference())
+    layers = pipe.to_layers()
+    for p in pipe.diffusion_model.parameters():
+        p.requires_grad_(False)
+    trained = [p for p in layers[-1].parameters()]
+    for p in trained:
+        p.requires_grad_(True)
+    fresh = lambda: tuple(t.detach().clone().requires_grad_(False) for t in forward_inputs())
+    first = Runner(layers[:cut])(fresh())
+    assert all(t.requires_grad for t in first if torch.is_floating_point(t))
+    weight = torch.randn(2, 128, 3, 5, generator=torch.Generator().manual_seed(3))
+    split_run(layers, fresh(), cut, weight)
+    assert all(p.grad is not None for p in trained if p.requires_grad)
+
+
 def test_activation_checkpointing_recomputes_the_same_gradients():
     from torch.utils.checkpoint import checkpoint
     reference = tiny_reference()
