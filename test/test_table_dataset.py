@@ -606,3 +606,24 @@ def test_a_folder_whose_name_ends_like_a_table_keeps_its_cache_inside(tmp_path):
     file = tmp_path / 'one.parquet'
     file.write_bytes(b'')
     assert dataset_util.directory_cache_root(str(file), {}, {}) == tmp_path / 'one.parquet_cache'
+
+
+@pytest.mark.parametrize('compliant', [True, False])
+def test_reference_lists_are_counted_whatever_the_writer_names_the_list_item(tmp_path, compliant):
+    """Parquet written with use_compliant_nested_type=False (older pyarrow, other tools) names the item of a
+    list 'item', not 'element'."""
+    import io
+
+    def png(color):
+        buffer = io.BytesIO()
+        Image.new('RGB', (32, 32), color).save(buffer, 'PNG')
+        return buffer.getvalue()
+
+    item = {'bytes': png('white'), 'width': 32, 'height': 32}
+    rows = pa.table({'sample_id': ['a.png', 'b.png', 'c.png'],
+                     'image': [png('red'), png('blue'), png('green')],
+                     'control_image': [[item], [item, item], None],
+                     'caption': [['x'], ['y'], ['z']]})
+    path = tmp_path / 'table.parquet'
+    pq.write_table(rows, path, use_compliant_nested_type=compliant, row_group_size=2)
+    assert table_source.TableSource(path).control_count() == 2

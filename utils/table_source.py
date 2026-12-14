@@ -271,8 +271,11 @@ class TableFile:
             leaf = column
             if pa.types.is_struct(field):
                 small = [f.name for f in field if not (pa.types.is_binary(f.type) or pa.types.is_large_binary(f.type))]
-                if small:
-                    leaf = f'{column}.list.element.{small[0]}'
+                # The list's item is called "element" or "item" by the writer (use_compliant_nested_type), so
+                # the leaf is looked up, not spelled.
+                leaves = [name for name in self._leaves if name.startswith(column + '.') and name.endswith('.' + small[0])] if small else []
+                if leaves:
+                    leaf = leaves[0]
             array = self.read_unit(unit, [leaf]).column(0)
         else:
             array = self._batches[unit].column(column)
