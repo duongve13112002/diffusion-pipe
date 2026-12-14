@@ -21,9 +21,11 @@ import argparse
 import gc
 import os
 import shutil
+import socket
 import sys
 import tempfile
 import time
+import traceback
 
 import deepspeed
 import torch
@@ -165,7 +167,9 @@ def main():
     if world < 2 and rank == 0:
         print('Only one GPU: ZeRO shards across data-parallel ranks, so there is nothing to shard; the run still checks the engine.')
 
-    multi_node = int(os.environ.get('LOCAL_WORLD_SIZE', world)) < world
+    hosts = [None] * world
+    dist.all_gather_object(hosts, socket.gethostname())
+    multi_node = len(set(hosts)) > 1
     check_resume = args.scratch is not None or not multi_node
     if not check_resume and rank == 0:
         print('Several nodes and no --scratch directory they share: the resume check is skipped.')
@@ -206,10 +210,18 @@ def main():
                     failures.append(f'stage {stage}: the trained weights differ from stage 0\'s by {weight_diff:.2e}')
             print()
             print('OK: ZeRO works here.' if not failures else 'FAILED:\n  ' + '\n  '.join(failures))
-    finally:
-        dist.barrier()
+    except BaseException:
+        # A rank that raises must not wait at a barrier for peers that are inside a collective: print and leave, and
+        # the launcher stops the others.
+        print(f'rank {rank} failed:', file=sys.stderr)
+        traceback.print_exc()
+        sys.stderr.flush()
         if rank == 0:
             shutil.rmtree(scratch, ignore_errors=True)
+        os._exit(1)
+    dist.barrier()
+    if rank == 0:
+        shutil.rmtree(scratch, ignore_errors=True)
     outcome = [bool(failures)]
     dist.broadcast_object_list(outcome, src=0)
     sys.exit(1 if outcome[0] else 0)

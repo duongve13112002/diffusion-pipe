@@ -218,3 +218,40 @@ def test_the_ranks_of_a_zero_checkpoints_optimizer_files_are_read(tmp_path):
     from utils.checkpoint_layout import zero_optimizer_ranks
     run = zero_checkpoint(tmp_path, 2, world_size=4, optimizer_ranks=[0, 1, 3])
     assert zero_optimizer_ranks(run, 'global_step7') == {0, 1, 3}
+
+
+def test_a_checkpoint_of_the_other_zero_stage_is_refused(tmp_path):
+    run = zero_checkpoint(tmp_path, 3)
+    with pytest.raises(RuntimeError, match='saved with \\[zero\\] stage = 3; this run has stage = 2'):
+        check_zero_checkpoint_files(run, 'global_step7', 2, 2)
+    run = zero_checkpoint(tmp_path / 'b', 2, world_size=1)
+    with pytest.raises(RuntimeError, match='saved with \\[zero\\] stage = 2; this run has stage = 3'):
+        check_zero_checkpoint_files(run, 'global_step7', 3, 1)
+
+
+@pytest.mark.parametrize('stage', [2, 3])
+def test_a_zero_checkpoint_resumed_without_zero_says_so(tmp_path, stage):
+    run = zero_checkpoint(tmp_path, stage)
+    with pytest.raises(RuntimeError, match=f'saved by a run with \\[zero\\] stage = {stage}'):
+        check_checkpoint_files(run, 'global_step7', 1)
+
+
+def test_param_groups_of_a_zero_checkpoint_must_match_the_run(tmp_path):
+    import json
+    from utils.checkpoint_layout import PARAM_GROUPS_FILE, check_zero_param_groups
+    run = zero_checkpoint(tmp_path, 3)
+    saved_groups = [['a', 'b'], ['c']]
+    # A checkpoint without the record (saved before it existed) is not checked.
+    check_zero_param_groups(run, 'global_step7', [['c'], ['a', 'b']], 3, True)
+    (run / 'global_step7' / PARAM_GROUPS_FILE).write_text(json.dumps(saved_groups))
+    check_zero_param_groups(run, 'global_step7', saved_groups, 3, True)
+    with pytest.raises(RuntimeError, match='2 param group\\(s\\), this run builds 1'):
+        check_zero_param_groups(run, 'global_step7', [['a', 'b', 'c']], 3, True)
+    with pytest.raises(RuntimeError, match='param group 0 of 2 parameter'):
+        check_zero_param_groups(run, 'global_step7', [['a'], ['b', 'c']], 3, True)
+    # Stage 3 puts the weights back by position even with a fresh optimizer; stage 2 only with the optimizer state.
+    with pytest.raises(RuntimeError, match='Restore it\\.'):
+        check_zero_param_groups(run, 'global_step7', [['a'], ['b', 'c']], 3, False)
+    check_zero_param_groups(run, 'global_step7', [['a'], ['b', 'c']], 2, False)
+    with pytest.raises(RuntimeError, match='--reset_optimizer'):
+        check_zero_param_groups(run, 'global_step7', [['a'], ['b', 'c']], 2, True)
