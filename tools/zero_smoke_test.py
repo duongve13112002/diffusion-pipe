@@ -10,9 +10,13 @@ for `[zero] stage = 2` / `3` (utils/zero_engine.py), once per stage, and checks 
 
     deepspeed --num_gpus 2 tools/zero_smoke_test.py                   # LoRA-like: frozen bf16 base + float32 adapter
     deepspeed --num_gpus 2 tools/zero_smoke_test.py --full            # every weight trained (full fine-tune)
+    deepspeed --num_gpus 2 tools/zero_smoke_test.py --checkpointing   # with activation checkpointing, as train.py runs
     deepspeed --num_gpus 8 tools/zero_smoke_test.py --width 4096 --layers 24 --stages 2 3
     deepspeed --hostfile hostfile tools/zero_smoke_test.py            # several nodes
     torchrun --nproc_per_node 2 tools/zero_smoke_test.py --cpu        # no GPU: gloo on the CPU
+
+What it does not run: [fp8_training], the Saver and the EMA. For those, a few steps of train.py with a small model and
+your own config are the check (the same `[zero]` table); `--checkpointing` and `--full` cover the paths around them.
 
 Exit status 0 when every check passed. Nothing is written outside a temporary directory.
 """
@@ -83,23 +87,29 @@ def make_optimizer(params):
 
 def train(args, stage, dtype, device, resume_dir=None, save_dir=None):
     """Steps of one stage; returns the loss of each step, the final weights (on every rank) and the peak memory."""
-    from deepspeed.runtime.pipe.module import PipelineModule
+    from functools import partial
+    from utils.pipeline import ManualPipelineModule
     if device.type == 'cuda':
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
     rank = dist.get_rank()
-    module = PipelineModule(layers=build_layers(args, dtype), num_stages=1, loss_fn=loss_fn, partition_method='uniform')
+    # The module train.py builds, with the activation checkpointing options it hands to it.
+    extra = {}
+    if args.checkpointing:
+        extra = {'activation_checkpoint_interval': 1, 'checkpointable_layers': ['Block'],
+                 'activation_checkpoint_func': partial(torch.utils.checkpoint.checkpoint, use_reentrant=False),
+                 'mark_first_stage_inputs': False}
+    module = ManualPipelineModule(layers=build_layers(args, dtype), num_stages=1, loss_fn=loss_fn,
+                                  partition_method='uniform', dynamic_shape=True, **extra)
     module.to(device)
     for name, p in module.named_parameters():
         p.original_name = name
     trainable = [p for p in module.parameters() if p.requires_grad]
     config = {'train_micro_batch_size_per_gpu': args.batch, 'gradient_accumulation_steps': args.gas, 'gradient_clipping': 1.0,
-              'steps_per_print': 10 ** 9, 'zero_allow_untested_optimizer': True,
-              'communication_data_type': 'fp32'}
+              'steps_per_print': 10 ** 9, 'zero_allow_untested_optimizer': True}
     if stage:
         config['zero_optimization'] = zero_optimization_config({**DEFAULTS, 'stage': stage})
     engine = create_engine(None, module, config, make_optimizer, trainable, {**DEFAULTS, 'stage': stage} if stage else None)
-    engine._support_torch_style_backward = True
     first = 0
     if resume_dir:
         path, state = engine.load_checkpoint(resume_dir, tag='smoke', load_module_strict=False)
@@ -148,12 +158,24 @@ def main():
     parser.add_argument('--scratch', default=None,
                         help='a directory every node can read and write, for the checkpoint of the resume check; '
                              'without it the check runs on a single node only (a temporary directory of that node)')
+    parser.add_argument('--checkpointing', action='store_true',
+                        help='activation checkpointing of every block, as train.py does with activation_checkpointing = true '
+                             '(stage 3 gathers each block\'s weights a second time in the backward pass)')
     parser.add_argument('--cpu', action='store_true', help='run on the CPU with gloo')
     parser.add_argument('--local_rank', type=int, default=0)
     args = parser.parse_args()
     args.steps = max(2, args.steps)
 
     cpu = args.cpu or not torch.cuda.is_available()
+    if cpu:
+        # utils.pipeline imports ComfyUI, which looks for a GPU at import time unless it is told to use the CPU.
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'submodules', 'ComfyUI'))
+        import comfy.cli_args
+        comfy.cli_args.args.cpu = True
+    else:
+        # What train.py patches into DeepSpeed (its comfy imports need CUDA).
+        from utils.patches import apply_patches
+        apply_patches()
     if cpu:
         deepspeed.init_distributed('gloo', auto_mpi_discovery=False)
         device = torch.device('cpu')
