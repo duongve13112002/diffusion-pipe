@@ -345,6 +345,10 @@ def _take_model_step_measured(self, *args, **kwargs):
         self.__dict__.pop('_known_grad_norm', None)
 
 
+# utils/zero_engine.py steps with DeepSpeed's own, which has no gradients of the parameters to read.
+_take_model_step_measured.deepspeed_original = _take_model_step
+
+
 def copy_args_to_cpu_if_needed(self, *args, **kwargs):
     """
     To support benchmarking in the presence of mutated args, we need to avoid
