@@ -274,7 +274,7 @@ pipeline_stages = 1          # ZeRO and pipeline parallelism exclude each other:
 [zero]
 stage = 3                    # 2 or 3
 # overlap_comm = true                  # reduce the gradients while the backward pass runs
-# reduce_bucket_size_mb = 200          # MB moved by one gradient reduction
+# reduce_bucket_size_mb = 200          # MB of gradients (in the communication dtype) moved by one reduction
 # allgather_bucket_size_mb = 200
 # prefetch_bucket_size_mb = 100        # stage 3: parameters fetched ahead of the layer that needs them
 # param_persistence_threshold = 10000  # stage 3: parameters with fewer elements stay whole on every GPU
@@ -298,26 +298,32 @@ What it needs, and what it does with what cannot work:
 
 | | |
 | --- | --- |
-| `pipeline_stages` | must be 1 (refused otherwise). |
-| `[optimizer] type` | `adamw`, `adamw_optimi`, `sgd`, `adamw8bit`, `adamw8bitkahan` or `lion`: ZeRO hands the optimizer slices of the flattened gradients, so a step that needs a parameter's shape or norm (Muon / `genericoptim`, `automagic`, `stableadamw`, Adafactor-like statistics, Prodigy) is refused with the list. `gradient_release` is refused too. |
-| float16 compute (`loss_scale`) | refused: the loss scaler unscales whole parameters. Use bfloat16. |
+| `pipeline_stages` | ignored with a warning (1 is used): every GPU is a data-parallel rank. |
+| `[optimizer] type` | `adamw`, `adamw_optimi`, `sgd`, `adamw8bit`, `adamw8bitkahan` or `Lion` (any spelling of the name): ZeRO hands the optimizer slices of the flattened gradients, so a step that needs a parameter's shape or norm (Muon / `genericoptim`, `automagic`, `stableadamw`, Adafactor-like statistics, Prodigy) is refused with the list. The options of the accepted ones that act on a whole tensor (`percentile_clipping`, `max_unorm`, `use_gc`, `adanorm`) are ignored with a warning. `gradient_release` is ignored with a warning (ZeRO steps after the reduction). |
 | `blocks_to_swap` | ignored with a warning (ZeRO shards the weights across the GPUs instead). |
 | `skip_nonfinite_steps`, `log_update_norm`, `[outlier_decay]`, `weight_decay_target` / `weight_decay_to_one`, `[adapter] oplora` | ignored with a warning: they read or edit the weights, which ZeRO keeps as shards of a float32 copy. |
 | `--nan_check` | ignored with a warning. |
 | `[fp8_training]` | kept: the fp8 GEMMs and attention quantize from the weights in place at each call, in both stages. Stage 3 ignores `weights = 'direct'` and `cache_frozen_weights` with a warning (the weights are gathered layer by layer). |
 | `[teacher]` | works. Every GPU holds the whole frozen teacher (it is not sharded). With stage 3 a teacher that shares parameters with the student (a text encoder both run) is refused with the reason; use stage 2. |
-| EMA | works. Stage 2 keeps it as before (on data-parallel rank 0). Stage 3 gathers each trained parameter, one at a time, to update it (a synchronous all-gather of the trained weights per update): raise `ema_update_every` to make it rarer. |
+| EMA | works. Stage 2 keeps it as before (on data-parallel rank 0). Stage 3 gathers each trained parameter, one at a time, to update it (a synchronous all-gather of the trained weights per update): raise `ema_update_every` to make it rarer. With stage 3 `ema_device = "gpu"` is ignored with a warning (the whole average would sit on one GPU); it lives on the CPU. |
+| float8 base weights (`transformer_dtype` float8) | stage 2 works (the base is not sharded). Stage 3 is refused: there is no all-gather of float8 weights to rely on. Use stage 2, or keep the base in bfloat16. |
+| trained parameters of different dtypes (a bfloat16 weight and a float32 bias, say) | stage 2 trains each dtype as its own group and reduces the gradients in float32. Stage 3 is refused (it packs the shards of all the trained parameters into one buffer): use stage 2, or give the model one dtype (`[model] dtype`, or `[adapter] dtype`). |
 
 Saves. The model and adapter exports (`epochN/`, `stepN/`, `ema/`) are the same files whatever the mode: stage 3
 gathers each weight on the way out, one at a time. The training checkpoint (what `--resume_from_checkpoint` reads)
-is DeepSpeed's own ZeRO checkpoint (`mp_rank_00_model_states.pt`, one `zero_pp_rank_<n>_..._optim_states.pt` per
-GPU), so a checkpoint can only be resumed in the same mode: a ZeRO checkpoint with the same `[zero]` stage and the same
-number of GPUs (the optimizer state is sharded by GPU; with stage 2, `--reset_optimizer` loads the weights alone, so the run
-can continue on another count with a fresh optimizer), not one saved without `[zero]` or with another stage count, and the other way round. A resume is checked
+is DeepSpeed's own ZeRO checkpoint (stage 2: `mp_rank_00_model_states.pt`; stage 3: one `zero_pp_rank_<n>_mp_rank_00_model_states.pt`
+per GPU; both with one `zero_pp_rank_<n>_mp_rank_00_optim_states.pt` per GPU, and `zero_param_groups.json`, the parameters
+of each optimizer group), so a checkpoint can only be resumed in the same mode: a ZeRO checkpoint with the same `[zero]`
+stage and the same number of GPUs (the optimizer state is sharded by GPU; with stage 2, `--reset_optimizer` loads the
+weights alone, so the run can continue on another count with a fresh optimizer; the step counter carries on). Not one
+saved without `[zero]`, nor by the other stage, and the other way round. The optimizer groups must hold the same
+parameters as when it was saved (stage 3 restores its weights by group even with `--reset_optimizer`): a changed
+per-component learning rate or `lora_plus_ratio` is refused with the first group that differs. A resume is checked
 before the datasets are cached and the model loads, and says why it cannot. To change mode, train from the exported
 model (`transformer_path`, or `[adapter] init_from_existing`).
 
 Tested on the CPU with real gloo process groups (2 ranks, both stages): the weights after a few steps equal one
 process trained on the mean gradient, with a frozen bfloat16 base and a float32 adapter, with a bfloat16 full
-fine-tune, with gradient accumulation, with activation checkpointing (reentrant and not), the EMA, the save gather,
-evaluation, and a resume from a checkpoint. Not run on a GPU yet: `tools/zero_smoke_test.py` is how you check one.
+fine-tune, with peft DoRA layers, with gradient accumulation, gradient clipping and the logged gradient norm, with
+activation checkpointing (reentrant and not), the EMA, the real saver's export, evaluation, and a resume from a
+checkpoint, with every stage 3 weight sharded. Not run on a GPU yet: `tools/zero_smoke_test.py` is how you check one.

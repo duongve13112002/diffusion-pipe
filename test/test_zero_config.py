@@ -201,3 +201,13 @@ def test_options_that_look_at_a_whole_tensor_are_turned_off_with_a_warning(capfd
     config = base(optimizer={'type': 'adamw8bit', 'lr': 1e-4, 'percentile_clipping': 100})
     apply_zero_config_defaults(config)
     assert 'percentile_clipping' not in capfd.readouterr().out
+
+
+def test_a_gpu_average_is_moved_to_the_cpu_with_stage_3_only(capfd):
+    config = base(zero={'stage': 3}, ema_decay=0.99, ema_device='gpu')
+    apply_zero_config_defaults(config)
+    assert config['ema_device'] == 'cpu'
+    assert 'ema_device = "gpu" is ignored' in capfd.readouterr().out
+    config = base(zero={'stage': 2}, ema_decay=0.99, ema_device='gpu')
+    apply_zero_config_defaults(config)
+    assert config['ema_device'] == 'gpu'
