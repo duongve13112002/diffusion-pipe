@@ -1,0 +1,148 @@
+"""ZeRO-2 and ZeRO-3 through utils/zero_engine.py, in real gloo process groups on CPU.
+
+A small chain of Linear layers is trained for a few steps; the weights each rank ends with (gathered, for ZeRO-3)
+are compared with the same chain trained by torch on one process on the mean gradient of every rank's micro batches.
+"""
+
+import json
+import os
+
+import pytest
+import torch
+import torch.multiprocessing as mp
+
+WIDTH = 8
+LAYERS = 4
+WORLD = 2
+
+
+def build_layers(frozen_base=False, adapter=False, dtype=torch.float32):
+    dtype = getattr(torch, dtype) if isinstance(dtype, str) else dtype
+    torch.manual_seed(0)
+    layers = [torch.nn.Linear(WIDTH, WIDTH, bias=True) for _ in range(LAYERS)]
+    for layer in layers:
+        layer.to(dtype)
+        if frozen_base:
+            layer.requires_grad_(False)
+    if adapter:
+        # What a LoRA looks like to the engine: a frozen base and a small trained matrix beside it.
+        layers = [Adapted(layer) for layer in layers]
+    return layers
+
+
+class Adapted(torch.nn.Module):
+    def __init__(self, base):
+        super().__init__()
+        self.base = base
+        torch.manual_seed(5)
+        self.down = torch.nn.Parameter(torch.randn(2, WIDTH) * 0.1)
+        self.up = torch.nn.Parameter(torch.randn(WIDTH, 2) * 0.1)
+
+    def forward(self, x):
+        base = self.base(x.to(self.base.weight.dtype)).to(x.dtype)
+        return base + (x @ self.down.T) @ self.up.T
+
+
+def micro_batches(rank, count, step):
+    g = torch.Generator().manual_seed(100 * step + rank)
+    return [(torch.randn(2, WIDTH, generator=g), torch.randn(2, WIDTH, generator=g)) for _ in range(count)]
+
+
+def loss_fn(output, target):
+    return torch.nn.functional.mse_loss(output.float(), target)
+
+
+def make_optimizer(name):
+    def build(params):
+        params = list(params)
+        if name == 'sgd':
+            return torch.optim.SGD(params, lr=0.1)
+        return torch.optim.AdamW(params, lr=0.01, weight_decay=0.01)
+    return build
+
+
+def reference(case):
+    """The weights one process reaches on the mean gradient of every rank's micro batches."""
+    layers = build_layers(case['frozen_base'], case['adapter'], case['dtype'])
+    model = torch.nn.Sequential(*layers)
+    params = [p for p in model.parameters() if p.requires_grad]
+    optimizer = make_optimizer(case['optimizer'])(params)
+    for step in range(case['steps']):
+        optimizer.zero_grad()
+        for rank in range(WORLD):
+            for x, y in micro_batches(rank, case['gas'], step):
+                (loss_fn(model(x), y) / (case['gas'] * WORLD)).backward()
+        optimizer.step()
+    return {name: p.detach().tolist() for name, p in model.named_parameters()}
+
+
+def worker(rank, case, init_file, out_dir):
+    import deepspeed
+    os.environ['LOCAL_RANK'] = str(rank)
+    deepspeed.init_distributed('gloo', auto_mpi_discovery=False, init_method=f'file://{init_file}',
+                               rank=rank, world_size=WORLD, verbose=False)
+    from deepspeed.runtime.config import DeepSpeedConfig
+    from deepspeed.runtime.pipe.module import PipelineModule
+    from utils.patches import apply_patches
+    from utils.zero_engine import ZeroEngine, gathered
+    apply_patches()
+
+    pipe = PipelineModule(layers=build_layers(case['frozen_base'], case['adapter'], case['dtype']), num_stages=1, loss_fn=loss_fn,
+                          partition_method='uniform')
+    trainable = [p for p in pipe.parameters() if p.requires_grad]
+    config = {'train_micro_batch_size_per_gpu': 2, 'gradient_accumulation_steps': case['gas'], 'gradient_clipping': 0.0,
+              'steps_per_print': 10**9, 'zero_allow_untested_optimizer': True,
+              'zero_optimization': {'stage': case['stage']}}
+    engine = ZeroEngine(args=None, model=pipe, optimizer=make_optimizer(case['optimizer']), model_parameters=trainable,
+                        config=config, config_class=DeepSpeedConfig(config, None), mpu=None, dist_init_required=False)
+    engine._support_torch_style_backward = True
+    losses = []
+    for step in range(case['steps']):
+        losses.append(engine.train_batch(iter(micro_batches(rank, case['gas'], step))).item())
+    weights = {}
+    for name, p in pipe.named_parameters():
+        with gathered([p]):
+            weights[name] = p.detach().float().tolist()
+    with open(f'{out_dir}/{rank}.json', 'w') as f:
+        json.dump({'weights': weights, 'losses': losses}, f)
+
+
+def run(tmp_path, **case):
+    case = {'stage': 2, 'gas': 1, 'steps': 3, 'optimizer': 'adamw', 'frozen_base': False, 'adapter': False,
+            'dtype': 'float32', **case}
+    mp.spawn(worker, args=(case, str(tmp_path / 'init'), str(tmp_path)), nprocs=WORLD)
+    return case, [json.loads((tmp_path / f'{rank}.json').read_text()) for rank in range(WORLD)]
+
+
+def assert_same_weights(got, expected, atol):
+    # A DeepSpeed PipelineModule names layers by index: "0.weight"; the reference's Sequential does as well.
+    assert sorted(got) == sorted(expected)
+    for name in expected:
+        assert torch.allclose(torch.tensor(got[name]), torch.tensor(expected[name]), atol=atol), name
+
+
+@pytest.mark.parametrize('stage', [2, 3])
+@pytest.mark.parametrize('optimizer, gas', [('sgd', 1), ('adamw', 2)])
+def test_every_rank_trains_the_weights_one_process_trains_on_the_mean_gradient(tmp_path, stage, optimizer, gas):
+    case, results = run(tmp_path, stage=stage, optimizer=optimizer, gas=gas)
+    expected = reference(case)
+    for result in results:
+        assert_same_weights(result['weights'], expected, atol=1e-5)
+    assert results[0]['losses'] == pytest.approx(results[1]['losses'])
+
+
+@pytest.mark.parametrize('stage', [2, 3])
+def test_a_frozen_base_with_a_trained_adapter(tmp_path, stage):
+    case, results = run(tmp_path, stage=stage, frozen_base=True, adapter=True, gas=2)
+    expected = reference(case)
+    for result in results:
+        assert_same_weights(result['weights'], expected, atol=1e-5)
+
+
+@pytest.mark.parametrize('stage', [2, 3])
+def test_a_bfloat16_base_with_a_float32_adapter(tmp_path, stage):
+    """The usual LoRA run: the base weights are bfloat16 and the trained matrices float32."""
+    case, results = run(tmp_path, stage=stage, frozen_base=True, adapter=True, gas=2, dtype='bfloat16')
+    expected = reference(case)
+    for result in results:
+        assert_same_weights(result['weights'], expected, atol=2e-2)
