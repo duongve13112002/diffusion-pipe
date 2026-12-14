@@ -85,8 +85,8 @@ class ZeroEngine(DeepSpeedEngine):
         # The ZeRO optimizer reduces, clips (gradient_clipping of the config) and steps the shards itself, so the
         # step that reads each parameter's .grad (utils/patches.py: the non-finite guard, the loss scaler, the
         # measured norm) has nothing to read here. The norm it computed is the one for the log.
-        from utils.patches import _take_model_step as deepspeed_take_model_step
-        deepspeed_take_model_step(self, *args, **kwargs)
+        step = DeepSpeedEngine._take_model_step
+        getattr(step, 'deepspeed_original', step)(self, *args, **kwargs)
         norm = getattr(self.optimizer, '_global_grad_norm', None)
         if getattr(self, 'measure_grad_norm', False) and norm is not None:
             self.last_grad_norm = torch.as_tensor([float(norm)])
@@ -260,5 +260,9 @@ def create_engine(args, module, ds_config, optimizer, parameters):
     calls it on `parameters` before it shards them (building the optimizer first and partitioning after is the one
     order DeepSpeed supports for stage 3)."""
     from deepspeed.runtime.config import DeepSpeedConfig
+    # Without ZeRO (stage 0, the baseline tools/zero_smoke_test.py compares with) DeepSpeed all-reduces the gradients
+    # itself, on the data-parallel group of the module's grid.
+    sharded = ds_config.get('zero_optimization', {}).get('stage', 0) > 0
     return ZeroEngine(args=args, model=module, optimizer=optimizer, model_parameters=parameters, config=ds_config,
-                      config_class=DeepSpeedConfig(ds_config, None), mpu=None, dist_init_required=False)
+                      config_class=DeepSpeedConfig(ds_config, None), mpu=None if sharded else module.mpu(),
+                      dist_init_required=False)

@@ -1,0 +1,219 @@
+"""Does DeepSpeed ZeRO-2 / ZeRO-3 work on this machine? A few minutes, no model download, no dataset.
+
+It trains a small stack of transformer-style blocks (random weights, random data) with the same engine the trainer uses
+for `[zero] stage = 2` / `3` (utils/zero_engine.py), once per stage, and checks on every GPU of every node:
+
+  * the losses of stage 2 and 3 follow those of plain data parallelism (stage 0) from the same start;
+  * the trained weights, gathered from the shards, match the stage 0 ones;
+  * a checkpoint saved at the middle of the run resumes to the same loss as the run that did not stop;
+  * the peak memory of each stage next to stage 0, so you see what sharding buys.
+
+    deepspeed --num_gpus 2 tools/zero_smoke_test.py                   # LoRA-like: frozen bf16 base + float32 adapter
+    deepspeed --num_gpus 2 tools/zero_smoke_test.py --full            # every weight trained (full fine-tune)
+    deepspeed --num_gpus 8 tools/zero_smoke_test.py --width 4096 --layers 24 --stages 2 3
+    deepspeed --hostfile hostfile tools/zero_smoke_test.py            # several nodes
+    torchrun --nproc_per_node 2 tools/zero_smoke_test.py --cpu        # no GPU: gloo on the CPU
+
+Exit status 0 when every check passed. Nothing is written outside a temporary directory.
+"""
+
+import argparse
+import gc
+import os
+import shutil
+import sys
+import tempfile
+import time
+
+import deepspeed
+import torch
+import torch.distributed as dist
+from torch import nn
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from utils.zero_engine import ZERO_STAGES, create_engine, gathered, zero_optimization_config, DEFAULTS  # noqa: E402
+
+
+class Block(nn.Module):
+    def __init__(self, width, rank, adapter, dtype):
+        super().__init__()
+        self.up = nn.Linear(width, width * 4, dtype=dtype)
+        self.down = nn.Linear(width * 4, width, dtype=dtype)
+        self.adapter = adapter
+        if adapter:
+            self.up.requires_grad_(False)
+            self.down.requires_grad_(False)
+            self.lora_a = nn.Parameter(torch.randn(rank, width) * 0.02)
+            self.lora_b = nn.Parameter(torch.zeros(width, rank))
+            self.lora_a.original_name = 'lora_a'
+
+    def forward(self, x):
+        h = self.down(torch.nn.functional.gelu(self.up(x)))
+        if self.adapter:
+            h = h + ((x.float() @ self.lora_a.T) @ self.lora_b.T).to(h.dtype)
+        return x + h
+
+
+def build_layers(args, dtype):
+    torch.manual_seed(1234)
+    layers = [Block(args.width, args.rank, not args.full, dtype) for _ in range(args.layers)]
+    if not args.full:
+        # A zero lora_b would leave the first steps' gradients of lora_a at zero: start both small and random.
+        for layer in layers:
+            nn.init.normal_(layer.lora_b, std=0.02)
+    return layers
+
+
+def loss_fn(output, target):
+    return torch.nn.functional.mse_loss(output.float(), target.float())
+
+
+def micro_batch(args, dtype, device, step, micro, rank):
+    g = torch.Generator().manual_seed(1_000_003 * step + 1009 * micro + rank)
+    x = torch.randn(args.batch, args.width, generator=g)
+    y = torch.randn(args.batch, args.width, generator=g)
+    return (x.to(device, dtype), y.to(device, dtype))
+
+
+def make_optimizer(params):
+    return torch.optim.AdamW(list(params), lr=1e-3, weight_decay=0.01)
+
+
+def train(args, stage, dtype, device, resume_dir=None, save_dir=None):
+    """Steps of one stage; returns the loss of each step, the final weights (on every rank) and the peak memory."""
+    from deepspeed.runtime.pipe.module import PipelineModule
+    if device.type == 'cuda':
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+    rank = dist.get_rank()
+    module = PipelineModule(layers=build_layers(args, dtype), num_stages=1, loss_fn=loss_fn, partition_method='uniform')
+    module.to(device)
+    for name, p in module.named_parameters():
+        p.original_name = name
+    trainable = [p for p in module.parameters() if p.requires_grad]
+    config = {'train_micro_batch_size_per_gpu': args.batch, 'gradient_accumulation_steps': args.gas, 'gradient_clipping': 1.0,
+              'steps_per_print': 10 ** 9, 'zero_allow_untested_optimizer': True,
+              'communication_data_type': 'fp32'}
+    if stage:
+        config['zero_optimization'] = zero_optimization_config({**DEFAULTS, 'stage': stage})
+    engine = create_engine(None, module, config, make_optimizer, trainable)
+    engine._support_torch_style_backward = True
+    first = 0
+    if resume_dir:
+        path, state = engine.load_checkpoint(resume_dir, tag='smoke', load_module_strict=False)
+        assert path is not None, f'stage {stage}: the checkpoint did not load'
+        first = state['step']
+    losses = []
+    started = time.monotonic()
+    for step in range(first, args.steps):
+        iterator = iter([micro_batch(args, dtype, device, step, m, rank) for m in range(args.gas)])
+        losses.append(engine.train_batch(iterator).item())
+        if save_dir and step + 1 == args.steps // 2:
+            engine.save_checkpoint(save_dir, tag='smoke', client_state={'step': step + 1}, exclude_frozen_parameters=True)
+    if device.type == 'cuda':
+        torch.cuda.synchronize()
+    seconds = time.monotonic() - started
+    weights = {}
+    for name, p in module.named_parameters():
+        if p.requires_grad:
+            with gathered([p]):
+                weights[name] = p.detach().float().cpu().clone()
+    peak = torch.cuda.max_memory_allocated() / 1024 ** 3 if device.type == 'cuda' else float('nan')
+    engine.destroy()
+    del engine, module, trainable
+    gc.collect()
+    return losses, weights, peak, seconds / max(1, len(losses))
+
+
+def close(a, b, tol):
+    return abs(a - b) <= tol * max(1.0, abs(b))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--stages', type=int, nargs='+', default=[2, 3], choices=ZERO_STAGES,
+                        help='ZeRO stages to check; stage 0 (plain data parallelism) always runs first as the reference')
+    parser.add_argument('--full', action='store_true', help='train every weight (default: a float32 adapter on a frozen base)')
+    parser.add_argument('--width', type=int, default=1024)
+    parser.add_argument('--layers', type=int, default=8)
+    parser.add_argument('--rank', type=int, default=16, help='adapter rank')
+    parser.add_argument('--batch', type=int, default=4, help='micro batch per GPU')
+    parser.add_argument('--gas', type=int, default=2, help='gradient accumulation steps')
+    parser.add_argument('--steps', type=int, default=6)
+    parser.add_argument('--dtype', default='bfloat16', choices=['bfloat16', 'float32'])
+    parser.add_argument('--tolerance', type=float, default=None,
+                        help='relative loss difference allowed against stage 0 (default 0.05 for bfloat16, 1e-4 for float32)')
+    parser.add_argument('--scratch', default=None,
+                        help='a directory every node can read and write, for the checkpoint of the resume check; '
+                             'without it the check runs on a single node only (a temporary directory of that node)')
+    parser.add_argument('--cpu', action='store_true', help='run on the CPU with gloo')
+    parser.add_argument('--local_rank', type=int, default=0)
+    args = parser.parse_args()
+    args.steps = max(2, args.steps)
+
+    cpu = args.cpu or not torch.cuda.is_available()
+    if cpu:
+        deepspeed.init_distributed('gloo', auto_mpi_discovery=False)
+        device = torch.device('cpu')
+    else:
+        torch.cuda.set_device(int(os.environ.get('LOCAL_RANK', args.local_rank)))
+        deepspeed.init_distributed()
+        device = torch.device('cuda', torch.cuda.current_device())
+    dtype = getattr(torch, args.dtype)
+    tolerance = args.tolerance if args.tolerance is not None else (0.05 if args.dtype == 'bfloat16' else 1e-4)
+    rank, world = dist.get_rank(), dist.get_world_size()
+    if world < 2 and rank == 0:
+        print('Only one GPU: ZeRO shards across data-parallel ranks, so there is nothing to shard; the run still checks the engine.')
+
+    multi_node = int(os.environ.get('LOCAL_WORLD_SIZE', world)) < world
+    check_resume = args.scratch is not None or not multi_node
+    if not check_resume and rank == 0:
+        print('Several nodes and no --scratch directory they share: the resume check is skipped.')
+    shared = [tempfile.mkdtemp(prefix='zero_smoke_', dir=args.scratch) if rank == 0 else None]
+    dist.broadcast_object_list(shared, src=0)
+    scratch = shared[0]
+    failures = []
+    results = {}
+    try:
+        for stage in [0, *args.stages]:
+            save_dir = os.path.join(scratch, f'stage{stage}')
+            losses, weights, peak, seconds = train(args, stage, dtype, device, save_dir=save_dir if check_resume else None)
+            results[stage] = (losses, weights, peak, seconds)
+            if rank == 0:
+                print(f'stage {stage}: losses {" ".join(f"{x:.4f}" for x in losses)}')
+            if check_resume:
+                resumed, _, _, _ = train(args, stage, dtype, device, resume_dir=save_dir)
+                if rank == 0:
+                    half = args.steps // 2
+                    ok = all(close(a, b, tolerance) for a, b in zip(resumed, losses[half:]))
+                    print(f'stage {stage}: resumed from step {half}: {" ".join(f"{x:.4f}" for x in resumed)} '
+                          f'-> {"same as the run that did not stop" if ok else "DIFFERENT"}')
+                    if not ok:
+                        failures.append(f'stage {stage}: the resumed run does not follow the run that did not stop')
+            dist.barrier()
+        if rank == 0:
+            reference_losses, reference_weights, reference_peak, reference_seconds = results[0]
+            print()
+            print(f'{"stage":>5} {"peak GPU memory":>16} {"s/step":>8} {"max loss diff":>14} {"max weight diff":>16}')
+            for stage, (losses, weights, peak, seconds) in results.items():
+                loss_diff = max(abs(a - b) / max(1.0, abs(b)) for a, b in zip(losses, reference_losses))
+                weight_diff = max((weights[n] - reference_weights[n]).abs().max().item() for n in reference_weights)
+                memory = 'n/a' if peak != peak else f'{peak:.2f} GB ({peak / reference_peak:.0%})'
+                print(f'{stage:>5} {memory:>16} {seconds:>8.2f} {loss_diff:>14.2e} {weight_diff:>16.2e}')
+                if stage and loss_diff > tolerance:
+                    failures.append(f'stage {stage}: the losses leave stage 0\'s by {loss_diff:.2e} (> {tolerance})')
+                if stage and weight_diff > (0.1 if args.dtype == 'bfloat16' else 1e-3):
+                    failures.append(f'stage {stage}: the trained weights differ from stage 0\'s by {weight_diff:.2e}')
+            print()
+            print('OK: ZeRO works here.' if not failures else 'FAILED:\n  ' + '\n  '.join(failures))
+    finally:
+        dist.barrier()
+        if rank == 0:
+            shutil.rmtree(scratch, ignore_errors=True)
+    outcome = [bool(failures)]
+    dist.broadcast_object_list(outcome, src=0)
+    sys.exit(1 if outcome[0] else 0)
+
+
+if __name__ == '__main__':
+    main()
