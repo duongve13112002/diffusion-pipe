@@ -65,6 +65,9 @@ class ZeroEngine(DeepSpeedEngine):
         super().__init__(*args, **kwargs)
         # The module's own topology: one pipeline stage, every rank a data-parallel replica of it.
         self.grid = self.module.mpu()
+        # What PipelineEngine does after its own init: without it the module does not know which layer blocks
+        # activation checkpointing covers, and its forward runs none of them.
+        self.module._precompute_checkpointable_values()
         self.dp_world_size = self.grid.get_data_parallel_world_size()
         self.agg_additional_losses = None
 
