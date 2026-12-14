@@ -50,7 +50,7 @@ from utils.stream_loss import refuse_stream_loss_off_moss
 from utils import model_teacher
 from utils import zero_engine
 from utils.checkpoint_layout import (check_checkpoint_files, check_checkpoint_layers, check_zero_checkpoint_files,
-                                     shift_checkpoint_layers)
+                                     shift_checkpoint_layers, zero_optimizer_ranks)
 from utils.lora_plus import NAME as LORA_PLUS, apply_lora_plus_config_defaults, lora_plus_active, split_lora_plus_groups
 from utils.param_groups import check_resumed_param_groups, group_names, split_2d_param_groups
 from utils.ema import GatheredParameterEMA, ParameterEMA, apply_ema_config_defaults, load_ema_checkpoint, load_ema_weights
@@ -1343,9 +1343,17 @@ if __name__ == '__main__':
                 memory_partition.read_saved_parts(run_dir, resume_tag), getattr(model_engine.module, 'parts', None),
                 args.reset_optimizer)
         try:
+            # A ZeRO-2 checkpoint of another number of GPUs, with the optimizer reset: its weights are in one file whatever
+            # the count, only the optimizer state is sharded by GPU. DeepSpeed then loads the module alone and rebuilds
+            # its float32 copies from it.
+            module_only = (zero == 2 and args.reset_optimizer
+                           and zero_optimizer_ranks(run_dir, resume_tag) != set(range(dist.get_world_size())))
+            if module_only and is_main_process():
+                print('The checkpoint was saved on another number of GPUs: loading its weights only (--reset_optimizer).')
             load_path, client_state = model_engine.load_checkpoint(
                 run_dir,
                 tag=resume_tag,
+                load_module_only=module_only,
                 load_module_strict=False,
                 load_lr_scheduler_states='force_constant_lr' not in config and not args.reset_optimizer and not args.reset_optimizer_params,
                 load_optimizer_states=not args.reset_optimizer,

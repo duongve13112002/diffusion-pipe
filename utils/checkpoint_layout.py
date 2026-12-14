@@ -142,3 +142,8 @@ def check_zero_checkpoint_files(run_dir, tag, stage, world_size, loads_optimizer
         raise RuntimeError(f'The checkpoint {directory} holds the optimizer state of {describe(ranks)}; this run has '
                            f'{world_size} GPUs, and each keeps a shard of it. Resume on the number of GPUs it was saved '
                            'with, or with --reset_optimizer (a fresh optimizer state).')
+
+
+def zero_optimizer_ranks(run_dir, tag):
+    """The data-parallel ranks whose optimizer state files the ZeRO checkpoint `tag` holds."""
+    return {int(m.group(1)) for path in (Path(run_dir) / tag).iterdir() if (m := ZERO_OPTIMIZER_FILE.match(path.name))}

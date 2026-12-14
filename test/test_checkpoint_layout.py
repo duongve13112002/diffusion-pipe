@@ -212,3 +212,9 @@ def test_an_empty_or_missing_zero_file_is_refused(tmp_path):
     (run / 'a' / 'mp_rank_00_model_states.pt').unlink()
     with pytest.raises(RuntimeError, match='no model state file'):
         check_zero_checkpoint_files(run, 'a', 2, 2)
+
+
+def test_the_ranks_of_a_zero_checkpoints_optimizer_files_are_read(tmp_path):
+    from utils.checkpoint_layout import zero_optimizer_ranks
+    run = zero_checkpoint(tmp_path, 2, world_size=4, optimizer_ranks=[0, 1, 3])
+    assert zero_optimizer_ranks(run, 'global_step7') == {0, 1, 3}
