@@ -91,7 +91,10 @@ def reference(case):
         for name, p in model.named_parameters():
             if name in shadow:
                 shadow[name].lerp_(p.detach(), 1 - EMA_DECAY)
-    return {name: p.detach().tolist() for name, p in model.named_parameters()}, {n: t.tolist() for n, t in shadow.items()}
+    with torch.no_grad():
+        eval_losses = [loss_fn(model(x), y).item() for rank in range(WORLD) for x, y in micro_batches(rank, 2, 99)]
+    return ({name: p.detach().tolist() for name, p in model.named_parameters()},
+            {n: t.tolist() for n, t in shadow.items()}, sum(eval_losses) / len(eval_losses))
 
 
 def worker(rank, case, init_file, out_dir):
@@ -155,6 +158,8 @@ def worker(rank, case, init_file, out_dir):
         with gathered([p]):
             weights[name] = p.detach().float().tolist()
     result = {'weights': weights, 'losses': losses}
+    if case.get('eval'):
+        result['eval'] = engine.eval_batch(iter(micro_batches(rank, 2, 99)), num_micro_batches=2).item()
     if ema is not None:
         result['ema'] = {k: v.tolist() for k, v in ema.shadow.items()}
     if case.get('collect'):
@@ -185,7 +190,7 @@ def assert_same_weights(got, expected, atol):
 @pytest.mark.parametrize('optimizer, gas', [('sgd', 1), ('adamw', 2)])
 def test_every_rank_trains_the_weights_one_process_trains_on_the_mean_gradient(tmp_path, stage, optimizer, gas):
     case, results = run(tmp_path, stage=stage, optimizer=optimizer, gas=gas)
-    expected, _ = reference(case)
+    expected, _, _ = reference(case)
     for result in results:
         assert_same_weights(result['weights'], expected, atol=1e-5)
     assert results[0]['losses'] == pytest.approx(results[1]['losses'])
@@ -194,7 +199,7 @@ def test_every_rank_trains_the_weights_one_process_trains_on_the_mean_gradient(t
 @pytest.mark.parametrize('stage', [2, 3])
 def test_a_frozen_base_with_a_trained_adapter(tmp_path, stage):
     case, results = run(tmp_path, stage=stage, frozen_base=True, adapter=True, gas=2)
-    expected, _ = reference(case)
+    expected, _, _ = reference(case)
     for result in results:
         assert_same_weights(result['weights'], expected, atol=1e-5)
 
@@ -203,7 +208,7 @@ def test_a_frozen_base_with_a_trained_adapter(tmp_path, stage):
 def test_a_bfloat16_base_with_a_float32_adapter(tmp_path, stage):
     """The usual LoRA run: the base weights are bfloat16 and the trained matrices float32."""
     case, results = run(tmp_path, stage=stage, frozen_base=True, adapter=True, gas=2, dtype='bfloat16')
-    expected, _ = reference(case)
+    expected, _, _ = reference(case)
     for result in results:
         assert_same_weights(result['weights'], expected, atol=2e-2)
 
@@ -228,7 +233,7 @@ def test_a_resumed_run_ends_where_the_uninterrupted_run_ends(tmp_path, stage):
 @pytest.mark.parametrize('stage', [2, 3])
 def test_the_average_follows_the_weights_whether_or_not_they_are_sharded(tmp_path, stage):
     case, results = run(tmp_path, stage=stage, frozen_base=True, adapter=True, gas=2, ema=True)
-    _, expected = reference(case)
+    _, expected, _ = reference(case)
     assert results[1].get('ema', {}) == {}
     assert sorted(results[0]['ema']) == sorted(expected)
     for name, value in expected.items():
@@ -238,7 +243,7 @@ def test_the_average_follows_the_weights_whether_or_not_they_are_sharded(tmp_pat
 @pytest.mark.parametrize('stage', [2, 3])
 def test_a_save_reads_every_weight_on_data_parallel_rank_zero_only(tmp_path, stage):
     case, results = run(tmp_path, stage=stage, collect=True)
-    expected, _ = reference(case)
+    expected, _, _ = reference(case)
     assert_same_weights(results[0]['collected'], expected, atol=1e-5)
     if stage == 3:
         assert all(value is None for value in results[1]['collected'].values())
@@ -250,7 +255,7 @@ def test_activation_checkpointing_gives_the_same_weights(tmp_path, stage, checkp
     """The way train.py builds the module with activation_checkpointing on: each layer is recomputed in the backward
     pass, which ZeRO-3 must gather the layer's weights for a second time."""
     case, results = run(tmp_path, stage=stage, frozen_base=True, adapter=True, gas=2, checkpointing=checkpointing)
-    expected, _ = reference(case)
+    expected, _, _ = reference(case)
     for result in results:
         assert_same_weights(result['weights'], expected, atol=1e-5)
 
@@ -260,7 +265,17 @@ def test_a_bfloat16_full_finetune_reduces_its_gradients_in_bfloat16(tmp_path, st
     """A full fine-tune: every weight bfloat16 and trained, the gradients reduced in bfloat16 (train.py's
     communication_data_type for it), the optimizer on float32 master weights."""
     case, results = run(tmp_path, stage=stage, dtype='bfloat16', gas=2, comm='bf16', optimizer='sgd')
-    expected, _ = reference(case)
+    expected, _, _ = reference(case)
     for result in results:
         assert_same_weights(result['weights'], expected, atol=3e-2)
     assert results[0]['losses'] == pytest.approx(results[1]['losses'])
+
+
+@pytest.mark.parametrize('stage', [2, 3])
+def test_an_evaluation_reads_the_trained_weights_without_changing_them(tmp_path, stage):
+    case, results = run(tmp_path, stage=stage, frozen_base=True, adapter=True, gas=2, eval=True)
+    expected, _, eval_loss = reference(case)
+    assert results[0]['eval'] == pytest.approx(eval_loss, rel=1e-4)
+    assert results[1]['eval'] == pytest.approx(eval_loss, rel=1e-4)
+    for result in results:
+        assert_same_weights(result['weights'], expected, atol=1e-5)

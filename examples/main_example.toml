@@ -215,6 +215,19 @@ video_clip_mode = 'single_beginning'
 # By default, the loss graphs in Tensorboard / WandB have step as the x-axis. You can change it to number of examples seen instead.
 #x_axis_examples = true
 
+# ZeRO-2 / ZeRO-3 (DeepSpeed): shards the gradients and the optimizer state (stage 2) and the weights too (stage 3)
+# across the GPUs, for models too big for one GPU that you would rather not cut into pipeline stages. Needs
+# pipeline_stages = 1 and an elementwise optimizer (adamw, adamw_optimi, sgd, adamw8bit, adamw8bitkahan, lion). Works
+# with a LoRA or a full fine-tune, EMA, [teacher], [fp8_training]; block swap, skip_nonfinite_steps, outlier_decay,
+# weight_decay_target and OPLoRA are ignored with a warning. See docs/training-options.md#zero-2-and-zero-3.
+#[zero]
+#stage = 3
+#overlap_comm = true
+#reduce_bucket_size_mb = 200
+#allgather_bucket_size_mb = 200
+#prefetch_bucket_size_mb = 100         # stage 3
+#param_persistence_threshold = 10000   # stage 3
+
 # This is how you configure HunyuanVideo. Other models will be different. See docs/supported_models.md for
 # details on the configuration and options for each model.
 [model]
