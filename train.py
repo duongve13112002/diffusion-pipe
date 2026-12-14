@@ -1215,6 +1215,13 @@ if __name__ == '__main__':
     # get_param_groups check) must stop the other stages too, not leave them waiting.
     error = None
     try:
+        if zero == 3 and teacher is not None and teacher.layers is not None:
+            shared = model_teacher.shared_with_student(pipeline_model, teacher.layers)
+            if shared:
+                raise ValueError(f'[zero] stage = 3 shards the parameters across the GPUs, and the [teacher] runs layers that '
+                                 f'hold {len(shared)} of the model\'s own parameters (e.g. {shared[0]}: a text encoder '
+                                 'both run), which ZeRO-3 would empty between uses. Use [zero] stage = 2 for this model '
+                                 'with a [teacher].')
         if zero:
             model_engine = zero_engine.create_engine(args, pipeline_model, ds_config, get_optimizer, parameters_to_train)
         else:

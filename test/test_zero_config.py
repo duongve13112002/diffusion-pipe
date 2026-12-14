@@ -101,3 +101,15 @@ def test_the_deepspeed_section():
 def test_gradients_are_reduced_in_the_trained_weights_dtype(dtype, expected):
     assert communication_data_type({'model': {'dtype': 'bfloat16'}, 'adapter': {'dtype': dtype}}) == expected
     assert communication_data_type({'model': {'dtype': dtype}}) == expected
+
+
+def test_parameters_a_teacher_layer_shares_with_the_student_are_found():
+    import torch
+    from utils.model_teacher import shared_with_student
+
+    encoder = torch.nn.Linear(2, 2)
+    student = torch.nn.Sequential(encoder, torch.nn.Linear(2, 2))
+    teacher_layers = [encoder, torch.nn.Linear(2, 2), lambda x: x]
+    assert shared_with_student(student, teacher_layers) == ['0.weight', '0.bias']
+    assert shared_with_student(student, [torch.nn.Linear(2, 2)]) == []
+    assert shared_with_student(student, None) == []
