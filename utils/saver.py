@@ -11,6 +11,7 @@ from deepspeed.utils.logging import logger
 
 from utils.common import all_ok, fsync_dir, is_main_process, torch_save_atomic, write_atomic
 from utils import memory_partition
+from utils.checkpoint_layout import PARAM_GROUPS_FILE
 from utils.dora import saved_key, saved_value
 from utils.ema import EMA_SUBDIR, save_ema_checkpoint
 from utils.zero_engine import gathered
@@ -435,6 +436,11 @@ class Saver:
         error = None
         if is_main_process():
             try:
+                # With ZeRO, which parameters each optimizer group holds: its shards are tied to the groups by position
+                # (utils/checkpoint_layout.py check_zero_param_groups).
+                layout = getattr(self.model_engine, 'param_group_layout', None)
+                if layout:
+                    write_atomic(save_root / tag / PARAM_GROUPS_FILE, json.dumps(layout).encode())
                 # The optimizer state is per stage: a resume under other stage boundaries is refused before
                 # anything loads (utils/memory_partition.py), which needs them here and not inside DeepSpeed's files.
                 parts = getattr(getattr(self.model_engine, 'module', None), 'parts', None)

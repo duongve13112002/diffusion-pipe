@@ -1,8 +1,10 @@
 """The [zero] table: validation, what it ignores, and the DeepSpeed section it produces (utils/zero_engine.py)."""
 
 import pytest
+import torch
 
-from utils.zero_engine import (ELEMENTWISE_OPTIMIZERS, apply_zero_config_defaults, communication_data_type, zero_optimization_config,
+from utils.zero_engine import (ELEMENTWISE_OPTIMIZERS, apply_zero_config_defaults, check_shardable, communication_data_type,
+                               param_group_layout, split_groups_by_dtype, zero_optimization_config,
                                zero_stage)
 
 
@@ -96,11 +98,49 @@ def test_the_deepspeed_section():
     assert 'stage3_prefetch_bucket_size' not in zero_optimization_config(config['zero'])
 
 
-@pytest.mark.parametrize('dtype, expected', [('bfloat16', 'bf16'), ('float16', 'fp16'), ('float32', 'fp32'),
-                                             ('float8_e4m3fn', 'fp32')])
+@pytest.mark.parametrize('dtype, expected', [(torch.bfloat16, 'bf16'), (torch.float16, 'fp16'), (torch.float32, 'fp32')])
 def test_gradients_are_reduced_in_the_trained_weights_dtype(dtype, expected):
-    assert communication_data_type({'model': {'dtype': 'bfloat16'}, 'adapter': {'dtype': dtype}}) == expected
-    assert communication_data_type({'model': {'dtype': dtype}}) == expected
+    params = [torch.nn.Parameter(torch.zeros(2, dtype=dtype)) for _ in range(2)]
+    assert communication_data_type(params) == expected
+
+
+def test_gradients_of_mixed_dtype_weights_are_reduced_in_float32():
+    params = [torch.nn.Parameter(torch.zeros(2, dtype=torch.bfloat16)), torch.nn.Parameter(torch.zeros(2))]
+    assert communication_data_type(params) == 'fp32'
+
+
+def test_param_groups_are_split_by_dtype_and_keep_their_settings():
+    bf16 = [torch.nn.Parameter(torch.zeros(2, dtype=torch.bfloat16)) for _ in range(2)]
+    fp32 = [torch.nn.Parameter(torch.zeros(2))]
+    groups = split_groups_by_dtype([{'params': bf16 + fp32, 'lr': 0.5, 'weight_decay': 0.1},
+                                    {'params': bf16[:1], 'lr': 1.0}])
+    assert [len(g['params']) for g in groups] == [2, 1, 1]
+    assert [g['lr'] for g in groups] == [0.5, 0.5, 1.0]
+    assert groups[0]['weight_decay'] == 0.1 and groups[1]['weight_decay'] == 0.1
+    assert all(len({p.dtype for p in g['params']}) == 1 for g in groups)
+
+
+def test_param_group_layout_lists_names_per_group():
+    module = torch.nn.Sequential(torch.nn.Linear(2, 2), torch.nn.Linear(2, 2))
+    optimizer = torch.optim.SGD([{'params': [module[1].weight]}, {'params': [module[0].weight, module[0].bias]}], lr=0.1)
+    assert param_group_layout(module, optimizer) == [['1.weight'], ['0.weight', '0.bias']]
+
+
+def test_stage_3_refuses_trained_parameters_of_different_dtypes_and_stage_2_does_not():
+    module = torch.nn.Linear(2, 2)
+    mixed = [torch.nn.Parameter(torch.zeros(2, dtype=torch.bfloat16)), torch.nn.Parameter(torch.zeros(2))]
+    check_shardable(module, 2, mixed)
+    check_shardable(module, 3, mixed[:1])
+    with pytest.raises(ValueError, match='share one dtype'):
+        check_shardable(module, 3, mixed)
+
+
+def test_stage_3_refuses_float8_weights_and_stage_2_does_not():
+    module = torch.nn.Linear(2, 2)
+    module.weight.data = module.weight.data.to(torch.float8_e4m3fn)
+    check_shardable(module, 2)
+    with pytest.raises(ValueError, match='weight is torch.float8_e4m3fn'):
+        check_shardable(module, 3)
 
 
 def test_parameters_a_teacher_layer_shares_with_the_student_are_found():
@@ -113,3 +153,13 @@ def test_parameters_a_teacher_layer_shares_with_the_student_are_found():
     assert shared_with_student(student, teacher_layers) == ['0.weight', '0.bias']
     assert shared_with_student(student, [torch.nn.Linear(2, 2)]) == []
     assert shared_with_student(student, None) == []
+
+
+def test_train_py_and_the_saver_record_and_check_the_param_groups():
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent
+    assert 'PARAM_GROUPS_FILE' in (root / 'utils' / 'saver.py').read_text()
+    train = (root / 'train.py').read_text()
+    assert train.index('check_zero_param_groups(') < train.index('model_engine.load_checkpoint(')
+    assert 'zero_engine.split_groups_by_dtype(' in train
+    assert 'model_engine.param_group_layout = zero_layout' in train

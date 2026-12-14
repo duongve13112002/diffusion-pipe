@@ -50,6 +50,7 @@ from utils.stream_loss import refuse_stream_loss_off_moss
 from utils import model_teacher
 from utils import zero_engine
 from utils.checkpoint_layout import (check_checkpoint_files, check_checkpoint_layers, check_zero_checkpoint_files,
+                                     check_zero_param_groups,
                                      shift_checkpoint_layers, zero_optimizer_ranks)
 from utils.lora_plus import NAME as LORA_PLUS, apply_lora_plus_config_defaults, lora_plus_active, split_lora_plus_groups
 from utils.param_groups import check_resumed_param_groups, group_names, split_2d_param_groups
@@ -645,7 +646,6 @@ if __name__ == '__main__':
         # The optimizers ZeRO shards are the elementwise ones (zero_engine.ELEMENTWISE_OPTIMIZERS); DeepSpeed only
         # knows its own by name.
         ds_config['zero_allow_untested_optimizer'] = True
-        ds_config['communication_data_type'] = zero_engine.communication_data_type(config)
     caching_batch_size = config.get('caching_batch_size', 1)
     dataset_manager = dataset_util.DatasetManager(model, regenerate_cache=regenerate_cache, trust_cache=args.trust_cache, caching_batch_size=caching_batch_size, keep_models_loaded=args.test_sample,
                                                   multi_node=config['multi_node_caching'], write_queue_mb=config['caching_write_queue_mb'],
@@ -1075,6 +1075,9 @@ if __name__ == '__main__':
             return param_groups
         return split_lora_plus_groups(param_groups, adapter_config[LORA_PLUS], optimizer_kwargs['lr'])
 
+    # The parameter names of each optimizer group, kept in the checkpoint (zero_engine.param_group_layout).
+    zero_layout = []
+
     def get_optimizer(model_parameters):
         optim_config = config['optimizer']
         optim_type = optim_config['type']
@@ -1205,8 +1208,13 @@ if __name__ == '__main__':
             if len(params_no_wd) > 0:
                 new_param_groups.append(pg_no_wd)
         param_groups = new_param_groups
+        if zero:
+            # One dtype per flattened ZeRO group.
+            param_groups = zero_engine.split_groups_by_dtype(param_groups)
 
         optimizer = klass(param_groups, *args, **kwargs)
+        if zero:
+            zero_layout[:] = zero_engine.param_group_layout(pipeline_model, optimizer)
         if collective == 'prodigy':
             sync_prodigy(optimizer, pipeline_group)
         return optimizer
@@ -1229,6 +1237,8 @@ if __name__ == '__main__':
     except Exception as e:
         error = e
     all_ok(error)
+    if zero:
+        model_engine.param_group_layout = zero_layout
     # With ZeRO the engine's optimizer is DeepSpeed's sharding wrapper; the schedulers and the param-group edits below
     # work on the optimizer it wraps, whose groups the wrapper steps with.
     optimizer = model_engine.optimizer.optimizer if zero else model_engine.optimizer
@@ -1335,6 +1345,14 @@ if __name__ == '__main__':
                 print(f'The checkpoint has the layout from before {layer_shift} layer(s) without parameters '
                       'were put in front; loading it shifted. Its next save has the new layout.')
             restore = shift_checkpoint_layers(model_engine.module, layer_shift)
+        if zero:
+            # Every rank reads the record; one failing (a volume error) stops all.
+            error = None
+            try:
+                check_zero_param_groups(run_dir, resume_tag, zero_layout, zero, not args.reset_optimizer)
+            except Exception as e:
+                error = e
+            all_ok(error)
         param_groups = optimizer.param_groups.copy()
         names_before = group_names(optimizer.param_groups)
         # Before the load, whose optimizer state of another split fails with an error that does not say why.

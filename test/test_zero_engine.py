@@ -17,7 +17,24 @@ WORLD = 2
 EMA_DECAY = 0.9
 
 
-def build_layers(frozen_base=False, adapter=False, dtype=torch.float32):
+class MixedLinear(torch.nn.Module):
+    """A bfloat16 weight with a float32 bias, both trained: what a model that keeps its norms and biases in float32 gives."""
+
+    def __init__(self):
+        super().__init__()
+        torch.manual_seed(0)
+        linear = torch.nn.Linear(WIDTH, WIDTH)
+        self.weight = torch.nn.Parameter(linear.weight.detach().to(torch.bfloat16))
+        self.bias = torch.nn.Parameter(linear.bias.detach().clone())
+
+    def forward(self, x):
+        return ((x.to(torch.bfloat16) @ self.weight.T).float() + self.bias).to(x.dtype)
+
+
+def build_layers(frozen_base=False, adapter=False, dtype=torch.float32, mixed=False):
+    if mixed:
+        torch.manual_seed(0)
+        return [MixedLinear() for _ in range(LAYERS)]
     dtype = getattr(torch, dtype) if isinstance(dtype, str) else dtype
     torch.manual_seed(0)
     layers = [torch.nn.Linear(WIDTH, WIDTH, bias=True) for _ in range(LAYERS)]
@@ -66,9 +83,12 @@ def loss_fn(output, target):
     return torch.nn.functional.mse_loss(output.float(), target)
 
 
-def make_optimizer(name):
+def make_optimizer(name, split=False):
     def build(params):
         params = list(params)
+        if split:
+            from utils.zero_engine import split_groups_by_dtype
+            params = split_groups_by_dtype([{'params': params}])
         if name == 'sgd':
             return torch.optim.SGD(params, lr=0.1)
         return torch.optim.AdamW(params, lr=0.01, weight_decay=0.01)
@@ -77,7 +97,7 @@ def make_optimizer(name):
 
 def reference(case):
     """The weights one process reaches on the mean gradient of every rank's micro batches."""
-    layers = build_layers(case['frozen_base'], case['adapter'], case['dtype'])
+    layers = build_layers(case['frozen_base'], case['adapter'], case['dtype'], case.get('mixed', False))
     model = torch.nn.Sequential(*layers)
     params = [p for p in model.parameters() if p.requires_grad]
     optimizer = make_optimizer(case['optimizer'])(params)
@@ -115,7 +135,7 @@ def worker(rank, case, init_file, out_dir):
         extra = {'activation_checkpoint_interval': 1, 'checkpointable_layers': ['Linear', 'Adapted'],
                  'activation_checkpoint_func': partial(torch.utils.checkpoint.checkpoint, use_reentrant=reentrant),
                  'mark_first_stage_inputs': reentrant}
-    pipe = ManualPipelineModule(layers=build_layers(case['frozen_base'], case['adapter'], case['dtype']), num_stages=1,
+    pipe = ManualPipelineModule(layers=build_layers(case['frozen_base'], case['adapter'], case['dtype'], case.get('mixed', False)), num_stages=1,
                                 loss_fn=loss_fn, partition_method='uniform', dynamic_shape=True, **extra)
     for name, p in pipe.named_parameters():
         p.original_name = name
@@ -125,7 +145,10 @@ def worker(rank, case, init_file, out_dir):
               'zero_optimization': {'stage': case['stage']}}
     if case.get('comm'):
         config['communication_data_type'] = case['comm']
-    engine = ZeroEngine(args=None, model=pipe, optimizer=make_optimizer(case['optimizer']), model_parameters=trainable,
+    if case.get('mixed'):
+        from utils.zero_engine import communication_data_type
+        config['communication_data_type'] = communication_data_type(trainable)
+    engine = ZeroEngine(args=None, model=pipe, optimizer=make_optimizer(case['optimizer'], case.get('mixed', False)), model_parameters=trainable,
                         config=config, config_class=DeepSpeedConfig(config, None), mpu=None, dist_init_required=False)
     engine._support_torch_style_backward = True
     ema = None
@@ -218,6 +241,15 @@ def test_a_bfloat16_base_with_a_float32_adapter(tmp_path, stage):
     expected, _, _ = reference(case)
     for result in results:
         assert_same_weights(result['weights'], expected, atol=2e-2)
+
+
+def test_a_bfloat16_weight_with_a_float32_bias_trains_in_stage_2(tmp_path):
+    """One flattened ZeRO group has one dtype: the mixed group is split by dtype and the gradients reduced in float32."""
+    case, results = run(tmp_path, stage=2, mixed=True, gas=2)
+    expected, _, _ = reference(case)
+    for result in results:
+        assert_same_weights(result['weights'], expected, atol=2e-2)
+    assert results[0]['losses'] == pytest.approx(results[1]['losses'])
 
 
 @pytest.mark.parametrize('stage', [2, 3])

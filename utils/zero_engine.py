@@ -235,11 +235,59 @@ def apply_zero_config_defaults(config):
         config['log_update_norm'] = False
 
 
-def communication_data_type(config):
-    """DeepSpeed's name for the dtype the gradients are reduced in: that of the trained weights (the adapter's when
-    there is one), float32 for anything else."""
-    dtype = str(config['adapter']['dtype'] if 'adapter' in config else config['model']['dtype'])
-    return {'bfloat16': 'bf16', 'float16': 'fp16'}.get(dtype.replace('torch.', ''), 'fp32')
+FLOAT8_DTYPES = tuple(getattr(torch, name) for name in dir(torch) if name.startswith('float8'))
+
+
+def communication_data_type(parameters):
+    """DeepSpeed's name for the dtype the gradients are reduced in: the dtype of the trained parameters when they share
+    one (the adapter's, or the model's for a full fine-tune), float32 when they do not."""
+    dtypes = {p.dtype for p in parameters}
+    if len(dtypes) == 1:
+        return {torch.bfloat16: 'bf16', torch.float16: 'fp16'}.get(next(iter(dtypes)), 'fp32')
+    return 'fp32'
+
+
+def split_groups_by_dtype(param_groups):
+    """The param groups with each split into one group per parameter dtype: ZeRO flattens a group into one buffer,
+    which has one dtype (stage 2 would promote the bfloat16 members to float32, stage 3 stops on an assertion). The
+    groups keep their settings, so the optimizer steps the same."""
+    split = []
+    for group in param_groups:
+        by_dtype = {}
+        for p in group['params']:
+            by_dtype.setdefault(p.dtype, []).append(p)
+        if len(by_dtype) <= 1:
+            split.append(group)
+            continue
+        split.extend({**group, 'params': params} for params in by_dtype.values())
+    return split
+
+
+def param_group_layout(module, optimizer):
+    """The module's parameter names in each of the optimizer's groups, in order, for the checkpoint to carry."""
+    names = {id(p): name for name, p in module.named_parameters()}
+    return [[names[id(p)] for p in group['params']] for group in optimizer.param_groups]
+
+
+def check_shardable(module, stage, parameters=()):
+    """What stage 3 cannot shard, refused with the way round instead of an assertion deep in DeepSpeed. It all-gathers
+    each layer's weights, and a float8 weight (a frozen base kept in float8) has no gather on the process group backends
+    tested here (gloo: "Invalid scalar type"). It also packs the partitions of every trained parameter into one buffer,
+    which has one dtype."""
+    if stage != 3:
+        return
+    for name, p in module.named_parameters():
+        if p.dtype in FLOAT8_DTYPES:
+            raise ValueError(f'[zero] stage = 3 shards every weight across the GPUs, and {name} is {p.dtype} (the base '
+                             'weights kept in float8): there is no all-gather of float8 weights to rely on. Use [zero] '
+                             'stage = 2, which keeps the base replicated (a float8 base is small), or keep the base in '
+                             'bfloat16 ([model] transformer_dtype).')
+    dtypes = {p.dtype for p in parameters}
+    if len(dtypes) > 1:
+        names = ', '.join(sorted(str(d) for d in dtypes))
+        raise ValueError(f'[zero] stage = 3 needs the trained parameters to share one dtype, and these are {names}. '
+                         'Use [zero] stage = 2 (which trains each dtype in its own group), or give the model one dtype '
+                         '([model] dtype, or [adapter] dtype for a LoRA).')
 
 
 def zero_optimization_config(table):
@@ -263,6 +311,9 @@ def create_engine(args, module, ds_config, optimizer, parameters):
     calls it on `parameters` before it shards them (building the optimizer first and partitioning after is the one
     order DeepSpeed supports for stage 3)."""
     from deepspeed.runtime.config import DeepSpeedConfig
+    ds_config = {**ds_config}
+    ds_config.setdefault('communication_data_type', communication_data_type(parameters))
+    check_shardable(module, ds_config.get('zero_optimization', {}).get('stage', 0), parameters)
     # Without ZeRO (stage 0, the baseline tools/zero_smoke_test.py compares with) DeepSpeed all-reduces the gradients
     # itself, on the data-parallel group of the module's grid.
     sharded = ds_config.get('zero_optimization', {}).get('stage', 0) > 0

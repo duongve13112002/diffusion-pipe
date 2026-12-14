@@ -9,6 +9,7 @@ LAYER_FILE = re.compile(r'layer_(\d+)-.*model_states\.pt$')
 # optimizer state sits in it (or, with ZeRO, in zero_pp_rank_<dp>_mp_rank_<stage>_* files).
 STAGE_FILE = re.compile(r'(?:zero_pp_rank_\d+_)?mp_rank_(\d+)_model_states\.pt$')
 ZERO_MODEL_FILE = re.compile(r'(?:zero_pp_rank_(\d+)_)?mp_rank_00_model_states\.pt$')
+ZERO_SHARD_MODEL_FILE = re.compile(r'zero_pp_rank_(\d+)_mp_rank_00_model_states\.pt$')
 ZERO_OPTIMIZER_FILE = re.compile(r'(?:bf16_|fp16_)?zero_pp_rank_(\d+)_mp_rank_00_optim_states\.pt$')
 
 
@@ -25,6 +26,11 @@ def check_checkpoint_files(run_dir, tag, pipeline_stages, loads_optimizer=True):
     directory = Path(run_dir) / tag
     files = [path for path in directory.iterdir() if path.is_file()]
     if not any(LAYER_FILE.match(path.name) for path in files):
+        if saved_zero_stage(files) is not None:
+            raise RuntimeError(f'The checkpoint {directory} was saved by a run with [zero] stage = {saved_zero_stage(files)}: '
+                               'its optimizer state is sharded by GPU, which a run without [zero] cannot load. Add the same '
+                               '[zero] table, or start a new run from its saved model (transformer_path, or [adapter] '
+                               'init_from_existing).')
         raise RuntimeError(f'The checkpoint {directory} has no layer files (layer_<index>-*model_states.pt): '
                            'its save did not finish, or it is not a diffusion-pipe training checkpoint')
     if empty := sorted(path.name for path in files if path.name.endswith('.pt') and path.stat().st_size == 0):
@@ -114,6 +120,15 @@ def describe(indices):
     return ', '.join(map(str, indices))
 
 
+def saved_zero_stage(files):
+    """2 or 3 from the file names of a ZeRO checkpoint (stage 2 keeps the weights in one mp_rank_00 file, stage 3 in one
+    file per GPU), None for a checkpoint that is not one."""
+    names = [path.name for path in files]
+    if any(ZERO_OPTIMIZER_FILE.match(name) or ZERO_SHARD_MODEL_FILE.match(name) for name in names):
+        return 3 if any(ZERO_SHARD_MODEL_FILE.match(name) for name in names) else 2
+    return None
+
+
 def check_zero_checkpoint_files(run_dir, tag, stage, world_size, loads_optimizer=True):
     """The same refusal for a [zero] run, before anything is loaded or cached: a checkpoint without the model state of
     its stage, an empty file (a save that did not finish), one saved by a pipeline run (layer files: its optimizer
@@ -129,6 +144,11 @@ def check_zero_checkpoint_files(run_dir, tag, stage, world_size, loads_optimizer
         raise RuntimeError(f'The checkpoint {directory} has empty files, so its save did not finish: '
                            f'{", ".join(empty[:5])}{" ..." if len(empty) > 5 else ""}. Resume from an earlier '
                            'checkpoint (--resume_from_checkpoint <run>, after pointing its `latest` at one)')
+    saved = saved_zero_stage(files)
+    if saved is not None and saved != stage:
+        raise RuntimeError(f'The checkpoint {directory} was saved with [zero] stage = {saved}; this run has stage = {stage}. '
+                           'The two stages keep the weights in different files. Set the stage back, or start a new run '
+                           'from its saved model (transformer_path, or [adapter] init_from_existing).')
     models = {int(m.group(1) or 0) for path in files if (m := ZERO_MODEL_FILE.match(path.name))}
     if not models:
         raise RuntimeError(f'The checkpoint {directory} has no model state file (mp_rank_00_model_states.pt): its save '
@@ -147,3 +167,38 @@ def check_zero_checkpoint_files(run_dir, tag, stage, world_size, loads_optimizer
 def zero_optimizer_ranks(run_dir, tag):
     """The data-parallel ranks whose optimizer state files the ZeRO checkpoint `tag` holds."""
     return {int(m.group(1)) for path in (Path(run_dir) / tag).iterdir() if (m := ZERO_OPTIMIZER_FILE.match(path.name))}
+
+
+PARAM_GROUPS_FILE = 'zero_param_groups.json'
+
+
+def check_zero_param_groups(run_dir, tag, current, stage, loads_optimizer):
+    """Refuse a ZeRO checkpoint saved from other optimizer param groups than this run builds. ZeRO keeps the float32
+    copies of the weights in the optimizer's flat partitions, which are tied to the groups by position: stage 3 puts
+    them back into the weights even with --reset_optimizer, and any stage does with the optimizer state, so groups that
+    hold other parameters (a learning rate setting that splits or merges them, lora_plus_ratio) would put each group's
+    values into another's parameters, or fail in DeepSpeed with a size error that does not say why.
+    `current`: the parameter names of each group, in order (zero_engine.param_group_layout). A checkpoint without the
+    record (saved before it existed) is not checked."""
+    if stage != 3 and not loads_optimizer:
+        return
+    path = Path(run_dir) / tag / PARAM_GROUPS_FILE
+    if not path.is_file():
+        return
+    import json
+    saved = json.loads(path.read_text())
+    if saved == current:
+        return
+    if len(saved) != len(current):
+        what = f'{len(saved)} param group(s), this run builds {len(current)}'
+    else:
+        index = next(i for i, (a, b) in enumerate(zip(saved, current)) if a != b)
+        what = (f'a param group {index} of {len(saved[index])} parameter(s) (first: '
+                f'{saved[index][0] if saved[index] else "none"}), this run builds one of {len(current[index])} '
+                f'(first: {current[index][0] if current[index] else "none"})')
+    raise RuntimeError(f'The checkpoint {Path(run_dir) / tag} was saved with {what}. ZeRO ties its float32 weights to the '
+                       'groups by position, so this would put weights into the wrong parameters. Was a setting that '
+                       'changes the groups edited (per-component learning rates, a zero learning rate, lora_plus_ratio, '
+                       'the optimizer type)? Restore it'
+                       + ('' if stage == 3 else ', or resume with --reset_optimizer (a fresh optimizer state)')
+                       + '.')
