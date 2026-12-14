@@ -310,6 +310,7 @@ class Saver:
         if dp_id == 0 or self.gathers_parameters:
             try:
                 partial_state_dict = collect()
+                self._raise_read_error()
                 if dp_id == 0:
                     if 'save_dtype' in self.config:
                         convert_state_dict_dtype(partial_state_dict, self.config['save_dtype'], getattr(self.model, 'save_float32_prefixes', ()))
@@ -338,9 +339,19 @@ class Saver:
         if not self.gathers_parameters:
             return read(p)
         with gathered([p]):
-            if self.model_engine.grid.get_data_parallel_rank() != 0:
+            if self.model_engine.grid.get_data_parallel_rank() != 0 or getattr(self, '_read_error', None) is not None:
                 return None
-            return read(p).detach().to('cpu', copy=True)
+            try:
+                return read(p).detach().to('cpu', copy=True)
+            except Exception as e:
+                # The other ranks are on their way to the next parameter's gather: keep walking, raise at the end.
+                self._read_error = e
+                return None
+
+    def _raise_read_error(self):
+        error, self._read_error = getattr(self, '_read_error', None), None
+        if error is not None:
+            raise error
 
     def save_adapter(self, name, ema=False):
         def collect():

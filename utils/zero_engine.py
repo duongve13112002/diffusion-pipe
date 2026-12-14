@@ -38,6 +38,10 @@ DEFAULTS = {
 # Adafactor's factored statistics, a per-tensor trust ratio) would compute something else.
 ELEMENTWISE_OPTIMIZERS = ('adamw', 'adamw_optimi', 'sgd', 'adamw8bit', 'adamw8bitkahan', 'lion')
 
+# Options of the optimizers above that look at a whole tensor (clipping to a percentile of its gradient norms,
+# its update norm, gradient centralization and normalisation): off under ZeRO, with a warning.
+PER_TENSOR_OPTIMIZER_OPTIONS = {'percentile_clipping': 100, 'max_unorm': 0.0, 'use_gc': False, 'adanorm': False}
+
 
 def is_partitioned(p):
     """True for a parameter ZeRO-3 shards: its .data is empty until it is gathered."""
@@ -157,8 +161,9 @@ def zero_stage(config):
 
 def apply_zero_config_defaults(config):
     """Validate the [zero] table and fill in its defaults; a no-op when it is absent. Everything the table cannot
-    work with is refused (a different pipeline layout, an optimizer that needs whole parameters, float16 compute's
-    loss scale) or ignored with a warning (features that edit the weights or keep a copy of them)."""
+    work with is ignored with a warning (a pipeline layout, gradient release, features that edit the weights or keep a
+    copy of them), except what has no fallback and is refused: an optimizer that needs whole parameters and float16
+    compute's loss scale."""
     if KEY not in config:
         return
     table = config[KEY]
@@ -183,18 +188,25 @@ def apply_zero_config_defaults(config):
     stage = table['stage']
 
     if config['pipeline_stages'] != 1:
-        raise ValueError(f'[{KEY}] needs pipeline_stages = 1 (DeepSpeed has no ZeRO-2 or ZeRO-3 with pipeline '
-                         f'parallelism): every GPU is a data-parallel rank, and ZeRO shards the training state across '
-                         f'them. pipeline_stages is {config["pipeline_stages"]}.')
+        warn_ignored(f'pipeline_stages = {config["pipeline_stages"]} is ignored with [{KEY}]: DeepSpeed has no ZeRO-2 or '
+                     'ZeRO-3 with pipeline parallelism, so every GPU is a data-parallel rank and ZeRO shards the '
+                     'training state across them (pipeline_stages = 1).')
+        config['pipeline_stages'] = 1
     optimizer = config.get('optimizer', {})
     if optimizer.get('gradient_release', False):
-        raise ValueError(f'[{KEY}]: gradient_release steps each parameter during the backward pass, which ZeRO does '
-                         'not do. Turn it off.')
+        warn_ignored(f'[optimizer] gradient_release is ignored with [{KEY}]: it steps each parameter during the backward '
+                     'pass, which ZeRO does not do (it steps after the gradients are reduced).')
+        optimizer['gradient_release'] = False
     optimizer_type = optimizer.get('type', '').lower()
     if optimizer_type and optimizer_type not in ELEMENTWISE_OPTIMIZERS:
         raise ValueError(f"[{KEY}]: [optimizer] type = '{optimizer.get('type')}' needs whole parameters (their "
                          'shape or norm), and ZeRO gives the optimizer slices of the flattened gradients. Use one of '
                          f'{", ".join(ELEMENTWISE_OPTIMIZERS)}.')
+    for option, off in PER_TENSOR_OPTIMIZER_OPTIONS.items():
+        if option in optimizer and optimizer[option] != off:
+            warn_ignored(f'[optimizer] {option} is ignored with [{KEY}]: it works on a whole parameter, and ZeRO gives '
+                         'the optimizer slices of the flattened gradients.')
+            optimizer[option] = off
     if config.get('loss_scale') is not None:
         raise ValueError(f'[{KEY}] cannot scale the loss of a float16 compute run ([model] compute_dtype = '
                          '"float16"): its loss scaler unscales the gradients of whole parameters. Use bfloat16.')
@@ -290,33 +302,74 @@ def check_shardable(module, stage, parameters=()):
                          '([model] dtype, or [adapter] dtype for a LoRA).')
 
 
-def zero_optimization_config(table):
-    """The DeepSpeed `zero_optimization` section of a validated [zero] table."""
-    mb = 1024 * 1024
+def restore_counters(engine, client_state):
+    """After a load_module_only load: DeepSpeed leaves global_steps, global_samples and skipped_steps at 0 then and puts
+    the saved ones among the client state. The checkpoint tags (global_step<N>), the pruning and the models that read
+    the step all count from global_steps."""
+    engine.global_steps = client_state['global_steps']
+    engine.global_samples = client_state.get('global_samples', engine.global_steps * engine.train_batch_size())
+    engine.skipped_steps = client_state.get('skipped_steps', 0)
+
+
+DTYPE_NAMES = {'bf16': torch.bfloat16, 'fp16': torch.float16, 'fp32': torch.float32}
+
+
+def bucket_elements(megabytes, element_bytes):
+    """DeepSpeed counts its bucket sizes in elements: the number of elements that make `megabytes` in a buffer of the
+    communication dtype (an even number, as stage 2 asks)."""
+    elements = int(megabytes * 1024 * 1024) // element_bytes
+    return max(2, elements - elements % 2)
+
+
+def zero_optimization_config(table, element_bytes=4):
+    """The DeepSpeed `zero_optimization` section of a validated [zero] table. `element_bytes`: size of one element of
+    the communication dtype (communication_data_type), which the *_bucket_size_mb options are megabytes of."""
     section = {
         'stage': table['stage'],
         'overlap_comm': table['overlap_comm'],
         'contiguous_gradients': True,
-        'reduce_bucket_size': int(table['reduce_bucket_size_mb'] * mb),
-        'allgather_bucket_size': int(table['allgather_bucket_size_mb'] * mb),
+        'reduce_bucket_size': bucket_elements(table['reduce_bucket_size_mb'], element_bytes),
+        'allgather_bucket_size': bucket_elements(table['allgather_bucket_size_mb'], element_bytes),
     }
     if table['stage'] == 3:
-        section['stage3_prefetch_bucket_size'] = int(table['prefetch_bucket_size_mb'] * mb)
+        section['stage3_prefetch_bucket_size'] = bucket_elements(table['prefetch_bucket_size_mb'], element_bytes)
         section['stage3_param_persistence_threshold'] = table['param_persistence_threshold']
     return section
 
 
-def create_engine(args, module, ds_config, optimizer, parameters):
+def create_engine(args, module, ds_config, optimizer, parameters, table=None):
     """The ZeroEngine over `module` (a one-stage pipeline module). `optimizer` is train.py's get_optimizer: the engine
     calls it on `parameters` before it shards them (building the optimizer first and partitioning after is the one
-    order DeepSpeed supports for stage 3)."""
+    order DeepSpeed supports for stage 3). `table`: the validated [zero] table, whose megabyte bucket sizes are turned
+    into elements of the communication dtype.
+
+    The communication dtype and the checks on the trained parameters are those of the parameters the built optimizer
+    holds: get_param_groups freezes the groups with a learning rate of 0 after `parameters` was taken."""
     from deepspeed.runtime.config import DeepSpeedConfig
     ds_config = {**ds_config}
-    ds_config.setdefault('communication_data_type', communication_data_type(parameters))
-    check_shardable(module, ds_config.get('zero_optimization', {}).get('stage', 0), parameters)
+    stage = ds_config.get('zero_optimization', {}).get('stage', 0)
+    dtype_name = ds_config.setdefault('communication_data_type', communication_data_type(parameters))
+    if table is not None:
+        ds_config['zero_optimization'] = zero_optimization_config(table, torch.finfo(DTYPE_NAMES[dtype_name]).bits // 8)
+    check_shardable(module, stage)
+    config_class = DeepSpeedConfig(ds_config, None)
+
+    def build_optimizer(model_parameters):
+        built = optimizer(model_parameters)
+        trained = [p for group in getattr(built, 'param_groups', []) for p in group['params']]
+        if trained:
+            check_shardable(module, stage, trained)
+            name = communication_data_type(trained)
+            config_class.communication_data_type = DTYPE_NAMES[name]
+            if table is not None:
+                section = zero_optimization_config(table, torch.finfo(DTYPE_NAMES[name]).bits // 8)
+                config_class.zero_config.reduce_bucket_size = section['reduce_bucket_size']
+                config_class.zero_config.allgather_bucket_size = section['allgather_bucket_size']
+                if stage == 3:
+                    config_class.zero_config.prefetch_bucket_size = section['stage3_prefetch_bucket_size']
+        return built
+
     # Without ZeRO (stage 0, the baseline tools/zero_smoke_test.py compares with) DeepSpeed all-reduces the gradients
     # itself, on the data-parallel group of the module's grid.
-    sharded = ds_config.get('zero_optimization', {}).get('stage', 0) > 0
-    return ZeroEngine(args=args, model=module, optimizer=optimizer, model_parameters=parameters, config=ds_config,
-                      config_class=DeepSpeedConfig(ds_config, None), mpu=None if sharded else module.mpu(),
-                      dist_init_required=False)
+    return ZeroEngine(args=args, model=module, optimizer=build_optimizer, model_parameters=parameters, config=ds_config,
+                      config_class=config_class, mpu=None if stage > 0 else module.mpu(), dist_init_required=False)

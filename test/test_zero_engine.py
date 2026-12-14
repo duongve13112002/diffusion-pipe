@@ -140,17 +140,18 @@ def worker(rank, case, init_file, out_dir):
     for name, p in pipe.named_parameters():
         p.original_name = name
     trainable = [p for p in pipe.parameters() if p.requires_grad]
-    config = {'train_micro_batch_size_per_gpu': 2, 'gradient_accumulation_steps': case['gas'], 'gradient_clipping': 0.0,
-              'steps_per_print': 10**9, 'zero_allow_untested_optimizer': True,
+    config = {'train_micro_batch_size_per_gpu': 2, 'gradient_accumulation_steps': case['gas'],
+              'gradient_clipping': case.get('clip', 0.0), 'steps_per_print': 10**9, 'zero_allow_untested_optimizer': True,
               'zero_optimization': {'stage': case['stage']}}
     if case.get('comm'):
         config['communication_data_type'] = case['comm']
-    if case.get('mixed'):
-        from utils.zero_engine import communication_data_type
-        config['communication_data_type'] = communication_data_type(trainable)
-    engine = ZeroEngine(args=None, model=pipe, optimizer=make_optimizer(case['optimizer'], case.get('mixed', False)), model_parameters=trainable,
-                        config=config, config_class=DeepSpeedConfig(config, None), mpu=None, dist_init_required=False)
-    engine._support_torch_style_backward = True
+    # The way train.py builds it. Every weight is below DeepSpeed's persistence threshold unless it is 0: without that,
+    # no stage 3 weight would be sharded.
+    from utils.zero_engine import DEFAULTS, create_engine
+    table = {**DEFAULTS, 'stage': case['stage'], 'param_persistence_threshold': 0}
+    engine = create_engine(None, pipe, config, make_optimizer(case['optimizer'], case.get('mixed', False)), trainable, table)
+    if case['stage'] == 3:
+        assert any(not p.ds_persist for p in pipe.parameters())
     ema = None
     if case.get('ema'):
         from utils.ema import GatheredParameterEMA, ParameterEMA
@@ -167,6 +168,9 @@ def worker(rank, case, init_file, out_dir):
                                                     load_module_only=bool(case.get('reset_optimizer')))
         assert path is not None
         first = client_state['step']
+        if case.get('reset_optimizer') and case['stage'] == 2:
+            from utils.zero_engine import restore_counters
+            restore_counters(engine, client_state)
     for step in range(first, case['steps']):
         losses.append(engine.train_batch(iter(micro_batches(rank, case['gas'], step))).item())
         if ema is not None:
@@ -187,6 +191,7 @@ def worker(rank, case, init_file, out_dir):
         masters = torch.cat([m.flatten() for m in engine.optimizer.single_partition_of_fp32_groups])
         params = torch.cat([p.detach().float().flatten() for p in trainable])
         result['master_matches'] = bool(torch.allclose(masters[:params.numel()], params))
+        result['global_steps'] = engine.global_steps
     if case.get('eval'):
         result['eval'] = engine.eval_batch(iter(micro_batches(rank, 2, 99)), num_micro_batches=2).item()
     if ema is not None:
@@ -332,3 +337,5 @@ def test_a_stage_2_checkpoint_loads_its_weights_on_another_number_of_gpus_withou
     assert_same_weights(resumed[0]['weights'], trained[0]['weights'], atol=1e-6)
     # The float32 copies the optimizer steps are the loaded weights, not the ones the engine was built with.
     assert resumed[0]['master_matches']
+    # The checkpoint tags, the pruning and the schedules count from it.
+    assert resumed[0]['global_steps'] == 2

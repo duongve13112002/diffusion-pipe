@@ -42,7 +42,7 @@ from pathlib import Path
 
 import torch
 
-from utils.common import torch_save_atomic, warn_ignored
+from utils.common import all_ok, torch_save_atomic, warn_ignored
 from utils.dora import DORA_SCALE, saved_key as dora_saved_key
 
 DEVICES = ('cpu', 'gpu')
@@ -411,6 +411,9 @@ class GatheredParameterEMA(ParameterEMA):
         self.holds = holds
         self._gathered = gathered
         super().__init__([], decay, update_every, start_step, device, is_adapter, dtype)
+        # Each parameter is a collective: the rank that holds the average keeps going after a failure of its own (a host
+        # out of memory) so every rank finishes the same gathers, and the failure is shared at the end.
+        error = None
         for _, p in named_parameters:
             if not p.requires_grad:
                 continue
@@ -419,8 +422,12 @@ class GatheredParameterEMA(ParameterEMA):
                 continue
             self.params[key] = p
             with self._gathered([p]):
-                if holds:
-                    self.shadow[key] = p.detach().to(self.device, torch.float32, copy=True).to(self.dtype)
+                if holds and error is None:
+                    try:
+                        self.shadow[key] = p.detach().to(self.device, torch.float32, copy=True).to(self.dtype)
+                    except Exception as e:
+                        error = e
+        all_ok(error)
 
     def sync(self, source_rank=0, group=None):
         """Make `following` and `num_updates` those of the holder on every rank: a load changes them on the holder
@@ -444,13 +451,18 @@ class GatheredParameterEMA(ParameterEMA):
         elif (step - self.start_step) % self.update_every:
             return
         weight = 1.0 - self.decay ** self.update_every
+        error = None
         for key, p in self.params.items():
             with self._gathered([p]):
-                if not self.holds:
+                if not self.holds or error is not None:
                     continue
-                if copy:
-                    self.shadow[key].copy_(p.detach())
-                else:
-                    self._blend(self.shadow[key], p.detach(), weight)
+                try:
+                    if copy:
+                        self.shadow[key].copy_(p.detach())
+                    else:
+                        self._blend(self.shadow[key], p.detach(), weight)
+                except Exception as e:
+                    error = e
+        all_ok(error)
         if not copy:
             self.num_updates += 1

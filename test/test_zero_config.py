@@ -41,9 +41,11 @@ def test_a_bad_table_is_refused(table, message):
         apply_zero_config_defaults(base(zero=table))
 
 
-def test_pipeline_stages_above_one_is_refused():
-    with pytest.raises(ValueError, match='needs pipeline_stages = 1'):
-        apply_zero_config_defaults(base(pipeline_stages=2))
+def test_pipeline_stages_above_one_is_ignored_with_a_warning(capfd):
+    config = base(pipeline_stages=2)
+    apply_zero_config_defaults(config)
+    assert config['pipeline_stages'] == 1
+    assert 'pipeline_stages = 2 is ignored' in capfd.readouterr().out
 
 
 @pytest.mark.parametrize('name', ELEMENTWISE_OPTIMIZERS)
@@ -57,9 +59,11 @@ def test_an_optimizer_that_needs_whole_parameters_is_refused(name):
         apply_zero_config_defaults(base(optimizer={'type': name, 'lr': 1e-4}))
 
 
-def test_gradient_release_and_loss_scale_are_refused():
-    with pytest.raises(ValueError, match='gradient_release'):
-        apply_zero_config_defaults(base(optimizer={'type': 'adamw', 'gradient_release': True}))
+def test_gradient_release_is_ignored_with_a_warning_and_loss_scale_is_refused(capfd):
+    config = base(optimizer={'type': 'adamw', 'gradient_release': True})
+    apply_zero_config_defaults(config)
+    assert config['optimizer']['gradient_release'] is False
+    assert 'gradient_release is ignored' in capfd.readouterr().out
     with pytest.raises(ValueError, match='loss scale'):
         apply_zero_config_defaults(base(loss_scale='dynamic'))
 
@@ -89,9 +93,11 @@ def test_fp8_stays_on_except_what_stage_3_cannot_do(capfd):
 def test_the_deepspeed_section():
     config = base(zero={'stage': 3, 'reduce_bucket_size_mb': 100, 'prefetch_bucket_size_mb': 50})
     apply_zero_config_defaults(config)
-    section = zero_optimization_config(config['zero'])
-    assert section['stage'] == 3 and section['reduce_bucket_size'] == 100 * 1024 * 1024
-    assert section['stage3_prefetch_bucket_size'] == 50 * 1024 * 1024
+    # DeepSpeed counts elements: 100 MB of float32 is a quarter of that many, of bfloat16 half.
+    section = zero_optimization_config(config['zero'], element_bytes=4)
+    assert section['stage'] == 3 and section['reduce_bucket_size'] == 100 * 1024 * 1024 // 4
+    assert section['stage3_prefetch_bucket_size'] == 50 * 1024 * 1024 // 4
+    assert zero_optimization_config(config['zero'], element_bytes=2)['reduce_bucket_size'] == 100 * 1024 * 1024 // 2
     assert section['stage3_param_persistence_threshold'] == 10000
     config = base()
     apply_zero_config_defaults(config)
@@ -163,3 +169,35 @@ def test_train_py_and_the_saver_record_and_check_the_param_groups():
     assert train.index('check_zero_param_groups(') < train.index('model_engine.load_checkpoint(')
     assert 'zero_engine.split_groups_by_dtype(' in train
     assert 'model_engine.param_group_layout = zero_layout' in train
+
+
+def test_a_bucket_is_an_even_number_of_at_least_two_elements():
+    from utils.zero_engine import bucket_elements
+    assert bucket_elements(0.0, 4) == 2
+    assert bucket_elements(1, 4) == 1024 * 1024 // 4
+    assert bucket_elements(1 / 1024 / 1024 * 7, 1) == 6
+
+
+@pytest.mark.parametrize('name', ELEMENTWISE_OPTIMIZERS)
+def test_every_optimizer_ZeRO_accepts_resolves_to_a_class(name):
+    from utils.optimizer_factory import resolve_optimizer_class
+    if name == 'lion':
+        pytest.importorskip('pytorch_optimizer')
+    if name.startswith('adamw8bit'):
+        pytest.importorskip('bitsandbytes')
+    if name == 'adamw_optimi':
+        pytest.importorskip('optimi')
+    klass, _, _ = resolve_optimizer_class({'type': name, 'lr': 1e-4})
+    assert callable(klass)
+
+
+def test_options_that_look_at_a_whole_tensor_are_turned_off_with_a_warning(capfd):
+    config = base(optimizer={'type': 'adamw8bit', 'lr': 1e-4, 'percentile_clipping': 5, 'max_unorm': 1.0, 'use_gc': True})
+    apply_zero_config_defaults(config)
+    assert config['optimizer'] == {'type': 'adamw8bit', 'lr': 1e-4, 'percentile_clipping': 100, 'max_unorm': 0.0,
+                                   'use_gc': False}
+    out = capfd.readouterr().out
+    assert 'percentile_clipping is ignored' in out and 'max_unorm is ignored' in out and 'use_gc is ignored' in out
+    config = base(optimizer={'type': 'adamw8bit', 'lr': 1e-4, 'percentile_clipping': 100})
+    apply_zero_config_defaults(config)
+    assert 'percentile_clipping' not in capfd.readouterr().out
