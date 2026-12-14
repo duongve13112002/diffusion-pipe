@@ -8,6 +8,8 @@ LAYER_FILE = re.compile(r'layer_(\d+)-.*model_states\.pt$')
 # One per pipeline stage: DeepSpeed's model-parallel rank is the stage of a PipelineModule. The
 # optimizer state sits in it (or, with ZeRO, in zero_pp_rank_<dp>_mp_rank_<stage>_* files).
 STAGE_FILE = re.compile(r'(?:zero_pp_rank_\d+_)?mp_rank_(\d+)_model_states\.pt$')
+ZERO_MODEL_FILE = re.compile(r'(?:zero_pp_rank_(\d+)_)?mp_rank_00_model_states\.pt$')
+ZERO_OPTIMIZER_FILE = re.compile(r'(?:bf16_|fp16_)?zero_pp_rank_(\d+)_mp_rank_00_optim_states\.pt$')
 
 
 def check_checkpoint_files(run_dir, tag, pipeline_stages, loads_optimizer=True):
@@ -110,3 +112,33 @@ def describe(indices):
     if indices == list(range(indices[0], indices[-1] + 1)):
         return f'{indices[0]}-{indices[-1]}'
     return ', '.join(map(str, indices))
+
+
+def check_zero_checkpoint_files(run_dir, tag, stage, world_size, loads_optimizer=True):
+    """The same refusal for a [zero] run, before anything is loaded or cached: a checkpoint without the model state of
+    its stage, an empty file (a save that did not finish), one saved by a pipeline run (layer files: its optimizer
+    state is per pipeline stage and is no use to ZeRO), or by another number of GPUs (each rank keeps a shard of the
+    optimizer state, and of the weights with stage 3)."""
+    directory = Path(run_dir) / tag
+    files = [path for path in directory.iterdir() if path.is_file()]
+    if any(LAYER_FILE.match(path.name) for path in files):
+        raise RuntimeError(f'The checkpoint {directory} was saved by a run without [zero] (it holds layer files): its '
+                           'optimizer state is per pipeline stage, which ZeRO cannot load. Resume it without [zero], '
+                           'or start a new run from its saved model (transformer_path, or [adapter] init_from_existing).')
+    if empty := sorted(path.name for path in files if path.name.endswith('.pt') and path.stat().st_size == 0):
+        raise RuntimeError(f'The checkpoint {directory} has empty files, so its save did not finish: '
+                           f'{", ".join(empty[:5])}{" ..." if len(empty) > 5 else ""}. Resume from an earlier '
+                           'checkpoint (--resume_from_checkpoint <run>, after pointing its `latest` at one)')
+    models = {int(m.group(1) or 0) for path in files if (m := ZERO_MODEL_FILE.match(path.name))}
+    if not models:
+        raise RuntimeError(f'The checkpoint {directory} has no model state file (mp_rank_00_model_states.pt): its save '
+                           'did not finish, or it is not a diffusion-pipe training checkpoint')
+    if stage == 3 and models != set(range(world_size)):
+        raise RuntimeError(f'The checkpoint {directory} holds the weight shards of {describe(models)}; this run has '
+                           f'{world_size} GPUs and [zero] stage = 3 shards the weights across them. Resume it on '
+                           'the number of GPUs it was saved with.')
+    ranks = {int(m.group(1)) for path in files if (m := ZERO_OPTIMIZER_FILE.match(path.name))}
+    if loads_optimizer and ranks != set(range(world_size)):
+        raise RuntimeError(f'The checkpoint {directory} holds the optimizer state of {describe(ranks)}; this run has '
+                           f'{world_size} GPUs, and each keeps a shard of it. Resume on the number of GPUs it was saved '
+                           'with, or with --reset_optimizer (a fresh optimizer state).')

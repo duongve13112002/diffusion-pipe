@@ -164,3 +164,51 @@ def test_a_directory_without_layer_files_is_refused(tmp_path):
 
 def test_a_reset_optimizer_resume_leaves_other_stages_to_deepspeed(tmp_path):
     check_checkpoint_files(*saved(tmp_path, stages=4), 2, loads_optimizer=False)
+
+
+from utils.checkpoint_layout import check_zero_checkpoint_files
+
+
+def zero_checkpoint(tmp_path, stage, world_size=2, optimizer_ranks=None, tag='global_step7'):
+    (tmp_path / tag).mkdir(parents=True)
+    for rank in range(world_size):
+        model = f'zero_pp_rank_{rank}_mp_rank_00_model_states.pt' if stage == 3 else 'mp_rank_00_model_states.pt'
+        if stage == 3 or rank == 0:
+            torch.save({}, tmp_path / tag / model)
+    for rank in (range(world_size) if optimizer_ranks is None else optimizer_ranks):
+        torch.save({}, tmp_path / tag / f'bf16_zero_pp_rank_{rank}_mp_rank_00_optim_states.pt')
+    return tmp_path
+
+
+@pytest.mark.parametrize('stage', [2, 3])
+def test_a_complete_zero_checkpoint_loads(tmp_path, stage):
+    check_zero_checkpoint_files(zero_checkpoint(tmp_path, stage), 'global_step7', stage, 2)
+
+
+def test_a_pipeline_checkpoint_is_refused_by_a_zero_run(tmp_path):
+    run = checkpoint(tmp_path, range(4))
+    with pytest.raises(RuntimeError, match='saved by a run without \\[zero\\]'):
+        check_zero_checkpoint_files(run, 'global_step7', 2, 2)
+
+
+def test_a_zero_checkpoint_of_other_gpus_is_refused_unless_the_optimizer_is_reset(tmp_path):
+    run = zero_checkpoint(tmp_path, 2, world_size=4)
+    with pytest.raises(RuntimeError, match=r'optimizer state of 0-3; this run has 2 GPUs'):
+        check_zero_checkpoint_files(run, 'global_step7', 2, 2)
+    check_zero_checkpoint_files(run, 'global_step7', 2, 2, loads_optimizer=False)
+
+
+def test_stage_3_weight_shards_need_the_same_number_of_gpus_even_without_the_optimizer(tmp_path):
+    run = zero_checkpoint(tmp_path, 3, world_size=4)
+    with pytest.raises(RuntimeError, match='weight shards of 0-3'):
+        check_zero_checkpoint_files(run, 'global_step7', 3, 2, loads_optimizer=False)
+
+
+def test_an_empty_or_missing_zero_file_is_refused(tmp_path):
+    run = zero_checkpoint(tmp_path, 2, tag='a')
+    (run / 'a' / 'mp_rank_00_model_states.pt').write_bytes(b'')
+    with pytest.raises(RuntimeError, match='has empty files'):
+        check_zero_checkpoint_files(run, 'a', 2, 2)
+    (run / 'a' / 'mp_rank_00_model_states.pt').unlink()
+    with pytest.raises(RuntimeError, match='no model state file'):
+        check_zero_checkpoint_files(run, 'a', 2, 2)

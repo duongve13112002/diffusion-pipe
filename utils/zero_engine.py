@@ -17,7 +17,26 @@ import torch
 import torch.distributed as dist
 from deepspeed.runtime.engine import DeepSpeedEngine
 
+from utils.common import warn_ignored
+
 ZERO_STAGES = (2, 3)
+KEY = 'zero'
+DEFAULTS = {
+    'stage': None,
+    # Gradient reduction overlaps the backward pass.
+    'overlap_comm': True,
+    # MB of gradients (parameters, for the gathers of stage 3) moved by one collective.
+    'reduce_bucket_size_mb': 200,
+    'allgather_bucket_size_mb': 200,
+    # Stage 3: MB of parameters fetched ahead of the layer that needs them, and the size (elements) under which a
+    # parameter is kept whole on every rank instead of sharded.
+    'prefetch_bucket_size_mb': 100,
+    'param_persistence_threshold': 10000,
+}
+# The optimizers whose step on a flat slice of the parameters is the step on the parameters: ZeRO hands the
+# optimizer one-dimensional slices of the gradients, so a step that reads a parameter's shape or its norm (Muon,
+# Adafactor's factored statistics, a per-tensor trust ratio) would compute something else.
+ELEMENTWISE_OPTIMIZERS = ('adamw', 'adamw_optimi', 'sgd', 'adamw8bit', 'adamw8bitkahan', 'lion')
 
 
 def is_partitioned(p):
@@ -115,3 +134,105 @@ class ZeroEngine(DeepSpeedEngine):
             return results
         loss = torch.stack(results).mean()
         return self._mean_over_data_parallel(loss) if bcast_loss else loss
+
+
+def zero_stage(config):
+    """2, 3, or None when the run has no [zero] table."""
+    table = config.get(KEY)
+    return None if table is None else table['stage']
+
+
+def apply_zero_config_defaults(config):
+    """Validate the [zero] table and fill in its defaults; a no-op when it is absent. Everything the table cannot
+    work with is refused (a different pipeline layout, an optimizer that needs whole parameters, float16 compute's
+    loss scale) or ignored with a warning (features that edit the weights or keep a copy of them)."""
+    if KEY not in config:
+        return
+    table = config[KEY]
+    if not isinstance(table, dict):
+        raise ValueError(f'[{KEY}] must be a table, got {table!r}')
+    unknown = sorted(set(table) - set(DEFAULTS))
+    if unknown:
+        raise ValueError(f'[{KEY}]: unknown option(s) {unknown}; the options are {sorted(DEFAULTS)}')
+    table = {**DEFAULTS, **table}
+    if table['stage'] not in ZERO_STAGES:
+        raise ValueError(f'[{KEY}] stage must be 2 (gradients and optimizer state sharded) or 3 (the parameters too), '
+                         f'got {table["stage"]!r}')
+    if not isinstance(table['overlap_comm'], bool):
+        raise ValueError(f'[{KEY}] overlap_comm must be true or false, got {table["overlap_comm"]!r}')
+    for name in ('reduce_bucket_size_mb', 'allgather_bucket_size_mb', 'prefetch_bucket_size_mb'):
+        if isinstance(table[name], bool) or not isinstance(table[name], (int, float)) or table[name] <= 0:
+            raise ValueError(f'[{KEY}] {name} must be a positive number, got {table[name]!r}')
+    threshold = table['param_persistence_threshold']
+    if isinstance(threshold, bool) or not isinstance(threshold, int) or threshold < 0:
+        raise ValueError(f'[{KEY}] param_persistence_threshold must be a whole number >= 0, got {threshold!r}')
+    config[KEY] = table
+    stage = table['stage']
+
+    if config['pipeline_stages'] != 1:
+        raise ValueError(f'[{KEY}] needs pipeline_stages = 1 (DeepSpeed has no ZeRO-2 or ZeRO-3 with pipeline '
+                         f'parallelism): every GPU is a data-parallel rank, and ZeRO shards the training state across '
+                         f'them. pipeline_stages is {config["pipeline_stages"]}.')
+    optimizer = config.get('optimizer', {})
+    if optimizer.get('gradient_release', False):
+        raise ValueError(f'[{KEY}]: gradient_release steps each parameter during the backward pass, which ZeRO does '
+                         'not do. Turn it off.')
+    optimizer_type = optimizer.get('type', '').lower()
+    if optimizer_type and optimizer_type not in ELEMENTWISE_OPTIMIZERS:
+        raise ValueError(f"[{KEY}]: [optimizer] type = '{optimizer.get('type')}' needs whole parameters (their "
+                         'shape or norm), and ZeRO gives the optimizer slices of the flattened gradients. Use one of '
+                         f'{", ".join(ELEMENTWISE_OPTIMIZERS)}.')
+    if config.get('loss_scale') is not None:
+        raise ValueError(f'[{KEY}] cannot scale the loss of a float16 compute run ([model] compute_dtype = '
+                         '"float16"): its loss scaler unscales the gradients of whole parameters. Use bfloat16.')
+    if config.get('blocks_to_swap', 0):
+        warn_ignored(f'blocks_to_swap is ignored with [{KEY}]: block swapping moves whole blocks between the GPU and '
+                     'the CPU, and ZeRO shards the weights across the GPUs instead.')
+        config['blocks_to_swap'] = 0
+    if config.get('skip_nonfinite_steps'):
+        warn_ignored(f'skip_nonfinite_steps is ignored with [{KEY}]: ZeRO reduces the gradients in buckets, so a '
+                     'step cannot be dropped on the norm of whole gradients.')
+        config['skip_nonfinite_steps'] = False
+    if 'outlier_decay' in config:
+        warn_ignored(f'[outlier_decay] is ignored with [{KEY}]: it edits the weights, which ZeRO keeps as shards of a '
+                     'full-precision copy that the edit would not reach.')
+        del config['outlier_decay']
+    if config.get('weight_decay_target', 'zero') != 'zero' or config.get('weight_decay_to_one', ''):
+        warn_ignored(f'weight_decay_target / weight_decay_to_one are ignored with [{KEY}]: they edit the weights '
+                     '(see outlier_decay).')
+        config['weight_decay_target'] = 'zero'
+        config['weight_decay_to_one'] = ''
+    adapter = config.get('adapter')
+    if adapter and adapter.get('oplora'):
+        warn_ignored(f'[adapter] oplora is ignored with [{KEY}]: it projects the adapter weights after each step '
+                     '(see outlier_decay).')
+        adapter['oplora'] = False
+    fp8 = config.get('fp8_training')
+    if stage == 3 and isinstance(fp8, dict):
+        if fp8.get('weights', 'dequantize') == 'direct':
+            warn_ignored(f'[fp8_training] weights = "direct" is ignored with [{KEY}] stage 3: the weights are sharded '
+                         'across the GPUs in the model dtype.')
+            fp8['weights'] = 'dequantize'
+        if fp8.get('cache_frozen_weights'):
+            warn_ignored(f'[fp8_training] cache_frozen_weights is ignored with [{KEY}] stage 3: the weights are '
+                         'gathered for each layer and released after it.')
+            fp8['cache_frozen_weights'] = False
+    if config.get('log_update_norm'):
+        warn_ignored(f'log_update_norm is ignored with [{KEY}]: the size of the step is not read from sharded weights.')
+        config['log_update_norm'] = False
+
+
+def zero_optimization_config(table):
+    """The DeepSpeed `zero_optimization` section of a validated [zero] table."""
+    mb = 1024 * 1024
+    section = {
+        'stage': table['stage'],
+        'overlap_comm': table['overlap_comm'],
+        'contiguous_gradients': True,
+        'reduce_bucket_size': int(table['reduce_bucket_size_mb'] * mb),
+        'allgather_bucket_size': int(table['allgather_bucket_size_mb'] * mb),
+    }
+    if table['stage'] == 3:
+        section['stage3_prefetch_bucket_size'] = int(table['prefetch_bucket_size_mb'] * mb)
+        section['stage3_param_persistence_threshold'] = table['param_persistence_threshold']
+    return section

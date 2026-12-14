@@ -97,8 +97,20 @@ def worker(rank, case, init_file, out_dir):
                         config=config, config_class=DeepSpeedConfig(config, None), mpu=None, dist_init_required=False)
     engine._support_torch_style_backward = True
     losses = []
-    for step in range(case['steps']):
+    first = 0
+    if case.get('resume_from'):
+        path, client_state = engine.load_checkpoint(case['resume_from'], tag='ckpt', load_module_strict=False)
+        assert path is not None
+        first = client_state['step']
+    for step in range(first, case['steps']):
         losses.append(engine.train_batch(iter(micro_batches(rank, case['gas'], step))).item())
+        if case.get('save_to') and step + 1 == case['save_at']:
+            engine.save_checkpoint(case['save_to'], tag='ckpt', client_state={'step': step + 1},
+                                   exclude_frozen_parameters=True)
+            if rank == 0:
+                files = sorted(os.listdir(os.path.join(case['save_to'], 'ckpt')))
+                with open(os.path.join(out_dir, 'files.json'), 'w') as f:
+                    json.dump(files, f)
     weights = {}
     for name, p in pipe.named_parameters():
         with gathered([p]):
@@ -146,3 +158,20 @@ def test_a_bfloat16_base_with_a_float32_adapter(tmp_path, stage):
     expected = reference(case)
     for result in results:
         assert_same_weights(result['weights'], expected, atol=2e-2)
+
+
+@pytest.mark.parametrize('stage', [2, 3])
+def test_a_resumed_run_ends_where_the_uninterrupted_run_ends(tmp_path, stage):
+    saved = str(tmp_path / 'saved')
+    straight_dir = tmp_path / 'straight'
+    resumed_dir = tmp_path / 'resumed'
+    for directory in (straight_dir, resumed_dir):
+        directory.mkdir()
+    common = dict(stage=stage, frozen_base=True, adapter=True, steps=4, gas=2)
+    _, straight = run(straight_dir, save_to=saved, save_at=2, **common)
+    files = json.loads((straight_dir / 'files.json').read_text())
+    _, resumed = run(resumed_dir, resume_from=saved, **common)
+    for a, b in zip(straight, resumed):
+        assert_same_weights(b['weights'], a['weights'], atol=1e-6)
+    assert any(name.endswith('optim_states.pt') for name in files), files
+    print('checkpoint files', stage, files)
