@@ -30,6 +30,7 @@ import bisect
 import hashlib
 import io
 import json
+import logging
 import os
 import threading
 from collections import OrderedDict
@@ -39,7 +40,11 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
+logger = logging.getLogger(__name__)
+
 TABLE_SUFFIXES = ('.parquet', '.arrow')
+# Written by tools/folder_to_table.py while it converts, removed with the manifest: a folder that has it is unfinished.
+CONVERTING_MARKER = '.converting'
 MANIFEST_FILE = 'manifest.json'
 SCHEMA_VERSION = 1
 CELL_REF_PREFIX = 'table::'
@@ -118,12 +123,27 @@ def media_suffix(name, column, video_extensions):
 
 
 def _cell_bytes(scalar):
-    """The bytes of a media cell: binary, or a struct with a `bytes` field (a Hugging Face Image is one)."""
+    """The bytes of a media cell: binary, or a struct with a `bytes` field (a Hugging Face Image is one). None for a
+    null cell, a struct whose `bytes` is null (an Image that was never embedded, only its path is set) and an empty one."""
     if not scalar.is_valid:
         return None
     if isinstance(scalar, pa.StructScalar):
         return _cell_bytes(scalar['bytes'])
-    return scalar.as_py()
+    return scalar.as_py() or None
+
+
+def _has_bytes_field(data_type):
+    return pa.types.is_struct(data_type) and any(f.name == 'bytes' for f in data_type)
+
+
+def _missing(array):
+    """Booleans, True where a media cell has no bytes: null, a struct without `bytes`, or empty."""
+    if _has_bytes_field(array.type):
+        array = pc.struct_field(array, 'bytes')
+    missing = array.is_null()
+    if pa.types.is_binary(array.type) or pa.types.is_large_binary(array.type):
+        missing = pc.or_(missing, pc.fill_null(pc.equal(pc.binary_length(array), 0), False))
+    return missing.to_pylist()
 
 
 _last_token = [0]
@@ -134,6 +154,9 @@ def _next_token():
     with _token_lock:
         _last_token[0] += 1
         return _last_token[0]
+
+
+ARROW_FILE_MAGIC = b'ARROW1'
 
 
 class TableFile:
@@ -171,13 +194,16 @@ class TableFile:
         source = pa.memory_map(self.path)
         mapped = source.read_buffer(source.size())
         source.seek(0)
-        try:
+        if source.size() == 0:
+            raise RuntimeError(f'{self.path}: the file is empty')
+        magic = source.read(len(ARROW_FILE_MAGIC))
+        source.seek(0)
+        if magic == ARROW_FILE_MAGIC:
             reader = pa.ipc.open_file(source)
             first = reader.get_batch(0) if reader.num_record_batches else None
             stream = None
-        except pa.ArrowInvalid:
+        else:
             # The stream format (no footer), which Hugging Face datasets writes.
-            source.seek(0)
             stream = pa.ipc.open_stream(source)
             try:
                 first = stream.read_next_batch()
@@ -246,11 +272,16 @@ class TableFile:
         return _cell_bytes(scalar.values[index])
 
     def null_mask(self, unit, column):
-        """A list of bools, True where the column is null in this unit. Parquet row group statistics
-        answer it without reading the data when the unit is all null or has none."""
+        """A list of bools, True where the column has no bytes in this unit (null, a struct with a null `bytes`, or
+        an empty cell). A Parquet row group's statistics answer it without reading the media when the unit has no
+        nulls or is all null: of the `bytes` leaf for a struct column (a Hugging Face Image), whose null count counts
+        a null struct as well as a null `bytes`. Statistics cannot see an empty cell: those are found only when
+        the data is read anyway."""
         length = self.starts[unit + 1] - self.starts[unit]
         if self.kind == 'parquet':
-            leaves = [j for j, leaf in enumerate(self._leaves) if leaf == column or leaf.startswith(column + '.')]
+            struct = _has_bytes_field(self.schema.field(column).type)
+            leaf = f'{column}.bytes' if struct else column
+            leaves = [j for j, name in enumerate(self._leaves) if name == leaf or (not struct and name.startswith(column + '.'))]
             if len(leaves) == 1:
                 stats = self._parquet.metadata.row_group(unit).column(leaves[0]).statistics
                 if stats is not None and stats.has_null_count:
@@ -258,16 +289,23 @@ class TableFile:
                         return [False] * length
                     if stats.null_count == length:
                         return [True] * length
-            array = self.read_unit(unit, [column]).column(0)
+            # Only the bytes of a struct: its path is not read.
+            array = self.read_unit(unit, [leaf]).column(0)
         else:
             array = self._batches[unit].column(column)
-        return array.is_null().to_pylist()
+        return _missing(array)
 
     def list_lengths(self, unit, column):
         """The number of items of a list column in each row of this unit (0 for null). From a Parquet
         file, the lengths come from a small struct field (width) when there is one, not the bytes."""
+        column_type = self.schema.field(column).type
+        if pa.types.is_null(column_type):
+            return [0] * (self.starts[unit + 1] - self.starts[unit])
+        if not (pa.types.is_list(column_type) or pa.types.is_large_list(column_type)):
+            raise RuntimeError(f'{self.path}: the column {column!r} is {column_type}, not a list of media (a list of '
+                               'binary, or of structs with a binary field)')
         if self.kind == 'parquet':
-            field = self.schema.field(column).type.value_type
+            field = column_type.value_type
             leaf = column
             if pa.types.is_struct(field):
                 small = [f.name for f in field if not (pa.types.is_binary(f.type) or pa.types.is_large_binary(f.type))]
@@ -372,7 +410,10 @@ def table_file(path):
         if handle is not None:
             state.files.move_to_end(path)
             return handle
-    handle = TableFile(path)
+    try:
+        handle = TableFile(path)
+    except (pa.ArrowException, OSError) as e:
+        raise RuntimeError(f'{path}: not a readable Parquet or Arrow file ({type(e).__name__}: {e})') from e
     with state.lock:
         handle = state.files.setdefault(path, handle)
         state.files.move_to_end(path)
@@ -454,6 +495,10 @@ class TableSource:
             raise RuntimeError(f'Invalid table: {self.location} does not exist')
         self.manifest = None
         if self.location.is_dir():
+            if (self.location / CONVERTING_MARKER).exists():
+                raise RuntimeError(f'Invalid table: {self.location} holds {CONVERTING_MARKER}: the conversion that wrote '
+                                   'it did not finish (it was stopped, or the disk filled), so its shards are a part '
+                                   'of the dataset. Convert again into an empty folder.')
             manifest = self.location / MANIFEST_FILE
             if manifest.exists():
                 with open(manifest, encoding='utf-8') as f:
@@ -463,8 +508,17 @@ class TableSource:
                     raise ValueError(f'{manifest}: schema_version {version!r} is not supported (expected '
                                      f'{SCHEMA_VERSION}). Convert the dataset again with tools/folder_to_table.py.')
                 self.files = [self.location / shard['file'] for shard in self.manifest['shards']]
+                listed = {file.name for file in self.files}
+                unlisted = sorted(p.name for p in self.location.iterdir()
+                                  if p.suffix in TABLE_SUFFIXES and not p.name.startswith('.') and p.name not in listed)
+                if unlisted:
+                    logger.warning(f'{self.location}: {", ".join(unlisted[:5])}{" ..." if len(unlisted) > 5 else ""} '
+                                   f'is not in {MANIFEST_FILE} and is not read. Remove it, or convert the dataset again '
+                                   'to list it.')
             else:
-                self.files = sorted(p for p in self.location.iterdir() if p.suffix in TABLE_SUFFIXES)
+                # Not the hidden files (macOS AppleDouble ._x.parquet, a writer's temporary file).
+                self.files = sorted(p for p in self.location.iterdir()
+                                    if p.suffix in TABLE_SUFFIXES and not p.name.startswith('.'))
             if not self.files:
                 raise RuntimeError(f'Invalid table: {self.location} holds no {" or ".join(TABLE_SUFFIXES)} files')
         elif self.location.suffix in TABLE_SUFFIXES:
@@ -493,12 +547,15 @@ class TableSource:
         return self.column_map.get(logical, logical)
 
     def identity(self):
-        """What changes when a file of the table is replaced: names, sizes and modification times.
-        No hash of the content: the files can be terabytes on a slow disk."""
-        entries = []
-        for file in self.files:
-            stat = os.stat(file)
-            entries.append([file, stat.st_size, stat.st_mtime_ns])
+        """What changes when a file of the table is replaced or one is added: the names and sizes of the files, and
+        the sha256 of each that the manifest records (tools/folder_to_table.py writes them; --verify checks them).
+        Not the modification times: copying or restoring a table (cp, rsync without -t, another node's copy) changes
+        them and would throw away every cache of a table whose content is the same. No hash of the content otherwise:
+        the files can be terabytes on a slow disk, so a table without a manifest does not see a file replaced by one
+        of the same size."""
+        shards = self.manifest['shards'] if self.manifest is not None else [{}] * len(self.files)
+        entries = [[os.path.basename(file), os.path.getsize(file), shard.get('sha256')]
+                   for file, shard in zip(self.files, shards)]
         return hashlib.sha1(json.dumps([entries, self.column_map], sort_keys=True).encode()).hexdigest()[:16]
 
     def media_columns_present(self):
@@ -542,8 +599,9 @@ class TableSource:
         return needed, worst[1]
 
     def control_columns(self):
-        first = table_file(self.files[0])
-        return [self.column(c) for c in CONTROL_COLUMNS if first.has_column(self.column(c))]
+        """The reference columns any file has (a file without one has no references of that kind)."""
+        handles = [table_file(file) for file in self.files]
+        return [self.column(c) for c in CONTROL_COLUMNS if any(h.has_column(self.column(c)) for h in handles)]
 
     def control_count(self, cache_file=None):
         """The most reference images (control_image and control_video together) any row has: from the
@@ -563,8 +621,10 @@ class TableSource:
         if columns:
             for file in self.files:
                 handle = table_file(file)
-                for unit in range(handle.num_units):
-                    lengths = [sum(x) for x in zip(*(handle.list_lengths(unit, c) for c in columns))]
+                # A shard without the column has no references (iter_listing treats it so).
+                present = [c for c in columns if handle.has_column(c)]
+                for unit in range(handle.num_units if present else 0):
+                    lengths = [sum(x) for x in zip(*(handle.list_lengths(unit, c) for c in present))]
                     most = max(most, max(lengths, default=0))
         if cache_file is not None:
             Path(cache_file).parent.mkdir(parents=True, exist_ok=True)
@@ -573,11 +633,14 @@ class TableSource:
 
 
 def _as_captions(value):
+    """The captions of a row as a list of stripped, non-empty strings, as the folder loader reads a .txt; None when a
+    row has none (the column is null, or every caption is blank)."""
     if value is None:
         return None
-    if isinstance(value, str):
-        return [value]
-    return [str(c) for c in value if c is not None]
+    items = [value] if isinstance(value, str) else [str(c) for c in value if c is not None]
+    items = [c.strip() for c in items]
+    items = [c for c in items if c]
+    return items or None
 
 
 def iter_listing(source, video_extensions, control_count, allow_missing_controls, absent_control, absent_counts):
@@ -591,12 +654,21 @@ def iter_listing(source, video_extensions, control_count, allow_missing_controls
     mask_column = source.column(MASK_COLUMN)
     small = {logical: source.column(logical) for logical in ('sample_id', CAPTION_COLUMN, *SIZE_COLUMNS)}
     shards = source.manifest['shards'] if source.manifest is not None else [{}] * len(source.files)
+    listed = skipped = 0
     for file, shard in zip(source.files, shards):
+        empty_rows = []
         handle = table_file(file)
         if 'rows' in shard and handle.num_rows != shard['rows']:
             raise RuntimeError(f'{file}: {handle.num_rows} rows, but {MANIFEST_FILE} says {shard["rows"]}')
         if not (handle.has_column(image_column) or handle.has_column(video_column)):
             raise RuntimeError(f'{file}: the table has no {image_column!r} or {video_column!r} column')
+        for column in (image_column, video_column):
+            if handle.has_column(column):
+                column_type = handle.schema.field(column).type
+                if pa.types.is_struct(column_type) and not _has_bytes_field(column_type):
+                    raise RuntimeError(f'{file}: the column {column!r} is a struct without a `bytes` field '
+                                       f'({column_type}); a media column is binary, or a struct with `bytes` (a Hugging '
+                                       'Face Image)')
         present = {logical: name for logical, name in small.items() if handle.has_column(name)}
         controls = [c for c in source.control_columns() if handle.has_column(c)]
         for unit in range(handle.num_units):
@@ -607,14 +679,16 @@ def iter_listing(source, video_extensions, control_count, allow_missing_controls
             image_null = handle.null_mask(unit, image_column) if handle.has_column(image_column) else [True] * length
             video_null = handle.null_mask(unit, video_column) if handle.has_column(video_column) else [True] * length
             mask_null = handle.null_mask(unit, mask_column) if handle.has_column(mask_column) else None
-            lengths = {c: handle.list_lengths(unit, c) for c in controls}
+            lengths = {c: handle.list_lengths(unit, c) for c in controls} if control_count else {}
             for i in range(length):
                 row = start + i
                 if not image_null[i] and not video_null[i]:
                     raise RuntimeError(f'{file}: row {row} has both an {image_column} and a {video_column}; '
                                        'a row is one sample, put the other in a row of its own')
                 if image_null[i] and video_null[i]:
-                    raise RuntimeError(f'{file}: row {row} has neither an {image_column} nor a {video_column}')
+                    # A failed download in a scraped table: skipped as the folder loader skips a file it cannot open.
+                    empty_rows.append(row)
+                    continue
                 column = video_column if image_null[i] else image_column
                 sample_id = columns.get('sample_id', [None] * length)[i]
                 name = media_suffix(sample_id if sample_id else str(row),
@@ -650,7 +724,17 @@ def iter_listing(source, video_extensions, control_count, allow_missing_controls
                     result['control_file'] = refs[0]
                     if control_count > 1:
                         result['control_extra_file'] = refs[1:]
+                listed += 1
                 yield result
+        if empty_rows:
+            skipped += len(empty_rows)
+            logger.warning(f'{file}: {len(empty_rows)} row(s) have neither an {image_column} nor a {video_column} '
+                           f'(null or empty) and are skipped, the first of them row {empty_rows[0]}.')
+    if skipped and not listed:
+        raise RuntimeError(f'{source.location}: none of its {skipped} rows has the bytes of an {image_column} or a '
+                           f'{video_column}. A Hugging Face table exported with only the file paths (Dataset.to_parquet '
+                           'of an Image column made from paths) holds no media: embed the files first '
+                           '(datasets.Image bytes) or convert the folder with tools/folder_to_table.py.')
 
 
 def table_captions(source):
@@ -661,13 +745,52 @@ def table_captions(source):
     for file in source.files:
         handle = table_file(file)
         columns = [c for c in (caption_column, id_column) if handle.has_column(c)]
+        media = [c for c in (source.column('image'), source.column('video')) if handle.has_column(c)]
         for unit in range(handle.num_units):
             start = handle.starts[unit]
             length = handle.starts[unit + 1] - start
             values = handle.read_unit(unit, columns).to_pydict() if columns else {}
             ids = values.get(id_column, [None] * length)
             texts = values.get(caption_column, [None] * length)
+            # The rows iter_listing lists: those with an image or a video.
+            masks = [handle.null_mask(unit, c) for c in media]
             for i in range(length):
+                if masks and all(mask[i] for mask in masks):
+                    continue
                 specs.append((None, Path(_safe_name(ids[i]) if ids[i] else str(start + i))))
                 captions.append(_as_captions(texts[i]))
     return specs, captions
+
+
+_interleave_warned = set()
+
+
+def warn_if_interleaved(table_location, specs):
+    """One warning per table when the rows of a bucket (`specs`: its image_spec values) are spread over most of the
+    row groups of a Parquet file. Reading a row decodes its whole row group, so caching a bucket then decodes most of
+    the file, once for each bucket, and training reads a row group for every sample. A table written by
+    tools/folder_to_table.py from a folder is sorted by aspect ratio and has little of this."""
+    if table_location in _interleave_warned or len(specs) == 0:
+        return
+    touched, totals, rows = {}, {}, 0
+    for file, member in specs:
+        handle = table_file(file)
+        if handle.kind != 'parquet':
+            continue
+        touched.setdefault(file, set()).add(handle.unit_of(parse_member(member)[0]))
+        totals[file] = handle.num_units
+        rows += 1
+    if not touched:
+        return
+    units = sum(len(v) for v in touched.values())
+    total_units = sum(totals[f] for f in touched)
+    total_rows = sum(table_file(f).num_rows for f in touched)
+    if total_units >= 8 and units > total_units / 2 and rows < total_rows / 4:
+        _interleave_warned.add(table_location)
+        logger.warning(
+            f'{table_location}: a bucket of {rows} of the {total_rows} rows is spread over {units} of the {total_units} '
+            'row groups, and reading a Parquet row decodes its whole row group, so caching the buckets reads most '
+            'of the table once per bucket (and each training sample reads a row group). Rewrite it sorted by bucket '
+            '(a table converted by tools/folder_to_table.py from a folder is sorted by aspect ratio), as Arrow '
+            '(--rechunk ... --format arrow, memory mapped: a row costs its own pages), or with smaller row groups '
+            '(--row-group-mb).')

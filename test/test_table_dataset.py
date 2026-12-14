@@ -421,16 +421,19 @@ def test_a_replaced_table_trains_its_new_rows(tmp_path):
     assert captions(batches(Model(), config(False))[0]) == list('jkl')
 
 
-def test_the_identity_of_a_table_follows_its_files(tmp_path):
+def test_the_identity_of_a_table_follows_its_names_and_sizes_not_its_times(tmp_path):
     import os
     path = tmp_path / 't.parquet'
     pq.write_table(pa.table({'image': [png((1, 2, 3))], 'caption': [['a']]}), path)
     source = table_source.TableSource(path)
     before = source.identity()
     stat = path.stat()
+    # A copy or a restore changes the times and not the content: every cache stays.
     os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 10**9))
-    assert source.identity() != before, 'a file written again with the same size'
+    assert source.identity() == before
     assert table_source.TableSource(path, {'caption': 'text'}).identity() != source.identity()
+    pq.write_table(pa.table({'image': [png((1, 2, 3), (40, 40))], 'caption': [['a']]}), path)
+    assert table_source.TableSource(path).identity() != before, 'a file of another size'
 
 
 def scan_directory(source, framerate=None):

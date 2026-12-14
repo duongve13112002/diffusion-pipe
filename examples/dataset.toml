@@ -249,7 +249,11 @@ num_repeats = 1
 # table_max_read_memory_mb = 4096
 # With cache_latents = false in [model], the data loader reads the samples in the shuffled training
 # order, so from Parquet each sample can decode a row group of its own: use Arrow (or small row
-# groups) for such a run.
+# groups) for such a run. When the table's rows of one bucket are spread over most of the row groups
+# of a Parquet file, start-up prints a warning with the same advice.
+# A table's caches are keyed by its files' names and sizes (and the manifest checksums of a converted
+# table), not by modification times. tools/folder_to_table.py --verify TABLE checks the shards against
+# the manifest; a table with a .converting file in it was not finished and is refused.
 
 # Reuse the VAE latent cache even when its fingerprint no longer matches. Off by default, and
 # rarely needed: latents are fingerprinted over the image, mask, control image and size bucket

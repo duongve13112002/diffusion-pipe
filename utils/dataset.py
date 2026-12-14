@@ -54,6 +54,8 @@ IMAGE_SIZE_ROUND_TO_MULTIPLE = 32
 # platform each one re-imports torch, deepspeed and ComfyUI, which costs far more than
 # mapping a small dataset. DIFFUSION_PIPE_NUM_PROC overrides the default; 1 maps in-process.
 NUM_PROC = int(os.environ.get('DIFFUSION_PIPE_NUM_PROC', 0)) or min(8, os.cpu_count())
+# Batches of a table a caching worker takes in a row (see _map_and_cache).
+TABLE_RUN_BATCHES = 8
 ROUND_DECIMAL_DIGITS = 3
 # Threads per metadata map process that read media headers and caption files. On network storage
 # the scan waits on a round trip per open, and many at once make it several times faster: with
@@ -810,7 +812,11 @@ def _map_and_cache(dataset, map_fn, cache_dir, cache_file_prefix='', new_fingerp
     if pool:
         # The workers keep taking batches however far this process is behind writing the rows
         # they return, and the rows wait in memory: bound how many batches are out at once.
-        window = threading.Semaphore(2 * NUM_PROC)
+        # A table's rows are handed to a worker several batches at a time: one batch at a time spreads the rows of a
+        # Parquet row group over every worker, and each decodes the whole group for its few rows.
+        table_run = TABLE_RUN_BATCHES if 'image_spec' in dataset.column_names and len(dataset) and \
+            table_source.is_table_file(dataset[0]['image_spec'][0]) else 1
+        window = threading.Semaphore(2 * NUM_PROC * table_run)
 
         def limited():
             for batch in batches:
@@ -820,7 +826,7 @@ def _map_and_cache(dataset, map_fn, cache_dir, cache_file_prefix='', new_fingerp
                     if stop.is_set():
                         return
                 yield batch
-        map_iter = pool.imap(wrapper, limited())
+        map_iter = pool.imap(wrapper, limited(), chunksize=table_run)
     else:
         map_iter = map(wrapper, batches)
     # Counted in files, which is what a user asks about: a file's captions are rows of their own.
@@ -1396,6 +1402,8 @@ class SizeBucketDataset:
         self.in_table_order = is_table_directory(directory_config)
         if not self.in_table_order:
             metadata_dataset = shuffle_in_memory(metadata_dataset, seed)
+        else:
+            table_source.warn_if_interleaved(str(directory_config['path']), metadata_dataset['image_spec'])
         self.metadata_dataset = metadata_dataset
         self.directory_config = directory_config
         self.size_bucket = size_bucket
@@ -3727,7 +3735,12 @@ class DirectoryDataset:
                 # A tar member is read under its tar's lock, from extractfile to close.
                 with lock:
                     if in_table:
-                        filepath_or_file = table_source.open_member(image_spec)
+                        try:
+                            filepath_or_file = table_source.open_member(image_spec)
+                        except Exception as e:
+                            # A cell with no bytes is skipped like a file that cannot be opened.
+                            logger.warning(f'Media file {image_file} could not be opened. Skipping. The exception was: {e}')
+                            return empty_return
                     elif tar_f is None:
                         filepath_or_file = str(image_file)
                     else:
@@ -3808,12 +3821,13 @@ class DirectoryDataset:
         if '_width' not in example:
             return None
         width, height = example['_width'][0], example['_height'][0]
-        if width is None or height is None or width <= 0 or height <= 0:
+        # Written as not (x > 0): a missing number from pandas is NaN, which compares False with everything.
+        if width is None or height is None or not (width > 0 and height > 0):
             return None
         if image_file.suffix not in VIDEO_EXTENSIONS:
             return int(width), int(height), 1
         source_frames, source_fps = example['_frames'][0], example['_fps'][0]
-        if source_frames is None or source_fps is None or source_fps <= 0:
+        if source_frames is None or source_fps is None or not (source_fps > 0) or source_frames != source_frames:
             return None
         assert self.framerate is not None, "Need model framerate but don't have it. This shouldn't happen. Is the framerate attribute on the model set?"
         return int(width), int(height), int(source_frames * self.framerate / source_fps)
