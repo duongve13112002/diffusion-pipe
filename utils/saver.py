@@ -13,6 +13,7 @@ from utils.common import all_ok, fsync_dir, is_main_process, torch_save_atomic, 
 from utils import memory_partition
 from utils.dora import saved_key, saved_value
 from utils.ema import EMA_SUBDIR, save_ema_checkpoint
+from utils.zero_engine import gathered
 
 
 def convert_state_dict_dtype(state_dict, dtype, keep_float32=()):
@@ -270,6 +271,8 @@ class Saver:
         self.train_dataloader = train_dataloader
         self.model_engine = model_engine
         self.pipeline_model = pipeline_model
+        # ZeRO-3 shards the parameters: they are read one at a time while gathered, by every rank.
+        self.gathers_parameters = bool(getattr(model_engine, 'zero_optimization_partition_weights', lambda: False)())
         if is_main_process():
             remove_unpublished_saves(self.save_root)
 
@@ -303,12 +306,13 @@ class Saver:
         all_ok(error)
 
         error = None
-        if dp_id == 0:
+        if dp_id == 0 or self.gathers_parameters:
             try:
                 partial_state_dict = collect()
-                if 'save_dtype' in self.config:
-                    convert_state_dict_dtype(partial_state_dict, self.config['save_dtype'], getattr(self.model, 'save_float32_prefixes', ()))
-                torch_save_atomic(partial_state_dict, tmp_dir / f'state_dict_{stage_id}.bin')
+                if dp_id == 0:
+                    if 'save_dtype' in self.config:
+                        convert_state_dict_dtype(partial_state_dict, self.config['save_dtype'], getattr(self.model, 'save_float32_prefixes', ()))
+                    torch_save_atomic(partial_state_dict, tmp_dir / f'state_dict_{stage_id}.bin')
             except Exception as e:
                 error = e
         all_ok(error)
@@ -327,6 +331,16 @@ class Saver:
                 error = e
         all_ok(error)
 
+    def _read(self, p, read):
+        """read(p) on the weights of `p`. With ZeRO-3 every rank gathers it (a collective, the same parameter on all
+        of them) and only data-parallel rank 0 reads and keeps a copy, as the gathered storage is released after."""
+        if not self.gathers_parameters:
+            return read(p)
+        with gathered([p]):
+            if self.model_engine.grid.get_data_parallel_rank() != 0:
+                return None
+            return read(p).detach().to('cpu', copy=True)
+
     def save_adapter(self, name, ema=False):
         def collect():
             partial_state_dict = {}
@@ -337,9 +351,10 @@ class Saver:
                         continue
                     # TODO: maybe this needs to change if we ever have non-lora adapters?
                     key = p.original_name.replace('.default', '').replace('.modules_to_save', '')
-                    value = self.ema.averaged(key, p) if ema else p.detach()
-                    # DoRA's magnitude vector goes by the name and shape ComfyUI and kohya read.
-                    partial_state_dict[saved_key(key)] = saved_value(key, value)
+                    value = self._read(p, (lambda p: self.ema.averaged(key, p)) if ema else (lambda p: p.detach()))
+                    if value is not None:
+                        # DoRA's magnitude vector goes by the name and shape ComfyUI and kohya read.
+                        partial_state_dict[saved_key(key)] = saved_value(key, value)
             return partial_state_dict
         self._save(name, ema, collect, self.model.save_adapter)
 
@@ -347,9 +362,12 @@ class Saver:
         def collect():
             # With BF16_Optimizer, we get pickle errors unless we do p.detach(). I have no idea why.
             if ema:
-                return {p.original_name: self.ema.averaged(p.original_name, p)
-                        for p in self.pipeline_model.parameters() if hasattr(p, 'original_name')}
-            return {p.original_name: p.detach() for p in self.pipeline_model.parameters() if hasattr(p, 'original_name')}
+                values = {p.original_name: self._read(p, lambda p: self.ema.averaged(p.original_name, p))
+                          for p in self.pipeline_model.parameters() if hasattr(p, 'original_name')}
+            else:
+                values = {p.original_name: self._read(p, lambda p: p.detach())
+                          for p in self.pipeline_model.parameters() if hasattr(p, 'original_name')}
+            return {name: value for name, value in values.items() if value is not None}
         self._save(name, ema, collect, self.model.save_model)
 
     def save_model(self, name):

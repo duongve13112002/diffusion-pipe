@@ -48,10 +48,12 @@ from utils.weight_decay_target import (WeightDecayTarget, apply_weight_decay_tar
 from utils.lr_schedule import create_lr_scheduler, validate_min_ratio
 from utils.stream_loss import refuse_stream_loss_off_moss
 from utils import model_teacher
-from utils.checkpoint_layout import check_checkpoint_files, check_checkpoint_layers, shift_checkpoint_layers
+from utils import zero_engine
+from utils.checkpoint_layout import (check_checkpoint_files, check_checkpoint_layers, check_zero_checkpoint_files,
+                                     shift_checkpoint_layers)
 from utils.lora_plus import NAME as LORA_PLUS, apply_lora_plus_config_defaults, lora_plus_active, split_lora_plus_groups
 from utils.param_groups import check_resumed_param_groups, group_names, split_2d_param_groups
-from utils.ema import ParameterEMA, apply_ema_config_defaults, load_ema_checkpoint, load_ema_weights
+from utils.ema import GatheredParameterEMA, ParameterEMA, apply_ema_config_defaults, load_ema_checkpoint, load_ema_weights
 from utils.optimizer_factory import resolve_optimizer_class
 from utils.step_stats import LossAverage, StepStats, step_timing
 from utils.pipeline_optim import (DummyOptimizer, check_pipeline_optimizer, check_prodigy_learning_rates,
@@ -229,6 +231,8 @@ def set_config_defaults(config):
     # [fp8_training]: fp8 GEMMs (and optionally attention) through Transformer Engine (utils/fp8_training.py).
     fp8_training.apply_fp8_training_config_defaults(config)
     config.setdefault('x_axis_examples', False)
+    # [zero] stage = 2 or 3: DeepSpeed ZeRO (utils/zero_engine.py). Last: it ignores what the others set up and cannot work with.
+    zero_engine.apply_zero_config_defaults(config)
 
 
 def print_model_info(model):
@@ -466,8 +470,12 @@ if __name__ == '__main__':
             try:
                 if resume_from_checkpoint:
                     run_dir, resume_tag = common.resume_run_dir(config['output_dir'], resume_from_checkpoint)
-                    check_checkpoint_files(run_dir, resume_tag, config['pipeline_stages'],
-                                           loads_optimizer=not args.reset_optimizer)
+                    if zero_engine.zero_stage(config):
+                        check_zero_checkpoint_files(run_dir, resume_tag, zero_engine.zero_stage(config),
+                                                    dist.get_world_size(), loads_optimizer=not args.reset_optimizer)
+                    else:
+                        check_checkpoint_files(run_dir, resume_tag, config['pipeline_stages'],
+                                               loads_optimizer=not args.reset_optimizer)
                 else:
                     run_dir = os.path.join(config['output_dir'], datetime.now(timezone.utc).strftime('%Y%m%d_%H-%M-%S'))
                 run_dir_container[0] = (run_dir, resume_tag, None)
@@ -631,6 +639,13 @@ if __name__ == '__main__':
         'gradient_clipping': 0. if gradient_release else config.get('gradient_clipping', 1.0),
         'steps_per_print': config.get('steps_per_print', 1),
     }
+    zero = zero_engine.zero_stage(config)
+    if zero:
+        ds_config['zero_optimization'] = zero_engine.zero_optimization_config(config['zero'])
+        # The optimizers ZeRO shards are the elementwise ones (zero_engine.ELEMENTWISE_OPTIMIZERS); DeepSpeed only
+        # knows its own by name.
+        ds_config['zero_allow_untested_optimizer'] = True
+        ds_config['communication_data_type'] = zero_engine.communication_data_type(config)
     caching_batch_size = config.get('caching_batch_size', 1)
     dataset_manager = dataset_util.DatasetManager(model, regenerate_cache=regenerate_cache, trust_cache=args.trust_cache, caching_batch_size=caching_batch_size, keep_models_loaded=args.test_sample,
                                                   multi_node=config['multi_node_caching'], write_queue_mb=config['caching_write_queue_mb'],
@@ -893,7 +908,7 @@ if __name__ == '__main__':
 
     layers = model.to_layers()
     layer_shift = None
-    if resume_from_checkpoint:
+    if resume_from_checkpoint and not zero_engine.zero_stage(config):
         # As soon as the layers exist, before DeepSpeed builds the engine and the optimizer. Every
         # rank reads the checkpoint's file list; one failing (a volume error) stops all.
         error = None
@@ -956,7 +971,10 @@ if __name__ == '__main__':
     )
     model.pipeline_model = pipeline_model
     nan_check = None
-    if args.nan_check:
+    if args.nan_check and zero:
+        warn_ignored('--nan_check is ignored with [zero]: it reads each parameter\'s gradient and weights, which ZeRO '
+                     'keeps as shards (and, with stage 3, empty between layers).')
+    elif args.nan_check:
         from utils.nan_check import NanCheck
         nan_check = NanCheck(pipeline_model, model, get_rank())
         if is_main_process():
@@ -966,15 +984,19 @@ if __name__ == '__main__':
     if config['compile']:
         pipeline_model.compile(dynamic=True)
 
-    model_engine, optimizer, _, _ = deepspeed.initialize(
-        args=args,
-        model=pipeline_model,
-        config=ds_config,
-    )
-    # Newer Deepspeed versions fail when pipeline_stages>1 because of a check on this field which defaults to False. But, pipeline
-    # parallelism has always relied on "Torch-style" backward(), so I think this is an oversight by Deepspeed devs and it's safe
-    # to force this to True to get it to work.
-    model_engine._support_torch_style_backward = True
+    if zero:
+        # Built where the optimizer is (below): a ZeRO engine shards the parameters and the optimizer's state as it is made.
+        model_engine = None
+    else:
+        model_engine, optimizer, _, _ = deepspeed.initialize(
+            args=args,
+            model=pipeline_model,
+            config=ds_config,
+        )
+        # Newer Deepspeed versions fail when pipeline_stages>1 because of a check on this field which defaults to False. But, pipeline
+        # parallelism has always relied on "Torch-style" backward(), so I think this is an oversight by Deepspeed devs and it's safe
+        # to force this to True to get it to work.
+        model_engine._support_torch_style_backward = True
     teacher_pipeline = None
     if teacher is not None and num_stages > 1:
         # The teacher's layers over the same stages. 'uniform' and a manual split are the student's own (the same
@@ -1000,12 +1022,12 @@ if __name__ == '__main__':
         teacher_engine, *_ = deepspeed.initialize(args=args, model=teacher_module, config=dict(ds_config))
         teacher_engine._support_torch_style_backward = True
         # The other stages' layers were only held to be partitioned; the engine's own stage is on its GPU.
-        model_teacher.release_foreign_weights(teacher_layers, teacher_engine.module, protect=model_engine.module)
+        model_teacher.release_foreign_weights(teacher_layers, teacher_engine.module, protect=pipeline_model)
         teacher_module._layer_specs = []
         teacher.layers = None
         del teacher_module, teacher_layers
         teacher_pipeline = model_teacher.TeacherPipeline(
-            teacher, teacher_engine, protect=model_engine.module,
+            teacher, teacher_engine, protect=pipeline_model,
             hooks=model_teacher.label_hooks_for(model, own_teacher=teacher_config is None))
         gc.collect()
     # Read by the engine step in utils/patches.py.
@@ -1026,7 +1048,8 @@ if __name__ == '__main__':
             print(f'Loss scale on (float16 compute): starts at {loss_scaler.scale:g}, halves on a gradient that '
                   f'overflows, doubles after {loss_scaler.growth_interval} clean steps')
     startup_timing.mark('pipeline layers and DeepSpeed engine')
-    global_batch_size = model_engine.train_micro_batch_size_per_gpu() * model_engine.gradient_accumulation_steps() * model_engine.grid.get_data_parallel_world_size()
+    global_batch_size = (ds_config['train_micro_batch_size_per_gpu'] * ds_config['gradient_accumulation_steps']
+                         * pipeline_model.mpu().get_data_parallel_world_size())
     print(f'Global batch size = {global_batch_size}')
 
     if args.test_sample:
@@ -1192,11 +1215,16 @@ if __name__ == '__main__':
     # get_param_groups check) must stop the other stages too, not leave them waiting.
     error = None
     try:
-        model_engine._configure_optimizer(get_optimizer, parameters_to_train)
+        if zero:
+            model_engine = zero_engine.create_engine(args, pipeline_model, ds_config, get_optimizer, parameters_to_train)
+        else:
+            model_engine._configure_optimizer(get_optimizer, parameters_to_train)
     except Exception as e:
         error = e
     all_ok(error)
-    optimizer = model_engine.optimizer
+    # With ZeRO the engine's optimizer is DeepSpeed's sharding wrapper; the schedulers and the param-group edits below
+    # work on the optimizer it wraps, whose groups the wrapper steps with.
+    optimizer = model_engine.optimizer.optimizer if zero else model_engine.optimizer
     check_prodigy_learning_rates(optimizer, config['optimizer']['type'].lower(),
                                  config['optimizer'].get('gradient_release', False), config['pipeline_stages'])
 
@@ -1223,7 +1251,8 @@ if __name__ == '__main__':
     # Unsure if really needed. The trained weights are the adapter's when there is one: an fp32
     # adapter keeps its gradients in fp32 through the data-parallel all-reduce.
     communication_data_type = config['adapter']['dtype'] if 'adapter' in config else config['model']['dtype']
-    model_engine.communication_data_type = communication_data_type
+    if not zero:
+        model_engine.communication_data_type = communication_data_type
     model.free_unused_text_encoder(model_engine)
 
     train_dataloader = dataset_util.PipelineDataLoader(
@@ -1302,9 +1331,10 @@ if __name__ == '__main__':
         param_groups = optimizer.param_groups.copy()
         names_before = group_names(optimizer.param_groups)
         # Before the load, whose optimizer state of another split fails with an error that does not say why.
-        memory_partition.check_resumed_partition(
-            memory_partition.read_saved_parts(run_dir, resume_tag), getattr(model_engine.module, 'parts', None),
-            args.reset_optimizer)
+        if not zero:
+            memory_partition.check_resumed_partition(
+                memory_partition.read_saved_parts(run_dir, resume_tag), getattr(model_engine.module, 'parts', None),
+                args.reset_optimizer)
         try:
             load_path, client_state = model_engine.load_checkpoint(
                 run_dir,
@@ -1379,11 +1409,19 @@ if __name__ == '__main__':
         # restored the weights. Only data-parallel rank 0 of each stage keeps the average: the
         # replicas hold identical weights and only those ranks save.
         holds_ema = model_engine.grid.get_data_parallel_rank() == 0
-        ema = ParameterEMA(
-            pipeline_model.named_parameters() if holds_ema else [],
-            config['ema_decay'], config['ema_update_every'], config['ema_start_step'],
-            config['ema_device'], is_adapter=is_adapter, dtype=config['ema_dtype'],
-        )
+        if zero == 3:
+            # The parameters are sharded: every rank walks them all and gathers each; one rank holds the average.
+            ema = GatheredParameterEMA(
+                pipeline_model.named_parameters(), holds_ema,
+                config['ema_decay'], config['ema_update_every'], config['ema_start_step'],
+                config['ema_device'], is_adapter=is_adapter, dtype=config['ema_dtype'],
+            )
+        else:
+            ema = ParameterEMA(
+                pipeline_model.named_parameters() if holds_ema else [],
+                config['ema_decay'], config['ema_update_every'], config['ema_start_step'],
+                config['ema_device'], is_adapter=is_adapter, dtype=config['ema_dtype'],
+            )
         if resume_from_checkpoint:
             tag = resume_tag
             found, missing = load_ema_checkpoint(ema, run_dir, tag)
@@ -1406,6 +1444,8 @@ if __name__ == '__main__':
             if holds_ema:
                 print(f'EMA (stage {model_engine.grid.get_pipe_parallel_rank()}): all {loaded} tensors start '
                       f'from {config["ema_init_path"]}')
+        if zero == 3:
+            ema.sync()
         if holds_ema:
             print(f'EMA (stage {model_engine.grid.get_pipe_parallel_rank()}): {len(ema)} tensors, '
                   f'{ema.num_bytes() / 1024**3:.2f} GB {config["ema_dtype"]} on {ema.device}, decay {config["ema_decay"]}, '

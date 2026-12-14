@@ -14,6 +14,7 @@ import torch.multiprocessing as mp
 WIDTH = 8
 LAYERS = 4
 WORLD = 2
+EMA_DECAY = 0.9
 
 
 def build_layers(frozen_base=False, adapter=False, dtype=torch.float32):
@@ -67,13 +68,17 @@ def reference(case):
     model = torch.nn.Sequential(*layers)
     params = [p for p in model.parameters() if p.requires_grad]
     optimizer = make_optimizer(case['optimizer'])(params)
+    shadow = {name: p.detach().clone() for name, p in model.named_parameters() if p.requires_grad}
     for step in range(case['steps']):
         optimizer.zero_grad()
         for rank in range(WORLD):
             for x, y in micro_batches(rank, case['gas'], step):
                 (loss_fn(model(x), y) / (case['gas'] * WORLD)).backward()
         optimizer.step()
-    return {name: p.detach().tolist() for name, p in model.named_parameters()}
+        for name, p in model.named_parameters():
+            if name in shadow:
+                shadow[name].lerp_(p.detach(), 1 - EMA_DECAY)
+    return {name: p.detach().tolist() for name, p in model.named_parameters()}, {n: t.tolist() for n, t in shadow.items()}
 
 
 def worker(rank, case, init_file, out_dir):
@@ -89,6 +94,8 @@ def worker(rank, case, init_file, out_dir):
 
     pipe = PipelineModule(layers=build_layers(case['frozen_base'], case['adapter'], case['dtype']), num_stages=1, loss_fn=loss_fn,
                           partition_method='uniform')
+    for name, p in pipe.named_parameters():
+        p.original_name = name
     trainable = [p for p in pipe.parameters() if p.requires_grad]
     config = {'train_micro_batch_size_per_gpu': 2, 'gradient_accumulation_steps': case['gas'], 'gradient_clipping': 0.0,
               'steps_per_print': 10**9, 'zero_allow_untested_optimizer': True,
@@ -96,6 +103,14 @@ def worker(rank, case, init_file, out_dir):
     engine = ZeroEngine(args=None, model=pipe, optimizer=make_optimizer(case['optimizer']), model_parameters=trainable,
                         config=config, config_class=DeepSpeedConfig(config, None), mpu=None, dist_init_required=False)
     engine._support_torch_style_backward = True
+    ema = None
+    if case.get('ema'):
+        from utils.ema import GatheredParameterEMA, ParameterEMA
+        named = list(pipe.named_parameters())
+        if case['stage'] == 3:
+            ema = GatheredParameterEMA(named, rank == 0, EMA_DECAY)
+        else:
+            ema = ParameterEMA(named if rank == 0 else [], EMA_DECAY)
     losses = []
     first = 0
     if case.get('resume_from'):
@@ -104,6 +119,8 @@ def worker(rank, case, init_file, out_dir):
         first = client_state['step']
     for step in range(first, case['steps']):
         losses.append(engine.train_batch(iter(micro_batches(rank, case['gas'], step))).item())
+        if ema is not None:
+            ema.update(step + 1)
         if case.get('save_to') and step + 1 == case['save_at']:
             engine.save_checkpoint(case['save_to'], tag='ckpt', client_state={'step': step + 1},
                                    exclude_frozen_parameters=True)
@@ -115,8 +132,17 @@ def worker(rank, case, init_file, out_dir):
     for name, p in pipe.named_parameters():
         with gathered([p]):
             weights[name] = p.detach().float().tolist()
+    result = {'weights': weights, 'losses': losses}
+    if ema is not None:
+        result['ema'] = {k: v.tolist() for k, v in ema.shadow.items()}
+    if case.get('collect'):
+        from types import SimpleNamespace
+        from utils.saver import Saver
+        saver = SimpleNamespace(gathers_parameters=case['stage'] == 3, model_engine=engine)
+        result['collected'] = {name: None if (v := Saver._read(saver, p, lambda p: p.detach())) is None else v.float().tolist()
+                               for name, p in pipe.named_parameters()}
     with open(f'{out_dir}/{rank}.json', 'w') as f:
-        json.dump({'weights': weights, 'losses': losses}, f)
+        json.dump(result, f)
 
 
 def run(tmp_path, **case):
@@ -137,7 +163,7 @@ def assert_same_weights(got, expected, atol):
 @pytest.mark.parametrize('optimizer, gas', [('sgd', 1), ('adamw', 2)])
 def test_every_rank_trains_the_weights_one_process_trains_on_the_mean_gradient(tmp_path, stage, optimizer, gas):
     case, results = run(tmp_path, stage=stage, optimizer=optimizer, gas=gas)
-    expected = reference(case)
+    expected, _ = reference(case)
     for result in results:
         assert_same_weights(result['weights'], expected, atol=1e-5)
     assert results[0]['losses'] == pytest.approx(results[1]['losses'])
@@ -146,7 +172,7 @@ def test_every_rank_trains_the_weights_one_process_trains_on_the_mean_gradient(t
 @pytest.mark.parametrize('stage', [2, 3])
 def test_a_frozen_base_with_a_trained_adapter(tmp_path, stage):
     case, results = run(tmp_path, stage=stage, frozen_base=True, adapter=True, gas=2)
-    expected = reference(case)
+    expected, _ = reference(case)
     for result in results:
         assert_same_weights(result['weights'], expected, atol=1e-5)
 
@@ -155,7 +181,7 @@ def test_a_frozen_base_with_a_trained_adapter(tmp_path, stage):
 def test_a_bfloat16_base_with_a_float32_adapter(tmp_path, stage):
     """The usual LoRA run: the base weights are bfloat16 and the trained matrices float32."""
     case, results = run(tmp_path, stage=stage, frozen_base=True, adapter=True, gas=2, dtype='bfloat16')
-    expected = reference(case)
+    expected, _ = reference(case)
     for result in results:
         assert_same_weights(result['weights'], expected, atol=2e-2)
 
@@ -175,3 +201,22 @@ def test_a_resumed_run_ends_where_the_uninterrupted_run_ends(tmp_path, stage):
         assert_same_weights(b['weights'], a['weights'], atol=1e-6)
     assert any(name.endswith('optim_states.pt') for name in files), files
     print('checkpoint files', stage, files)
+
+
+@pytest.mark.parametrize('stage', [2, 3])
+def test_the_average_follows_the_weights_whether_or_not_they_are_sharded(tmp_path, stage):
+    case, results = run(tmp_path, stage=stage, frozen_base=True, adapter=True, gas=2, ema=True)
+    _, expected = reference(case)
+    assert results[1].get('ema', {}) == {}
+    assert sorted(results[0]['ema']) == sorted(expected)
+    for name, value in expected.items():
+        assert torch.allclose(torch.tensor(results[0]['ema'][name]), torch.tensor(value), atol=1e-5), name
+
+
+@pytest.mark.parametrize('stage', [2, 3])
+def test_a_save_reads_every_weight_on_data_parallel_rank_zero_only(tmp_path, stage):
+    case, results = run(tmp_path, stage=stage, collect=True)
+    expected, _ = reference(case)
+    assert_same_weights(results[0]['collected'], expected, atol=1e-5)
+    if stage == 3:
+        assert all(value is None for value in results[1]['collected'].values())

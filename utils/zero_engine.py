@@ -81,6 +81,16 @@ class ZeroEngine(DeepSpeedEngine):
     def reset_activation_shape(self):
         pass
 
+    def _take_model_step(self, *args, **kwargs):
+        # The ZeRO optimizer reduces, clips (gradient_clipping of the config) and steps the shards itself, so the
+        # step that reads each parameter's .grad (utils/patches.py: the non-finite guard, the loss scaler, the
+        # measured norm) has nothing to read here. The norm it computed is the one for the log.
+        from utils.patches import _take_model_step as deepspeed_take_model_step
+        deepspeed_take_model_step(self, *args, **kwargs)
+        norm = getattr(self.optimizer, '_global_grad_norm', None)
+        if getattr(self, 'measure_grad_norm', False) and norm is not None:
+            self.last_grad_norm = torch.as_tensor([float(norm)])
+
     def _load_micro_batch(self, batch):
         """(inputs, labels) of one micro batch on this rank's device, as PipelineEngine's LoadMicroBatch does."""
         features, labels = batch
@@ -222,6 +232,13 @@ def apply_zero_config_defaults(config):
         config['log_update_norm'] = False
 
 
+def communication_data_type(config):
+    """DeepSpeed's name for the dtype the gradients are reduced in: that of the trained weights (the adapter's when
+    there is one), float32 for anything else."""
+    dtype = str(config['adapter']['dtype'] if 'adapter' in config else config['model']['dtype'])
+    return {'bfloat16': 'bf16', 'float16': 'fp16'}.get(dtype.replace('torch.', ''), 'fp32')
+
+
 def zero_optimization_config(table):
     """The DeepSpeed `zero_optimization` section of a validated [zero] table."""
     mb = 1024 * 1024
@@ -236,3 +253,12 @@ def zero_optimization_config(table):
         section['stage3_prefetch_bucket_size'] = int(table['prefetch_bucket_size_mb'] * mb)
         section['stage3_param_persistence_threshold'] = table['param_persistence_threshold']
     return section
+
+
+def create_engine(args, module, ds_config, optimizer, parameters):
+    """The ZeroEngine over `module` (a one-stage pipeline module). `optimizer` is train.py's get_optimizer: the engine
+    calls it on `parameters` before it shards them (building the optimizer first and partitioning after is the one
+    order DeepSpeed supports for stage 3)."""
+    from deepspeed.runtime.config import DeepSpeedConfig
+    return ZeroEngine(args=args, model=module, optimizer=optimizer, model_parameters=parameters, config=ds_config,
+                      config_class=DeepSpeedConfig(ds_config, None), mpu=None, dist_init_required=False)
