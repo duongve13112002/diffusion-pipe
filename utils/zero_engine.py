@@ -242,6 +242,11 @@ def apply_zero_config_defaults(config):
             warn_ignored(f'[fp8_training] cache_frozen_weights is ignored with [{KEY}] stage 3: the weights are '
                          'gathered for each layer and released after it.')
             fp8['cache_frozen_weights'] = False
+    if stage == 3 and 'ema_decay' in config and config.get('ema_device') == 'gpu':
+        warn_ignored(f'ema_device = "gpu" is ignored with [{KEY}] stage 3: the average is kept whole by one GPU, which '
+                     'for a full fine-tune is a copy of the whole model there, and the weights are sharded to avoid '
+                     'that. The average lives on the CPU (ema_device = "cpu").')
+        config['ema_device'] = 'cpu'
     if config.get('log_update_norm'):
         warn_ignored(f'log_update_norm is ignored with [{KEY}]: the size of the step is not read from sharded weights.')
         config['log_update_norm'] = False
