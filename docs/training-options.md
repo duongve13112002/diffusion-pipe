@@ -1,4 +1,4 @@
-# Training options: step guard, weight decay target, LoRA+, cosine floor, distillation
+# Training options: step guard, weight decay target, LoRA+, cosine floor, distillation, ZeRO
 
 Five opt-in settings ported from KohakuMossTrainer. Four work for every model; distillation is
 MOSS-Image's. All are off unless the config turns them on, so a config that does not mention them trains
@@ -13,6 +13,7 @@ exactly as before. Where each came from, and what was decided along the way, is 
 | [`lr_scheduler_min_ratio`](#cosine-and-linear-floor) | top level | all | all |
 | [`[teacher]`](#distillation-toward-the-starting-model-moss-image) | top level table | MOSS-Image | LoRA, LoKr, OPLoRA, full fine-tune |
 | [`[teacher]`](#distillation-toward-a-teacher-every-other-model) | top level table | every other model | LoRA, LoKr, DoRA, OPLoRA, full fine-tune |
+| [`[zero]`](#zero-2-and-zero-3) | top level table | all (the standard training path) | full fine-tune, LoRA, OPLoRA, LoKr, DoRA |
 
 Each setting is written to run the same on one GPU, several GPUs and several nodes, and the CPU tests
 cover the single-process and the data-parallel cases with a real DeepSpeed engine. None of it has been run
@@ -257,3 +258,66 @@ the checkpointing options to the module instead of the DeepSpeed config.
 `test/test_pipeline_stage_grads.py` pins the first rule for the models that needed it and the tie itself;
 `test/test_pipeline_engine.py` runs the second in real DeepSpeed process groups (a dropped tensor, a tensor the last stage
 ignores).
+
+
+## ZeRO-2 and ZeRO-3
+
+DeepSpeed's ZeRO shards the training state across the data-parallel GPUs: stage 2 shards the gradients and the
+optimizer state (every GPU still holds all the weights), stage 3 the weights too (each layer is gathered just
+before it runs and released after). It is for models too big for one GPU that you would rather not cut into pipeline
+stages, and for runs where the optimizer state is what does not fit (a full fine-tune with AdamW keeps 8 bytes of
+state per parameter next to the weights and the gradients).
+
+```toml
+pipeline_stages = 1          # ZeRO and pipeline parallelism exclude each other: every GPU is a data-parallel rank
+
+[zero]
+stage = 3                    # 2 or 3
+# overlap_comm = true                  # reduce the gradients while the backward pass runs
+# reduce_bucket_size_mb = 200          # MB moved by one gradient reduction
+# allgather_bucket_size_mb = 200
+# prefetch_bucket_size_mb = 100        # stage 3: parameters fetched ahead of the layer that needs them
+# param_persistence_threshold = 10000  # stage 3: parameters with fewer elements stay whole on every GPU
+```
+
+Launch it as always, `deepspeed --num_gpus N train.py --deepspeed --config ...` (or `--hostfile` across nodes). It
+works for every model that trains through `train.py`, with a LoRA, LoKr, DoRA or any other adapter and with a full
+fine-tune, with `[fp8_training]`, activation checkpointing, FlashAttention, EMA, evaluation, `[teacher]`
+distillation, cached or on-the-fly text and latents, and on one GPU, several GPUs and several nodes. The gradients
+are reduced in the dtype of the trained weights (the adapter's, or the model's for a full fine-tune), and the
+optimizer steps float32 master copies of them, so a bfloat16 full fine-tune accumulates its updates more precisely
+than the same run without ZeRO.
+
+`tools/zero_smoke_test.py` checks that it works on your machine in a few minutes, with random weights and no dataset:
+it trains the same small model without ZeRO and with stage 2 and 3, compares the losses and weights, resumes from a
+checkpoint, and prints the peak GPU memory of each. `deepspeed --num_gpus 2 tools/zero_smoke_test.py` (add `--full`
+for a full fine-tune, `--width` / `--layers` for a bigger model, `--hostfile hostfile --scratch <shared dir>` across
+nodes).
+
+What it needs, and what it does with what cannot work:
+
+| | |
+| --- | --- |
+| `pipeline_stages` | must be 1 (refused otherwise). |
+| `[optimizer] type` | `adamw`, `adamw_optimi`, `sgd`, `adamw8bit`, `adamw8bitkahan` or `lion`: ZeRO hands the optimizer slices of the flattened gradients, so a step that needs a parameter's shape or norm (Muon / `genericoptim`, `automagic`, `stableadamw`, Adafactor-like statistics, Prodigy) is refused with the list. `gradient_release` is refused too. |
+| float16 compute (`loss_scale`) | refused: the loss scaler unscales whole parameters. Use bfloat16. |
+| `blocks_to_swap` | ignored with a warning (ZeRO shards the weights across the GPUs instead). |
+| `skip_nonfinite_steps`, `log_update_norm`, `[outlier_decay]`, `weight_decay_target` / `weight_decay_to_one`, `[adapter] oplora` | ignored with a warning: they read or edit the weights, which ZeRO keeps as shards of a float32 copy. |
+| `--nan_check` | ignored with a warning. |
+| `[fp8_training]` | kept: the fp8 GEMMs and attention quantize from the weights in place at each call, in both stages. Stage 3 ignores `weights = 'direct'` and `cache_frozen_weights` with a warning (the weights are gathered layer by layer). |
+| `[teacher]` | works. Every GPU holds the whole frozen teacher (it is not sharded). With stage 3 a teacher that shares parameters with the student (a text encoder both run) is refused with the reason; use stage 2. |
+| EMA | works. Stage 2 keeps it as before (on data-parallel rank 0). Stage 3 gathers each trained parameter, one at a time, to update it (a synchronous all-gather of the trained weights per update): raise `ema_update_every` to make it rarer. |
+
+Saves. The model and adapter exports (`epochN/`, `stepN/`, `ema/`) are the same files whatever the mode: stage 3
+gathers each weight on the way out, one at a time. The training checkpoint (what `--resume_from_checkpoint` reads)
+is DeepSpeed's own ZeRO checkpoint (`mp_rank_00_model_states.pt`, one `zero_pp_rank_<n>_..._optim_states.pt` per
+GPU), so a checkpoint can only be resumed in the same mode: a ZeRO checkpoint with the same `[zero]` stage and the same
+number of GPUs (the optimizer state is sharded by GPU; `--reset_optimizer` resumes the weights on another count with
+stage 2), not one saved without `[zero]` or with another stage count, and the other way round. A resume is checked
+before the datasets are cached and the model loads, and says why it cannot. To change mode, train from the exported
+model (`transformer_path`, or `[adapter] init_from_existing`).
+
+Tested on the CPU with real gloo process groups (2 ranks, both stages): the weights after a few steps equal one
+process trained on the mean gradient, with a frozen bfloat16 base and a float32 adapter, with a bfloat16 full
+fine-tune, with gradient accumulation, with activation checkpointing (reentrant and not), the EMA, the save gather,
+evaluation, and a resume from a checkpoint. Not run on a GPU yet: `tools/zero_smoke_test.py` is how you check one.
