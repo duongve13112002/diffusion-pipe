@@ -27,6 +27,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image
+from utils.table_source import open_media
 from tqdm import tqdm
 
 import comfy.latent_formats
@@ -104,7 +105,7 @@ def center_crop(image, height, width):
 
 def load_image(path):
     """[1, 3, H, W] in 0..1, decoded as the dataset decodes the same file (convert_to_rgb)."""
-    with Image.open(path) as img:
+    with Image.open(open_media(path)) as img:
         img = convert_to_rgb(img)
         array = np.array(img).astype(np.float32) / 255.0
     return torch.from_numpy(array).permute(2, 0, 1)[None]

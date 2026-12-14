@@ -61,6 +61,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 # win the name wherever it sits on sys.path ("No module named 'utils.dataset'"). Importing a
 # light module from ours first pins it in sys.modules, as models/base.py does.
 import utils.captions  # noqa: E402,F401
+from utils.table_source import is_cell_ref  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'submodules' / 'ComfyUI'))
 
 LEGACY_COLUMNS = {'image_spec', 'mask_file', 'caption', 'ar_bucket', 'size_bucket', 'is_video'}
@@ -160,7 +161,8 @@ def missing_files(snapshot, threads=32, batch_size=10000):
     def paths(rows):
         for spec, mask in zip(rows['image_spec'], rows['mask_file']):
             yield spec[0] or spec[1]
-            if mask:
+            # A table's mask is a cell of the table file (utils/table_source.py), yielded above.
+            if mask and not is_cell_ref(mask):
                 yield mask
 
     gone = []
@@ -207,7 +209,7 @@ def check_snapshot(plan, snapshot, sample, header_sample, seed=0, check_all=Fals
         location = Path(tar_file) if tar_file else Path(image_file)
         if not location.exists():
             return str(location)
-        if row['mask_file'] and not Path(row['mask_file']).exists():
+        if row['mask_file'] and not is_cell_ref(row['mask_file']) and not Path(row['mask_file']).exists():
             return row['mask_file']
         return None
 

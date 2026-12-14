@@ -223,6 +223,34 @@ num_repeats = 1
 # path = '/home/anon/data/images/something_else'
 # num_repeats = 5
 
+# A dataset stored as Parquet or Arrow tables instead of a folder: one row per sample, the media
+# files' own bytes in columns (image, video, mask), the reference images as lists (control_image,
+# control_video) and the captions as a list (caption). For many samples on a slow disk: the files
+# are read from start to end once, when the metadata and the caches are made; the training order is
+# still shuffled. Make one from a folder with
+#   python tools/folder_to_table.py --input /data/images --control /data/edits --output /data/images_table
+# (--mask, --allow-missing-controls, --multiline-captions as for a folder). table is that output
+# folder (with its manifest.json), a folder of .parquet / .arrow files (a Hugging Face save_to_disk
+# folder is one), or one file. It replaces path, mask_path and control_path / control_path_N, which
+# are refused next to it; folder and table directories can be listed side by side. The column list
+# is at the top of utils/table_source.py. allow_missing_controls works as for a folder.
+# [[directory]]
+# table = '/home/anon/data/images_table'
+# num_repeats = 1
+# Other column names, for a table written elsewhere (sample_id, image, video, mask, control_image,
+# control_video, caption, width, height, frames, fps):
+# table_columns = {image = 'jpg', caption = 'text'}
+# A Parquet reader decodes a whole row group to take one row out of it, and keeps the two latest of
+# each media column, in every data loader process. Unset (the default) reads any row group size;
+# set, start-up stops when a process would hold more than this many MB (CPU memory, not VRAM), and
+# tools/folder_to_table.py --rechunk TABLE --output NEW --row-group-mb 32 rewrites the table smaller.
+# Arrow files are memory mapped and need no limit (a compressed Arrow file is refused: rechunk it).
+# Can also be set at the top level.
+# table_max_read_memory_mb = 4096
+# With cache_latents = false in [model], the data loader reads the samples in the shuffled training
+# order, so from Parquet each sample can decode a row group of its own: use Arrow (or small row
+# groups) for such a run.
+
 # Reuse the VAE latent cache even when its fingerprint no longer matches. Off by default, and
 # rarely needed: latents are fingerprinted over the image, mask, control image and size bucket
 # only, so caption settings no longer invalidate them. Turn this on only when you know the

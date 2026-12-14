@@ -19,6 +19,7 @@ from pathlib import Path
 
 import torch
 from PIL import Image
+from utils.table_source import open_media
 
 from models import beers_sequence as bs
 from models.beers_modeling import (SIGMA_MIN, pixels_to_tokens, tokens_to_vit_input)
@@ -54,7 +55,7 @@ def smart_resize(height, width, factor=32, min_pixels=50176, max_pixels=1048576)
 
 def load_image(path, min_pixels, max_pixels):
     """The image at `path` (RGB, transparency dropped) resized with smart_resize: uint8 [3, H, W]."""
-    with Image.open(path) as img:
+    with Image.open(open_media(path)) as img:
         img = img.convert('RGB')
         h, w = smart_resize(img.height, img.width, 32, min_pixels, max_pixels)
         if (h, w) != (img.height, img.width):
@@ -65,7 +66,7 @@ def load_image(path, min_pixels, max_pixels):
 
 def image_size(path, min_pixels, max_pixels):
     """(H, W) load_image gives, from the file header alone."""
-    with Image.open(path) as img:
+    with Image.open(open_media(path)) as img:
         return smart_resize(img.height, img.width, 32, min_pixels, max_pixels)
 
 

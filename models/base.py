@@ -17,6 +17,7 @@ import copy
 # point that imports a model module before importing anything under utils/ itself would
 # otherwise hit 'ModuleNotFoundError: No module named utils.common'.
 from utils.common import warn_ignored, is_main_process, VIDEO_EXTENSIONS, round_to_nearest_multiple, round_down_to_multiple, AUTOCAST_DTYPE, empty_cuda_cache
+from utils.table_source import is_table_file, open_media, open_member
 
 sys.path.insert(0, os.path.join(os.path.abspath(os.path.dirname(__file__)), '../submodules/ComfyUI'))
 
@@ -244,7 +245,11 @@ class PreprocessMediaFile:
 
         if spec[0] is None:
             tar_f = None
-            filepath_or_file = str(spec[1])
+            # A control image or mask of a table is a cell reference (utils/table_source.py), opened from the table.
+            filepath_or_file = open_media(str(spec[1]))
+        elif is_table_file(spec[0]):
+            tar_f = None
+            filepath_or_file = open_member(spec)
         else:
             tar_filename = spec[0]
             if tar_filename not in self.tarfile_map:
@@ -282,7 +287,7 @@ class PreprocessMediaFile:
         resize_wh = (width_rounded, height_rounded)
 
         if mask_filepath:
-            mask_img = Image.open(mask_filepath).convert('RGB')
+            mask_img = Image.open(open_media(mask_filepath)).convert('RGB')
             img_hw = (height, width)
             mask_hw = (mask_img.height, mask_img.width)
             if mask_hw != img_hw:
