@@ -271,12 +271,14 @@ class StreamingPool:
     """multiprocessing.Pool.imap takes its tasks from the iterable on a thread of its own."""
 
     feeders = []
+    chunksizes = []
 
     def __init__(self, count, initializer, args):
         from concurrent.futures import ThreadPoolExecutor
         self.executor = ThreadPoolExecutor(count, initializer=initializer, initargs=args)
 
-    def imap(self, function, iterable):
+    def imap(self, function, iterable, chunksize=1):
+        self.chunksizes.append(chunksize)
         futures = queue.Queue()
 
         def feed():
@@ -338,6 +340,31 @@ def test_workers_do_not_run_far_ahead_of_the_cache(tmp_path, monkeypatch):
     assert len(cache) == 60 and consumed == 60
     # The window is 2 * NUM_PROC batches; a batch counts as started a moment before it is returned.
     assert highest <= 2 * 2 + 1, highest
+
+
+def test_a_table_is_handed_to_the_workers_in_runs_of_batches(tmp_path, monkeypatch):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    monkeypatch.setattr(dataset_util, 'NUM_PROC', 2)
+    monkeypatch.setattr(dataset_util.mp, 'Pool', StreamingPool)
+    monkeypatch.setattr(dataset_util.mp, 'Manager', lambda: types.SimpleNamespace(
+        Queue=queue.Queue, shutdown=lambda: None))
+    table = tmp_path / 't.parquet'
+    pq.write_table(pa.table({'image': [b'x'] * 4}), table)
+    from utils import table_source
+
+    def map_fn(batch, rank):
+        return {'x': [torch.zeros(1) for _ in batch['image_spec']]}
+
+    StreamingPool.chunksizes = []
+    folder_rows = datasets.Dataset.from_dict({'image_spec': [[None, f'{i}.png'] for i in range(6)]})
+    dataset_util._map_and_cache(folder_rows, map_fn, tmp_path / 'c1', caching_batch_size=1)
+    assert StreamingPool.chunksizes == [1]
+    StreamingPool.chunksizes = []
+    member = table_source.member_name(0, 'image', 'a.png')
+    table_rows = datasets.Dataset.from_dict({'image_spec': [[str(table), member]] * 6})
+    dataset_util._map_and_cache(table_rows, map_fn, tmp_path / 'c2', caching_batch_size=1)
+    assert StreamingPool.chunksizes == [dataset_util.TABLE_RUN_BATCHES]
 
 
 def test_a_gpu_rank_reports_where_its_time_goes(capsys, monkeypatch):
