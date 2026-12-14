@@ -98,7 +98,7 @@ def train(args, stage, dtype, device, resume_dir=None, save_dir=None):
               'communication_data_type': 'fp32'}
     if stage:
         config['zero_optimization'] = zero_optimization_config({**DEFAULTS, 'stage': stage})
-    engine = create_engine(None, module, config, make_optimizer, trainable)
+    engine = create_engine(None, module, config, make_optimizer, trainable, {**DEFAULTS, 'stage': stage} if stage else None)
     engine._support_torch_style_backward = True
     first = 0
     if resume_dir:

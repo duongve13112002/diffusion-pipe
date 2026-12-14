@@ -158,6 +158,12 @@ def check_zero_checkpoint_files(run_dir, tag, stage, world_size, loads_optimizer
                            f'{world_size} GPUs and [zero] stage = 3 shards the weights across them. Resume it on '
                            'the number of GPUs it was saved with.')
     ranks = {int(m.group(1)) for path in files if (m := ZERO_OPTIMIZER_FILE.match(path.name))}
+    if stage == 3 and not loads_optimizer and ranks != set(range(world_size)):
+        # DeepSpeed's stage 3 restores the float32 weights from the optimizer files, with a fresh optimizer too.
+        raise RuntimeError(f'The checkpoint {directory} holds the optimizer files of {describe(ranks)}; this run has '
+                           f'{world_size} GPUs. [zero] stage = 3 keeps the weights in them, so it needs every rank\'s '
+                           'file even with --reset_optimizer: the save did not finish, or it was made on another '
+                           'number of GPUs.')
     if loads_optimizer and ranks != set(range(world_size)):
         raise RuntimeError(f'The checkpoint {directory} holds the optimizer state of {describe(ranks)}; this run has '
                            f'{world_size} GPUs, and each keeps a shard of it. Resume on the number of GPUs it was saved '

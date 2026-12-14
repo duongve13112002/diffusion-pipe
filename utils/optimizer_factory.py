@@ -62,6 +62,12 @@ def resolve_optimizer_class(optim_config):
         klass = generic_optim.GenericOptim
     else:
         import pytorch_optimizer
-        klass = getattr(pytorch_optimizer, optim_type)
+        klass = getattr(pytorch_optimizer, optim_type, None)
+        if klass is None:
+            # The names are spelled as the package does (Lion); a lower case spelling finds it too.
+            by_lower = {name.lower(): name for name in dir(pytorch_optimizer)}
+            if optim_type_lower not in by_lower:
+                raise AttributeError(f"module 'pytorch_optimizer' has no optimizer '{optim_type}'")
+            klass = getattr(pytorch_optimizer, by_lower[optim_type_lower])
 
     return klass, args, kwargs

@@ -169,14 +169,14 @@ def test_a_reset_optimizer_resume_leaves_other_stages_to_deepspeed(tmp_path):
 from utils.checkpoint_layout import check_zero_checkpoint_files
 
 
-def zero_checkpoint(tmp_path, stage, world_size=2, optimizer_ranks=None, tag='global_step7'):
+def zero_checkpoint(tmp_path, stage, world_size=2, optimizer_ranks=None, tag='global_step7', prefix='bf16_'):
     (tmp_path / tag).mkdir(parents=True)
     for rank in range(world_size):
         model = f'zero_pp_rank_{rank}_mp_rank_00_model_states.pt' if stage == 3 else 'mp_rank_00_model_states.pt'
         if stage == 3 or rank == 0:
             torch.save({}, tmp_path / tag / model)
     for rank in (range(world_size) if optimizer_ranks is None else optimizer_ranks):
-        torch.save({}, tmp_path / tag / f'bf16_zero_pp_rank_{rank}_mp_rank_00_optim_states.pt')
+        torch.save({}, tmp_path / tag / f'{prefix}zero_pp_rank_{rank}_mp_rank_00_optim_states.pt')
     return tmp_path
 
 
@@ -255,3 +255,21 @@ def test_param_groups_of_a_zero_checkpoint_must_match_the_run(tmp_path):
     check_zero_param_groups(run, 'global_step7', [['a'], ['b', 'c']], 2, False)
     with pytest.raises(RuntimeError, match='--reset_optimizer'):
         check_zero_param_groups(run, 'global_step7', [['a'], ['b', 'c']], 2, True)
+
+
+@pytest.mark.parametrize('stage', [2, 3])
+def test_the_optimizer_files_without_a_dtype_prefix_are_found(tmp_path, stage):
+    """A run whose DeepSpeed config has no bf16 section (train.py's) writes zero_pp_rank_<n>_mp_rank_00_optim_states.pt."""
+    run = zero_checkpoint(tmp_path, stage, prefix='')
+    check_zero_checkpoint_files(run, 'global_step7', stage, 2)
+    from utils.checkpoint_layout import zero_optimizer_ranks
+    assert zero_optimizer_ranks(run, 'global_step7') == {0, 1}
+
+
+def test_stage_3_needs_every_optimizer_file_even_without_the_optimizer(tmp_path):
+    """Its float32 weights are in them; stage 2 restores the weights from the model file and does not."""
+    run = zero_checkpoint(tmp_path, 3, optimizer_ranks=[0])
+    with pytest.raises(RuntimeError, match='keeps the weights in them'):
+        check_zero_checkpoint_files(run, 'global_step7', 3, 2, loads_optimizer=False)
+    run = zero_checkpoint(tmp_path / 'b', 2, optimizer_ranks=[0])
+    check_zero_checkpoint_files(run, 'global_step7', 2, 2, loads_optimizer=False)

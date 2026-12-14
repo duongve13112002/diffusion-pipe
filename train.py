@@ -1231,7 +1231,8 @@ if __name__ == '__main__':
                                  'both run), which ZeRO-3 would empty between uses. Use [zero] stage = 2 for this model '
                                  'with a [teacher].')
         if zero:
-            model_engine = zero_engine.create_engine(args, pipeline_model, ds_config, get_optimizer, parameters_to_train)
+            model_engine = zero_engine.create_engine(args, pipeline_model, ds_config, get_optimizer, parameters_to_train,
+                                                       config['zero'])
         else:
             model_engine._configure_optimizer(get_optimizer, parameters_to_train)
     except Exception as e:
@@ -1379,6 +1380,8 @@ if __name__ == '__main__':
         finally:
             if restore is not None:
                 restore()
+        if module_only:
+            zero_engine.restore_counters(model_engine, client_state)
         if not args.reset_optimizer:
             check_resumed_param_groups(names_before, group_names(optimizer.param_groups))
         if args.reset_optimizer_params:
@@ -1455,28 +1458,35 @@ if __name__ == '__main__':
                 config['ema_decay'], config['ema_update_every'], config['ema_start_step'],
                 config['ema_device'], is_adapter=is_adapter, dtype=config['ema_dtype'],
             )
-        if resume_from_checkpoint:
-            tag = resume_tag
-            found, missing = load_ema_checkpoint(ema, run_dir, tag)
-            if holds_ema and missing:
-                print(f'WARNING: stage {model_engine.grid.get_pipe_parallel_rank()}: checkpoint {tag} has no EMA for '
-                      f'{len(missing)} of {len(ema)} parameters (EMA was off or the run changed); their average '
-                      'starts from the current weights.')
-            if config.get('ema_init_path') and found:
-                if holds_ema:
-                    print(f'Resuming: the EMA comes from checkpoint {tag}; ema_init_path is not used.')
+        # Read on the rank that holds the average: its failure (a volume error, a mismatching ema_init_path) must stop
+        # every rank before the next collective.
+        error = None
+        try:
+            if resume_from_checkpoint:
+                tag = resume_tag
+                found, missing = load_ema_checkpoint(ema, run_dir, tag)
+                if holds_ema and missing:
+                    print(f'WARNING: stage {model_engine.grid.get_pipe_parallel_rank()}: checkpoint {tag} has no EMA for '
+                          f'{len(missing)} of {len(ema)} parameters (EMA was off or the run changed); their average '
+                          'starts from the current weights.')
+                if config.get('ema_init_path') and found:
+                    if holds_ema:
+                        print(f'Resuming: the EMA comes from checkpoint {tag}; ema_init_path is not used.')
+                elif config.get('ema_init_path'):
+                    # The checkpoint was saved without EMA (it was off): start the average from ema_init_path, as a new
+                    # run would, rather than from the current weights.
+                    loaded = load_ema_weights(ema, config['ema_init_path'])
+                    if holds_ema:
+                        print(f'EMA (stage {model_engine.grid.get_pipe_parallel_rank()}): checkpoint {tag} has none; all '
+                              f'{loaded} tensors start from {config["ema_init_path"]}')
             elif config.get('ema_init_path'):
-                # The checkpoint was saved without EMA (it was off): start the average from ema_init_path, as a new
-                # run would, rather than from the current weights.
                 loaded = load_ema_weights(ema, config['ema_init_path'])
                 if holds_ema:
-                    print(f'EMA (stage {model_engine.grid.get_pipe_parallel_rank()}): checkpoint {tag} has none; all '
-                          f'{loaded} tensors start from {config["ema_init_path"]}')
-        elif config.get('ema_init_path'):
-            loaded = load_ema_weights(ema, config['ema_init_path'])
-            if holds_ema:
-                print(f'EMA (stage {model_engine.grid.get_pipe_parallel_rank()}): all {loaded} tensors start '
-                      f'from {config["ema_init_path"]}')
+                    print(f'EMA (stage {model_engine.grid.get_pipe_parallel_rank()}): all {loaded} tensors start '
+                          f'from {config["ema_init_path"]}')
+        except Exception as e:
+            error = e
+        all_ok(error)
         if zero == 3:
             ema.sync()
         if holds_ema:
