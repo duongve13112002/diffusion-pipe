@@ -1,0 +1,103 @@
+"""The [zero] table: validation, what it ignores, and the DeepSpeed section it produces (utils/zero_engine.py)."""
+
+import pytest
+
+from utils.zero_engine import (ELEMENTWISE_OPTIMIZERS, apply_zero_config_defaults, communication_data_type, zero_optimization_config,
+                               zero_stage)
+
+
+def base(**extra):
+    return {'pipeline_stages': 1, 'optimizer': {'type': 'adamw_optimi', 'lr': 1e-4}, 'model': {'dtype': 'bfloat16'},
+            'zero': {'stage': 2}, **extra}
+
+
+def test_no_table_changes_nothing():
+    config = {'pipeline_stages': 4, 'optimizer': {'type': 'automagic'}}
+    apply_zero_config_defaults(config)
+    assert config == {'pipeline_stages': 4, 'optimizer': {'type': 'automagic'}}
+    assert zero_stage(config) is None
+
+
+@pytest.mark.parametrize('stage', [2, 3])
+def test_defaults_are_filled_in(stage):
+    config = base(zero={'stage': stage})
+    apply_zero_config_defaults(config)
+    assert zero_stage(config) == stage
+    assert config['zero']['overlap_comm'] is True and config['zero']['reduce_bucket_size_mb'] == 200
+
+
+@pytest.mark.parametrize('table, message', [
+    ({}, 'stage must be 2'),
+    ({'stage': 1}, 'stage must be 2'),
+    ({'stage': 2, 'overlap': True}, r'unknown option\(s\) \[.overlap.\]'),
+    ({'stage': 2, 'overlap_comm': 'yes'}, 'overlap_comm must be true or false'),
+    ({'stage': 2, 'reduce_bucket_size_mb': 0}, 'reduce_bucket_size_mb must be a positive number'),
+    ({'stage': 3, 'param_persistence_threshold': -1}, 'param_persistence_threshold must be a whole number'),
+])
+def test_a_bad_table_is_refused(table, message):
+    with pytest.raises(ValueError, match=message):
+        apply_zero_config_defaults(base(zero=table))
+
+
+def test_pipeline_stages_above_one_is_refused():
+    with pytest.raises(ValueError, match='needs pipeline_stages = 1'):
+        apply_zero_config_defaults(base(pipeline_stages=2))
+
+
+@pytest.mark.parametrize('name', ELEMENTWISE_OPTIMIZERS)
+def test_the_elementwise_optimizers_are_accepted(name):
+    apply_zero_config_defaults(base(optimizer={'type': name.upper(), 'lr': 1e-4}))
+
+
+@pytest.mark.parametrize('name', ['genericoptim', 'automagic', 'stableadamw', 'prodigy', 'adafactor'])
+def test_an_optimizer_that_needs_whole_parameters_is_refused(name):
+    with pytest.raises(ValueError, match='needs whole parameters'):
+        apply_zero_config_defaults(base(optimizer={'type': name, 'lr': 1e-4}))
+
+
+def test_gradient_release_and_loss_scale_are_refused():
+    with pytest.raises(ValueError, match='gradient_release'):
+        apply_zero_config_defaults(base(optimizer={'type': 'adamw', 'gradient_release': True}))
+    with pytest.raises(ValueError, match='loss scale'):
+        apply_zero_config_defaults(base(loss_scale='dynamic'))
+
+
+def test_what_edits_the_weights_is_ignored_with_a_warning(capfd):
+    config = base(blocks_to_swap=4, skip_nonfinite_steps=True, log_update_norm=True, weight_decay_target='launch',
+                  weight_decay_to_one='norm', outlier_decay={'rate': 0.1}, adapter={'oplora': True, 'dtype': 'float32'})
+    apply_zero_config_defaults(config)
+    out = capfd.readouterr().out
+    for name in ('blocks_to_swap', 'skip_nonfinite_steps', 'outlier_decay', 'weight_decay_target', 'oplora', 'log_update_norm'):
+        assert f'{name}' in out, name
+    assert config['blocks_to_swap'] == 0 and config['skip_nonfinite_steps'] is False and 'outlier_decay' not in config
+    assert config['weight_decay_target'] == 'zero' and config['weight_decay_to_one'] == ''
+    assert config['adapter']['oplora'] is False and config['log_update_norm'] is False
+
+
+def test_fp8_stays_on_except_what_stage_3_cannot_do(capfd):
+    stage2 = base(fp8_training={'weights': 'direct', 'cache_frozen_weights': True})
+    apply_zero_config_defaults(stage2)
+    assert stage2['fp8_training'] == {'weights': 'direct', 'cache_frozen_weights': True}
+    stage3 = base(zero={'stage': 3}, fp8_training={'weights': 'direct', 'cache_frozen_weights': True})
+    apply_zero_config_defaults(stage3)
+    assert stage3['fp8_training'] == {'weights': 'dequantize', 'cache_frozen_weights': False}
+    assert '"direct"' in capfd.readouterr().out
+
+
+def test_the_deepspeed_section():
+    config = base(zero={'stage': 3, 'reduce_bucket_size_mb': 100, 'prefetch_bucket_size_mb': 50})
+    apply_zero_config_defaults(config)
+    section = zero_optimization_config(config['zero'])
+    assert section['stage'] == 3 and section['reduce_bucket_size'] == 100 * 1024 * 1024
+    assert section['stage3_prefetch_bucket_size'] == 50 * 1024 * 1024
+    assert section['stage3_param_persistence_threshold'] == 10000
+    config = base()
+    apply_zero_config_defaults(config)
+    assert 'stage3_prefetch_bucket_size' not in zero_optimization_config(config['zero'])
+
+
+@pytest.mark.parametrize('dtype, expected', [('bfloat16', 'bf16'), ('float16', 'fp16'), ('float32', 'fp32'),
+                                             ('float8_e4m3fn', 'fp32')])
+def test_gradients_are_reduced_in_the_trained_weights_dtype(dtype, expected):
+    assert communication_data_type({'model': {'dtype': 'bfloat16'}, 'adapter': {'dtype': dtype}}) == expected
+    assert communication_data_type({'model': {'dtype': dtype}}) == expected

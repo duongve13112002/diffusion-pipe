@@ -305,16 +305,19 @@ class ParameterEMA:
 
     def _update_where_the_weights_are(self, weight):
         for key, p in self.params.items():
-            shadow, weights = self.shadow[key], p.detach()
-            if shadow.dtype == torch.float32 and shadow.device == weights.device:
-                shadow.lerp_(weights.to(torch.float32), weight)
-                continue
-            # Copied up (if offloaded), averaged in fp32 and rounded beside the weights, copied back.
-            average = shadow.to(weights.device, non_blocking=True).to(torch.float32).lerp_(
-                weights.to(torch.float32), weight)
-            if shadow.dtype == torch.bfloat16:
-                average = to_bfloat16_stochastic(average)
-            shadow.copy_(average, non_blocking=True)
+            self._blend(self.shadow[key], p.detach(), weight)
+
+    @staticmethod
+    def _blend(shadow, weights, weight):
+        if shadow.dtype == torch.float32 and shadow.device == weights.device:
+            shadow.lerp_(weights.to(torch.float32), weight)
+            return
+        # Copied up (if offloaded), averaged in fp32 and rounded beside the weights, copied back.
+        average = shadow.to(weights.device, non_blocking=True).to(torch.float32).lerp_(
+            weights.to(torch.float32), weight)
+        if shadow.dtype == torch.bfloat16:
+            average = to_bfloat16_stochastic(average)
+        shadow.copy_(average, non_blocking=True)
 
     def _update_in_background(self, weight):
         # Stream-ordered copies: they read this step's weights whatever the host does next.
@@ -392,3 +395,62 @@ def load_ema_checkpoint(ema, save_root, tag):
         merged['num_updates'] = max(merged['num_updates'], int(state.get('num_updates', 0)))
         merged['following'] = merged['following'] or bool(state.get('following', False))
     return len(files), ema.load_state_dict(merged)
+
+
+class GatheredParameterEMA(ParameterEMA):
+    """The average of ZeRO-3's sharded trained parameters. Every rank walks the same parameters; each is gathered
+    (all ranks, one at a time, so the whole model is never on a GPU at once) and the rank that holds the average
+    (`holds`: data-parallel rank 0, the one that saves) blends the full weights into its shadow. Updates are
+    synchronous, one all-gather of the trained parameters each: raise ema_update_every to make them rarer.
+
+    `named_parameters` is the same list on every rank. Ranks that do not hold the average keep no shadow."""
+
+    def __init__(self, named_parameters, holds, decay, update_every=1, start_step=0, device='cpu', is_adapter=False,
+                 dtype='float32'):
+        from utils.zero_engine import gathered
+        self.holds = holds
+        self._gathered = gathered
+        super().__init__([], decay, update_every, start_step, device, is_adapter, dtype)
+        for _, p in named_parameters:
+            if not p.requires_grad:
+                continue
+            key = saved_key(p, is_adapter)
+            if key is None or key in self.params:
+                continue
+            self.params[key] = p
+            with self._gathered([p]):
+                if holds:
+                    self.shadow[key] = p.detach().to(self.device, torch.float32, copy=True).to(self.dtype)
+
+    def sync(self, source_rank=0, group=None):
+        """Make `following` and `num_updates` those of the holder on every rank: a load changes them on the holder
+        only, and whether an update gathers is every rank's decision."""
+        import torch.distributed as dist
+        box = [self.following, self.num_updates]
+        dist.broadcast_object_list(box, src=source_rank, group=group)
+        self.following, self.num_updates = box
+
+    def _offloaded(self):
+        return False
+
+    @torch.no_grad()
+    def update(self, step):
+        self.wait()
+        copy = step <= self.start_step or self.following
+        if copy:
+            self.following = step < self.start_step
+            if self.following:
+                return
+        elif (step - self.start_step) % self.update_every:
+            return
+        weight = 1.0 - self.decay ** self.update_every
+        for key, p in self.params.items():
+            with self._gathered([p]):
+                if not self.holds:
+                    continue
+                if copy:
+                    self.shadow[key].copy_(p.detach())
+                else:
+                    self._blend(self.shadow[key], p.detach(), weight)
+        if not copy:
+            self.num_updates += 1
