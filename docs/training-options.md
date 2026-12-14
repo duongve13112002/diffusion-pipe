@@ -312,8 +312,8 @@ Saves. The model and adapter exports (`epochN/`, `stepN/`, `ema/`) are the same 
 gathers each weight on the way out, one at a time. The training checkpoint (what `--resume_from_checkpoint` reads)
 is DeepSpeed's own ZeRO checkpoint (`mp_rank_00_model_states.pt`, one `zero_pp_rank_<n>_..._optim_states.pt` per
 GPU), so a checkpoint can only be resumed in the same mode: a ZeRO checkpoint with the same `[zero]` stage and the same
-number of GPUs (the optimizer state is sharded by GPU; `--reset_optimizer` resumes the weights on another count with
-stage 2), not one saved without `[zero]` or with another stage count, and the other way round. A resume is checked
+number of GPUs (the optimizer state is sharded by GPU; with stage 2, `--reset_optimizer` loads the weights alone, so the run
+can continue on another count with a fresh optimizer), not one saved without `[zero]` or with another stage count, and the other way round. A resume is checked
 before the datasets are cached and the model loads, and says why it cannot. To change mode, train from the exported
 model (`transformer_path`, or `[adapter] init_from_existing`).
 

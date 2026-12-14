@@ -101,7 +101,7 @@ def worker(rank, case, init_file, out_dir):
     import deepspeed
     os.environ['LOCAL_RANK'] = str(rank)
     deepspeed.init_distributed('gloo', auto_mpi_discovery=False, init_method=f'file://{init_file}',
-                               rank=rank, world_size=WORLD, verbose=False)
+                               rank=rank, world_size=case.get('world', WORLD), verbose=False)
     from deepspeed.runtime.config import DeepSpeedConfig
     from functools import partial
     from utils.pipeline import ManualPipelineModule
@@ -139,7 +139,9 @@ def worker(rank, case, init_file, out_dir):
     losses = []
     first = 0
     if case.get('resume_from'):
-        path, client_state = engine.load_checkpoint(case['resume_from'], tag='ckpt', load_module_strict=False)
+        path, client_state = engine.load_checkpoint(case['resume_from'], tag='ckpt', load_module_strict=False,
+                                                    load_optimizer_states=not case.get('reset_optimizer'),
+                                                    load_module_only=bool(case.get('reset_optimizer')))
         assert path is not None
         first = client_state['step']
     for step in range(first, case['steps']):
@@ -158,6 +160,10 @@ def worker(rank, case, init_file, out_dir):
         with gathered([p]):
             weights[name] = p.detach().float().tolist()
     result = {'weights': weights, 'losses': losses}
+    if case.get('reset_optimizer') and case['stage'] == 2:
+        masters = torch.cat([m.flatten() for m in engine.optimizer.single_partition_of_fp32_groups])
+        params = torch.cat([p.detach().float().flatten() for p in trainable])
+        result['master_matches'] = bool(torch.allclose(masters[:params.numel()], params))
     if case.get('eval'):
         result['eval'] = engine.eval_batch(iter(micro_batches(rank, 2, 99)), num_micro_batches=2).item()
     if ema is not None:
@@ -175,8 +181,9 @@ def worker(rank, case, init_file, out_dir):
 def run(tmp_path, **case):
     case = {'stage': 2, 'gas': 1, 'steps': 3, 'optimizer': 'adamw', 'frozen_base': False, 'adapter': False,
             'dtype': 'float32', **case}
-    mp.spawn(worker, args=(case, str(tmp_path / 'init'), str(tmp_path)), nprocs=WORLD)
-    return case, [json.loads((tmp_path / f'{rank}.json').read_text()) for rank in range(WORLD)]
+    world = case.get('world', WORLD)
+    mp.spawn(worker, args=(case, str(tmp_path / 'init'), str(tmp_path)), nprocs=world)
+    return case, [json.loads((tmp_path / f'{rank}.json').read_text()) for rank in range(world)]
 
 
 def assert_same_weights(got, expected, atol):
@@ -279,3 +286,17 @@ def test_an_evaluation_reads_the_trained_weights_without_changing_them(tmp_path,
     assert results[1]['eval'] == pytest.approx(eval_loss, rel=1e-4)
     for result in results:
         assert_same_weights(result['weights'], expected, atol=1e-5)
+
+
+def test_a_stage_2_checkpoint_loads_its_weights_on_another_number_of_gpus_without_the_optimizer(tmp_path):
+    saved = str(tmp_path / 'saved')
+    first, second = tmp_path / 'first', tmp_path / 'second'
+    first.mkdir()
+    second.mkdir()
+    common = dict(stage=2, frozen_base=True, adapter=True, steps=2, gas=2)
+    _, trained = run(first, save_to=saved, save_at=2, **common)
+    # Loaded by one GPU with the weights only: the run starts where the two-GPU run ended, and takes no step.
+    _, resumed = run(second, resume_from=saved, world=1, reset_optimizer=True, **{**common, 'steps': 2})
+    assert_same_weights(resumed[0]['weights'], trained[0]['weights'], atol=1e-6)
+    # The float32 copies the optimizer steps are the loaded weights, not the ones the engine was built with.
+    assert resumed[0]['master_matches']
