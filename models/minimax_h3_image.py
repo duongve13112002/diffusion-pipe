@@ -30,6 +30,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 from PIL import Image
+from utils.table_source import open_media
 from tqdm import tqdm
 
 from models.base import PreprocessMediaFile, convert_to_rgb, make_contiguous
@@ -93,7 +94,7 @@ def load_scaled_image(path, low, high):
     sides a multiple of 32, the whole image stretched with lanczos (nothing is cropped), untouched when already there.
     Decoded as the dataset decodes the same file (convert_to_rgb: no EXIF rotation, transparency onto white), so the
     encoder's picture and the reference latent see one image."""
-    with Image.open(path) as img:
+    with Image.open(open_media(path)) as img:
         img = convert_to_rgb(img)
         image = torch.from_numpy(np.array(img).astype(np.float32) / 255.0)[None]
     size = size_short_edge(image.shape[2], image.shape[1], low, high)

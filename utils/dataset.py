@@ -15,6 +15,7 @@ import errno
 import shutil
 import socket
 import tarfile
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -164,6 +165,58 @@ def extra_control_paths(directory_config):
     return [numbered[n] for n in range(2, max(numbered) + 1)]
 
 
+def is_table_directory(directory_config):
+    return 'table' in directory_config
+
+
+def resolve_table_directory(directory_config, dataset_config):
+    """Turns a [[directory]] with `table = ...` (utils/table_source.py) into the settings the rest of the
+    dataset code reads: `path` is the table, and control_path / control_path_N / mask_path are set (to names
+    that are not folders) when the table has reference images or masks, so the model checks that count the
+    references of a directory see the table's. Done once per config: the snapshot's baseline copy of the
+    config and Dataset.__init__ both call it."""
+    if not is_table_directory(directory_config):
+        for key in ('table_columns', 'table_max_read_memory_mb'):
+            if key in directory_config:
+                warn_ignored(f'{directory_config.get("path")}: {key} ignored: it applies to a [[directory]] with '
+                             'table = ..., not to a folder.')
+        return
+    if directory_config.get('_table_resolved'):
+        return
+    table = directory_config['table']
+    if directory_config.get('shuffle_metadata', dataset_config.get('shuffle_metadata', False)):
+        warn_ignored(f'{table}: shuffle_metadata ignored: a table is cached in its row order, so it is read from '
+                     'start to end; the training order is shuffled instead.')
+    if not isinstance(table, str) or not table.strip():
+        raise ValueError(f'table must be the path of a Parquet / Arrow file or folder, got {table!r}')
+    given = [key for key in directory_config
+             if key == 'path' or key in table_source.FOLDER_KEYS or re.fullmatch(r'control_path_\d+', key)]
+    if given:
+        raise ValueError(f'{table}: {", ".join(sorted(given))} cannot be combined with table: a table holds its '
+                         'media, masks and reference images itself. Use one [[directory]] per source.')
+    for key in ('online_captions', 'multiline_captions'):
+        if directory_config.get(key, dataset_config.get(key, False)):
+            warn_ignored(f'{table}: {key} ignored: a table keeps its captions in its caption column.')
+    columns = directory_config.get('table_columns', {})
+    if not isinstance(columns, dict):
+        raise ValueError(f'{table}: table_columns must be a table of names (image = "img"), got {columns!r}')
+    source = table_source.TableSource(table, columns)
+    location = str(source.location.resolve())
+    directory_config['path'] = location
+    cache_file = directory_cache_root(location, directory_config, dataset_config) / 'table_controls.json'
+    count = source.control_count(cache_file)
+    if count >= 1:
+        directory_config['control_path'] = f'{location}#control'
+        for number in range(2, count + 1):
+            directory_config[f'control_path_{number}'] = f'{location}#control_{number}'
+    if table_source.table_file(source.files[0]).has_column(source.column(table_source.MASK_COLUMN)):
+        directory_config['mask_path'] = f'{location}#mask'
+    limit = directory_config.get('table_max_read_memory_mb', dataset_config.get('table_max_read_memory_mb'))
+    source.check_read_memory(limit)
+    directory_config['_table_identity'] = source.identity()
+    directory_config['_table_resolved'] = True
+
+
 def check_control_columns(metadata_dataset, directory_dataset):
     """The metadata a directory loads must say what its config says about further reference images: a metadata cache
     from before control_path_2 was added (or removed), reused under --trust_cache, would train with the wrong number."""
@@ -211,6 +264,7 @@ from utils.captions import (
 )
 from utils.layout_captions import LAYOUT_METADATA_VERSION, LayoutCaptionRewriter, is_layout_caption
 from utils import tag_balance
+from utils import table_source
 from utils.text_encoding import CONTROL_FILE_KEY, IS_VIDEO_KEY, encodes_text_in_loader
 from utils.vae_on_the_fly import AUDIO_KEY, CONTROL_KEY, PIXELS_KEY, encodes_vae_in_loader, pixels_to_uint8
 
@@ -1337,7 +1391,11 @@ class SizeBucketDataset:
         # so a trusted warm load would reorder the rows, move the latent fingerprint and
         # re-encode the whole bucket. A freshly grouped key is a tuple, as it always was.
         seed = seed_from_hash(tuple(size_bucket))
-        metadata_dataset = shuffle_in_memory(metadata_dataset, seed)
+        # A table's rows stay in file order, so caching its latents reads the files from start to end. Its
+        # training order is shuffled instead (_build_iteration_order); the latents are read by index.
+        self.in_table_order = is_table_directory(directory_config)
+        if not self.in_table_order:
+            metadata_dataset = shuffle_in_memory(metadata_dataset, seed)
         self.metadata_dataset = metadata_dataset
         self.directory_config = directory_config
         self.size_bucket = size_bucket
@@ -1491,7 +1549,10 @@ class SizeBucketDataset:
                     for i, (caption_number, caption) in enumerate(numbered):
                         iteration_order_by_caption_num[i].append((image_spec, latents_idx, caption, caption_number))
                 iteration_order_list = []
-                for l in iteration_order_by_caption_num:
+                for number, l in enumerate(iteration_order_by_caption_num):
+                    if self.in_table_order:
+                        # The metadata of a table is in row order, not shuffled: shuffle here.
+                        shuffle_with_seed(l, seed_from_hash((tuple(self.size_bucket), 'table_order', number)))
                     iteration_order_list.extend(l)
             else:
                 iteration_order_list = []
@@ -2272,6 +2333,9 @@ def directory_cache_root(path, directory_config, dataset_config):
     path, so two directories with the same name never share a cache)."""
     cache_path = directory_config.get('cache_path', dataset_config.get('cache_path'))
     if cache_path is None:
+        if table_source.is_table_file(path) and Path(path).is_file():
+            # One table file (not a folder whose name ends in .parquet / .arrow): its caches go beside it, in a folder named after it.
+            return Path(path).parent / f'{Path(path).name}_cache'
         return Path(path) / 'cache'
     if not isinstance(cache_path, str) or not cache_path.strip():
         raise ValueError(f'cache_path must be a folder path (a string), got {cache_path!r}')
@@ -2287,7 +2351,13 @@ class DirectoryDataset:
                  round_to_multiple=32, skip_dataset_validation=False,
                  caches_text_embeddings=True, vae_identity='', vae_identity_required=False, on_the_fly_media=None,
                  layout_caption_format=None, encode_text_in_loader=False, control_sizing=None, augment=True, eval_dataset=False):
+        resolve_table_directory(directory_config, dataset_config)
+        self.is_table = is_table_directory(directory_config)
         self._set_defaults(directory_config, dataset_config)
+        if self.is_table:
+            # A table's metadata and caches keep its row order, so caching reads the files from start to end; the
+            # training order is shuffled instead (SizeBucketDataset._build_iteration_order).
+            directory_config['shuffle_metadata'] = False
         self.directory_config = directory_config
         # Each sample then carries what utils/text_encoding.py needs to encode its caption.
         self.directory_config['encode_text_in_loader'] = encode_text_in_loader
@@ -2437,15 +2507,17 @@ class DirectoryDataset:
         self.directory_config['tag_dropout_rate'] = self.tag_dropout_rate
         self.directory_config['cache_shuffle_delimiter'] = self.shuffle_delimiter
 
-        if not self.path.exists() or not self.path.is_dir():
-            raise RuntimeError(f'Invalid path: {self.path}')
-        if self.mask_path is not None and (not self.mask_path.exists() or not self.mask_path.is_dir()):
-            raise RuntimeError(f'Invalid mask_path: {self.mask_path}')
-        if self.control_path is not None and (not self.control_path.exists() or not self.control_path.is_dir()):
-            raise RuntimeError(f'Invalid control_path: {self.control_path}')
-        for number, extra in enumerate(self.control_extra_paths, 2):
-            if not extra.exists() or not extra.is_dir():
-                raise RuntimeError(f'Invalid control_path_{number}: {extra}')
+        # A table's files were checked by resolve_table_directory; its mask_path and control_path name columns.
+        if not self.is_table:
+            if not self.path.exists() or not self.path.is_dir():
+                raise RuntimeError(f'Invalid path: {self.path}')
+            if self.mask_path is not None and (not self.mask_path.exists() or not self.mask_path.is_dir()):
+                raise RuntimeError(f'Invalid mask_path: {self.mask_path}')
+            if self.control_path is not None and (not self.control_path.exists() or not self.control_path.is_dir()):
+                raise RuntimeError(f'Invalid control_path: {self.control_path}')
+            for number, extra in enumerate(self.control_extra_paths, 2):
+                if not extra.exists() or not extra.is_dir():
+                    raise RuntimeError(f'Invalid control_path_{number}: {extra}')
         if self.default_mask_file is not None and (not self.default_mask_file.exists() or not self.default_mask_file.is_file()):
             raise RuntimeError(f'Invalid default_mask_file: {self.default_mask_file}')
 
@@ -2488,7 +2560,7 @@ class DirectoryDataset:
         self._tag_pool_owned = False
         # tag_balance.RepeatTable of this directory's images, set by cache_metadata; the size buckets read it.
         self.tag_repeat_table = None
-        if online_captions and not self.reuse_metadata_cache:
+        if online_captions and not self.reuse_metadata_cache and not self.is_table:
             captions_json = self.path / CAPTIONS_JSON_FILE
             assert captions_json.exists()
             # encoding='utf-8' is not optional: open() defaults to the locale encoding, which
@@ -2571,6 +2643,9 @@ class DirectoryDataset:
                 'framerate': self.framerate if framerate is _OWN else framerate,
                 'mask_path': str(self.mask_path), 'control_path': str(self.control_path),
                 'default_mask_file': str(self.default_mask_file), 'shuffle': self.shuffle_metadata}
+        if self.is_table:
+            # A table replaced or rewritten (names, sizes, times of its files) gets a snapshot of its own.
+            geometry['table'] = self.directory_config['_table_identity']
         if self.control_extra_paths:
             # Only when there are some: the geometry (and so the snapshot) of every other directory stays.
             geometry['control_extra_paths'] = [str(path) for path in self.control_extra_paths]
@@ -2642,7 +2717,9 @@ class DirectoryDataset:
         baseline.cache_dir.joinpath('metadata').mkdir(parents=True, exist_ok=True)
         intermediate = self.legacy_cache_dir / 'metadata' / 'metadata_intermediate'
         legacy = []
-        if (not self._refresh_source and self.import_legacy_geometry
+        # Not for a table: its metadata holds the captions, so an old intermediate of a replaced
+        # table would bring back its rows. A table is new to this code; there is no old cache to keep.
+        if (not self._refresh_source and self.import_legacy_geometry and not self.is_table
                 and self.mask_path is None and self.control_path is None and self.default_mask_file is None):
             for candidate in self.legacy_cache_dir.joinpath('metadata').glob('grouped_metadata_*'):
                 if candidate.is_dir():
@@ -3307,119 +3384,123 @@ class DirectoryDataset:
         metadata_cache_file_1 = self.cache_dir / 'metadata/metadata_intermediate'
         if regenerate_cache or not metadata_cache_file_1.exists() or not trust_cache:
             print('Intermediate metadata is not cached. Enumerating all files.')
-            # One listing, and no stat per file: os.scandir tells files apart and the caption
-            # files are looked up in it. A stat per entry and an exists() per image, one after
-            # the other, took hours for millions of images on network storage.
-            files = []
-            caption_names = {}
-            with os.scandir(self.path) as entries:
-                for entry in entries:
-                    if entry.name.endswith('.txt'):
-                        caption_names[entry.name] = entry.is_symlink()
-                    if _is_file(entry) and Path(entry.name).suffix not in NON_MEDIA_SUFFIXES:
-                        files.append(self.path / entry.name)
-            # deterministic order
-            files.sort()
+            listing_dir = None
+            if self.is_table:
+                metadata_dataset, listing_dir = self._table_listing()
+            else:
+                # One listing, and no stat per file: os.scandir tells files apart and the caption
+                # files are looked up in it. A stat per entry and an exists() per image, one after
+                # the other, took hours for millions of images on network storage.
+                files = []
+                caption_names = {}
+                with os.scandir(self.path) as entries:
+                    for entry in entries:
+                        if entry.name.endswith('.txt'):
+                            caption_names[entry.name] = entry.is_symlink()
+                        if _is_file(entry) and Path(entry.name).suffix not in NON_MEDIA_SUFFIXES:
+                            files.append(self.path / entry.name)
+                # deterministic order
+                files.sort()
 
-            def caption_exists(caption_file):
-                symlink = caption_names.get(caption_file.name)
-                if symlink is None:
-                    # A filesystem that ignores case (CIFS, exFAT, Windows, macOS) finds X.TXT
-                    # for x.txt. This only costs a stat for media without a caption.
-                    return os.path.exists(caption_file)
-                return not symlink or os.path.exists(caption_file)
+                def caption_exists(caption_file):
+                    symlink = caption_names.get(caption_file.name)
+                    if symlink is None:
+                        # A filesystem that ignores case (CIFS, exFAT, Windows, macOS) finds X.TXT
+                        # for x.txt. This only costs a stat for media without a caption.
+                        return os.path.exists(caption_file)
+                    return not symlink or os.path.exists(caption_file)
 
-            # Mask can have any extension, it just needs to have the same stem as the image.
-            mask_file_stems = _files_by_stem(self.mask_path) if self.mask_path is not None else {}
-            control_file_stems = _files_by_stem(self.control_path) if self.control_path is not None else {}
-            control_extra_stems = [_files_by_stem(path) for path in self.control_extra_paths]
+                # Mask can have any extension, it just needs to have the same stem as the image.
+                mask_file_stems = _files_by_stem(self.mask_path) if self.mask_path is not None else {}
+                control_file_stems = _files_by_stem(self.control_path) if self.control_path is not None else {}
+                control_extra_stems = [_files_by_stem(path) for path in self.control_extra_paths]
 
-            def process_file(file):
-                if file.suffix != '.tar':
-                    return [(None, str(file))]
-                with tarfile.TarFile(file) as tar_f:
-                    return [(str(file), name) for name in tar_f.getnames()]
+                def process_file(file):
+                    if file.suffix != '.tar':
+                        return [(None, str(file))]
+                    with tarfile.TarFile(file) as tar_f:
+                        return [(str(file), name) for name in tar_f.getnames()]
 
-            captions_json = self.path / CAPTIONS_JSON_FILE
-            has_captions_json = captions_json.exists()
+                captions_json = self.path / CAPTIONS_JSON_FILE
+                has_captions_json = captions_json.exists()
 
-            image_specs = []
-            caption_files = []
-            mask_files = []
-            control_files = []
-            control_extra_files = []
-            absent = Counter()
-            for file in tqdm(files):
-                for image_spec in process_file(file):
-                    image_file = Path(image_spec[1])
-                    caption_file = image_file.with_suffix('.txt')
-                    # A tar member's caption is looked for where it always was.
-                    if has_captions_json or not (caption_exists(caption_file) if image_spec[0] is None
-                                                 else os.path.exists(caption_file)):
-                        caption_file = ''
-                    image_specs.append(image_spec)
-                    caption_files.append(str(caption_file))
-                    # mask
-                    if image_file.stem in mask_file_stems:
-                        mask_files.append(str(mask_file_stems[image_file.stem]))
-                    elif self.default_mask_file is not None:
-                        mask_files.append(str(self.default_mask_file))
-                    else:
-                        if self.mask_path is not None:
-                            logger.warning(f'No mask file was found for image {image_file}, not using mask.')
-                        mask_files.append(None)
-                    # control (e.g. Flux Kontext)
-                    if self.control_path:
-                        if image_file.stem not in control_file_stems:
-                            raise RuntimeError(f'No control file exists for image {image_file}')
-                        control_files.append(str(control_file_stems[image_file.stem]))
-                        extras = []
-                        for number, stems in enumerate(control_extra_stems, 2):
-                            if image_file.stem in stems:
-                                extras.append(str(stems[image_file.stem]))
-                            elif self.allow_missing_controls:
-                                extras.append(ABSENT_CONTROL)
-                                absent[number] += 1
-                            else:
-                                raise RuntimeError(f'No control_path_{number} file exists for image {image_file}')
-                        control_extra_files.append(extras)
-            assert len(image_specs) > 0, f'Directory {self.path} had no images/videos!'
-            if absent:
-                # A typo in a file name would otherwise quietly turn a reference off, so say how many are missing.
-                left_out = ', '.join(f'control_path_{number}: {count}' for number, count in sorted(absent.items()))
-                print(f'{self.path}: images without a reference file (trained with fewer references): {left_out} '
-                      f'of {len(image_specs)}')
+                image_specs = []
+                caption_files = []
+                mask_files = []
+                control_files = []
+                control_extra_files = []
+                absent = Counter()
+                for file in tqdm(files):
+                    for image_spec in process_file(file):
+                        image_file = Path(image_spec[1])
+                        caption_file = image_file.with_suffix('.txt')
+                        # A tar member's caption is looked for where it always was.
+                        if has_captions_json or not (caption_exists(caption_file) if image_spec[0] is None
+                                                     else os.path.exists(caption_file)):
+                            caption_file = ''
+                        image_specs.append(image_spec)
+                        caption_files.append(str(caption_file))
+                        # mask
+                        if image_file.stem in mask_file_stems:
+                            mask_files.append(str(mask_file_stems[image_file.stem]))
+                        elif self.default_mask_file is not None:
+                            mask_files.append(str(self.default_mask_file))
+                        else:
+                            if self.mask_path is not None:
+                                logger.warning(f'No mask file was found for image {image_file}, not using mask.')
+                            mask_files.append(None)
+                        # control (e.g. Flux Kontext)
+                        if self.control_path:
+                            if image_file.stem not in control_file_stems:
+                                raise RuntimeError(f'No control file exists for image {image_file}')
+                            control_files.append(str(control_file_stems[image_file.stem]))
+                            extras = []
+                            for number, stems in enumerate(control_extra_stems, 2):
+                                if image_file.stem in stems:
+                                    extras.append(str(stems[image_file.stem]))
+                                elif self.allow_missing_controls:
+                                    extras.append(ABSENT_CONTROL)
+                                    absent[number] += 1
+                                else:
+                                    raise RuntimeError(f'No control_path_{number} file exists for image {image_file}')
+                            control_extra_files.append(extras)
+                assert len(image_specs) > 0, f'Directory {self.path} had no images/videos!'
+                if absent:
+                    # A typo in a file name would otherwise quietly turn a reference off, so say how many are missing.
+                    left_out = ', '.join(f'control_path_{number}: {count}' for number, count in sorted(absent.items()))
+                    print(f'{self.path}: images without a reference file (trained with fewer references): {left_out} '
+                          f'of {len(image_specs)}')
 
-            d = {'image_spec': image_specs, 'caption_file': caption_files, 'mask_file': mask_files}
-            if self.control_path:
-                d['control_file'] = control_files
-                if self.control_extra_paths:
-                    d['control_extra_file'] = control_extra_files
-            metadata_dataset = datasets.Dataset.from_dict(d)
+                d = {'image_spec': image_specs, 'caption_file': caption_files, 'mask_file': mask_files}
+                if self.control_path:
+                    d['control_file'] = control_files
+                    if self.control_extra_paths:
+                        d['control_extra_file'] = control_extra_files
+                metadata_dataset = datasets.Dataset.from_dict(d)
 
-            if captions_json.exists():
-                print('Loading captions JSON')
-                with open(captions_json, encoding='utf-8-sig') as f:
-                    caption_data = json.load(f)
+                if captions_json.exists():
+                    print('Loading captions JSON')
+                    with open(captions_json, encoding='utf-8-sig') as f:
+                        caption_data = json.load(f)
 
-                def add_captions(example):
-                    tar_file, image_file = example['image_spec']
-                    if tar_file is None:
-                        image_file = os.path.basename(image_file)
-                    captions = caption_data.get(image_file, None)
-                    if captions is None:
-                        logger.warning(f'Image file {image_file} does not have an entry in captions.json')
-                    else:
-                        assert isinstance(captions, list), 'captions.json must contain lists of captions'
-                    return {'caption': captions}
+                    def add_captions(example):
+                        tar_file, image_file = example['image_spec']
+                        if tar_file is None:
+                            image_file = os.path.basename(image_file)
+                        captions = caption_data.get(image_file, None)
+                        if captions is None:
+                            logger.warning(f'Image file {image_file} does not have an entry in captions.json')
+                        else:
+                            assert isinstance(captions, list), 'captions.json must contain lists of captions'
+                        return {'caption': captions}
 
-                metadata_dataset = metadata_dataset.map(
-                    add_captions,
-                    cache_file_name=str(self.cache_dir / 'metadata/metadata_with_captions.arrow'),
-                    load_from_cache_file=(not regenerate_cache and trust_cache),
-                    desc='Adding captions',
-                )
-                del caption_data
+                    metadata_dataset = metadata_dataset.map(
+                        add_captions,
+                        cache_file_name=str(self.cache_dir / 'metadata/metadata_with_captions.arrow'),
+                        load_from_cache_file=(not regenerate_cache and trust_cache),
+                        desc='Adding captions',
+                    )
+                    del caption_data
 
             # Shuffle the data. Use a deterministic seed, so the dataset is identical on all processes.
             # Seed is based on the hash of the directory path, so that if directories have the same set of images, they are shuffled differently.
@@ -3431,8 +3512,62 @@ class DirectoryDataset:
             # Need to delete and load from disk, or else the map() call below is extremely slow to launch worker processes
             # and they use huge amounts of memory. Probably because this dataset is in memory?
             del metadata_dataset
+            if listing_dir is not None:
+                shutil.rmtree(listing_dir, ignore_errors=True)
 
         return metadata_cache_file_1
+
+    def _table_listing(self):
+        """The intermediate metadata of a table directory (utils/table_source.py iter_listing), and the scratch
+        folder that holds it until it is saved. Written as it is read: a list per column of a billion rows does
+        not fit in memory."""
+        source = table_source.TableSource(self.directory_config['table'], self.directory_config.get('table_columns'))
+        count = 0 if self.control_path is None else 1 + len(self.control_extra_paths)
+        absent = Counter()
+        default_mask = None if self.default_mask_file is None else str(self.default_mask_file)
+        features = {
+            'image_spec': datasets.Sequence(datasets.Value('string')),
+            'caption_file': datasets.Value('string'),
+            'caption': datasets.Sequence(datasets.Value('string')),
+            'mask_file': datasets.Value('string'),
+            **{'_' + name: datasets.Value('float64') for name in table_source.SIZE_COLUMNS},
+        }
+        if count:
+            features['control_file'] = datasets.Value('string')
+            if count > 1:
+                features['control_extra_file'] = datasets.Sequence(datasets.Value('string'))
+
+        def generate():
+            for row in table_source.iter_listing(source, VIDEO_EXTENSIONS, count, self.allow_missing_controls,
+                                                 ABSENT_CONTROL, absent):
+                if row['mask_file'] is None:
+                    row['mask_file'] = default_mask
+                yield row
+
+        if not any(table_source.table_file(file).num_rows for file in source.files):
+            raise RuntimeError(f'Table {self.path} has no rows')
+        (self.cache_dir / 'metadata').mkdir(parents=True, exist_ok=True)
+        listing_dir = Path(tempfile.mkdtemp(prefix='table_listing_', dir=self.cache_dir / 'metadata'))
+        try:
+            metadata_dataset = datasets.Dataset.from_generator(
+                generate, features=datasets.Features(features), cache_dir=str(listing_dir),
+                fingerprint=Hasher.hash([self.directory_config['_table_identity'], count,
+                                         self.allow_missing_controls, default_mask, sorted(source.column_map.items())]))
+        except datasets.exceptions.DatasetGenerationError as e:
+            shutil.rmtree(listing_dir, ignore_errors=True)
+            # The table's own error (a row with no media, too few references), not the generator's wrapper.
+            cause = e.__cause__ or e.__context__
+            if isinstance(cause, (RuntimeError, ValueError)):
+                raise cause from None
+            raise
+        except BaseException:
+            shutil.rmtree(listing_dir, ignore_errors=True)
+            raise
+        if absent:
+            left_out = ', '.join(f'reference {number}: {n}' for number, n in sorted(absent.items()))
+            print(f'{self.path}: rows with fewer reference images (trained with fewer references): {left_out} '
+                  f'of {len(metadata_dataset)}')
+        return metadata_dataset, listing_dir
 
     def _get_ungrouped_metadata(self, regenerate_cache=False, trust_cache=False):
         if self.reuse_metadata_cache:
@@ -3580,53 +3715,60 @@ class DirectoryDataset:
                     enable_remove_non_latin=self.enable_remove_non_latin,
                     layout_captions=self.layout_rewriter is not None,
                 )
-            if image_spec[0] is None:
-                tar_f, lock = None, contextlib.nullcontext()
+            stored = self._stored_size(example, image_file)
+            if stored is not None:
+                width, height, frames = stored
             else:
-                tar_f, lock = _shared_tarfile(image_spec[0])
-            # A tar member is read under its tar's lock, from extractfile to close.
-            with lock:
-                if tar_f is None:
-                    filepath_or_file = str(image_file)
+                in_table = table_source.is_table_file(image_spec[0])
+                if image_spec[0] is None or in_table:
+                    tar_f, lock = None, contextlib.nullcontext()
                 else:
-                    # as_posix(), not str(): a tar member name always uses forward slashes and
-                    # extractfile matches it literally, so str() on a Path looks up a name with
-                    # backslashes on Windows and raises KeyError for any member in a subdirectory.
-                    filepath_or_file = tar_f.extractfile(image_file.as_posix())
-
-                if image_file.suffix == '.webp':
-                    # Make sure this this object stays alive so it doesn't close the file on us.
-                    reader = imageio.get_reader(filepath_or_file)
-                    frames = reader.get_length()
-                    if frames > 1:
-                        raise NotImplementedError('WebP videos are not supported.')
-                try:
-                    if image_file.suffix in VIDEO_EXTENSIONS:
-                        comfy_video = InputImpl.VideoFromFile(filepath_or_file)
-                        if image_file.suffix.lower() == '.mkv':
-                            # Can't get number of frames (it would show as 0) unless we actually load the video tensor.
-                            # One decode at a time per process, as before reads ran in threads:
-                            # a whole video is in memory meanwhile.
-                            with _process_lock('mkv'):
-                                components = comfy_video.get_components()
-                            source_frames, height, width, _ = components.images.shape
-                        else:
-                            width, height = comfy_video.get_dimensions()
-                            source_frames = comfy_video.get_frame_count()
-                        source_fps = float(comfy_video.get_frame_rate())
-
-                        assert self.framerate is not None, "Need model framerate but don't have it. This shouldn't happen. Is the framerate attribute on the model set?"
-                        frames = int(source_frames * self.framerate / source_fps)
+                    tar_f, lock = _shared_tarfile(image_spec[0])
+                # A tar member is read under its tar's lock, from extractfile to close.
+                with lock:
+                    if in_table:
+                        filepath_or_file = table_source.open_member(image_spec)
+                    elif tar_f is None:
+                        filepath_or_file = str(image_file)
                     else:
-                        pil_img = Image.open(filepath_or_file)
-                        width, height = pil_img.size
-                        frames = 1
-                except Exception as e:
-                    logger.warning(f'Media file {image_file} could not be opened. Skipping. The exception was: {e}')
-                    return empty_return
-                finally:
-                    if hasattr(filepath_or_file, 'close'):
-                        filepath_or_file.close()
+                        # as_posix(), not str(): a tar member name always uses forward slashes and
+                        # extractfile matches it literally, so str() on a Path looks up a name with
+                        # backslashes on Windows and raises KeyError for any member in a subdirectory.
+                        filepath_or_file = tar_f.extractfile(image_file.as_posix())
+
+                    if image_file.suffix == '.webp':
+                        # Make sure this this object stays alive so it doesn't close the file on us.
+                        reader = imageio.get_reader(filepath_or_file)
+                        frames = reader.get_length()
+                        if frames > 1:
+                            raise NotImplementedError('WebP videos are not supported.')
+                    try:
+                        if image_file.suffix in VIDEO_EXTENSIONS:
+                            comfy_video = InputImpl.VideoFromFile(filepath_or_file)
+                            if image_file.suffix.lower() == '.mkv':
+                                # Can't get number of frames (it would show as 0) unless we actually load the video tensor.
+                                # One decode at a time per process, as before reads ran in threads:
+                                # a whole video is in memory meanwhile.
+                                with _process_lock('mkv'):
+                                    components = comfy_video.get_components()
+                                source_frames, height, width, _ = components.images.shape
+                            else:
+                                width, height = comfy_video.get_dimensions()
+                                source_frames = comfy_video.get_frame_count()
+                            source_fps = float(comfy_video.get_frame_rate())
+
+                            assert self.framerate is not None, "Need model framerate but don't have it. This shouldn't happen. Is the framerate attribute on the model set?"
+                            frames = int(source_frames * self.framerate / source_fps)
+                        else:
+                            pil_img = Image.open(filepath_or_file)
+                            width, height = pil_img.size
+                            frames = 1
+                    except Exception as e:
+                        logger.warning(f'Media file {image_file} could not be opened. Skipping. The exception was: {e}')
+                        return empty_return
+                    finally:
+                        if hasattr(filepath_or_file, 'close'):
+                            filepath_or_file.close()
 
             is_video = (frames > 1)
             log_ar = np.log(width / height)
@@ -3659,6 +3801,22 @@ class DirectoryDataset:
             return ret
 
         return fn
+
+    def _stored_size(self, example, image_file):
+        """(width, height, frames) of a table row from its width / height (and frames / fps for a video) columns,
+        so the metadata scan does not decode it; None when the table does not give them all."""
+        if '_width' not in example:
+            return None
+        width, height = example['_width'][0], example['_height'][0]
+        if width is None or height is None or width <= 0 or height <= 0:
+            return None
+        if image_file.suffix not in VIDEO_EXTENSIONS:
+            return int(width), int(height), 1
+        source_frames, source_fps = example['_frames'][0], example['_fps'][0]
+        if source_frames is None or source_fps is None or source_fps <= 0:
+            return None
+        assert self.framerate is not None, "Need model framerate but don't have it. This shouldn't happen. Is the framerate attribute on the model set?"
+        return int(width), int(height), int(source_frames * self.framerate / source_fps)
 
     def _find_closest_ar_bucket(self, log_ar, frames, is_video):
         # Best AR bucket is the one with the smallest AR difference in log space. With buckets made
@@ -3845,6 +4003,9 @@ class Dataset:
         # restating the table; train passes nothing and gets the shipped defaults.
         self.batch_fill = resolve_batch_fill_config(
             dataset_config, batch_fill_defaults, batch_fill_overrides)
+        for directory_config in dataset_config.get('directory', []):
+            # Before the model's checks: they count a table's reference images by its control_path keys.
+            resolve_table_directory(directory_config, dataset_config)
         if not skip_dataset_validation:
             self.model.model_specific_dataset_config_validation(self.dataset_config)
             max_controls = getattr(self.model, 'max_control_images', 1)

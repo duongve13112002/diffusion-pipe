@@ -297,8 +297,14 @@ def enumerate_captions(dataset_config, apply_num_repeats=False, apply_shuffle=Tr
         def setting(key, default):
             return directory_config.get(key, dataset_config.get(key, default))
 
-        path = Path(directory_config['path'])
-        if not path.is_dir():
+        table = None
+        if 'table' in directory_config:
+            from utils.table_source import TableSource
+            table = TableSource(directory_config['table'], directory_config.get('table_columns'))
+            path = table.location
+        else:
+            path = Path(directory_config['path'])
+        if table is None and not path.is_dir():
             # DirectoryDataset raises for the same input. Without this a typo, or a path in a
             # format this platform does not understand, contributes zero captions in silence --
             # and with several [[directory]] entries the bad one leaves no trace at all.
@@ -337,70 +343,78 @@ def enumerate_captions(dataset_config, apply_num_repeats=False, apply_shuffle=Tr
             if markers_seen is not None:
                 markers_seen.update(tag_markers(setting('prefix_tag_caption', '')))
 
-        caption_data = None
-        captions_json = path / CAPTIONS_JSON_FILE
-        if captions_json.exists():
-            # encoding='utf-8' for the same reason read_caption_file passes it: open() would
-            # otherwise use the locale encoding, and on Windows that silently mojibakes a
-            # UTF-8 captions.json instead of failing.
-            with open(captions_json, encoding='utf-8-sig') as f:
-                caption_data = json.load(f)
+        if table is not None:
+            # A table keeps its captions in a column: no files to look for.
+            from utils.table_source import table_captions
+            media_specs, items = table_captions(table)
+            if bar is not None:
+                bar.total += len(media_specs)
+                bar.refresh()
+        else:
+            caption_data = None
+            captions_json = path / CAPTIONS_JSON_FILE
+            if captions_json.exists():
+                # encoding='utf-8' for the same reason read_caption_file passes it: open() would
+                # otherwise use the locale encoding, and on Windows that silently mojibakes a
+                # UTF-8 captions.json instead of failing.
+                with open(captions_json, encoding='utf-8-sig') as f:
+                    caption_data = json.load(f)
 
-        files = sorted(path.glob('*'))
-        # (tar_file_or_None, path_within_or_on_disk), mirroring DirectoryDataset's image_spec.
-        # The distinction matters for captions.json lookups: DirectoryDataset keys a plain file
-        # by basename but a tar member by its full path inside the archive.
-        media_specs = []
-        for file in files:
-            if not file.is_file() or file.suffix in NON_MEDIA_SUFFIXES:
-                continue
-            if file.suffix == '.tar':
-                with tarfile.TarFile(file) as tar_f:
-                    media_specs.extend((file, Path(name)) for name in tar_f.getnames())
-            else:
-                media_specs.append((None, file))
-
-        # Sidecar lookup by stem, from the directory listing already in hand. The per-image
-        # media_file.with_suffix('.txt').exists() this replaces was a third of every stat the
-        # walk made -- 20k images cost 60k stats, one from the glob, one from exists(), one
-        # from the open. Tar members are not covered: their sidecars, if any, live on disk
-        # beside the archive, which is what the fallback below still handles.
-        txt_by_stem = {f.stem: f for f in files if f.is_file() and f.suffix == '.txt'}
-
-        if bar is not None:
-            # The tars are open by now, so this directory's contribution to the total is known.
-            bar.total += len(media_specs)
-            bar.refresh()
-
-        if not media_specs and caption_data is None:
-            # Text-only directory: take the caption files themselves as the unit of work.
-            media_specs = [(None, f) for f in files if f.is_file() and f.suffix == '.txt']
-
-        def resolve(spec):
-            tar_file, media_file = spec
-            if caption_data is not None:
-                # as_posix(), not str(): a tar member name always uses forward slashes, and
-                # DirectoryDataset keys captions.json by that raw name. str() on a Path would
-                # emit backslashes on Windows and miss every tar lookup.
-                key = media_file.as_posix() if tar_file is not None else media_file.name
-                item = caption_data.get(key, None)
-                if item is None:
-                    logger.warning(f'{key} has no entry in {CAPTIONS_JSON_FILE}')
+            files = sorted(path.glob('*'))
+            # (tar_file_or_None, path_within_or_on_disk), mirroring DirectoryDataset's image_spec.
+            # The distinction matters for captions.json lookups: DirectoryDataset keys a plain file
+            # by basename but a tar member by its full path inside the archive.
+            media_specs = []
+            for file in files:
+                if not file.is_file() or file.suffix in NON_MEDIA_SUFFIXES:
+                    continue
+                if file.suffix == '.tar':
+                    with tarfile.TarFile(file) as tar_f:
+                        media_specs.extend((file, Path(name)) for name in tar_f.getnames())
                 else:
-                    assert isinstance(item, list), f'{CAPTIONS_JSON_FILE} must contain lists of captions'
-                return item
-            if media_file.suffix == '.txt':
-                return read_caption_file(media_file, multiline_captions, enable_remove_non_latin)
-            # DirectoryDataset disables the .txt fallback for the whole directory as soon as
-            # a captions.json exists (`if has_captions_json or not os.path.exists(...)`).
-            # Keeping the fallback here would feed distillation captions the diffusion
-            # stages never see, which is the drift this helper exists to prevent.
-            caption_file = txt_by_stem.get(media_file.stem)
-            if caption_file is not None:
-                return read_caption_file(caption_file, multiline_captions, enable_remove_non_latin)
-            return None
+                    media_specs.append((None, file))
 
-        items = [resolve(spec) for spec in media_specs]
+            # Sidecar lookup by stem, from the directory listing already in hand. The per-image
+            # media_file.with_suffix('.txt').exists() this replaces was a third of every stat the
+            # walk made -- 20k images cost 60k stats, one from the glob, one from exists(), one
+            # from the open. Tar members are not covered: their sidecars, if any, live on disk
+            # beside the archive, which is what the fallback below still handles.
+            txt_by_stem = {f.stem: f for f in files if f.is_file() and f.suffix == '.txt'}
+
+            if bar is not None:
+                # The tars are open by now, so this directory's contribution to the total is known.
+                bar.total += len(media_specs)
+                bar.refresh()
+
+            if not media_specs and caption_data is None:
+                # Text-only directory: take the caption files themselves as the unit of work.
+                media_specs = [(None, f) for f in files if f.is_file() and f.suffix == '.txt']
+
+            def resolve(spec):
+                tar_file, media_file = spec
+                if caption_data is not None:
+                    # as_posix(), not str(): a tar member name always uses forward slashes, and
+                    # DirectoryDataset keys captions.json by that raw name. str() on a Path would
+                    # emit backslashes on Windows and miss every tar lookup.
+                    key = media_file.as_posix() if tar_file is not None else media_file.name
+                    item = caption_data.get(key, None)
+                    if item is None:
+                        logger.warning(f'{key} has no entry in {CAPTIONS_JSON_FILE}')
+                    else:
+                        assert isinstance(item, list), f'{CAPTIONS_JSON_FILE} must contain lists of captions'
+                    return item
+                if media_file.suffix == '.txt':
+                    return read_caption_file(media_file, multiline_captions, enable_remove_non_latin)
+                # DirectoryDataset disables the .txt fallback for the whole directory as soon as
+                # a captions.json exists (`if has_captions_json or not os.path.exists(...)`).
+                # Keeping the fallback here would feed distillation captions the diffusion
+                # stages never see, which is the drift this helper exists to prevent.
+                caption_file = txt_by_stem.get(media_file.stem)
+                if caption_file is not None:
+                    return read_caption_file(caption_file, multiline_captions, enable_remove_non_latin)
+                return None
+
+            items = [resolve(spec) for spec in media_specs]
 
         directory_captions = []
         filtered_count = 0
