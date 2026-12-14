@@ -271,6 +271,17 @@ def owned_ids(module):
     return {id(t) for t in (*module.parameters(), *module.buffers())}
 
 
+def shared_with_student(student_module, teacher_layers):
+    """Names of the student's parameters that a teacher layer holds too (a text encoder both run). ZeRO-3 empties
+    a parameter between uses, so a teacher that read it would read nothing."""
+    owned = {id(p): name for name, p in student_module.named_parameters()}
+    shared = []
+    for layer in teacher_layers or ():
+        if isinstance(layer, torch.nn.Module):
+            shared.extend(owned[id(p)] for p in layer.parameters() if id(p) in owned)
+    return shared
+
+
 def free_gpu_cache():
     if torch.cuda.is_available():
         gc.collect()
