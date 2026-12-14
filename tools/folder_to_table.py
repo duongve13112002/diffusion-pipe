@@ -146,11 +146,22 @@ def list_samples(args, videos):
         if kinds != sorted(kinds):
             raise SystemExit(f'{path}: a reference video comes before a reference image; a table stores the images '
                              '(control_image) before the videos (control_video), so list the image folders first')
-        size = None if is_video else image_size(path)
+        try:
+            size = None if is_video else image_size(path)
+        except Exception as e:
+            # As the folder loader skips an image it cannot open, not a million-file conversion stopped by one.
+            print(f'WARNING: {path} could not be opened ({type(e).__name__}: {e}). Skipping it.')
+            return None
         return path.name, path, is_video, size, captions, masks.get(path.stem), references
 
     with ThreadPoolExecutor(args.workers) as pool:
         samples = list(pool.map(sample, media))
+    skipped = samples.count(None)
+    samples = [s for s in samples if s is not None]
+    if skipped:
+        print(f'Skipped {skipped} file(s) that could not be opened.')
+    if not samples:
+        raise SystemExit(f'{folder} has no image or video that can be opened')
     if not args.keep_order:
         samples.sort(key=lambda s: (s[2], 0.0 if s[3] is None else s[3][0] / s[3][1], s[0]))
     return samples
@@ -193,6 +204,55 @@ def row_bytes(row):
     return total
 
 
+def parquet_leaves(table_schema):
+    """[(leaf path, Arrow type)] of a schema, as the Parquet writer names the leaf columns (list items are
+    `list.element`)."""
+    def walk(prefix, data_type):
+        if pa.types.is_list(data_type) or pa.types.is_large_list(data_type):
+            return walk(prefix + '.list.element', data_type.value_type)
+        if pa.types.is_struct(data_type):
+            return [leaf for field in data_type for leaf in walk(f'{prefix}.{field.name}', field.type)]
+        return [(prefix, data_type)]
+    return [leaf for field in table_schema for leaf in walk(field.name, field.type)]
+
+
+def is_bytes(data_type):
+    return pa.types.is_binary(data_type) or pa.types.is_large_binary(data_type)
+
+
+def blob_columns(table_schema):
+    """The top-level columns that hold media bytes, whatever they are called: a binary column, a struct with a
+    binary field (a Hugging Face Image), or a list of either."""
+    names = []
+    for field in table_schema:
+        if any(is_bytes(data_type) for leaf, data_type in parquet_leaves(pa.schema([field]))):
+            names.append(field.name)
+    return names
+
+
+def row_sizes(array):
+    """The media bytes of each row of a (chunked) column, as a list. Chunk by chunk: a Parquet binary column over
+    2 GB comes in several chunks that cannot be joined into one binary array."""
+    if isinstance(array, pa.ChunkedArray):
+        return [size for chunk in array.chunks for size in row_sizes(chunk)]
+    if is_bytes(array.type):
+        return [length or 0 for length in pc.binary_length(array).to_pylist()]
+    if pa.types.is_struct(array.type):
+        sizes = [0] * len(array)
+        for i in range(array.type.num_fields):
+            sizes = [a + b for a, b in zip(sizes, row_sizes(array.field(i)))]
+        return sizes
+    if pa.types.is_list(array.type) or pa.types.is_large_list(array.type):
+        counts = pc.fill_null(pc.list_value_length(array), 0).to_pylist()
+        values = row_sizes(array.flatten())
+        sizes, position = [], 0
+        for count in counts:
+            sizes.append(sum(values[position:position + count]))
+            position += count
+        return sizes
+    return [0] * len(array)
+
+
 class ShardWriter:
     """Writes row groups (Parquet) or record batches (Arrow) into shards of about shard_mb."""
 
@@ -212,10 +272,12 @@ class ShardWriter:
         name = f'shard_{len(self.shards):05d}.{self.format}'
         self.path = self.output / name
         if self.format == 'parquet':
-            names = self.schema.names
-            blobs = [c for c in names if c in BLOB_COLUMNS]
-            compression = {c: ('NONE' if c in blobs else 'ZSTD') for c in names}
-            dictionary = [c for c in names if c not in blobs]
+            # By the path of each leaf column (caption.list.element, control_image.list.element.bytes): a name of
+            # a top-level column does not match the leaves of a nested one, which then get the default (none).
+            leaves = parquet_leaves(self.schema)
+            blobs = [leaf for leaf, data_type in leaves if is_bytes(data_type)]
+            compression = {leaf: ('NONE' if leaf in blobs else 'ZSTD') for leaf, _ in leaves}
+            dictionary = [leaf for leaf, _ in leaves if leaf not in blobs]
             self.writer = pq.ParquetWriter(self.path, self.schema, compression=compression,
                                            use_dictionary=dictionary, write_statistics=True)
         else:
@@ -265,6 +327,9 @@ def prepare_output(output, *sources):
     leftovers = sorted(p.name for p in output.iterdir())
     if leftovers:
         raise SystemExit(f'{output} already holds {", ".join(leftovers[:3])}...; give an empty folder')
+    # Removed with the manifest, last: a conversion that was killed leaves it, and a table folder that holds it is
+    # refused by training instead of being read as a prefix of the dataset.
+    (output / table_source.CONVERTING_MARKER).write_text('this conversion did not finish\n')
     return output
 
 
@@ -275,6 +340,7 @@ def write_manifest(output, writer, table_format, max_controls, source):
     temporary = Path(output) / (MANIFEST_FILE + '.tmp')
     temporary.write_text(json.dumps(manifest, indent=1, ensure_ascii=False), encoding='utf-8')
     os.replace(temporary, Path(output) / MANIFEST_FILE)
+    (Path(output) / table_source.CONVERTING_MARKER).unlink(missing_ok=True)
     return manifest
 
 
@@ -285,6 +351,11 @@ def convert(args):
     table_schema = schema()
     writer = ShardWriter(output, args.format, table_schema, args.shard_mb, not args.no_checksum)
     group, group_bytes, kind = [], 0, None
+    flips = sum(1 for before, after in zip(samples, samples[1:]) if before[2] != after[2])
+    if flips > 1:
+        print(f'WARNING: --keep-order with images and videos interleaved ({flips} changes of kind): a row group holds '
+              'one kind, so each change ends one and the table gets many small row groups. Leave --keep-order out '
+              '(images and videos are then written apart).')
 
     def flush():
         nonlocal group, group_bytes
@@ -334,7 +405,7 @@ def _rechunk(args):
     first = table_file(source.files[0])
     table_schema = first.schema
     writer = ShardWriter(output, args.format, table_schema, args.shard_mb, not args.no_checksum)
-    blobs = [c for c in table_schema.names if c in BLOB_COLUMNS]
+    blobs = blob_columns(table_schema)
     pending, pending_bytes = [], 0
     for file in source.files:
         handle = table_file(file)
@@ -345,22 +416,7 @@ def _rechunk(args):
             table = handle.read_unit(unit, table_schema.names)
             sizes = [0] * table.num_rows
             for column in blobs:
-                array = table.column(column).combine_chunks()
-                if pa.types.is_list(array.type) or pa.types.is_large_list(array.type):
-                    values = array.flatten()
-                    if pa.types.is_struct(values.type):
-                        values = values.field('bytes')
-                    lengths = pc.list_value_length(array).to_pylist()
-                    blob = pc.binary_length(values).to_pylist()
-                    position = 0
-                    for i, length in enumerate(lengths):
-                        count = length or 0
-                        sizes[i] += sum(b or 0 for b in blob[position:position + count])
-                        position += count
-                else:
-                    if pa.types.is_struct(array.type):
-                        array = array.field('bytes')
-                    sizes = [a + (b or 0) for a, b in zip(sizes, pc.binary_length(array).to_pylist())]
+                sizes = [a + b for a, b in zip(sizes, row_sizes(table.column(column)))]
             start = 0
             for i, size in enumerate(sizes):
                 pending_bytes += size
@@ -378,6 +434,37 @@ def _rechunk(args):
     print(f'{manifest["rows"]} rows in {len(writer.shards)} shard(s) at {output}')
 
 
+def verify(location):
+    """Checks every shard of a table folder against the sizes and sha256 its manifest.json records, and returns the
+    problems (an empty list: the table is what the converter wrote). A copy that stopped early or a flipped byte
+    (an interrupted rsync into a pre-allocated file) shows here and nowhere else: training reads the sizes only."""
+    location = Path(location)
+    manifest_path = location / MANIFEST_FILE
+    if not manifest_path.is_file():
+        raise SystemExit(f'{location} has no {MANIFEST_FILE}: only a table written by this tool can be verified')
+    with open(manifest_path, encoding='utf-8') as f:
+        manifest = json.load(f)
+    problems = []
+    for shard in manifest['shards']:
+        path = location / shard['file']
+        if not path.is_file():
+            problems.append(f'{path}: missing')
+            continue
+        if 'bytes' in shard and path.stat().st_size != shard['bytes']:
+            problems.append(f'{path}: {path.stat().st_size} bytes, the manifest says {shard["bytes"]}')
+            continue
+        if 'sha256' not in shard:
+            problems.append(f'{path}: the manifest has no sha256 for it (converted with --no-checksum)')
+            continue
+        digest = hashlib.sha256()
+        with open(path, 'rb') as f:
+            for block in iter(lambda: f.read(16 * MiB), b''):
+                digest.update(block)
+        if digest.hexdigest() != shard['sha256']:
+            problems.append(f'{path}: the content does not match the sha256 in the manifest')
+    return problems
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     parser.add_argument('--input', help='the dataset folder (images / videos with .txt captions or captions.json)')
@@ -389,7 +476,9 @@ def main(argv=None):
     parser.add_argument('--multiline-captions', action='store_true',
                         help='each line of a .txt is a caption (multiline_captions = true)')
     parser.add_argument('--rechunk', help='rewrite this table (a file or folder) instead of converting a folder')
-    parser.add_argument('--output', required=True, help='an empty folder for the shards and manifest.json')
+    parser.add_argument('--verify', metavar='TABLE', help='check the shards of this table folder against the sizes and '
+                        'sha256 of its manifest.json, then exit')
+    parser.add_argument('--output', help='an empty folder for the shards and manifest.json')
     parser.add_argument('--format', choices=('parquet', 'arrow'), default='parquet')
     parser.add_argument('--row-group-mb', type=float, default=64.0,
                         help='media per Parquet row group or Arrow record batch (default 64)')
@@ -398,6 +487,14 @@ def main(argv=None):
     parser.add_argument('--no-checksum', action='store_true', help='leave sha256 out of the manifest')
     parser.add_argument('--workers', type=int, default=8, help='threads reading the files (default 8)')
     args = parser.parse_args(argv)
+    if args.verify:
+        problems = verify(args.verify)
+        if problems:
+            raise SystemExit('The table does not match its manifest:\n  ' + '\n  '.join(problems))
+        print(f'{args.verify}: every shard matches its manifest.')
+        return
+    if not args.output:
+        parser.error('--output is required')
     if args.row_group_mb <= 0 or args.shard_mb <= 0 or args.workers < 1:
         parser.error('--row-group-mb and --shard-mb must be positive, --workers at least 1')
     if bool(args.input) == bool(args.rechunk):
