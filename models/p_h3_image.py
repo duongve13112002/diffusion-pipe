@@ -164,8 +164,10 @@ class PH3ImagePipeline(MinimaxH3Pipeline):
                                  'image. Set caption_dropout_rate = 0 in that [[directory]].')
 
     def text_encoder_cache_key(self, i):
-        # How a caption with a control image is presented to the encoder.
-        return f'p_h3_image|edit_prompt_prefix={self.edit_prompt_prefix}'
+        # How a caption with a control image is presented to the encoder. connector=normalized_final_layer: ComfyUI
+        # (#18368) fixed the connector to read the normalized final layer; embeddings cached by a ComfyUI from before
+        # that fix are wrong and are made again.
+        return f'p_h3_image|edit_prompt_prefix={self.edit_prompt_prefix}|connector=normalized_final_layer'
 
     def load_vae(self, dtype):
         sd = comfy.utils.load_torch_file(self.model_config['vae'])
