@@ -38,6 +38,7 @@ from models import beers_sequence as bs
 from models.base import BasePipeline, PreprocessMediaFile, convert_to_rgb
 from models.minimax_h3_image import control_key
 from utils.common import is_main_process, iterate_safetensors, warn_ignored
+from utils.table_source import open_media
 from utils.offloading import ModelOffloader
 from utils.vae_on_the_fly import cache_latents_setting, pixels_to_uint8
 
@@ -126,7 +127,7 @@ class ImagePreprocess(PreprocessMediaFile):
         """Reference `index` of a sample whose target has the size bucket (width, height, frames): scaled to fit the target's
         pixel area at its own aspect ratio, sides a multiple of 32. [3, H, W] in 0..1."""
         from PIL import Image
-        with Image.open(path) as img:
+        with Image.open(open_media(path)) as img:
             img = convert_to_rgb(img)
             h, w = bd.smart_resize(img.height, img.width, 32, 0, int(size_bucket[0] * size_bucket[1]))
             if (h, w) != (img.height, img.width):

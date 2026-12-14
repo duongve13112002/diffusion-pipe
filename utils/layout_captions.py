@@ -57,6 +57,8 @@ import tarfile
 from collections import OrderedDict
 from pathlib import Path
 
+from utils.table_source import is_table_file, open_member
+
 LAYOUT_FORMATS = ('moss_image', 'moss_image_centered', 'ideogram4')
 
 # Bumped when the rewrite changes, so text caches built by an older rewrite are rebuilt.
@@ -153,6 +155,9 @@ def _media_size(tar_path, member):
     from PIL import Image
     if tar_path is None:
         with Image.open(member) as image:
+            return image.size
+    if is_table_file(tar_path):
+        with Image.open(open_member((tar_path, member))) as image:
             return image.size
     with _open_tars.member(tar_path, Path(member).as_posix()) as handle, Image.open(handle) as image:
         return image.size

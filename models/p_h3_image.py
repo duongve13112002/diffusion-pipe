@@ -26,6 +26,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image
+from utils.table_source import open_media
 from tqdm import tqdm
 
 from models.base import PreprocessMediaFile, convert_to_rgb
@@ -84,7 +85,7 @@ def load_within_area(path, pixels):
     there). Decoded as the dataset decodes the same file (convert_to_rgb: no EXIF rotation, transparency onto white), so
     the encoder's picture and the reference latent see one image; for an RGB file without EXIF rotation that is what
     ComfyUI's LoadImage gives."""
-    with Image.open(path) as img:
+    with Image.open(open_media(path)) as img:
         img = convert_to_rgb(img)
         image = torch.from_numpy(np.array(img).astype(np.float32) / 255.0)[None]
     size = size_within_area(image.shape[2], image.shape[1], pixels)

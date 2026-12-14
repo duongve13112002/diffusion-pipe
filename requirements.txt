@@ -3,6 +3,7 @@ toml
 transformers
 diffusers>=0.35.1
 datasets
+pyarrow
 pillow
 sentencepiece
 protobuf

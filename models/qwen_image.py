@@ -14,6 +14,7 @@ from accelerate import init_empty_weights
 from accelerate.utils import set_module_tensor_to_device
 import transformers
 from PIL import Image, ImageOps
+from utils.table_source import open_media
 
 from models.base import BasePipeline, PreprocessMediaFile, make_contiguous
 from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, iterate_safetensors
@@ -316,7 +317,7 @@ class QwenImagePipeline(BasePipeline):
         return fn
 
     def load_image_for_vlm(self, path):
-        pil_img = Image.open(path)
+        pil_img = Image.open(open_media(path))
         height, width = pil_img.height, pil_img.width
 
         if pil_img.mode not in ['RGB', 'RGBA'] and 'transparency' in pil_img.info:
