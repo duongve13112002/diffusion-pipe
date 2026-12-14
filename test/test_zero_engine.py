@@ -25,10 +25,23 @@ def build_layers(frozen_base=False, adapter=False, dtype=torch.float32):
         layer.to(dtype)
         if frozen_base:
             layer.requires_grad_(False)
+    if dtype != torch.float32 and not adapter:
+        layers = [Casted(layer) for layer in layers]
     if adapter:
         # What a LoRA looks like to the engine: a frozen base and a small trained matrix beside it.
         layers = [Adapted(layer) for layer in layers]
     return layers
+
+
+class Casted(torch.nn.Module):
+    """A layer of lower precision than its input, which the models' own layers cast for it."""
+
+    def __init__(self, base):
+        super().__init__()
+        self.base = base
+
+    def forward(self, x):
+        return self.base(x.to(self.base.weight.dtype)).to(x.dtype)
 
 
 class Adapted(torch.nn.Module):
@@ -87,19 +100,28 @@ def worker(rank, case, init_file, out_dir):
     deepspeed.init_distributed('gloo', auto_mpi_discovery=False, init_method=f'file://{init_file}',
                                rank=rank, world_size=WORLD, verbose=False)
     from deepspeed.runtime.config import DeepSpeedConfig
-    from deepspeed.runtime.pipe.module import PipelineModule
+    from functools import partial
+    from utils.pipeline import ManualPipelineModule
     from utils.patches import apply_patches
     from utils.zero_engine import ZeroEngine, gathered
     apply_patches()
 
-    pipe = PipelineModule(layers=build_layers(case['frozen_base'], case['adapter'], case['dtype']), num_stages=1, loss_fn=loss_fn,
-                          partition_method='uniform')
+    extra = {}
+    if case.get('checkpointing'):
+        reentrant = case['checkpointing'] == 'reentrant'
+        extra = {'activation_checkpoint_interval': 1, 'checkpointable_layers': ['Linear', 'Adapted'],
+                 'activation_checkpoint_func': partial(torch.utils.checkpoint.checkpoint, use_reentrant=reentrant),
+                 'mark_first_stage_inputs': reentrant}
+    pipe = ManualPipelineModule(layers=build_layers(case['frozen_base'], case['adapter'], case['dtype']), num_stages=1,
+                                loss_fn=loss_fn, partition_method='uniform', dynamic_shape=True, **extra)
     for name, p in pipe.named_parameters():
         p.original_name = name
     trainable = [p for p in pipe.parameters() if p.requires_grad]
     config = {'train_micro_batch_size_per_gpu': 2, 'gradient_accumulation_steps': case['gas'], 'gradient_clipping': 0.0,
               'steps_per_print': 10**9, 'zero_allow_untested_optimizer': True,
               'zero_optimization': {'stage': case['stage']}}
+    if case.get('comm'):
+        config['communication_data_type'] = case['comm']
     engine = ZeroEngine(args=None, model=pipe, optimizer=make_optimizer(case['optimizer']), model_parameters=trainable,
                         config=config, config_class=DeepSpeedConfig(config, None), mpu=None, dist_init_required=False)
     engine._support_torch_style_backward = True
@@ -220,3 +242,25 @@ def test_a_save_reads_every_weight_on_data_parallel_rank_zero_only(tmp_path, sta
     assert_same_weights(results[0]['collected'], expected, atol=1e-5)
     if stage == 3:
         assert all(value is None for value in results[1]['collected'].values())
+
+
+@pytest.mark.parametrize('checkpointing', ['nonreentrant', 'reentrant'])
+@pytest.mark.parametrize('stage', [2, 3])
+def test_activation_checkpointing_gives_the_same_weights(tmp_path, stage, checkpointing):
+    """The way train.py builds the module with activation_checkpointing on: each layer is recomputed in the backward
+    pass, which ZeRO-3 must gather the layer's weights for a second time."""
+    case, results = run(tmp_path, stage=stage, frozen_base=True, adapter=True, gas=2, checkpointing=checkpointing)
+    expected, _ = reference(case)
+    for result in results:
+        assert_same_weights(result['weights'], expected, atol=1e-5)
+
+
+@pytest.mark.parametrize('stage', [2, 3])
+def test_a_bfloat16_full_finetune_reduces_its_gradients_in_bfloat16(tmp_path, stage):
+    """A full fine-tune: every weight bfloat16 and trained, the gradients reduced in bfloat16 (train.py's
+    communication_data_type for it), the optimizer on float32 master weights."""
+    case, results = run(tmp_path, stage=stage, dtype='bfloat16', gas=2, comm='bf16', optimizer='sgd')
+    expected, _ = reference(case)
+    for result in results:
+        assert_same_weights(result['weights'], expected, atol=3e-2)
+    assert results[0]['losses'] == pytest.approx(results[1]['losses'])
