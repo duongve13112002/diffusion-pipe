@@ -114,6 +114,8 @@ def train(args, stage, dtype, device, resume_dir=None, save_dir=None):
     module = ManualPipelineModule(layers=build_layers(args, dtype), num_stages=1, loss_fn=loss_fn,
                                   partition_method='uniform', dynamic_shape=True, **extra)
     module.to(device)
+    if cuda:
+        progress(f'stage {stage}: the module is on the GPU, {(torch.cuda.memory_allocated() - leftover) / 1024 ** 2:.0f} MiB allocated')
     for name, p in module.named_parameters():
         p.original_name = name
     trainable = [p for p in module.parameters() if p.requires_grad]
@@ -122,6 +124,8 @@ def train(args, stage, dtype, device, resume_dir=None, save_dir=None):
     if stage:
         config['zero_optimization'] = zero_optimization_config(table)
     engine = create_engine(None, module, config, make_optimizer, trainable, table)
+    if resume_dir is None:
+        describe_memory(f'stage {stage} after the build', module, engine)
     if cuda:
         built = torch.cuda.memory_allocated() - leftover
         build_peak = torch.cuda.max_memory_allocated() - leftover
@@ -142,6 +146,8 @@ def train(args, stage, dtype, device, resume_dir=None, save_dir=None):
         losses.append(engine.train_batch(iterator).item())
         step_seconds.append(time.monotonic() - started)
         progress(f'stage {stage}: step {step + 1}/{args.steps} loss {losses[-1]:.4f} ({step_seconds[-1]:.2f} s)')
+        if resume_dir is None and step == first:
+            describe_memory(f'stage {stage} after the first step', module, engine)
         if cuda:
             step_peak = max(step_peak, torch.cuda.max_memory_allocated() - leftover)
             torch.cuda.reset_peak_memory_stats()
@@ -179,6 +185,61 @@ def progress(message, everyone=False):
         faulthandler.dump_traceback_later(WATCHDOG_SECONDS, exit=False)
     if everyone or dist.get_rank() == 0:
         print(f'[smoke rank {dist.get_rank()}] {message}', flush=True)
+
+
+def tensor_bytes(value, seen, depth=0):
+    """Bytes of the tensors in `value` (a tensor, or lists, tuples and dicts of them), each storage counted once."""
+    if isinstance(value, torch.Tensor):
+        key = (value.device, value.untyped_storage().data_ptr())
+        if key in seen or value.device.type == 'meta':
+            return 0
+        seen.add(key)
+        return value.untyped_storage().nbytes()
+    if depth < 3 and isinstance(value, (list, tuple)):
+        return sum(tensor_bytes(v, seen, depth + 1) for v in value)
+    if depth < 3 and isinstance(value, dict):
+        return sum(tensor_bytes(v, seen, depth + 1) for v in value.values())
+    return 0
+
+
+def describe_memory(label, module, engine):
+    """What an engine holds, by attribute: parameters, gradients and the largest tensors the optimizer keeps. Shows where
+    the memory of a stage goes (the rank 0's, in MiB)."""
+    if dist.get_rank() != 0:
+        return
+    mib = 1024 ** 2
+    seen = set()
+    params = sum(p.numel() * p.element_size() for p in module.parameters())
+    held = tensor_bytes([p.data for p in module.parameters()], seen)
+    held += tensor_bytes([getattr(p, 'ds_tensor', None) for p in module.parameters() if hasattr(p, 'ds_tensor')], seen)
+    grads = tensor_bytes([p.grad for p in module.parameters() if p.grad is not None], seen)
+    dtypes = sorted({str(p.dtype).replace('torch.', '') for p in module.parameters()})
+    count = sum(p.numel() for p in module.parameters())
+    holders = []
+    optimizer = engine.optimizer
+    for owner, name in ((optimizer, 'optimizer'), (getattr(optimizer, 'optimizer', None), 'optimizer.optimizer')):
+        if owner is None:
+            continue
+        for key, value in vars(owner).items():
+            size = tensor_bytes(value, seen)
+            if size >= mib:
+                holders.append((size, f'{name}.{key}'))
+    inner = getattr(optimizer, 'optimizer', optimizer)
+    states = tensor_bytes([v for state in getattr(inner, 'state', {}).values() for v in state.values()], seen)
+    if states >= mib:
+        holders.append((states, 'optimizer state (m, v)'))
+    if torch.cuda.is_available() and next(module.parameters()).device.type == 'cuda':
+        try:
+            blocks = sorted((b['size'] for segment in torch.cuda.memory_snapshot() for b in segment['blocks']
+                             if b['state'] == 'active_allocated'), reverse=True)
+            print(f'[smoke memory] {label}: {torch.cuda.memory_allocated() / mib:.0f} MiB allocated in {len(blocks)} blocks, '
+                  f'the largest {", ".join(f"{b / mib:.0f}" for b in blocks[:6])} MiB', flush=True)
+        except Exception as error:
+            print(f'[smoke memory] no block list: {error}', flush=True)
+    print(f'[smoke memory] {label}: {count / 1e6:.0f}M parameters ({"/".join(dtypes)}) = {params / mib:.0f} MiB in full, '
+          f'{held / mib:.0f} MiB held here; gradients {grads / mib:.0f} MiB; ' +
+          (', '.join(f'{name} {size / mib:.0f}' for size, name in sorted(holders, reverse=True)[:6]) or 'no optimizer tensors'),
+          flush=True)
 
 
 def close(a, b, tol):
