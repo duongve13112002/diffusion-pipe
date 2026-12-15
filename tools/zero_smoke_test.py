@@ -22,6 +22,7 @@ Exit status 0 when every check passed. Nothing is written outside a temporary di
 """
 
 import argparse
+import faulthandler
 import gc
 import os
 import shutil
@@ -110,6 +111,7 @@ def train(args, stage, dtype, device, resume_dir=None, save_dir=None):
     if stage:
         config['zero_optimization'] = zero_optimization_config({**DEFAULTS, 'stage': stage})
     engine = create_engine(None, module, config, make_optimizer, trainable, {**DEFAULTS, 'stage': stage} if stage else None)
+    progress(f'stage {stage}: engine built' + (' (resuming)' if resume_dir else ''))
     first = 0
     if resume_dir:
         path, state = engine.load_checkpoint(resume_dir, tag='smoke', load_module_strict=False)
@@ -120,6 +122,7 @@ def train(args, stage, dtype, device, resume_dir=None, save_dir=None):
     for step in range(first, args.steps):
         iterator = iter([micro_batch(args, dtype, device, step, m, rank) for m in range(args.gas)])
         losses.append(engine.train_batch(iterator).item())
+        progress(f'stage {stage}: step {step + 1}/{args.steps} loss {losses[-1]:.4f}')
         if save_dir and step + 1 == args.steps // 2:
             engine.save_checkpoint(save_dir, tag='smoke', client_state={'step': step + 1}, exclude_frozen_parameters=True)
     if device.type == 'cuda':
@@ -135,6 +138,18 @@ def train(args, stage, dtype, device, resume_dir=None, save_dir=None):
     del engine, module, trainable
     gc.collect()
     return losses, weights, peak, seconds / max(1, len(losses))
+
+
+WATCHDOG_SECONDS = 0
+
+
+def progress(message, everyone=False):
+    """Rank 0 (or every rank) says what it is doing, and the watchdog starts over: when a rank makes no progress for
+    --watchdog seconds, every thread's stack is printed to stderr, which shows where a hang is."""
+    if WATCHDOG_SECONDS:
+        faulthandler.dump_traceback_later(WATCHDOG_SECONDS, exit=False)
+    if everyone or dist.get_rank() == 0:
+        print(f'[smoke rank {dist.get_rank()}] {message}', flush=True)
 
 
 def close(a, b, tol):
@@ -161,10 +176,15 @@ def main():
     parser.add_argument('--checkpointing', action='store_true',
                         help='activation checkpointing of every block, as train.py does with activation_checkpointing = true '
                              '(stage 3 gathers each block\'s weights a second time in the backward pass)')
+    parser.add_argument('--watchdog', type=int, default=180,
+                        help='print every thread\'s stack when a rank makes no progress for this many seconds (0: off)')
     parser.add_argument('--cpu', action='store_true', help='run on the CPU with gloo')
     parser.add_argument('--local_rank', type=int, default=0)
     args = parser.parse_args()
     args.steps = max(2, args.steps)
+    global WATCHDOG_SECONDS
+    WATCHDOG_SECONDS = args.watchdog
+    sys.stdout.reconfigure(line_buffering=True)
 
     cpu = args.cpu or not torch.cuda.is_available()
     if cpu:
@@ -184,6 +204,7 @@ def main():
         deepspeed.init_distributed()
         device = torch.device('cuda', torch.cuda.current_device())
     dtype = getattr(torch, args.dtype)
+    progress(f'process group up: {os.environ.get("WORLD_SIZE", "?")} ranks on {socket.gethostname()}, device {device}', everyone=True)
     tolerance = args.tolerance if args.tolerance is not None else (0.05 if args.dtype == 'bfloat16' else 1e-4)
     rank, world = dist.get_rank(), dist.get_world_size()
     if world < 2 and rank == 0:
@@ -192,6 +213,7 @@ def main():
     hosts = [None] * world
     dist.all_gather_object(hosts, socket.gethostname())
     multi_node = len(set(hosts)) > 1
+    progress(f'{len(set(hosts))} node(s)')
     check_resume = args.scratch is not None or not multi_node
     if not check_resume and rank == 0:
         print('Several nodes and no --scratch directory they share: the resume check is skipped.')
@@ -203,6 +225,7 @@ def main():
     try:
         for stage in [0, *args.stages]:
             save_dir = os.path.join(scratch, f'stage{stage}')
+            progress(f'stage {stage}: starting')
             losses, weights, peak, seconds = train(args, stage, dtype, device, save_dir=save_dir if check_resume else None)
             results[stage] = (losses, weights, peak, seconds)
             if rank == 0:
