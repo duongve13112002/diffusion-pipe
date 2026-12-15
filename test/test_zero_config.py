@@ -35,6 +35,8 @@ def test_defaults_are_filled_in(stage):
     ({'stage': 2, 'overlap_comm': 'yes'}, 'overlap_comm must be true or false'),
     ({'stage': 2, 'reduce_bucket_size_mb': 0}, 'reduce_bucket_size_mb must be a positive number'),
     ({'stage': 3, 'param_persistence_threshold': -1}, 'param_persistence_threshold must be a whole number'),
+    ({'stage': 3, 'max_live_parameters_mb': 0}, 'max_live_parameters_mb must be a positive number'),
+    ({'stage': 3, 'max_reuse_distance_mb': 'big'}, 'max_reuse_distance_mb must be a positive number'),
 ])
 def test_a_bad_table_is_refused(table, message):
     with pytest.raises(ValueError, match=message):
@@ -99,6 +101,15 @@ def test_the_deepspeed_section():
     assert section['stage3_prefetch_bucket_size'] == 50 * 1024 * 1024 // 4
     assert zero_optimization_config(config['zero'], element_bytes=2)['reduce_bucket_size'] == 100 * 1024 * 1024 // 2
     assert section['stage3_param_persistence_threshold'] == 10000
+    assert 'stage3_max_live_parameters' not in section and 'stage3_max_reuse_distance' not in section
+    config = base(zero={'stage': 3, 'max_live_parameters_mb': 64, 'max_reuse_distance_mb': 32})
+    apply_zero_config_defaults(config)
+    section = zero_optimization_config(config['zero'], element_bytes=2)
+    assert section['stage3_max_live_parameters'] == 64 * 1024 * 1024 // 2
+    assert section['stage3_max_reuse_distance'] == 32 * 1024 * 1024 // 2
+    config = base(zero={'stage': 2, 'max_live_parameters_mb': 64})
+    apply_zero_config_defaults(config)
+    assert 'stage3_max_live_parameters' not in zero_optimization_config(config['zero'])
     config = base()
     apply_zero_config_defaults(config)
     assert 'stage3_prefetch_bucket_size' not in zero_optimization_config(config['zero'])

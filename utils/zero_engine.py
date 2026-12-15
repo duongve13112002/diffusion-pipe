@@ -32,6 +32,11 @@ DEFAULTS = {
     # parameter is kept whole on every rank instead of sharded.
     'prefetch_bucket_size_mb': 100,
     'param_persistence_threshold': 10000,
+    # Stage 3: MB of whole parameters a GPU may hold at once, and how far back (MB of parameters fetched in between) a
+    # parameter that was used is still kept for the next use. None: DeepSpeed's own limit, 1e9 elements each, so a
+    # model with fewer elements than that is never released after its first use and stage 3 saves nothing on it.
+    'max_live_parameters_mb': None,
+    'max_reuse_distance_mb': None,
 }
 # The optimizers whose step on a flat slice of the parameters is the step on the parameters: ZeRO hands the
 # optimizer one-dimensional slices of the gradients, so a step that reads a parameter's shape or its norm (Muon,
@@ -181,6 +186,10 @@ def apply_zero_config_defaults(config):
     for name in ('reduce_bucket_size_mb', 'allgather_bucket_size_mb', 'prefetch_bucket_size_mb'):
         if isinstance(table[name], bool) or not isinstance(table[name], (int, float)) or table[name] <= 0:
             raise ValueError(f'[{KEY}] {name} must be a positive number, got {table[name]!r}')
+    for name in ('max_live_parameters_mb', 'max_reuse_distance_mb'):
+        value = table[name]
+        if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0):
+            raise ValueError(f'[{KEY}] {name} must be a positive number (or left out), got {value!r}')
     threshold = table['param_persistence_threshold']
     if isinstance(threshold, bool) or not isinstance(threshold, int) or threshold < 0:
         raise ValueError(f'[{KEY}] param_persistence_threshold must be a whole number >= 0, got {threshold!r}')
@@ -339,6 +348,10 @@ def zero_optimization_config(table, element_bytes=4):
     if table['stage'] == 3:
         section['stage3_prefetch_bucket_size'] = bucket_elements(table['prefetch_bucket_size_mb'], element_bytes)
         section['stage3_param_persistence_threshold'] = table['param_persistence_threshold']
+        if table['max_live_parameters_mb'] is not None:
+            section['stage3_max_live_parameters'] = bucket_elements(table['max_live_parameters_mb'], element_bytes)
+        if table['max_reuse_distance_mb'] is not None:
+            section['stage3_max_reuse_distance'] = bucket_elements(table['max_reuse_distance_mb'], element_bytes)
     return section
 
 
@@ -372,6 +385,10 @@ def create_engine(args, module, ds_config, optimizer, parameters, table=None):
                 config_class.zero_config.allgather_bucket_size = section['allgather_bucket_size']
                 if stage == 3:
                     config_class.zero_config.prefetch_bucket_size = section['stage3_prefetch_bucket_size']
+                    if 'stage3_max_live_parameters' in section:
+                        config_class.zero_config.max_live_parameters = section['stage3_max_live_parameters']
+                    if 'stage3_max_reuse_distance' in section:
+                        config_class.zero_config.max_reuse_distance = section['stage3_max_reuse_distance']
         return built
 
     # Without ZeRO (stage 0, the baseline tools/zero_smoke_test.py compares with) DeepSpeed all-reduces the gradients
