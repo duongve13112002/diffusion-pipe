@@ -118,16 +118,21 @@ def train(args, stage, dtype, device, resume_dir=None, save_dir=None):
         assert path is not None, f'stage {stage}: the checkpoint did not load'
         first = state['step']
     losses = []
-    started = time.monotonic()
+    step_seconds = []
     for step in range(first, args.steps):
         iterator = iter([micro_batch(args, dtype, device, step, m, rank) for m in range(args.gas)])
+        started = time.monotonic()
         losses.append(engine.train_batch(iterator).item())
-        progress(f'stage {stage}: step {step + 1}/{args.steps} loss {losses[-1]:.4f}')
+        step_seconds.append(time.monotonic() - started)
+        progress(f'stage {stage}: step {step + 1}/{args.steps} loss {losses[-1]:.4f} ({step_seconds[-1]:.2f} s)')
         if save_dir and step + 1 == args.steps // 2:
             engine.save_checkpoint(save_dir, tag='smoke', client_state={'step': step + 1}, exclude_frozen_parameters=True)
+            progress(f'stage {stage}: checkpoint saved')
     if device.type == 'cuda':
         torch.cuda.synchronize()
-    seconds = time.monotonic() - started
+    # The first step pays for allocations and kernel selection, and a checkpoint (slow on a network volume) is not a step.
+    timed = step_seconds[1:] or step_seconds
+    seconds = sum(timed) / max(1, len(timed))
     weights = {}
     for name, p in module.named_parameters():
         if p.requires_grad:
@@ -137,7 +142,7 @@ def train(args, stage, dtype, device, resume_dir=None, save_dir=None):
     engine.destroy()
     del engine, module, trainable
     gc.collect()
-    return losses, weights, peak, seconds / max(1, len(losses))
+    return losses, weights, peak, seconds
 
 
 WATCHDOG_SECONDS = 0
