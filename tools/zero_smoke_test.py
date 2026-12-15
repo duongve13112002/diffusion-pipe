@@ -44,10 +44,14 @@ from utils.zero_engine import ZERO_STAGES, create_engine, gathered, zero_optimiz
 class Block(nn.Module):
     def __init__(self, width, rank, adapter, dtype):
         super().__init__()
+        # Normalised, so that the loss stays finite at any width and depth: a run that diverges tells nothing about ZeRO
+        # (its stages differ by rounding, which a diverging run amplifies into a mismatch).
+        self.norm = nn.LayerNorm(width, dtype=dtype)
         self.up = nn.Linear(width, width * 4, dtype=dtype)
         self.down = nn.Linear(width * 4, width, dtype=dtype)
         self.adapter = adapter
         if adapter:
+            self.norm.requires_grad_(False)
             self.up.requires_grad_(False)
             self.down.requires_grad_(False)
             self.lora_a = nn.Parameter(torch.randn(rank, width) * 0.02)
@@ -55,9 +59,10 @@ class Block(nn.Module):
             self.lora_a.original_name = 'lora_a'
 
     def forward(self, x):
-        h = self.down(torch.nn.functional.gelu(self.up(x)))
+        n = self.norm(x)
+        h = self.down(torch.nn.functional.gelu(self.up(n)))
         if self.adapter:
-            h = h + ((x.float() @ self.lora_a.T) @ self.lora_b.T).to(h.dtype)
+            h = h + ((n.float() @ self.lora_a.T) @ self.lora_b.T).to(h.dtype)
         return x + h
 
 
@@ -82,8 +87,8 @@ def micro_batch(args, dtype, device, step, micro, rank):
     return (x.to(device, dtype), y.to(device, dtype))
 
 
-def make_optimizer(params):
-    return torch.optim.AdamW(list(params), lr=1e-3, weight_decay=0.01)
+def make_optimizer(params, lr):
+    return torch.optim.AdamW(list(params), lr=lr, weight_decay=0.01)
 
 
 def train(args, stage, dtype, device, resume_dir=None, save_dir=None):
@@ -123,7 +128,8 @@ def train(args, stage, dtype, device, resume_dir=None, save_dir=None):
               'steps_per_print': 10 ** 9, 'zero_allow_untested_optimizer': True}
     if stage:
         config['zero_optimization'] = zero_optimization_config(table)
-    engine = create_engine(None, module, config, make_optimizer, trainable, table)
+    lr = 1e-4 if args.full else 1e-3
+    engine = create_engine(None, module, config, lambda params: make_optimizer(params, lr), trainable, table)
     if resume_dir is None:
         describe_memory(f'stage {stage} after the build', module, engine)
     if cuda:
@@ -303,7 +309,7 @@ def main():
     hosts = [None] * world
     dist.all_gather_object(hosts, socket.gethostname())
     multi_node = len(set(hosts)) > 1
-    progress(f'{len(set(hosts))} node(s)')
+    progress(f'{len(set(hosts))} node(s); arguments: {vars(args)}')
     check_resume = args.scratch is not None or not multi_node
     if not check_resume and rank == 0:
         print('Several nodes and no --scratch directory they share: the resume check is skipped.')
