@@ -90,9 +90,14 @@ def train(args, stage, dtype, device, resume_dir=None, save_dir=None):
     """Steps of one stage; returns the loss of each step, the final weights (on every rank) and the peak memory."""
     from functools import partial
     from utils.pipeline import ManualPipelineModule
-    if device.type == 'cuda':
+    gigabyte = 1024 ** 3
+    cuda = device.type == 'cuda'
+    if cuda:
+        gc.collect()
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
+        # What an earlier stage left behind: the numbers below are what this stage adds to it.
+        leftover = torch.cuda.memory_allocated()
     rank = dist.get_rank()
     # The module train.py builds, with the activation checkpointing options it hands to it.
     extra = {}
@@ -100,6 +105,12 @@ def train(args, stage, dtype, device, resume_dir=None, save_dir=None):
         extra = {'activation_checkpoint_interval': 1, 'checkpointable_layers': ['Block'],
                  'activation_checkpoint_func': partial(torch.utils.checkpoint.checkpoint, use_reentrant=False),
                  'mark_first_stage_inputs': False}
+    table = None
+    if stage:
+        # DeepSpeed keeps up to 1e9 parameters whole after their first use, which is more than this model has: ask for
+        # two layers' worth so that stage 3 releases the rest, as it does for a model that does not fit.
+        layer_mb = max(1.0, 2 * 8 * args.width ** 2 * 4 / 1024 ** 2)
+        table = {**DEFAULTS, 'stage': stage, 'max_live_parameters_mb': layer_mb, 'max_reuse_distance_mb': layer_mb}
     module = ManualPipelineModule(layers=build_layers(args, dtype), num_stages=1, loss_fn=loss_fn,
                                   partition_method='uniform', dynamic_shape=True, **extra)
     module.to(device)
@@ -109,9 +120,15 @@ def train(args, stage, dtype, device, resume_dir=None, save_dir=None):
     config = {'train_micro_batch_size_per_gpu': args.batch, 'gradient_accumulation_steps': args.gas, 'gradient_clipping': 1.0,
               'steps_per_print': 10 ** 9, 'zero_allow_untested_optimizer': True}
     if stage:
-        config['zero_optimization'] = zero_optimization_config({**DEFAULTS, 'stage': stage})
-    engine = create_engine(None, module, config, make_optimizer, trainable, {**DEFAULTS, 'stage': stage} if stage else None)
-    progress(f'stage {stage}: engine built' + (' (resuming)' if resume_dir else ''))
+        config['zero_optimization'] = zero_optimization_config(table)
+    engine = create_engine(None, module, config, make_optimizer, trainable, table)
+    if cuda:
+        built = torch.cuda.memory_allocated() - leftover
+        build_peak = torch.cuda.max_memory_allocated() - leftover
+        torch.cuda.reset_peak_memory_stats()
+        step_peak = 0
+    progress(f'stage {stage}: engine built' + (' (resuming)' if resume_dir else '') +
+             (f', {built / gigabyte:.2f} GB held, {build_peak / gigabyte:.2f} GB at the peak of building it' if cuda else ''))
     first = 0
     if resume_dir:
         path, state = engine.load_checkpoint(resume_dir, tag='smoke', load_module_strict=False)
@@ -125,6 +142,9 @@ def train(args, stage, dtype, device, resume_dir=None, save_dir=None):
         losses.append(engine.train_batch(iterator).item())
         step_seconds.append(time.monotonic() - started)
         progress(f'stage {stage}: step {step + 1}/{args.steps} loss {losses[-1]:.4f} ({step_seconds[-1]:.2f} s)')
+        if cuda:
+            step_peak = max(step_peak, torch.cuda.max_memory_allocated() - leftover)
+            torch.cuda.reset_peak_memory_stats()
         if save_dir and step + 1 == args.steps // 2:
             engine.save_checkpoint(save_dir, tag='smoke', client_state={'step': step + 1}, exclude_frozen_parameters=True)
             progress(f'stage {stage}: checkpoint saved')
@@ -138,7 +158,9 @@ def train(args, stage, dtype, device, resume_dir=None, save_dir=None):
         if p.requires_grad:
             with gathered([p]):
                 weights[name] = p.detach().float().cpu().clone()
-    peak = torch.cuda.max_memory_allocated() / 1024 ** 3 if device.type == 'cuda' else float('nan')
+    peak = step_peak / gigabyte if cuda else float('nan')
+    if cuda and resume_dir is None:
+        MEMORY[stage] = (leftover / gigabyte, built / gigabyte, build_peak / gigabyte)
     engine.destroy()
     del engine, module, trainable
     gc.collect()
@@ -146,6 +168,8 @@ def train(args, stage, dtype, device, resume_dir=None, save_dir=None):
 
 
 WATCHDOG_SECONDS = 0
+# stage -> (GB left over from earlier stages, GB held after the engine was built, GB at the peak of building it)
+MEMORY = {}
 
 
 def progress(message, everyone=False):
@@ -248,12 +272,20 @@ def main():
         if rank == 0:
             reference_losses, reference_weights, reference_peak, reference_seconds = results[0]
             print()
-            print(f'{"stage":>5} {"peak GPU memory":>16} {"s/step":>8} {"max loss diff":>14} {"max weight diff":>16}')
+            print('Memory is rank 0\'s: "training peak" is the most the training steps allocated on top of what was held '
+                  'before the stage, "held after build" what the engine keeps when idle.')
+            print(f'{"stage":>5} {"training peak":>16} {"held after build":>17} {"build peak":>11} {"left over":>10} '
+                  f'{"s/step":>8} {"max loss diff":>14} {"max weight diff":>16}')
             for stage, (losses, weights, peak, seconds) in results.items():
                 loss_diff = max(abs(a - b) / max(1.0, abs(b)) for a, b in zip(losses, reference_losses))
                 weight_diff = max((weights[n] - reference_weights[n]).abs().max().item() for n in reference_weights)
                 memory = 'n/a' if peak != peak else f'{peak:.2f} GB ({peak / reference_peak:.0%})'
-                print(f'{stage:>5} {memory:>16} {seconds:>8.2f} {loss_diff:>14.2e} {weight_diff:>16.2e}')
+                leftover, built, build_peak = MEMORY.get(stage, (float('nan'),) * 3)
+                held = 'n/a' if built != built else f'{built:.2f} GB'
+                building = 'n/a' if build_peak != build_peak else f'{build_peak:.2f} GB'
+                left = 'n/a' if leftover != leftover else f'{leftover:.2f} GB'
+                print(f'{stage:>5} {memory:>16} {held:>17} {building:>11} {left:>10} {seconds:>8.2f} {loss_diff:>14.2e} '
+                      f'{weight_diff:>16.2e}')
                 if stage and loss_diff > tolerance:
                     failures.append(f'stage {stage}: the losses leave stage 0\'s by {loss_diff:.2e} (> {tolerance})')
                 if stage and weight_diff > (0.1 if args.dtype == 'bfloat16' else 1e-3):

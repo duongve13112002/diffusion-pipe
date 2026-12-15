@@ -227,6 +227,8 @@ video_clip_mode = 'single_beginning'
 #allgather_bucket_size_mb = 200
 #prefetch_bucket_size_mb = 100         # stage 3
 #param_persistence_threshold = 10000   # stage 3
+#max_live_parameters_mb = 2048         # stage 3: unset = DeepSpeed's 1e9 elements, which keeps a model of fewer elements whole after its first use
+#max_reuse_distance_mb = 2048          # stage 3
 
 # This is how you configure HunyuanVideo. Other models will be different. See docs/supported_models.md for
 # details on the configuration and options for each model.

@@ -278,6 +278,8 @@ stage = 3                    # 2 or 3
 # allgather_bucket_size_mb = 200
 # prefetch_bucket_size_mb = 100        # stage 3: parameters fetched ahead of the layer that needs them
 # param_persistence_threshold = 10000  # stage 3: parameters with fewer elements stay whole on every GPU
+# max_live_parameters_mb = 2048        # stage 3: MB of whole parameters one GPU may hold at once (unset: DeepSpeed's 1e9 elements)
+# max_reuse_distance_mb = 2048         # stage 3: a used parameter is kept for its next use only within this many MB of fetches
 ```
 
 Launch it as always, `deepspeed --num_gpus N train.py --deepspeed --config ...` (or `--hostfile` across nodes). It
