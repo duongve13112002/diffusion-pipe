@@ -120,6 +120,43 @@ def test_creating_a_pipeline_refuses_the_other_ones_checkpoint_before_anything_i
         cls({'model': {'diffusion_model': path}})
 
 
+def write_unprefixed_header(path, names):
+    """A diffusion-model-only file as ideogram-ai/Ideogram-4.6-dev-Comfy ships it: the names have no prefix at all."""
+    import safetensors.torch
+    safetensors.torch.save_file({name: torch.zeros(1) for name in names}, str(path))
+    return str(path)
+
+
+@pytest.mark.parametrize('cls, names', [
+    (ideogram46.Ideogram46Pipeline, ['ref_latent_proj.weight', 'reference_latent_indicator.weight']),
+    (ideogram4.Ideogram4Pipeline, []),
+])
+def test_a_checkpoint_without_the_model_prefix_is_read_whole(tmp_path, monkeypatch, cls, names):
+    from models.base import ComfyPipeline, read_diffusion_model_header
+
+    def base_init(self, config):
+        self.config = config
+        self.model_config = config['model']
+    monkeypatch.setattr(ComfyPipeline, '__init__', base_init)
+    all_names = [*names, *(f'layers.{i}.attn.weight' for i in range(8)), 'final_layer.linear.weight']
+    path = write_unprefixed_header(tmp_path / 'model.safetensors', all_names)
+    shapes, _ = read_diffusion_model_header(path)
+    assert set(shapes) == set(all_names)
+    cls({'model': {'diffusion_model': path}})
+
+
+def test_an_unprefixed_ideogram_4_checkpoint_is_still_refused_by_type_46(tmp_path, monkeypatch):
+    from models.base import ComfyPipeline
+
+    def base_init(self, config):
+        self.config = config
+        self.model_config = config['model']
+    monkeypatch.setattr(ComfyPipeline, '__init__', base_init)
+    path = write_unprefixed_header(tmp_path / 'model.safetensors', [f'layers.{i}.attn.weight' for i in range(8)])
+    with pytest.raises(NotImplementedError, match="type = 'ideogram4'"):
+        ideogram46.Ideogram46Pipeline({'model': {'diffusion_model': path}})
+
+
 def test_the_text_of_a_sample_with_references_loses_its_generation_prompt():
     pipe = pipeline()
     embeds = [torch.arange(7.0).view(7, 1).expand(7, 24), torch.arange(5.0).view(5, 1).expand(5, 24)]
