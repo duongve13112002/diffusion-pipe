@@ -48,6 +48,31 @@ from utils.cache_profiles import (align_legacy_metadata, IndexedTextEmbeddingDat
 import comfy.model_management as mm
 
 
+def _lock_path_within_filename_limit(cls, path):
+    """The lock file `datasets` takes for a dataset it builds in a cache_dir is named after the whole path of that
+    directory (every '/' turned into '_'), so a long path, and above all a non-ASCII one (a folder named in
+    Vietnamese is three bytes a letter), gives a name past what a file system accepts: 255 BYTES ('File name too
+    long'). datasets shortens the name only when it has more than 255 characters, which counts bytes wrongly, and its
+    hash() differs between processes, so two of them would take two different locks. This counts bytes and hashes
+    the name the same way in every process."""
+    path = os.path.abspath(os.path.expanduser(path))
+    directory, name = os.path.split(path)
+    limit = min(cls.MAX_FILENAME_LENGTH, os.statvfs(directory).f_namemax)
+    encoded = name.encode('utf-8')
+    if len(encoded) <= limit:
+        return path
+    tail = f'...{hashlib.sha1(encoded).hexdigest()[:20]}.lock'.encode()
+    head = encoded[:limit - len(tail)].decode('utf-8', errors='ignore')
+    return os.path.join(directory, head + tail.decode())
+
+
+try:
+    from datasets.utils._filelock import FileLock as _DatasetsFileLock
+    _DatasetsFileLock.hash_filename_if_too_long = classmethod(_lock_path_within_filename_limit)
+except ImportError:
+    pass  # a datasets without its own lock class takes plain file names
+
+
 DEBUG = False
 IMAGE_SIZE_ROUND_TO_MULTIPLE = 32
 # Worker count for the dataset map pools. A forked worker is nearly free, but on a spawn
