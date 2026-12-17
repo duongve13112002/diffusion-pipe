@@ -39,6 +39,7 @@ from accelerate.utils import set_module_tensor_to_device
 
 from models.base import BasePipeline, PreprocessMediaFile, make_contiguous
 from utils import attention as attention_util
+from utils.adapter_merge import parse_merge_adapters
 from utils.common import AUTOCAST_DTYPE, is_main_process, iterate_safetensors, warn_ignored, zero_first
 from utils.offloading import ModelOffloader
 from utils.memory_partition import module_weight_bytes
@@ -452,6 +453,11 @@ def check_iris_flash_backend(backend):
 
 
 class IrisPipeline(BasePipeline):
+    merges_adapters_on_load = True
+
+    def teacher_own_path(self):
+        return self.transformer_path
+
     vae_dtype_refusal = 'Iris caches pixels, not VAE latents'
     encodes_text_on_the_fly = True
     # The shared adaLN cores sit outside the blocks (fp8_training outside_blocks = true would convert them) and every
@@ -652,21 +658,21 @@ class IrisPipeline(BasePipeline):
         if low_precision and transformer_dtype.itemsize == 1 and 'adapter' not in self.config:
             raise ValueError(f'transformer_dtype = {transformer_dtype} needs an [adapter]: a full fine-tune '
                              'cannot update fp8 weights. Use the same dtype as `dtype` for full fine-tuning.')
-        merge_adapters = self.model_config.get('merge_adapters', [])
+        merge_adapters = parse_merge_adapters(self.model_config.get('merge_adapters'))
         weights = _resolve_file(self.transformer_path, 'model.safetensors')
         # Adapters merge into weights at `dtype`; the cast to transformer_dtype comes after.
         transformer = self.build_transformer(iterate_safetensors(weights),
                                              transformer_dtype=dtype if merge_adapters else None)
         self.transformer = transformer
-        for adapter_path in merge_adapters:
+        for adapter in merge_adapters:
             # diffusion-pipe save directories (adapter_config.json + adapter_model.safetensors);
             # a path to the .safetensors inside one is accepted too.
-            adapter_path = Path(adapter_path)
+            adapter_path = Path(adapter.path)
             if adapter_path.is_file():
                 adapter_path = adapter_path.parent
             if is_main_process():
-                print(f'Merging adapter {adapter_path}')
-            self.load_and_fuse_adapter(str(adapter_path))
+                print(f'Merging adapter {adapter}')
+            self.load_and_fuse_adapter(str(adapter_path), adapter.weight)
         if merge_adapters and low_precision:
             for name, p in transformer.named_parameters():
                 if not (any(k in name for k in KEEP_IN_HIGH_PRECISION) or p.ndim == 1):

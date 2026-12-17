@@ -1,3 +1,4 @@
+import contextlib
 from pathlib import Path
 import re
 import tarfile
@@ -16,6 +17,7 @@ import copy
 # that cache instead of triggering a fresh path search once ComfyUI is on sys.path. Any entry
 # point that imports a model module before importing anything under utils/ itself would
 # otherwise hit 'ModuleNotFoundError: No module named utils.common'.
+from utils.adapter_merge import adapter_file, parse_merge_adapters, repeated_adapters
 from utils.common import warn_ignored, is_main_process, VIDEO_EXTENSIONS, round_to_nearest_multiple, round_down_to_multiple, AUTOCAST_DTYPE, empty_cuda_cache
 from utils.table_source import is_table_file, open_media, open_member
 
@@ -26,6 +28,8 @@ from utils.dora import DORA_SCALE, check_dora_matches_model, saved_key
 import weakref
 
 import torch
+
+FLOAT8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
 from utils import vae_dtype as vae_dtype_lib
 # torchaudio is required, and not only for the one resample call further down. The vendored
 # ComfyUI imports it at module scope in several places -- comfy.sd pulls in
@@ -701,24 +705,108 @@ class CommonPipeline:
                                   'the pipeline\'s constructor, which a teacher cannot reuse. Remove path to '
                                   'distill toward the starting model.')
 
+    # `merge_adapters` of [model] and [teacher]. A pipeline whose load_diffusion_model reads `merge_adapters` and
+    # merges the adapters as it loads (ComfyUI's patcher, Iris, Beers) sets this: a teacher with adapters is then
+    # loaded again with the list. Every other pipeline merges after the load (merge_adapters_after_load), and a
+    # teacher's adapters are merged into its copy of the denoiser.
+    merges_adapters_on_load = False
+    # True for a pipeline whose load_and_fuse_adapter reads an adapter file itself (Flux, SDXL): a file path stays a file.
+    merge_adapter_is_a_file = False
+    # The adapters a teacher's own load_diffusion_model merges (set on the teacher's copy of the pipeline).
+    teacher_adapters = ()
+
+    def teacher_own_path(self):
+        """The weights the student itself was loaded from, which a teacher with adapters and no `path` loads again."""
+        raise NotImplementedError(f'{self.name}: the weights of the starting model cannot be read again')
+
+    def merge_adapters_after_load(self):
+        """[model] merge_adapters for a pipeline whose load_diffusion_model does not read it: merged into the
+        denoiser right after it is loaded, before the adapter or fp8 training touch it."""
+        adapters = parse_merge_adapters(self.model_config.get('merge_adapters'))
+        if adapters and not self.merges_adapters_on_load:
+            self.fuse_adapters_into_denoiser(adapters)
+
+    def fuse_adapters_into_denoiser(self, adapters):
+        """Merge the adapters into the denoiser this pipeline holds (a teacher's copy, or the student after its load).
+        A float8 weight cannot take the small change an adapter makes, so it is merged at 32 bit and rounded back to
+        float8 (what loading a checkpoint merged beforehand and cast to float8 gives). Other 8-bit weights
+        (quantized: int8, 4-bit packed) cannot be merged into."""
+        modules = [getattr(self, attr) for attr in self.teacher_denoiser_attrs]
+        for module in modules:
+            for name, p in (module.named_parameters() if hasattr(module, 'named_parameters') else ()):
+                if p.dtype.itemsize == 1 and p.dtype not in FLOAT8_DTYPES:
+                    raise NotImplementedError(
+                        f'merge_adapters cannot merge into a quantized weight ({name} is {p.dtype}): merge the adapters '
+                        'into the checkpoint beforehand, or load it in 16 or 32 bit.')
+        with self.float8_weights_as_float32(modules) if self.merge_adapter_is_a_file else contextlib.nullcontext():
+            for adapter in adapters:
+                if is_main_process():
+                    print(f'Merging adapter {adapter}')
+                path = Path(adapter.path)
+                if path.is_file() and not self.merge_adapter_is_a_file:
+                    path = path.parent
+                self.load_and_fuse_adapter(str(path), adapter.weight)
+
+    @staticmethod
+    @contextlib.contextmanager
+    def float8_weights_as_float32(modules):
+        """For a merge that works on the whole denoiser at once (a diffusers fuse_lora): its float8 weights are held at
+        32 bit while it runs and rounded back to float8 after."""
+        held = []
+        for module in modules:
+            for p in (module.parameters() if hasattr(module, 'parameters') else ()):
+                if p.dtype in FLOAT8_DTYPES:
+                    held.append((p, p.dtype))
+                    p.data = p.data.to(torch.float32)
+        try:
+            yield
+        finally:
+            for p, dtype in held:
+                p.data = p.data.to(dtype)
+
+    def teacher_source(self, path, adapters):
+        """Where a teacher's denoiser comes from and what is merged into it: (path, adapters_to_merge_on_load,
+        adapters_to_merge_into_the_copy). `path` None is the model as loaded, which already holds the adapters of
+        [model] merge_adapters; an adapter [teacher] names that [model] merges too is merged a second time (a warning)."""
+        adapters = list(adapters)
+        if not adapters:
+            return path, [], []
+        if path is None:
+            student = parse_merge_adapters(self.model_config.get('merge_adapters'))
+            for repeated in repeated_adapters(student, adapters):
+                warn_ignored(f'[teacher] merge_adapters: {repeated.path} has the same weights (SHA-256) as an adapter '
+                             'of [model] merge_adapters, which the teacher already holds (it is the starting model), '
+                             'so it is merged into the teacher twice.')
+            if self.merges_adapters_on_load:
+                return self.teacher_own_path(), student + adapters, []
+            return None, [], adapters
+        if self.merges_adapters_on_load:
+            return path, adapters, []
+        return path, [], adapters
+
     def teacher_copy_of(self, attr):
         """The teacher's copy of the denoiser attribute `attr` (a deep copy; a model overrides it to leave out what
         the teacher can share with the student)."""
         return copy.deepcopy(getattr(self, attr))
 
-    def make_teacher_layers(self, path=None):
+    def make_teacher_layers(self, path=None, merge_adapters=()):
         """The layers of a frozen teacher: the model's to_layers() over a copy of the denoiser as loaded, or over
-        the denoiser read from `path`. Built on a shallow copy of the pipeline, so what to_layers() and the loader
-        assign (final_layer_module, a reloaded diffusion_model) never reaches the student's pipeline."""
+        the denoiser read from `path`, with the adapters of [teacher] merge_adapters merged in. Built on a shallow
+        copy of the pipeline, so what to_layers() and the loader assign (final_layer_module, a reloaded
+        diffusion_model) never reaches the student's pipeline."""
         # Not copy.copy: several pipelines forward unknown attributes to diffusers_pipeline in __getattr__, which
         # copy's lookup of __setstate__ on the blank copy turns into endless recursion.
         teacher = object.__new__(type(self))
         teacher.__dict__.update(self.__dict__)
+        path, on_load, into_copy = self.teacher_source(path, parse_merge_adapters(merge_adapters, '[teacher] merge_adapters'))
         if path is None:
             for attr in self.teacher_denoiser_attrs:
                 setattr(teacher, attr, self.teacher_copy_of(attr))
         else:
+            teacher.teacher_adapters = on_load
             teacher.load_teacher_denoiser(path)
+        if into_copy:
+            teacher.fuse_adapters_into_denoiser(into_copy)
         return teacher.to_layers()
 
 
@@ -742,6 +830,9 @@ class BasePipeline(CommonPipeline):
     teacher_path_key = 'transformer_path'
     teacher_shell_attrs = ('diffusers_pipeline',)
 
+    def teacher_own_path(self):
+        return self.model_config[self.teacher_path_key]
+
     def load_teacher_denoiser(self, path):
         # Runs on the teacher's shallow copy of the pipeline (make_teacher_layers). The pipeline's own
         # load_diffusion_model then reads `path` where it reads its checkpoint, so the format, dtype handling and
@@ -750,9 +841,12 @@ class BasePipeline(CommonPipeline):
         for attr in self.teacher_shell_attrs:
             if attr in self.__dict__:
                 self.__dict__[attr] = shallow_clone(self.__dict__[attr])
-        # `path` is the finished teacher: the adapters the student's base is merged with are not applied to it.
+        # `path` is the finished teacher: the adapters the student's base is merged with are not applied to it, only
+        # the ones [teacher] names.
         self.model_config = {**{k: v for k, v in self.model_config.items() if k != 'merge_adapters'},
                              self.teacher_path_key: path}
+        if self.teacher_adapters:
+            self.model_config['merge_adapters'] = list(self.teacher_adapters)
         self.config = {**self.config, 'model': self.model_config}
         if isinstance(self.config.get('adapter'), dict):
             self.config['adapter'] = {k: v for k, v in self.config['adapter'].items() if k != 'fuse_adapters'}
@@ -779,14 +873,54 @@ class BasePipeline(CommonPipeline):
     def load_adapter_weights(self, adapter_path):
         self.load_adapter_weights_into(self.transformer, adapter_path)
 
-    def load_and_fuse_adapter(self, path):
+    def load_and_fuse_adapter(self, path, weight=1.0):
         # PeftConfig dispatches on the peft_type recorded in adapter_config.json, so this reads
         # a LoKr run as well as a LoRA one. LoraConfig.from_pretrained happens to dispatch the
         # same way, but naming LoRA here read as though LoKr were unsupported.
         peft_config = peft.PeftConfig.from_pretrained(path)
-        lora_model = peft.get_peft_model(self.transformer, peft_config)
-        self.load_adapter_weights(path)
-        lora_model.merge_and_unload()
+        # get_peft_model freezes the whole model and merge_and_unload does not undo it: a full fine-tune that starts
+        # from the merged weights would be left with nothing to train.
+        trainable = {p: p.requires_grad for p in self.transformer.parameters()}
+        # DoRA reads every weight it wraps when the adapter is attached, which a float8 weight cannot be asked for: the
+        # whole denoiser is held at 32 bit for the merge.
+        as_float32 = (self.float8_weights_as_float32([self.transformer]) if getattr(peft_config, 'use_dora', False)
+                      else contextlib.nullcontext())
+        with as_float32:
+            lora_model = peft.get_peft_model(self.transformer, peft_config)
+            self.load_adapter_weights(path)
+            try:
+                self._merge_loaded_adapter(lora_model, peft_config, weight)
+            finally:
+                for p, flag in trainable.items():
+                    p.requires_grad_(flag)
+
+    def _merge_loaded_adapter(self, lora_model, peft_config, weight):
+        """Merge each adapted layer at `weight`, one at a time (a float8 layer is held at 32 bit while it merges and is
+        rounded back after), then take the adapter layers out."""
+        use_dora = getattr(peft_config, 'use_dora', False)
+        with torch.no_grad():
+            for m in [m for m in lora_model.modules() if hasattr(m, 'base_layer') and hasattr(m, 'merge')]:
+                weight_param = m.base_layer.weight
+                stored = weight_param.dtype
+                if stored in FLOAT8_DTYPES:
+                    weight_param.data = weight_param.data.to(torch.float32)
+                if use_dora and weight != 1.0:
+                    # DoRA rescales each weight by a trained magnitude, so its change is not linear in the layers' scale.
+                    # What the weight scales is the change the adapter makes to the weights: the merge at weight 1,
+                    # then base + weight * (merged - base).
+                    start = weight_param.detach().clone()
+                    m.merge()
+                    weight_param.copy_(start + weight * (weight_param - start))
+                    del start
+                else:
+                    if weight != 1.0 and hasattr(m, 'scale_layer'):
+                        # The adapter's change to a layer is linear in the layer's scale (LoRA, LoKr and the other
+                        # LyCORIS layers all have scale_layer), so scaling the layer scales the change.
+                        m.scale_layer(weight)
+                    m.merge()
+                if stored in FLOAT8_DTYPES:
+                    weight_param.data = weight_param.data.to(stored)
+        lora_model.unload()
 
     def save_model(self, save_dir, diffusers_sd):
         raise NotImplementedError()
@@ -965,14 +1099,22 @@ def checkpoint_transformer_config(metadata):
 
 class ComfyPipeline(CommonPipeline):
     teacher_denoiser_attrs = ('diffusion_model',)
+    merges_adapters_on_load = True
+
+    def teacher_own_path(self):
+        return self.model_config['diffusion_model']
 
     def load_teacher_denoiser(self, path):
         # Runs on a copy of the pipeline, so the student's diffusion_model is untouched; the pipeline's own
         # loading (format detection, dtype, whatever a subclass adds) reads the other checkpoint. What belongs to
         # the student's checkpoint is left out: the adapters its base is merged with and the explicit layout and
-        # heads of a MiniMax-H3 transformer (`path` is a finished model).
-        own = ('merge_adapters', 'pdd_heads', 'diffusion_model_format')
+        # heads of a MiniMax-H3 transformer (`path` is a finished model). When `path` is the student's own checkpoint
+        # (a teacher with adapters and no path) the layout and heads are the student's too, so they stay.
+        own = ('merge_adapters',) if path == self.model_config['diffusion_model'] else (
+            'merge_adapters', 'pdd_heads', 'diffusion_model_format')
         self.model_config = {**{k: v for k, v in self.model_config.items() if k not in own}, 'diffusion_model': path}
+        if self.teacher_adapters:
+            self.model_config['merge_adapters'] = list(self.teacher_adapters)
         self.config = {**self.config, 'model': self.model_config}
         header = read_diffusion_model_header(path)
         if header is not None and (reason := self.unsupported_checkpoint(*header)):
@@ -1111,12 +1253,12 @@ class ComfyPipeline(CommonPipeline):
         model_patcher = self.load_model_patcher(model_options)
 
         merging_adapter = False
-        for adapter_path in self.model_config.get('merge_adapters', []):
+        for adapter in parse_merge_adapters(self.model_config.get('merge_adapters')):
             merging_adapter = True
             if is_main_process():
-                print(f'Merging adapter {adapter_path}')
-            sd = comfy.utils.load_torch_file(adapter_path, safe_load=True)
-            model_patcher, _ = comfy.sd.load_lora_for_models(model_patcher, None, sd, 1.0, 0.0)
+                print(f'Merging adapter {adapter}')
+            sd = comfy.utils.load_torch_file(adapter_file(adapter.path) or adapter.path, safe_load=True)
+            model_patcher, _ = comfy.sd.load_lora_for_models(model_patcher, None, sd, adapter.weight, 0.0)
             del sd
 
         model_patcher.set_model_compute_dtype(dtype)

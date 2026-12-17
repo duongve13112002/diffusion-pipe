@@ -39,6 +39,8 @@ import math
 import torch
 from torch import nn
 
+from utils.common import warn_ignored
+
 
 # 'constant' exists for ablation: it removes the timestep dependence without removing the term.
 SHAPES = ('sigmoid', 'constant')
@@ -104,6 +106,10 @@ def validate_teacher_config(config, use_context_refiner, cache_text_embeddings):
         raise ValueError('[teacher] path is the teacher of the generic distillation, the model\'s own weights or '
                          'another checkpoint of it. With transformer_path / llm_path the teacher is a stock Anima: '
                          'remove path, or remove transformer_path and llm_path to distill from the refiner itself.')
+    if table.get('merge_adapters'):
+        warn_ignored('[teacher] merge_adapters is ignored when [teacher] names a stock Anima (transformer_path / '
+                     'llm_path): that teacher is the checkpoint as it is. Leave transformer_path and llm_path out to '
+                     'distill toward the model with adapters merged.')
     if cache_text_embeddings:
         # The teacher and the student have to read one augmentation draw of one caption. Caching
         # freezes the draw, and a mismatch there changes no shape and no magnitude -- the loss
@@ -150,7 +156,6 @@ def validate_teacher_config(config, use_context_refiner, cache_text_embeddings):
 
     decay_steps = int(table.get('decay_steps', 0))
     if decay == 'none' and decay_steps > 0:
-        from utils.common import warn_ignored
         warn_ignored("[teacher] decay_steps is ignored with decay = 'none' (nothing falls): set decay = 'linear' "
                      "or 'cosine' for it to apply.")
         decay_steps = 0

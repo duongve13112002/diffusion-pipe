@@ -48,6 +48,7 @@ from utils.weight_decay_target import (WeightDecayTarget, apply_weight_decay_tar
 from utils.lr_schedule import create_lr_scheduler, validate_min_ratio
 from utils.stream_loss import refuse_stream_loss_off_moss
 from utils import model_teacher
+from utils.adapter_merge import parse_merge_adapters
 from utils import zero_engine
 from utils.checkpoint_layout import (check_checkpoint_files, check_checkpoint_layers, check_zero_checkpoint_files,
                                      check_zero_param_groups,
@@ -188,6 +189,9 @@ def set_config_defaults(config):
     # [teacher] (utils/model_teacher.py).
     # (parsed again in __main__, which prints its warnings once the process group exists.)
     model_teacher.parse_model_teacher_config(config)
+
+    # [model] merge_adapters: every entry has to exist now, not after the dataset is cached.
+    parse_merge_adapters((config.get('model') or {}).get('merge_adapters'), must_exist=True)
 
     # Skipping optimizer steps whose gradient is NaN or inf (utils/step_guard.py); off by default.
     apply_step_guard_config_defaults(config)
@@ -796,6 +800,14 @@ if __name__ == '__main__':
         model.prepare_sample_test('a golden retriever running through a grassy field', cfg=1)
 
     model.load_diffusion_model()
+    # An adapter missing or unreadable on one node's volume fails on that rank only: every rank hears of it before the
+    # next collective.
+    error = None
+    try:
+        model.merge_adapters_after_load()
+    except Exception as e:
+        error = e
+    all_ok(error)
     # The teacher is a copy of the model as loaded, so it is made before fp8 training and the adapter change the
     # student's modules.
     teacher = None

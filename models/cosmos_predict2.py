@@ -1049,6 +1049,22 @@ class CosmosPredict2Pipeline(BasePipeline):
         self.transformer.load_state_dict(
             {by_saved_key[k]: v for k, v in state_dict.items()}, strict=False)
 
+    def load_and_fuse_adapter(self, path, weight=1.0):
+        # The adapter's loader also reads the densely trained refiner whole. At a merge weight other than 1 the refiner
+        # moves that fraction of the way from the model's own to the trained one, as the adapter's change does.
+        refiner_file = Path(path) / 'context_refiner' / 'context_refiner.safetensors'
+        before = {}
+        if weight != 1.0 and refiner_file.exists():
+            before = {name: p.detach().clone() for name, p in self.transformer.named_parameters()
+                      if name.startswith('context_refiner.')}
+        super().load_and_fuse_adapter(path, weight)
+        if before:
+            trained = dict(self.transformer.named_parameters())
+            with torch.no_grad():
+                for name, start in before.items():
+                    p = trained[name]
+                    p.copy_((start.float() + weight * (p.float() - start.float())).to(p.dtype))
+
     def save_model(self, save_dir, state_dict):
         state_dict = {'net.'+k: v for k, v in state_dict.items()}
         safetensors.torch.save_file(state_dict, save_dir / 'model.safetensors', metadata={'format': 'pt'})
@@ -1275,7 +1291,7 @@ class CosmosPredict2Pipeline(BasePipeline):
         layers.append(FinalLayer(dit))
         return layers
 
-    def make_teacher_layers(self, path=None):
+    def make_teacher_layers(self, path=None, merge_adapters=()):
         if self.teacher is not None:
             return self.make_stock_teacher_layers()
         # [teacher] without transformer_path / llm_path (utils/model_teacher.py): a frozen copy of the model as
@@ -1284,7 +1300,7 @@ class CosmosPredict2Pipeline(BasePipeline):
             raise ValueError('[teacher] without transformer_path / llm_path distills toward the refiner the run starts '
                              'from, which here is a freshly initialised context_refiner (random weights). Start from '
                              'a trained refiner, or name a stock Anima (transformer_path, llm_path) as the teacher.')
-        return super().make_teacher_layers(path)
+        return super().make_teacher_layers(path, merge_adapters) if merge_adapters else super().make_teacher_layers(path)
 
     def load_teacher_denoiser(self, path):
         # Set again by the load when it initialises one; the student's is not the teacher's.
@@ -1372,6 +1388,10 @@ class CosmosPredict2Pipeline(BasePipeline):
         the first optimizer step.
         """
         if self.config.get('adapter', None) is not None:
+            return False
+        if self.model_config.get('merge_adapters'):
+            # merge_adapters_after_load fuses them into the student's DiT right after this load: it would no longer be
+            # the stock one the teacher has to be.
             return False
         lrs = resolve_learning_rates(self.config, self.model_config, self.use_context_refiner)
         dit_groups = ('base', 'self_attn', 'cross_attn', 'mlp', 'mod', 'llm_adapter')

@@ -40,18 +40,18 @@ import torch
 
 from models.teacher_guidance import DECAYS, decay_at, is_anima_teacher, should_announce
 from utils import fp8_training
+from utils.adapter_merge import parse_merge_adapters
 from utils.common import all_ok, warn_ignored
 from utils.distillation import DistillConfig, distill_warnings
 
 KEY = 'teacher'
-_KEYS = ('loss_weight', 'decay', 'decay_steps', 'path')
+_KEYS = ('loss_weight', 'decay', 'decay_steps', 'path', 'merge_adapters')
 _NOISE_LEVEL_KEYS = ('shape', 't_mid', 'width')
 
 
 class ModelTeacherConfig(DistillConfig):
-    def __init__(self, loss_weight, decay, decay_steps, path):
-        super().__init__(loss_weight, 'constant', 0.5, 0.15, decay, decay_steps)
-        self.path = path
+    def __init__(self, loss_weight, decay, decay_steps, path, merge_adapters=()):
+        super().__init__(loss_weight, 'constant', 0.5, 0.15, decay, decay_steps, path, merge_adapters)
 
 
 def _number(table, key, default):
@@ -113,7 +113,8 @@ def parse_model_teacher_config(config):
         raise ValueError(f'[{KEY}] cannot be combined with [adapter] init_from_existing unless [{KEY}] sets a path: '
                          'the teacher is then the model with no adapter, not the base plus the adapter the run '
                          'starts from, so the term would pull the first steps away from the starting adapter.')
-    return ModelTeacherConfig(loss_weight, decay, int(decay_steps), path)
+    adapters = parse_merge_adapters(table.get('merge_adapters'), f'[{KEY}] merge_adapters', must_exist=True)
+    return ModelTeacherConfig(loss_weight, decay, int(decay_steps), path, adapters)
 
 
 def warnings_for(teacher_config, config):
@@ -313,7 +314,8 @@ def build_teacher(model, config, device, runs_teacher=True, all_ranks_run=True, 
     import contextlib
     from utils.common import barriers_off
     with contextlib.nullcontext() if all_ranks_run else barriers_off():
-        layers = model.make_teacher_layers(getattr(config, 'path', None))
+        path, adapters = getattr(config, 'path', None), getattr(config, 'merge_adapters', ())
+        layers = model.make_teacher_layers(path, adapters) if adapters else model.make_teacher_layers(path)
     for layer in layers:
         # A layer can be a plain function (AuraFlow's concat_hidden_states).
         if isinstance(layer, torch.nn.Module):

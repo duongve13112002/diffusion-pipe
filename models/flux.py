@@ -154,6 +154,7 @@ def bypass_flux_guidance(transformer):
 class FluxPipeline(BasePipeline):
     # Unique name, used to make the cache_dir path.
     name = 'flux'
+    merge_adapter_is_a_file = True
     vae_config_keys = ('diffusers_path',)
     vae_latent_keys = ('latents', 'control_latents')
 
@@ -261,6 +262,21 @@ class FluxPipeline(BasePipeline):
         else:
             raise NotImplementedError(f'Adapter type {adapter_type} is not implemented')
 
+    def fuse_adapters_into_denoiser(self, adapters):
+        # fuse_lora works on the diffusers pipeline, which a teacher's copy of the denoiser is not in yet.
+        if self.transformer is not self.diffusers_pipeline.transformer:
+            pipeline = shallow_clone(self.diffusers_pipeline)
+            pipeline.transformer = self.transformer
+            self.diffusers_pipeline = pipeline
+        super().fuse_adapters_into_denoiser(adapters)
+
+    def load_and_fuse_adapter(self, path, weight=1.0):
+        # [model] merge_adapters (and a [teacher]'s), merged the way [adapter] fuse_adapters is.
+        self.load_adapter_weights(path, fuse=True, fuse_weight=weight)
+        self.unload_lora_weights()
+        for name, p in self.transformer.named_parameters():
+            p.original_name = name
+
     def load_adapter_weights(self, adapter_path, fuse=False, fuse_weight=1.0):
         print(f'Loading adapter weights from path {adapter_path}')
         if adapter_path.endswith('.safetensors'):
@@ -278,7 +294,8 @@ class FluxPipeline(BasePipeline):
         if has_dora_scale(adapter_state_dict):
             # diffusers' load_lora_weights drops dora_scale and would load a plain LoRA.
             if fuse:
-                raise NotImplementedError('fuse_adapters does not support DoRA adapters')
+                raise NotImplementedError(f'{safetensors_file} is a DoRA adapter, which cannot be merged into Flux (fuse_adapters or '
+                                          'merge_adapters): diffusers drops its magnitude vector')
             adapter_config = {k: v for k, v in self.config['adapter'].items() if k != 'init_from_existing'}
             super().configure_adapter(adapter_config)
             self.load_adapter_state_dict_into(self.transformer, adapter_state_dict, safetensors_file)

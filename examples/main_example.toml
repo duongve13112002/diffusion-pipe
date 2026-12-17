@@ -71,6 +71,13 @@ warmup_steps = 100
 #decay = 'cosine'          # 'none' (default), 'linear' or 'cosine'
 #decay_steps = 20000
 #path = '/models/other_checkpoint.safetensors'
+# LoRAs merged into the teacher, each with a weight (the LoRA scale; a plain path is weight 1). With a path they go on
+# that checkpoint; without one, on the starting model together with the adapters [model] merge_adapters merged into it.
+# An adapter with the same SHA-256 as one of [model] merge_adapters is warned about and still merged.
+#merge_adapters = [
+#    '/data/loras/style',
+#    {path = '/data/loras/character.safetensors', weight = 0.6},
+#]
 
 # Block swapping is supported for Wan, HunyuanVideo, Flux, and Chroma. This value controls the number
 # of blocks kept offloaded to RAM. Increasing it lowers VRAM use, but has a performance penalty. The

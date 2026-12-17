@@ -363,6 +363,7 @@ class SDXLPipeline(BasePipeline):
     # [fp8_training]: the Linear layers and attention of the UNet's transformer blocks.
     fp8_target_modules = ['Transformer2DModel', 'BasicTransformerBlock']
     encodes_text_on_the_fly = True
+    merge_adapter_is_a_file = True
     # Unique name, used to make the cache_dir path.
     name = 'sdxl'
     # The first layer encodes the captions with the pipeline's own (trainable) text encoders, so a teacher copies
@@ -558,6 +559,21 @@ class SDXLPipeline(BasePipeline):
             self._load_dora_adapter(adapter_state_dict)
             return
         self.diffusers_pipeline.load_lora_weights(adapter_state_dict, adapter_name='default')
+        self._set_param_original_name()
+
+    def load_and_fuse_adapter(self, path, weight=1.0):
+        # merge_adapters of [model] and [teacher]: the kohya adapter file an SDXL run saves, fused into the UNet and
+        # both text encoders at `weight`.
+        files = [path] if path.endswith('.safetensors') else sorted(str(f) for f in Path(path).glob('*.safetensors'))
+        if len(files) != 1:
+            raise RuntimeError(f'{path}: merge_adapters needs exactly one .safetensors adapter file, found {len(files)}')
+        state_dict = safetensors.torch.load_file(files[0])
+        if has_dora_scale(state_dict):
+            raise NotImplementedError(f'{files[0]} is a DoRA adapter, which cannot be merged: diffusers drops its '
+                                      'magnitude vector')
+        self.diffusers_pipeline.load_lora_weights(state_dict, adapter_name='merged')
+        self.diffusers_pipeline.fuse_lora(lora_scale=weight, adapter_names=['merged'])
+        self.diffusers_pipeline.unload_lora_weights()
         self._set_param_original_name()
 
     def _load_dora_adapter(self, adapter_state_dict):
