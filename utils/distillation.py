@@ -36,18 +36,20 @@ import torch
 import torch.nn.functional as F
 
 from models.teacher_guidance import DECAYS, SHAPES, lambda_at
+from utils.adapter_merge import parse_merge_adapters
 from utils.common import warn_ignored
 
 KEY = 'teacher'
-_KEYS = ('loss_weight', 'shape', 't_mid', 'width', 'decay', 'decay_steps', 'path')
+_KEYS = ('loss_weight', 'shape', 't_mid', 'width', 'decay', 'decay_steps', 'path', 'merge_adapters')
 
 
 class DistillConfig:
     """The validated [teacher] table. Attribute names are the ones models/teacher_guidance.py's
     schedule helpers read."""
 
-    def __init__(self, loss_weight, shape, t_mid, width, decay, decay_steps, path=None):
+    def __init__(self, loss_weight, shape, t_mid, width, decay, decay_steps, path=None, merge_adapters=()):
         self.path = path
+        self.merge_adapters = list(merge_adapters)
         self.loss_weight = loss_weight
         self.shape = shape
         self.t_mid = t_mid
@@ -123,7 +125,8 @@ def parse_distill_config(config):
                          'the adapter switched off, which is the base model, not the base plus the adapter the run '
                          'starts from, so the term would pull the first steps away from the starting adapter. '
                          'Remove one of them, or set [teacher] path.')
-    return DistillConfig(loss_weight, shape, t_mid, width, decay, int(decay_steps), path)
+    adapters = parse_merge_adapters(table.get('merge_adapters'), f'[{KEY}] merge_adapters', must_exist=True)
+    return DistillConfig(loss_weight, shape, t_mid, width, decay, int(decay_steps), path, adapters)
 
 
 def distill_warnings(distill, config):

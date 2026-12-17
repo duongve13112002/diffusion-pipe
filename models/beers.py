@@ -37,6 +37,7 @@ from models import beers_sampling
 from models import beers_sequence as bs
 from models.base import BasePipeline, PreprocessMediaFile, convert_to_rgb
 from models.minimax_h3_image import control_key
+from utils.adapter_merge import parse_merge_adapters
 from utils.common import is_main_process, iterate_safetensors, warn_ignored
 from utils.table_source import open_media
 from utils.offloading import ModelOffloader
@@ -137,6 +138,8 @@ class ImagePreprocess(PreprocessMediaFile):
 
 
 class BeersPipeline(BasePipeline):
+    merges_adapters_on_load = True
+
     name = 'beers'
     framerate = None
     encodes_text_on_the_fly = True
@@ -368,17 +371,17 @@ class BeersPipeline(BasePipeline):
         if low_precision and transformer_dtype.itemsize == 1 and 'adapter' not in self.config:
             raise ValueError(f'transformer_dtype = {transformer_dtype} needs an [adapter]: a full fine-tune cannot update '
                              'fp8 weights. Use the same dtype as `dtype` for full fine-tuning.')
-        merge_adapters = self.model_config.get('merge_adapters', [])
+        merge_adapters = parse_merge_adapters(self.model_config.get('merge_adapters'))
         weights = self.checkpoint_dir
         model = self.build_model(iterate_safetensors(weights), transformer_dtype=dtype if merge_adapters else None)
         self.transformer = model
-        for adapter_path in merge_adapters:
-            adapter_path = Path(adapter_path)
+        for adapter in merge_adapters:
+            adapter_path = Path(adapter.path)
             if adapter_path.is_file():
                 adapter_path = adapter_path.parent
             if is_main_process():
-                print(f'Merging adapter {adapter_path}')
-            self.load_and_fuse_adapter(str(adapter_path))
+                print(f'Merging adapter {adapter}')
+            self.load_and_fuse_adapter(str(adapter_path), adapter.weight)
         if merge_adapters and low_precision:
             for name, p in model.named_parameters():
                 if not (p.ndim == 1 or any(k in name for k in KEEP_IN_HIGH_PRECISION)):
@@ -399,9 +402,17 @@ class BeersPipeline(BasePipeline):
             self.raw_config = json.load(f)
         super().load_teacher_denoiser(path)
 
-    def load_and_fuse_adapter(self, path):
-        super().load_and_fuse_adapter(path)
-        self._load_heads(path)
+    def load_and_fuse_adapter(self, path, weight=1.0):
+        # The adapter's loader also reads its dense heads whole. At a merge weight other than 1 they move that fraction
+        # of the way from the model's own heads to the trained ones, as the adapter's change does.
+        before = {k: v.detach().clone() for k, v in self.transformer.state_dict().items()
+                  if k.startswith(bm.HEAD_PREFIXES)}
+        super().load_and_fuse_adapter(path, weight)
+        if weight != 1.0:
+            current = self.transformer.state_dict()
+            blended = {k: (v.float() + weight * (current[k].float() - v.float())).to(current[k].dtype)
+                       for k, v in before.items()}
+            self.transformer.load_state_dict(blended, strict=False)
 
     def head_parameters(self):
         prefixes = self.transformer.head_parameter_prefixes()

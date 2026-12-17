@@ -228,11 +228,54 @@ with one GPU, several, several nodes and any `pipeline_stages`.
   noise level of each sample, which only MOSS-Image hands to its loss), unknown keys, `blocks_to_swap`, an
   `[adapter]` with `init_from_existing` unless `path` is set, `decay` other than `none` without `decay_steps`, `decay_steps` with `decay = 'none'`,
   and Iris with `repa_weight > 0`. `decay = 'none'` is warned about: the term then never fades.
+- `merge_adapters` of `[teacher]` (every model, see [Merging adapters, with a weight](#merging-adapters-with-a-weight)):
+  LoRAs merged into the teacher, each with its own weight. With `path` they go on that checkpoint (the adapters of
+  `[model]` are still left out); without `path` the teacher is the starting model, already holding `[model]`'s
+  adapters, with these on top. An adapter whose file has the same SHA-256 as one of `[model] merge_adapters` is
+  warned about and merged anyway (a second time). Works with LoRA, LoKr, OPLoRA, DoRA and
+  full fine-tuning, any `pipeline_stages`, any number of GPUs or nodes, all read the same table.
 - Wan with `cache_text_embeddings = false`: the umt5 encoder now always encodes in eval mode. DeepSpeed's `train()`
   had left its dropout on, so the student trained on dropout-noised embeddings (and a teacher sharing the encoder
   would have drawn other masks). This changes Wan runs with on-the-fly text whether or not `[teacher]` is on.
 - Not run on a GPU or with real weights yet. Not measured: the speed cost of the extra forward, the memory, whether
   distillation helps image quality on your data. Judge it from your samples.
+
+## Merging adapters, with a weight
+
+```toml
+[model]
+merge_adapters = [
+    '/data/loras/style',                                            # a plain path: weight 1
+    {path = '/data/loras/character.safetensors', weight = 0.6},     # the LoRA scale
+]
+```
+
+Adapters are merged into the weights before the run starts, in the order written, and a weight multiplies what the
+adapter adds to every layer (0 adds nothing, 2 doubles it, a negative weight takes it away). Two entries with the
+same path add up. A plain path keeps meaning weight 1, so existing configs read the same.
+
+| Models | How `merge_adapters` is read | Takes |
+| --- | --- | --- |
+| every ComfyUI-based model: MOSS-Image, LTX-2, MiniMax-H3 and P-H3 Image, Ideogram 4 / 4.6, Z-Image, Flux 2, Krea 2, Qwen-Image 2.1, ERNIE-Image, HunyuanVideo 1.5 | merged by ComfyUI's patcher as the model loads (LoRA, LoKr and the other formats ComfyUI reads) | a file, or a saved run folder (its `adapter_model.safetensors`) |
+| Iris, Beers | merged with PEFT as the model loads | a diffusion-pipe adapter folder, or its `adapter_model.safetensors`; Beers' dense heads move the same fraction of the way to the trained ones |
+| every other model (Flux, Chroma, SDXL, SD3, HiDream, Cosmos, Lumina, Wan, ...) | merged right after the model loads (before `[adapter]` and `[fp8_training]`): PEFT on the transformer, `fuse_lora` for Flux and SDXL | a diffusion-pipe adapter folder, or its `adapter_model.safetensors` (SDXL and Flux: a kohya or diffusers LoRA file, which may sit in a folder with other LoRAs) |
+
+- Every adapter type a run trains merges: LoRA, LoKr, DoRA and OPLoRA (saved as a LoRA). A weight scales the change the
+  adapter makes to the weights: for LoRA and LoKr that is the adapter's scale, for DoRA, which rescales each weight by a
+  trained magnitude, it is `base + weight * (merged - base)` (ComfyUI does the same). Two DoRA merges therefore do not
+  add up the way two LoRA merges do. Flux and SDXL (diffusers `fuse_lora`) read LoRA files only and refuse a DoRA one,
+  as diffusers drops its magnitude vector.
+- A float8 `transformer_dtype` merges too: each float8 layer is merged at 32 bit and rounded back to float8 (the same
+  rounding as casting a checkpoint merged beforehand); for DoRA and for Flux and SDXL the whole denoiser is held at 32
+  bit while it merges, so the host needs that memory for a moment. A quantized denoiser (int8, 4-bit) is refused.
+- Merging leaves every weight as trainable as it was, so a full fine-tune starts from the merged weights.
+- anima_refiner's adapter folders carry a dense `context_refiner/` next to the LoRA: it moves the same fraction of the
+  way to the trained refiner, and a refiner-only run keeps its stock teacher (the merged DiT is not shared with it).
+- `[adapter] fuse_adapters` (Flux, Chroma) keeps working, with its own `weight`; Chroma used to ignore that weight and
+  now applies it.
+- `[teacher] merge_adapters` takes the same entries, see the teacher sections above. It needs the files to exist when the
+  config is read, and is checked before the dataset is cached.
+- Everything is read the same on one GPU, several GPUs and several nodes: every rank merges its own copy.
 
 ## Writing a model's layers for `pipeline_stages > 1`
 

@@ -164,7 +164,7 @@ class ChromaPipeline(BasePipeline):
             if fuse_adapters := self.config['adapter'].get('fuse_adapters', None):
                 print(f'Fusing adapters: {fuse_adapters}')
                 for fuse_adapter in fuse_adapters:
-                    self.load_and_fuse_adapter(fuse_adapter['path'])
+                    self.load_and_fuse_adapter(fuse_adapter['path'], fuse_adapter.get('weight', 1.0))
 
         for name, p in transformer.named_parameters():
             if not any(x in name for x in KEEP_IN_HIGH_PRECISION):

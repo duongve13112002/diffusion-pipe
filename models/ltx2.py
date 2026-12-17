@@ -12,6 +12,7 @@ import torch.nn.functional as F
 import safetensors
 
 from models.base import ComfyPipeline, TensorCache, make_contiguous, ModelWrapper, PreprocessMediaFile
+from utils.adapter_merge import adapter_file, parse_merge_adapters
 from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, is_main_process, one_at_a_time
 from utils.offloading import ModelOffloader
 import comfy.ldm.common_dit
@@ -275,10 +276,10 @@ class LTX2Pipeline(ComfyPipeline):
         out = comfy.sd.load_checkpoint_guess_config(self.model_config['diffusion_model'], output_vae=False, output_clip=False)
         model_patcher = out[0]
 
-        for adapter_path in self.model_config.get('merge_adapters', []):
-            print(f'Merging adapter {adapter_path}')
-            sd = comfy.utils.load_torch_file(adapter_path, safe_load=True)
-            model_patcher, _ = comfy.sd.load_lora_for_models(model_patcher, None, sd, 1.0, 0.0)
+        for adapter in parse_merge_adapters(self.model_config.get('merge_adapters')):
+            print(f'Merging adapter {adapter}')
+            sd = comfy.utils.load_torch_file(adapter_file(adapter.path) or adapter.path, safe_load=True)
+            model_patcher, _ = comfy.sd.load_lora_for_models(model_patcher, None, sd, adapter.weight, 0.0)
             del sd
 
         model_patcher.set_model_compute_dtype(dtype)

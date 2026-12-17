@@ -217,6 +217,8 @@ def build_pipeline(config_path, device, dtype_override, adapters=()):
 
     pipeline = cosmos_predict2.CosmosPredict2Pipeline({'model': model_config})
     pipeline.load_diffusion_model()
+    # The adapters the training config merges into the model (its own [model] merge_adapters) are part of what it samples.
+    pipeline.merge_adapters_after_load()
 
     if adapters:
         if getattr(pipeline, '_refiner_is_fresh', False) and not any(

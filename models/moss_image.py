@@ -47,6 +47,7 @@ import deepspeed.comm.comm as dist
 from tqdm import tqdm
 
 from models.base import ComfyPipeline, ModelWrapper, PreprocessMediaFile, make_contiguous
+from utils.adapter_merge import parse_merge_adapters, repeated_adapters
 from utils.common import is_main_process, warn_ignored
 from utils.memory_partition import text_encoder_bytes
 from utils.distillation import distill_loss, distill_warnings, parse_distill_config
@@ -464,8 +465,8 @@ class _RecordingLogging:
         logging.warning(msg, *args, **kwargs)
 
 
-def merge_adapter(patcher, adapter_path):
-    """patcher with the adapter file at adapter_path added at strength 1; every key must apply."""
+def merge_adapter(patcher, adapter_path, weight=1.0):
+    """patcher with the adapter file at adapter_path added at strength `weight`; every key must apply."""
     sd = comfy.utils.load_torch_file(str(adapter_path), safe_load=True)
     sd, origin = split_fused_qkv_adapter(sd, adapter_path)
     recorder = _RecordingLogging()
@@ -474,7 +475,7 @@ def merge_adapter(patcher, adapter_path):
     for module in modules:
         module.logging = recorder
     try:
-        patcher, _ = comfy.sd.load_lora_for_models(patcher, None, sd, 1.0, 0.0)
+        patcher, _ = comfy.sd.load_lora_for_models(patcher, None, sd, weight, 0.0)
     finally:
         for module, value in zip(modules, saved):
             module.logging = value
@@ -1061,6 +1062,7 @@ class MossImagePipeline(ComfyPipeline):
         self.transformer_path = self._component('transformer_path', 'transformer')
         self.vae_path = self._component('vae_path', 'vae')
         self.text_encoder_path = self._component('text_encoder_path', 'text_encoder')
+        self.resolve_teacher_adapters()
         if self.model_config.get('diffusers_path') and is_main_process():
             print(f'MOSS-Image: transformer from {self.transformer_path}, text encoder from '
                   f'{self.text_encoder_path}, VAE from {self.vae_path}')
@@ -1263,14 +1265,14 @@ class MossImagePipeline(ComfyPipeline):
         del state
 
         merging_adapter = False
-        for adapter_path in self.model_config.get('merge_adapters', []):
+        for adapter in parse_merge_adapters(self.model_config.get('merge_adapters')):
             merging_adapter = True
             if is_main_process():
-                print(f'Merging adapter {adapter_path}')
-            adapter_path = Path(adapter_path)
+                print(f'Merging adapter {adapter}')
+            adapter_path = Path(adapter.path)
             if adapter_path.is_dir():
                 adapter_path = adapter_path / 'adapter_model.safetensors'
-            patcher = merge_adapter(patcher, adapter_path)
+            patcher = merge_adapter(patcher, adapter_path, adapter.weight)
 
         # Every ComfyUI layer then casts its weight to the compute dtype per call (differentiably;
         # the weights of a diffusion_model_dtype fp8 model stay fp8 in memory).
@@ -1324,6 +1326,19 @@ class MossImagePipeline(ComfyPipeline):
                 not self.teacher_in_pipeline() and 'adapter' not in self.config and self.on_first_stage()):
             self.teacher_snapshot = copy.deepcopy(self.diffusion_model)
 
+    def resolve_teacher_adapters(self):
+        """A teacher with adapters is a copy of its own, read from the transformer again as a `path` teacher is. Without
+        a path that is the starting model: the adapters of [model] merge_adapters and then the teacher's."""
+        if self.distill is None or not self.distill.merge_adapters or self.distill.path is not None:
+            return
+        student = parse_merge_adapters(self.model_config.get('merge_adapters'))
+        for repeated in repeated_adapters(student, self.distill.merge_adapters):
+            warn_ignored(f'[teacher] merge_adapters: {repeated.path} has the same weights (SHA-256) as an '
+                         'adapter of [model] merge_adapters, which the teacher already holds (it is the '
+                         'starting model), so it is merged into the teacher twice.')
+        self.distill.path = self.transformer_path
+        self.distill.merge_adapters = student + self.distill.merge_adapters
+
     def teacher_in_pipeline(self):
         """Whether [teacher] runs as a second, forward-only pipeline (model_teacher.TeacherPipeline): with more
         than one pipeline stage. With one, TeacherForward runs it in the first layer."""
@@ -1340,7 +1355,7 @@ class MossImagePipeline(ComfyPipeline):
     teacher_label_targets = 1
     teacher_output_float32 = True
 
-    def make_teacher_layers(self, path=None):
+    def make_teacher_layers(self, path=None, merge_adapters=()):
         """The layers of the teacher pipeline: a text encoder layer (the captions, when they are not cached), then
         the frozen copy's layers (its own state: no stream vector, never sampling). The copy is the starting model
         (the snapshot load_diffusion_model took) or the transformer at `path`; on the CPU, where the engine moves
@@ -1657,8 +1672,10 @@ class MossImagePipeline(ComfyPipeline):
         teacher = object.__new__(type(self))
         teacher.__dict__.update(self.__dict__)
         teacher.transformer_path = path
-        # the adapters merged into the student's base are not part of this checkpoint
+        # the adapters merged into the student's base are not part of this checkpoint; the teacher's own are
         teacher.model_config = {k: v for k, v in self.model_config.items() if k != 'merge_adapters'}
+        if self.distill is not None and self.distill.merge_adapters:
+            teacher.model_config['merge_adapters'] = list(self.distill.merge_adapters)
         teacher.load_diffusion_model()
         return teacher.diffusion_model
 
