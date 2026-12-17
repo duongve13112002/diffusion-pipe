@@ -604,12 +604,15 @@ def test_hunyuan_video_15_refuses_an_unknown_prompt_template():
         hunyuan_video_15.HunyuanVideo15Pipeline.__init__(pipe, {'model': {'dtype': torch.float32, 'prompt_template': 'diffusers'}})
 
 
-def write_checkpoint_header(path, names, metadata=None, shapes=None):
-    # As ComfyUI files store them: under model.diffusion_model., with a few other tensors.
+def write_checkpoint_header(path, names, metadata=None, shapes=None, prefixed=True):
+    # As ComfyUI files store them: under model.diffusion_model., with a few other tensors; or, prefixed=False, as a
+    # diffusion-model-only file (ideogram-ai/Ideogram-4.6-dev-Comfy) does, with no prefix at all.
     import safetensors.torch
-    tensors = {f'model.diffusion_model.{name}': torch.zeros((shapes or {}).get(name, (1,))) for name in names}
-    tensors.update({f'model.diffusion_model.filler_{i}': torch.zeros(1) for i in range(6)})
-    tensors['vae.decoder.weight'] = torch.zeros(1)
+    prefix = 'model.diffusion_model.' if prefixed else ''
+    tensors = {f'{prefix}{name}': torch.zeros((shapes or {}).get(name, (1,))) for name in names}
+    tensors.update({f'{prefix}filler_{i}': torch.zeros(1) for i in range(6)})
+    if prefixed:
+        tensors['vae.decoder.weight'] = torch.zeros(1)
     safetensors.torch.save_file(tensors, str(path), metadata=metadata)
     return str(path)
 
@@ -637,13 +640,14 @@ Z_IMAGE = {'cap_embedder.1.weight': (3840, 1)}
     ('ideogram46', 'Ideogram46Pipeline', ['layers.0.attention.qkv.weight', 'ref_latent_proj.weight'], None, None, None),
     ('ideogram46', 'Ideogram46Pipeline', ['layers.0.attention.qkv.weight'], None, None, "type = 'ideogram4'"),
 ])
+@pytest.mark.parametrize('prefixed', [True, False], ids=['model.diffusion_model. prefix', 'no prefix'])
 def test_unsupported_checkpoints_are_refused_before_the_dataset_is_cached(
-        tmp_path, module, cls, names, metadata, shapes, refused):
+        tmp_path, module, cls, names, metadata, shapes, refused, prefixed):
     # train.py caches the dataset before it loads the model: a refusal from to_layers() came
     # after hours of caching. The pipeline reads the checkpoint's header when it is created.
     import importlib
     pipe_cls = getattr(importlib.import_module(f'models.{module}'), cls)
-    path = write_checkpoint_header(tmp_path / 'model.safetensors', names, metadata, shapes)
+    path = write_checkpoint_header(tmp_path / 'model.safetensors', names, metadata, shapes, prefixed)
     pipe = bare_pipeline(pipe_cls, None, {'diffusion_model': path})
     if refused is None:
         pipe.refuse_unsupported_checkpoint()

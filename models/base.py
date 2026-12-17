@@ -946,6 +946,11 @@ def read_diffusion_model_header(path):
         names = list(f.keys())
         prefix = comfy.model_detection.unet_prefix_from_state_dict(dict.fromkeys(names))
         shapes = {name[len(prefix):]: f.get_slice(name).get_shape() for name in names if name.startswith(prefix)}
+        if not shapes:
+            # A diffusion-model-only file has no prefix at all (ComfyUI keeps its names when stripping the prefix would
+            # leave nothing, and unet_prefix_from_state_dict then answers "model."): read it whole, or a checkpoint
+            # check would see no tensor and refuse a valid file.
+            shapes = {name: f.get_slice(name).get_shape() for name in names}
         metadata = f.metadata() or {}
     return shapes, metadata
 
