@@ -219,6 +219,8 @@ class ModelOffloader(Offloader):
         self.supports_backward = supports_backward
         self.forward_only = not supports_backward  # forward only offloading: can be changed to True for inference
         self.reentrant_activation_checkpointing = reentrant_activation_checkpointing
+        # The blocks whose backward hook has run since their layer's last forward (see create_backward_hook).
+        self.backward_seen = set()
 
         if self.supports_backward:
             # register backward hooks
@@ -260,6 +262,13 @@ class ModelOffloader(Offloader):
         block_idx_to_wait = block_index - 1
 
         def backward_hook(module, grad_input, grad_output):
+            # The hook fires once per call of the block, and a layer may call its block several times (MOSS-Image: once
+            # per text length in the batch, and for the references). The swap belongs to the layer: made twice, it
+            # would take the block that is already on the CPU for the one on the GPU and leave both with one set of
+            # weights. The first call will do: the block it sends to the CPU is the next layer's, which is finished.
+            if block_index in self.backward_seen:
+                return None
+            self.backward_seen.add(block_index)
             if self.debug:
                 print(f"Backward hook for block {block_index}")
 
@@ -292,6 +301,9 @@ class ModelOffloader(Offloader):
         clean_memory_on_device(self.device)
 
     def wait_for_block(self, block_idx: int):
+        # Every layer calls this once per forward, before it runs its block (activation checkpointing's second forward
+        # included, which comes before the layer's backward).
+        self.backward_seen.discard(block_idx)
         if self.blocks_to_swap is None or self.blocks_to_swap == 0:
             return
         if self.reentrant_activation_checkpointing and torch.is_grad_enabled():
