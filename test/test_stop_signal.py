@@ -57,6 +57,7 @@ def test_a_forked_process_still_ends_at_once(installed):
 def make_saver(calls, **config):
     s = saver_util.Saver.__new__(saver_util.Saver)
     s.config, s.save_root, s.checkpointed_step = config, Path('/nowhere'), None
+    s.train_dataloader = types.SimpleNamespace(epoch=1)
     s.before_quit = [lambda: calls.append('flushed')]
 
     def save_checkpoint(step, examples):

@@ -332,3 +332,24 @@ class TestModelsAndCheckpointsCountedApart:
         apart = saver.describe_retention({'keep_last_n_checkpoints': 3, 'keep_last_n_models': 4, 'keep_model_every_n_steps': 50})
         assert 'the last 4 step<N>, and every step<N> with N a multiple of 50' in apart and 'Set keep' not in apart
         assert 'included): all stay' in saver.describe_retention({'keep_last_n_checkpoints': 3, 'keep_last_n_models': 'all'})
+
+
+def test_a_run_taken_back_to_an_earlier_checkpoint_keeps_what_it_saves(tmp_path, monkeypatch):
+    monkeypatch.setattr(saver, 'is_main_process', lambda: True)
+    for name in ('step1000', 'step2000', 'step4000', 'step5000', 'epoch1', 'epoch2', 'epoch7', 'epoch8', 'global_step2000', 'step3²'):
+        (tmp_path / name).mkdir()
+    (tmp_path / 'latest').write_text('global_step2000')
+    run = saver.Saver.__new__(saver.Saver)
+    run.config, run.save_root = {'keep_last_n_models': 2}, tmp_path
+
+    def kept(prefix):
+        return sorted(int(p.name[len(prefix):]) for p in tmp_path.iterdir() if p.name.startswith(prefix) and p.name[len(prefix):].isdecimal())
+    (tmp_path / 'step2500').mkdir()
+    (tmp_path / 'epoch3').mkdir()
+    run.train_dataloader = type('Loader', (), {'epoch': 4})
+    run.prune(2500)
+    assert kept('step') == [2000, 2500, 4000, 5000] and kept('epoch') == [2, 3, 7, 8]
+    # Once the run has passed them they are its past.
+    (tmp_path / 'step5500').mkdir()
+    run.prune(5500)
+    assert kept('step') == [5000, 5500] and (tmp_path / 'step3²').exists()

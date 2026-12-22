@@ -531,7 +531,8 @@ keep_model_every_n_steps = 10000    # step10000, step20000, ... stay for good, o
 keep_model_every_n_epochs = 10      # the same for the epoch<N>/ models
 ```
 Both counts are at least 2. The start-up log says what will be kept. The newest save, the checkpoint `latest` names and
-everything that is not a save directory are never deleted.
+everything that is not a save directory are never deleted. After a run was taken back to an earlier checkpoint, the models
+of later steps stay, uncounted, until it has passed them.
 
 ## Output files
 A new directory will be created in ```output_dir``` for each training run. This contains the checkpoints, saved models, and Tensorboard metrics. Saved models/LoRAs will be in directories named like epoch1, epoch2, etc. Deepspeed checkpoints are in directories named like global_step1234. These checkpoints contain all training state, including weights, optimizer, and dataloader state, but can't be used directly for inference. The saved model directory will have the safetensors weights, PEFT adapter config JSON, as well as the diffusion-pipe config file for easier tracking of training run settings.

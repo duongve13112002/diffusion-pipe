@@ -122,7 +122,8 @@ class _CheckpointWrites:
             self._guard(self.engine.save, state_dict, path)
 
 
-def prune_old_checkpoints(save_root, prefix, keep, dry_run=False, keep_every=None, key='keep_last_n_checkpoints'):
+def prune_old_checkpoints(save_root, prefix, keep, dry_run=False, keep_every=None, key='keep_last_n_checkpoints',
+                          reached=None):
     """Keep the `keep` highest-numbered `<prefix><N>` directories under save_root, delete the rest.
 
     Each kind is counted on its own, so keep=3 means three epoch* AND three step* AND three
@@ -139,6 +140,8 @@ def prune_old_checkpoints(save_root, prefix, keep, dry_run=False, keep_every=Non
 
     keep_every: those whose number is a multiple of it stay as well, on top of the `keep` last ones.
     key: the config key the messages name.
+    reached: how far the run is. Those of a higher number are from before it was taken back to an earlier checkpoint; they
+    are neither counted nor removed until the run has passed them, or a model just saved would be the oldest and go.
 
     Returns the paths removed (or that would be, under dry_run).
     """
@@ -153,7 +156,7 @@ def prune_old_checkpoints(save_root, prefix, keep, dry_run=False, keep_every=Non
         if not path.is_dir() or not path.name.startswith(prefix):
             continue
         suffix = path.name[len(prefix):]
-        if suffix.isdigit():
+        if suffix.isdecimal():
             numbered.append((int(suffix), path))
 
     try:
@@ -162,8 +165,10 @@ def prune_old_checkpoints(save_root, prefix, keep, dry_run=False, keep_every=Non
         # Not knowing which one a resume loads, delete none of them.
         logger.warning(f'{key}: could not read {save_root / "latest"} ({e}); not pruning')
         return []
-    if latest is not None and latest.startswith(prefix) and latest[len(prefix):].isdigit():
+    if latest is not None and latest.startswith(prefix) and latest[len(prefix):].isdecimal():
         numbered = [(n, path) for n, path in numbered if n <= int(latest[len(prefix):])]
+    if reached is not None:
+        numbered = [(n, path) for n, path in numbered if n <= reached]
     numbered.sort(key=lambda pair: pair[0])
     doomed = [path for n, path in numbered[:-keep]
               if path.name != latest and not (keep_every and n % keep_every == 0)] if len(numbered) > keep else []
@@ -227,8 +232,9 @@ def describe_retention(config):
                if models and 'keep_last_n_models' not in config else ''))
 
 
-def prune_all_checkpoint_kinds(config, save_root):
-    """Apply keep_last_n_checkpoints and keep_last_n_models to every kind that accumulates, each counted separately."""
+def prune_all_checkpoint_kinds(config, save_root, step=None, epoch=None):
+    """Apply keep_last_n_checkpoints and keep_last_n_models to every kind that accumulates, each counted separately. `step`
+    and `epoch`: the last ones the run has finished."""
     if not is_main_process():
         return
     for prefix in CHECKPOINT_PREFIXES:
@@ -236,7 +242,8 @@ def prune_all_checkpoint_kinds(config, save_root):
             prune_old_checkpoints(save_root, prefix, config.get('keep_last_n_checkpoints'))
             continue
         key = 'keep_last_n_models' if 'keep_last_n_models' in config else 'keep_last_n_checkpoints'
-        prune_old_checkpoints(save_root, prefix, models_to_keep(config), keep_every=config.get(MODEL_PREFIXES[prefix]), key=key)
+        prune_old_checkpoints(save_root, prefix, models_to_keep(config), keep_every=config.get(MODEL_PREFIXES[prefix]), key=key,
+                              reached={'epoch': epoch, 'step': step}[prefix])
 
 
 last_checkpoint_time = None
@@ -520,6 +527,9 @@ class Saver:
         all_ok(error)
         self.checkpointed_step = step
 
+    def prune(self, step):
+        prune_all_checkpoint_kinds(self.config, self.save_root, step, self.train_dataloader.epoch - 1)
+
     def _is_last(self, step):
         return 'max_steps' in self.config and step >= self.config['max_steps']
 
@@ -549,7 +559,7 @@ class Saver:
             if checkpointed or saved:
                 # After both possible writes for this epoch, so a checkpoint and a model saved
                 # on the same epoch are pruned in one pass.
-                prune_all_checkpoint_kinds(self.config, self.save_root)
+                self.prune(step)
             epoch = self.train_dataloader.epoch
             if epoch > self.config['epochs']:
                 return None, checkpointed, saved
@@ -579,7 +589,7 @@ class Saver:
             self._quit(stop_signal.EXIT_CODE)
         if self.checkpointed_step != step:
             self.save_checkpoint(step, examples)
-            prune_all_checkpoint_kinds(self.config, self.save_root)
+            self.prune(step)
         self._quit_terminated(step)
 
     def process_step(self, step, examples):
@@ -608,7 +618,7 @@ class Saver:
             checkpointed = True
 
         if checkpointed or saved:
-            prune_all_checkpoint_kinds(self.config, self.save_root)
+            self.prune(step)
 
         if terminated:
             self._quit_terminated(step)

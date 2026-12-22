@@ -1719,7 +1719,7 @@ if __name__ == '__main__':
     if not checkpointed:
         saver.save_checkpoint(step, examples)
     if not already_complete:
-        utils.saver.prune_all_checkpoint_kinds(config, run_dir)
+        saver.prune(step)
         if preview_due:
             # After the final save, which must not wait for them.
             previews.make(step, x_axis)
