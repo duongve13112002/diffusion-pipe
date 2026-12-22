@@ -122,6 +122,27 @@ def test_the_checkpoint_goes_before_a_model_that_is_due(installed, monkeypatch):
     assert calls == ['step7', 'checkpoint 14', 'step14', 'flushed']
 
 
+def test_a_signal_during_previews_saves_the_step_they_belong_to(installed, monkeypatch, capsys):
+    alone(monkeypatch)
+    calls = []
+    s = make_saver(calls)
+    s.quit_if_terminated(7, 0)
+    assert calls == []
+    os.kill(os.getpid(), signal.SIGTERM)
+    with pytest.raises(SystemExit) as stop:
+        s.quit_if_terminated(7, 0)
+    assert stop.value.code == 143 and calls == ['checkpoint 7', 'flushed']
+    # process_step had written it.
+    with pytest.raises(SystemExit):
+        s.quit_if_terminated(7, 0)
+    assert calls == ['checkpoint 7', 'flushed', 'flushed']
+    capsys.readouterr()
+    # The previews before the first step.
+    with pytest.raises(SystemExit) as stop:
+        s.quit_if_terminated(0, 0)
+    assert stop.value.code == 143 and calls[-2:] == ['flushed', 'flushed'] and 'nothing to save' in capsys.readouterr().out
+
+
 @pytest.mark.parametrize('code', [0, 143])
 def test_the_signal_files_quit_with_their_code(monkeypatch, code):
     alone(monkeypatch, (True, code))

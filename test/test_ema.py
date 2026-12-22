@@ -306,7 +306,7 @@ def test_saver_writes_the_average_beside_the_weights(tmp_path, no_barrier, is_ad
     assert ('0.weight' in raw) == (not is_adapter)
 
     saver.save_checkpoint(5, 40)
-    assert engine.saved == ['global_step12']
+    assert engine.saved == ['global_step12'] and saver.checkpointed_step == 5
     assert ema_util.checkpoint_file(tmp_path / 'run', 'global_step12', 0).exists()
     assert engine.files_before == [ema_util.checkpoint_file(tmp_path / 'run', 'global_step12', 0).name]
 
@@ -349,6 +349,8 @@ def test_a_checkpoint_counts_once_latest_names_it(tmp_path, no_barrier, monkeypa
     engine.save_checkpoint = broken
     with pytest.raises(RuntimeError, match='DeepSpeed failed'):
         saver.save_checkpoint(6, 48)
+    # On SIGTERM the step would count as saved.
+    assert saver.checkpointed_step == 5
     del engine.save_checkpoint
     assert isinstance(engine.checkpoint_engine, TorchCheckpointEngine)     # put back
     assert (run / 'latest').read_text() == 'global_step12'

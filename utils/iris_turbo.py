@@ -58,6 +58,16 @@ TOP_LEVEL = {
 }
 # Read here, not passed on.
 TOP_LEVEL_OWN = {'dataset', 'pipeline_stages', 'model', 'adapter', 'optimizer', 'turbo', 'monitoring'}
+# Features of the normal training loop that Turbo has in another form, or not at all: named in the log and ignored.
+ELSEWHERE = {
+    'preview': {'lora': 'a Turbo LoRA has [turbo] sample_every and sample_prompts for that',
+                'full': 'full Turbo makes no samples while it trains'},
+    'keep_last_n_models': dict.fromkeys(('lora', 'full'), '[turbo] keep_last says how many saves stay'),
+    'keep_model_every_n_steps': dict.fromkeys(('lora', 'full'), '[turbo] keep_last says how many saves stay'),
+    'keep_model_every_n_epochs': dict.fromkeys(('lora', 'full'), '[turbo] keep_last says how many saves stay'),
+    'save_on_sigterm': {'lora': 'a Turbo LoRA run always saves on SIGTERM',
+                        'full': 'full Turbo goes on from its last save_every_n_steps'},
+}
 LORA_ONLY_TOP = {'gradient_accumulation_steps', 'save_dtype'}
 
 TURBO_COMMON = {'sigmas', 'cfg_scale', 'sigma_min', 'resolutions', 'fake_updates', 'ema_decay', 'seed',
@@ -115,7 +125,8 @@ def translate(config):
     allowed_top = set(TOP_LEVEL) | TOP_LEVEL_OWN
     if which == 'full':
         allowed_top -= LORA_ONLY_TOP
-    unknown = _unknown(config, allowed_top, '')
+    notes += [f'{key}: {ELSEWHERE[key][which]}' for key in ELSEWHERE if key in config]
+    unknown = _unknown(config, allowed_top | set(ELSEWHERE), '')
     if which == 'full':
         if config.get('gradient_accumulation_steps', 1) != 1:
             problems.append('gradient_accumulation_steps: full Turbo runs Iris\'s distillation trainer, which has no '

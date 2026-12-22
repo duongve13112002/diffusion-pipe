@@ -103,6 +103,17 @@ def test_key_mapping():
     assert settings['adapter'] == {'rank': 64, 'alpha': 64, 'fake_rank': 64, 'fake_alpha': 64}
 
 
+@pytest.mark.parametrize('name, which', [('iris_3b_turbo_lora.toml', 'lora'), ('iris_3b_turbo_stage1.toml', 'full')])
+def test_features_of_the_normal_loop_are_noted_and_ignored(name, which):
+    config = example(name)
+    _, settings, _ = iris_turbo.translate(config)
+    config.update(preview={'every_n_steps': 500, 'prompts': ['a cat']}, keep_last_n_models=3, save_on_sigterm=True)
+    mode, same, notes = iris_turbo.translate(config)
+    assert mode == which and same == settings
+    assert [n.split(':')[0] for n in notes] == ['preview', 'keep_last_n_models', 'save_on_sigterm']
+    assert ('sample_every' in notes[0]) == (which == 'lora')
+
+
 def test_unused_settings_are_noted():
     config = example('iris_3b_turbo_stage1.toml')
     config['save_dtype'] = 'bfloat16'

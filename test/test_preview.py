@@ -572,3 +572,24 @@ def test_a_video_is_a_file_and_a_strip_of_its_frames(tmp_path):
     frames = np.random.default_rng(0).integers(0, 255, (9, 64, 96, 3), dtype=np.uint8)
     path, strip = preview.write_frames(tmp_path / 'previews' / '00', frames, 16)
     assert Path(path).suffix == '.mp4' and Path(path).stat().st_size > 0 and strip.ndim == 3 and strip.dtype == np.uint8
+
+
+def test_the_caching_calls_the_previews_before_it_frees_the_encoders_and_keeps_the_vae(monkeypatch):
+    import utils.dataset as dataset_util
+    vae, text_encoder = torch.nn.Linear(2, 2), torch.nn.Linear(2, 2)
+
+    def manager():
+        m = object.__new__(dataset_util.DatasetManager)
+        m.datasets, m.multi_node, m.text_encoders, m.model = [], False, [text_encoder], types.SimpleNamespace(name='tiny')
+        m.vae, m.submodels, m.vae_in_loader, m.keep_models_loaded = vae, [vae, text_encoder], False, False
+        m._cache_on_rank_0s_node = lambda what: seen.append(what)
+        return m
+    seen = []
+    monkeypatch.setattr(dataset_util.dist, 'barrier', lambda: None)
+    monkeypatch.setattr(dataset_util, 'is_main_process', lambda: True)
+    monkeypatch.setattr(dataset_util, 'agree_on_tag_repeats', lambda digests: None)
+    monkeypatch.setattr(dataset_util, 'agree_on_kept', lambda masks: [])
+    manager().cache(before_unload=lambda: seen.append(text_encoder.weight.device.type), keep_vae=True)
+    assert seen == ['all', 'cpu'] and vae.weight.device.type == 'cpu' and text_encoder.weight.device.type == 'meta'
+    manager().cache()
+    assert vae.weight.device.type == 'meta'

@@ -172,6 +172,31 @@ def test_what_was_in_order_is_not_read_again(tool, tmp_path, monkeypatch, capsys
     assert '4 files read' in capsys.readouterr().out
 
 
+def test_a_group_with_a_broken_file_is_read_until_it_is_mended(tool, tmp_path, capsys):
+    path = folder(tmp_path / 'images', a_png=picture(), b_png=half(picture(1)))
+    config = {'directory': [{'path': str(path)}]}
+    for _ in range(2):
+        code, broken = run(tool, tmp_path, config)
+        assert code == 1 and set(broken) == {f'{path}/b.png'}
+
+
+def test_a_tar_that_was_replaced_is_read_again(tool, tmp_path):
+    def write(*pictures):
+        with tarfile.open(tmp_path / 'images' / 'a.tar', 'w') as tar:
+            for n, data in enumerate(pictures):
+                info = tarfile.TarInfo(f'{n}.png')
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+    (tmp_path / 'images').mkdir()
+    write(picture(), picture(1))
+    config = {'directory': [{'path': str(tmp_path / 'images')}]}
+    assert run(tool, tmp_path, config)[0] == 0
+    # The same name and the same members.
+    write(picture(), half(picture(1)))
+    code, broken = run(tool, tmp_path, config)
+    assert code == 1 and len(broken) == 1
+
+
 def test_shards_are_disjoint_and_together_everything(tool, tmp_path, monkeypatch):
     monkeypatch.setattr(tool, 'FILES_PER_UNIT', 1)
     path = tmp_path / 'images'

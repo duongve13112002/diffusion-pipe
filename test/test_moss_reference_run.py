@@ -748,3 +748,38 @@ def test_only_zero_3_runs_the_samples_one_by_one():
         pipe = sampling_pipeline(tiny_reference(), {})
         pipe.config = {**pipe.config, **({'zero': {'stage': stage}} if stage else {})}
         assert pipe.new_layer_state(pipe.diffusion_model).one_call_per_sample == expected
+
+
+@pytest.mark.parametrize('cache_latents', [True, False], ids=['cached latents', 'VAE on the fly'])
+def test_a_preview_gets_what_the_same_picture_and_caption_give_in_training(encoders, tmp_path, monkeypatch, on_cpu, cache_latents):
+    from utils import preview
+    ours, _, _ = encoders
+    make_data(tmp_path)
+    config = mixed_config(tmp_path)
+    pipe = run_pipeline(ours, config, monkeypatch, cache_latents=cache_latents)
+    _, result = run_batches(pipe, config)
+    plain, edit = by_kind(result)
+    files = tuple(str(tmp_path / name / '0.png') for name in ('ref1', 'ref2'))
+    samples = [preview.Sample('plain number 0', settings={'width': 64, 'height': 64}),
+               preview.Sample('edit number 0', files, {'width': 64, 'height': 64, 'cfg': 1})]
+    preprocess = pipe.get_preprocess_media_file_fn()
+    preview.complete_samples(pipe, samples, (512, 512), preprocess)
+    monkeypatch.setattr(preview, '_unload_comfy', lambda model: None)
+    preview.encode_samples(pipe, samples, preprocess)
+
+    assert set(samples[0].batches) == {'cond', 'uncond'} and set(samples[1].batches) == {'cond'}
+    for sample, batch in zip(samples, (plain, edit)):
+        got = sample.batches['cond']
+        assert got['latents'].shape == (1, 128, 4, 4)
+        assert torch.equal(got['prompt_embeds'][0].float(), rows_by_name(batch, 'prompt_embeds')['0.png'].float())
+        for key in ('control_latents', 'control_latents_2'):
+            assert (key in got) == (key in batch)
+            if key in got:
+                torch.testing.assert_close(got[key][0].float(), rows_by_name(batch, key)['0.png'].float())
+    empty = samples[0].batches['uncond']['prompt_embeds'][0]
+    assert empty.shape != samples[0].batches['cond']['prompt_embeds'][0].shape
+    pipe.layer_state, pipe.distill = types.SimpleNamespace(), None
+    with torch.no_grad(), preview.sampling_noise_levels(pipe):
+        features, _ = pipe.prepare_inputs(samples[1].batches['cond'], timestep_quantile=0.5)
+    # The noisy latents, the level, the text and its mask, and the references.
+    assert len(features) > 4
