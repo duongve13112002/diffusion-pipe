@@ -46,6 +46,13 @@ def test_set_config_defaults_runs_before_the_process_group_exists(train, config)
             'moss_image', 'anima_refiner')
 
 
+@pytest.mark.parametrize('model, ignored', [('moss_image', False), ('ideogram46', True), ('flux', True)])
+def test_max_reference_tokens_is_named_for_a_model_that_does_not_have_it(train, capsys, model, ignored):
+    config = {'model': {'type': model, 'dtype': 'bfloat16', 'max_reference_tokens': 100}, 'save_every_n_epochs': 1}
+    train.set_config_defaults(config)
+    assert ('max_reference_tokens is ignored' in capsys.readouterr().out) == ignored
+
+
 def test_the_teacher_warnings_are_printed_after_init_distributed(train):
     source = inspect.getsource(train).split("if __name__ == '__main__':", 1)[1]
     assert source.index('deepspeed.init_distributed()') < source.index('teacher_warnings:')

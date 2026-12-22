@@ -355,6 +355,106 @@ def test_a_reference_is_scaled_to_the_targets_area_uncropped(tmp_path, size):
     assert pixels.min() >= 0 and pixels.max() <= 1 and torch.equal(pixels * 255, (pixels * 255).round())
 
 
+def tokens(pixels):
+    return pixels.shape[-1] * pixels.shape[-2] // 256
+
+
+@pytest.mark.parametrize('count, limit, each', [
+    (1, 20480, 4096), (4, 20480, 4096), (5, 20480, 4096), (6, 20480, 3413), (10, 20480, 2048), (10, 0, 4096), (2, 20, 10)])
+def test_the_references_of_a_sample_share_max_reference_tokens(tmp_path, count, limit, each):
+    preprocess = mi.ImagePreprocess({}, support_video=False)
+    assert preprocess.max_reference_tokens == 20480
+    preprocess.max_reference_tokens = limit
+    shapes = [(1024, 1024), (300, 200), (1000, 1500), (3000, 30)][:count]
+    paths = [write_image(tmp_path / f'{n}.png', shapes[n % len(shapes)]) for n in range(count)]
+    # An absent one has no part.
+    *pictures, absent = preprocess.preprocess_controls([*paths, None], (1024, 1024, 1))
+    assert absent is None and len(pictures) == count
+    sizes = [tokens(picture) for picture in pictures]
+    if limit:
+        assert sum(sizes) <= limit
+    # Alike, as near to their share as whole latents and the shape allow.
+    assert all(size >= each * 0.85 - 4 for n, size in enumerate(sizes) if n % len(shapes) != 3)
+    assert sizes[0] == each if limit == 0 or count < 6 and limit > 100 else sizes[0] <= each
+    for n, picture in enumerate(pictures):
+        width, height = shapes[n % len(shapes)]
+        if each > 1000 and n % len(shapes) != 3:
+            assert picture.shape[-1] / picture.shape[-2] == pytest.approx(width / height, rel=0.05)
+    # One reference alone, and the ones of a sample below the limit, are what they were without it.
+    preprocess.max_reference_tokens = 0
+    free = preprocess.preprocess_controls(paths, (1024, 1024, 1))
+    if count < 5:
+        same = [torch.equal(a, b) for a, b in zip(free, pictures)]
+        assert all(same) == (limit > 100)
+
+
+@pytest.mark.parametrize('size', [(3000, 30), (30, 3000), (1000, 1500), (17, 16), (700, 700)])
+def test_a_limited_reference_is_never_over_its_share(size):
+    for limit in (1, 2, 7, 10, 50, 333, 2048, 3413):
+        got = mi.scale_to_area(Image.new('RGB', size), 1024 * 1024, limit)
+        assert got.width * got.height <= limit * 256 and got.width % 16 == got.height % 16 == 0 and min(got.size) >= 16
+
+
+@pytest.mark.parametrize('cache_latents', [True, False], ids=['cached latents', 'VAE on the fly'])
+def test_training_previews_and_test_sample_shrink_the_references_alike(encoders, tmp_path, monkeypatch, on_cpu, cache_latents):
+    from utils import preview
+    ours, _, _ = encoders
+    make_data(tmp_path)
+    config = mixed_config(tmp_path)
+    pipe = run_pipeline(ours, config, monkeypatch, cache_latents=cache_latents)
+    pipe.max_reference_tokens = 20
+    _, edit = by_kind(run_batches(pipe, config)[1])
+    first, second = rows_by_name(edit, 'control_latents'), rows_by_name(edit, 'control_latents_2')
+    # At 64 x 64: ten tokens each for the sample with two, and the one with a single reference as without a limit.
+    assert tuple(first['0.png'].shape) == (128, 2, 4) and tuple(second['0.png'].shape) == (128, 4, 2)
+    assert tuple(first['1.png'].shape) == (128, 3, 6) and second['1.png'] is None
+
+    files = [str(tmp_path / name / '0.png') for name in ('ref1', 'ref2')]
+    samples = [preview.Sample('edit number 0', tuple(files), {'width': 64, 'height': 64, 'cfg': 1})]
+    preprocess = pipe.get_preprocess_media_file_fn()
+    preview.complete_samples(pipe, samples, (512, 512), preprocess)
+    monkeypatch.setattr(preview, '_unload_comfy', lambda model: None)
+    preview.encode_samples(pipe, samples, preprocess)
+    got = samples[0].batches['cond']
+    torch.testing.assert_close(got['control_latents'][0].float(), first['0.png'].float())
+    torch.testing.assert_close(got['control_latents_2'][0].float(), second['0.png'].float())
+
+    pipe.model_config['sample_reference_images'] = files
+    _, sizes = pipe.encode_sample_references(64, 64, torch.device('cpu'))
+    assert sizes.tolist() == [[[2, 4], [4, 2]]]
+
+
+def test_the_latent_cache_knows_the_limit_only_where_it_changes_a_size(tmp_path):
+    root = str(diffusers_dir(tmp_path))
+    default = make_pipeline({'diffusers_path': root}).control_sizing
+    raised = make_pipeline({'diffusers_path': root, 'max_reference_tokens': 60000}).control_sizing
+    none = make_pipeline({'diffusers_path': root, 'max_reference_tokens': 0}).control_sizing
+    large, small = (1024, 1024, 1), (512, 512, 1)
+    # Up to four at 1024 the caches from before the key stay.
+    assert default(4, large) == raised(4, large) == none(10, large) == 'target_area_16'
+    assert default(5, large) == default(10, large) == 'target_area_16|max_tokens=20480' and default(10, small) == 'target_area_16'
+    assert raised(10, large) == 'target_area_16' and raised(12, large) == 'target_area_16|max_tokens=60000'
+
+
+@pytest.mark.parametrize('value', [-1, 19, 1.5, '20480', True])
+def test_max_reference_tokens_must_leave_a_token_for_every_reference(value, tmp_path):
+    with pytest.raises(ValueError, match='max_reference_tokens must be a whole number of at least 20, or 0'):
+        make_pipeline({'diffusers_path': str(diffusers_dir(tmp_path)), 'max_reference_tokens': value})
+
+
+def test_the_log_names_the_directories_whose_references_are_scaled_down(tmp_path, capsys):
+    pipe = make_pipeline({'diffusers_path': str(diffusers_dir(tmp_path))})
+    pipe.has_references = True
+    keys = {'control_path': 'r', **{f'control_path_{n}': 'r' for n in range(2, 11)}}
+    pipe.model_specific_dataset_config_validation({'resolutions': [512, 1024], 'directory': [
+        {'path': 'many', **keys}, {'path': 'one', 'control_path': 'r'}, {'path': 'wide', **keys, 'resolutions': [[1024, 2048]]},
+        {'path': 'buckets', **keys, 'size_buckets': [[512, 512, 1], [1024, 768, 1]]}, {'path': 'plain'}]})
+    lines = [line for line in capsys.readouterr().out.splitlines() if 'max_reference_tokens' in line]
+    assert len(lines) == 3 and lines[2].startswith('buckets: 10 reference images at 1024 x 768')
+    assert lines[0].startswith('many: 10 reference images at 1024 x 1024 are 40960 tokens') and 'the area of 720 x 720' in lines[0]
+    assert lines[1].startswith('wide: 10 reference images at 1024 x 2048')
+
+
 # The teacher and the metrics
 
 def mixed_micro_batches(teacher_references=False):
@@ -613,11 +713,12 @@ def test_keys_without_an_effect_are_named(tmp_path, capsys):
     assert f'no such file: {tmp_path / "none.png"}' in capsys.readouterr().out
     pipe.prepare_for_datasets([plain])
     assert 'max_reference_images' not in capsys.readouterr().out
-    pipe = bare_pipeline({'max_reference_images': 4})
+    pipe = bare_pipeline({'max_reference_images': 4, 'max_reference_tokens': 4096})
     pipe.prepare_for_datasets([edit])
     assert 'max_reference_images' not in capsys.readouterr().out
     pipe.prepare_for_datasets([plain])
-    assert 'max_reference_images is ignored' in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert 'max_reference_images is ignored' in out and 'max_reference_tokens is ignored' in out
 
 
 def test_the_teacher_is_left_out_when_every_training_batch_has_references(capsys):

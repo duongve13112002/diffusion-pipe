@@ -402,6 +402,7 @@ def complete_samples(model, samples, size, preprocess):
 def encode_samples(model, samples, preprocess):
     """Each sample's batches, as the data loader would hand them to prepare_inputs. On one rank, before the encoders are
     freed."""
+    from utils.dataset import sized_controls
     from utils.text_encoding import _batched, _row_to_cpu
     from utils.vae_on_the_fly import VaeOnTheFly
     takes = getattr(model, 'max_control_images', 0)
@@ -422,8 +423,7 @@ def encode_samples(model, samples, preprocess):
             pixels, references = model.preview_start_image(torch.full(shape, 0.5), sample, preprocess)
             control = None
             if references:
-                own_size = getattr(preprocess, 'preprocess_control', None)
-                control = ([[own_size(path, bucket, n) for n, path in enumerate(references)]] if own_size is not None else
+                control = ([sized_controls(preprocess, references, bucket)] if hasattr(preprocess, 'preprocess_control') else
                            preprocess((None, references[0]), None, bucket)[0][0][None])
             torch.manual_seed(sample['seed'])
             media = vae_encoding._encode(pixels[None], control, None)

@@ -46,6 +46,9 @@ diffusers_path = '/data/models/MOSS-Image-Base'
 dtype = 'bfloat16'
 # How many reference images a sample may have (control_path, control_path_2, ...). 10 is what the ComfyUI node takes.
 max_reference_images = 10
+# Tokens the references of a sample may have together (one per 16 x 16 pixels; a 1024 x 1024 one is 4096). Above it all of
+# the sample's references are scaled down alike: at 1024 from the sixth on. 0: no limit.
+max_reference_tokens = 20480
 # Pictures for --test_sample: Picture 1, Picture 2, ... (scaled to the area of the image to make).
 #sample_reference_images = ['/data/previews/person.png', '/data/previews/style.png']
 # Precision the VAE encodes the training images in: 'float16' (default), 'bfloat16' (cannot

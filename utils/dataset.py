@@ -159,6 +159,15 @@ def _files_by_stem(directory):
 ABSENT_CONTROL = ''  # in control_extra_file: this sample has no file for that control_path_N (allow_missing_controls)
 
 
+def sized_controls(media_loader, files, size_bucket):
+    """The control images of a sample as a model that sizes them itself takes them, None for an absent one. A model whose
+    sizes depend on how many there are has preprocess_controls."""
+    if (together := getattr(media_loader, 'preprocess_controls', None)) is not None:
+        return together([None if file == ABSENT_CONTROL else file for file in files], size_bucket)
+    return [None if file == ABSENT_CONTROL else media_loader.preprocess_control(file, size_bucket, n)
+            for n, file in enumerate(files)]
+
+
 def extra_control_paths(directory_config):
     """The directories of control_path_2, control_path_3, ... in order (a directory's further reference images,
     which a model that takes several reads). They continue control_path without gaps."""
@@ -1358,8 +1367,7 @@ class OnTheFlyMediaDataset:
         size_bucket = row['size_bucket']
         files = [row['control_file']] + list(row.get('control_extra_file') or [])
         if self.preprocess_control is not None:
-            return [None if file == ABSENT_CONTROL else self.preprocess_control(file, size_bucket, n)
-                    for n, file in enumerate(files)]
+            return sized_controls(self.media_loader, files, size_bucket)
         items = self.media_loader((None, files[0]), None, size_bucket)
         assert len(items) == 1
         return items[0][0]
@@ -1547,6 +1555,8 @@ class SizeBucketDataset:
         # column too meant every caption setting change wiped the whole VAE cache.
         latent_columns = [c for c in self.metadata_dataset.column_names if c != 'caption']
         sizing = getattr(self.directory_dataset, 'control_sizing', None)
+        if callable(sizing):
+            sizing = sizing(1 + len(self.directory_dataset.control_extra_paths), self.size_bucket)
         # Control images sized by the model differ from the ones an older cache holds: only a directory with control
         # images gets this, whatever else is in the cache identity.
         sizing_args = [f'control_sizing={sizing}'] if sizing else None
@@ -2528,7 +2538,8 @@ class DirectoryDataset:
         self.control_path = Path(self.directory_config['control_path']) if 'control_path' in self.directory_config else None
         self.control_extra_paths = extra_control_paths(self.directory_config)
         self.allow_missing_controls = bool(self.directory_config.get('allow_missing_controls', False))
-        # How the model sizes the control images it encodes (a name, e.g. 'own_size'); None: at the size bucket. It is part
+        # How the model sizes the control images it encodes (a name, e.g. 'own_size', or a function that gives it for
+        # (number of control images, size bucket)); None: at the size bucket. It is part
         # of the latent fingerprint of a directory with control images, so a cache made with another sizing is rebuilt.
         self.control_sizing = control_sizing if self.control_path is not None else None
         # For testing. Default if a mask is missing.
@@ -4615,8 +4626,7 @@ def _cache_stage(datasets, queue, preprocess_media_file_fn, num_text_encoders, r
 
     pipes = {}
 
-    preprocess_control = getattr(preprocess_media_file_fn, 'preprocess_control', None)
-    own_size_controls = preprocess_control is not None
+    own_size_controls = getattr(preprocess_media_file_fn, 'preprocess_control', None) is not None
 
     def decoded(read, files):
         try:
@@ -4649,9 +4659,8 @@ def _cache_stage(datasets, queue, preprocess_media_file_fn, num_text_encoders, r
                 if own_size_controls:
                     # The model sizes each reference itself; the images of a batch may differ in size, so a
                     # sample's references are a list.
-                    control_tensors_and_masks.append(decoded(lambda: [
-                        None if file == ABSENT_CONTROL else preprocess_control(file, size_bucket, n)
-                        for n, file in enumerate(control_files)], files))
+                    control_tensors_and_masks.append(
+                        decoded(lambda: sized_controls(preprocess_media_file_fn, control_files, size_bucket), files))
                 else:
                     control_items = decoded(
                         lambda: preprocess_media_file_fn((None, control_files[0]), None, size_bucket), files)

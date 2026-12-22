@@ -237,6 +237,43 @@ def test_a_cache_made_with_another_control_sizing_is_rebuilt(tmp_path, reuse_met
     assert encoded_batches(CountingModel('own_size'), plain_config) == 0, 'a directory without control images is kept'
 
 
+@pytest.mark.parametrize('reuse_metadata_cache', [False, True])
+def test_a_sizing_that_depends_on_the_number_of_references_and_the_bucket(tmp_path, reuse_metadata_cache):
+    """MOSS-Image's max_reference_tokens: only the directories whose sizes it changes are encoded again."""
+    target = make_images(tmp_path / 'edit', CAPTIONS[:3])
+    first, second = make_controls(tmp_path / 'ref1', 3, (32, 32)), make_controls(tmp_path / 'ref2', 3, (32, 32))
+    asked = []
+
+    def sizing(limit):
+        def name(count, size_bucket):
+            asked.append((count, size_bucket))
+            return f'limit {limit}' if count > 1 else 'free'
+        return name
+    two = dataset_config(target, control_path=str(first), control_path_2=str(second), reuse_metadata_cache=reuse_metadata_cache)
+    assert encoded_batches(CountingModel(sizing(1)), two) > 0
+    assert encoded_batches(CountingModel(sizing(1)), two) == 0
+    assert encoded_batches(CountingModel(sizing(2)), two) > 0
+    assert {count for count, _ in asked} == {2} and all(len(bucket) == 3 for _, bucket in asked)
+    other = make_images(tmp_path / 'other', CAPTIONS[:3])
+    one = dataset_config(other, control_path=str(first), reuse_metadata_cache=reuse_metadata_cache)
+    assert encoded_batches(CountingModel(sizing(1)), one) > 0
+    assert encoded_batches(CountingModel(sizing(2)), one) == 0
+
+
+def test_a_model_that_sizes_the_references_together_gets_them_together():
+    calls = []
+
+    class Together:
+        def preprocess_control(self, path, size_bucket, index=0):
+            raise AssertionError('one by one')
+
+        def preprocess_controls(self, paths, size_bucket):
+            calls.append((paths, size_bucket))
+            return ['sized']
+    assert dataset_util.sized_controls(Together(), ['a', dataset_util.ABSENT_CONTROL, 'c'], (1, 2, 1)) == ['sized']
+    assert calls == [(['a', None, 'c'], (1, 2, 1))]
+
+
 def directory_dataset(paths):
     return types.SimpleNamespace(path='dir', control_extra_paths=paths)
 

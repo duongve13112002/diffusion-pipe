@@ -41,6 +41,7 @@ import re
 import sys
 from collections import OrderedDict
 from contextlib import contextmanager, nullcontext
+from functools import partial
 from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.abspath(os.path.dirname(__file__)), '../submodules/ComfyUI'))
@@ -58,7 +59,7 @@ from models.base import ComfyPipeline, ModelWrapper, PreprocessMediaFile, conver
 from utils import fp8_training
 from utils.adapter_merge import parse_merge_adapters, repeated_adapters
 from utils.captions import validate_caption_dropout_rate
-from utils.common import is_main_process, warn_ignored
+from utils.common import is_main_process, launcher_rank, warn_ignored
 from utils.memory_partition import text_encoder_bytes, text_files_bytes
 from utils.distillation import distill_loss, distill_warnings, parse_distill_config
 from utils.model_teacher import LabelHooks
@@ -95,6 +96,9 @@ ROPE_TABLES = 8
 # above the limit the pictures alone would fill the text encoder's MAX_TEXT_TOKENS.
 COMFY_REFERENCE_IMAGES = 10
 REFERENCE_IMAGE_LIMIT = 20
+# [model] max_reference_tokens: the references of a sample together. The number is Ideogram 4.6's (models/ideogram46.py),
+# whose tokens cover 32 x 32 pixels; MOSS's cover 16 x 16.
+MAX_REFERENCE_TOKENS = 20480
 # The text encoder sees a reference at this area at most (never enlarged), as the node and ai-toolkit show it.
 VISION_PIXELS = 384 * 384
 PICTURE = 'Picture {}: <|vision_start|><|image_pad|><|vision_end|>'
@@ -774,20 +778,51 @@ def load_vision_picture(path):
     return comfy.utils.common_upscale(picture.movedim(-1, 1), *size, method, 'disabled').clamp(0, 1).movedim(1, -1)
 
 
-def scale_to_area(image, pixels):
+def token_limit(size_bucket, count, max_tokens):
+    """The most tokens each of a sample's `count` references may have, or None where max_reference_tokens (0: none) is far
+    enough away. A quarter to spare: rounding its sides can give a reference a few more tokens than the target has."""
+    if not max_tokens or count * size_bucket[0] * size_bucket[1] / 256 * 1.25 <= max_tokens:
+        return None
+    return max_tokens // count
+
+
+def reference_sizing(max_tokens, count, size_bucket):
+    """Names the sizes of a directory's references in its latent caches. max_reference_tokens is in it only where it can
+    change one, so that raising it leaves the other caches as they are."""
+    return 'target_area_16' + ('' if token_limit(size_bucket, count, max_tokens) is None else f'|max_tokens={max_tokens}')
+
+
+def scale_to_area(image, pixels, max_tokens=None):
     """A PIL image scaled up or down to `pixels` of area with its own aspect ratio, nothing cropped, its sides rounded
-    to multiples of 16 (one latent)."""
+    to multiples of 16 (one latent). max_tokens: a smaller area where that would be more latents than this."""
+    if max_tokens is not None:
+        pixels = min(pixels, max_tokens * 256)
     scale = math.sqrt(pixels / (image.width * image.height))
     size = tuple(max(16, round(side * scale / 16) * 16) for side in image.size)
+    if max_tokens is not None and size[0] * size[1] > max_tokens * 256:
+        size = [max(16, int(side * scale / 16) * 16) for side in image.size]
+        # A side of one latent was rounded up, so the other has to give.
+        longer = size.index(max(size))
+        size[longer] = min(size[longer], max_tokens * 256 // size[1 - longer] // 16 * 16)
+        size = tuple(size)
     # 8-bit bicubic (antialiased), as the target is resized; PIL and not torch, which can hang in a forked worker.
     return image if size == image.size else image.resize(size, Image.BICUBIC)
 
 
 class ImagePreprocess(PreprocessMediaFile):
-    def preprocess_control(self, path, size_bucket, index=0):
-        """[3, H, W] in 0..1: a reference at the pixel area of the target's size bucket (width, height, frames). The first
-        one too: no reference is tied to the target's shape, as in ai-toolkit (match_target_res) and ComfyUI."""
-        return to_pixels(scale_to_area(load_rgb(path), size_bucket[0] * size_bucket[1])).movedim(-1, 0)
+    max_reference_tokens = MAX_REFERENCE_TOKENS
+
+    def preprocess_control(self, path, size_bucket, index=0, count=1):
+        """[3, H, W] in 0..1: a reference at the pixel area of the target's size bucket (width, height, frames), or smaller
+        when the `count` references of its sample would be over max_reference_tokens. The first one too: no reference is
+        tied to the target's shape, as in ai-toolkit (match_target_res) and ComfyUI."""
+        limit = token_limit(size_bucket, count, self.max_reference_tokens)
+        return to_pixels(scale_to_area(load_rgb(path), size_bucket[0] * size_bucket[1], limit)).movedim(-1, 0)
+
+    def preprocess_controls(self, paths, size_bucket):
+        """All references of a sample (None: absent), which share the tokens."""
+        count = sum(path is not None for path in paths)
+        return [None if path is None else self.preprocess_control(path, size_bucket, n, count) for n, path in enumerate(paths)]
 
 
 def control_key(n):
@@ -1180,8 +1215,7 @@ class MossImagePipeline(ComfyPipeline):
     max_control_images = COMFY_REFERENCE_IMAGES
     vae_latent_keys = ('latents', *map(control_key, range(COMFY_REFERENCE_IMAGES)))
     optional_control_images = True
-    # The latent cache of a directory with references records how they are sized (scale_to_area).
-    control_sizing = 'target_area_16'
+    max_reference_tokens = MAX_REFERENCE_TOKENS
     # A dropped caption keeps its pictures: ComfyUI's node builds the negative prompt with them too.
     keeps_references_on_caption_dropout = True
     # Set by prepare_for_datasets: whether a dataset of the run has reference images, and whether one drops captions.
@@ -1272,6 +1306,11 @@ class MossImagePipeline(ComfyPipeline):
         self.layer_state = None
         self.conds = self.unconds = None
 
+    @property
+    def control_sizing(self):
+        """The latent cache of a directory with references records how they are sized."""
+        return partial(reference_sizing, self.max_reference_tokens)
+
     def prepare_for_datasets(self, dataset_configs):
         """Told the run's dataset configs (training and eval) by train.py, before anything reads them. With reference
         images and captions encoded during training, the captions of every batch are encoded where the batch is
@@ -1281,8 +1320,10 @@ class MossImagePipeline(ComfyPipeline):
         self.drops_reference_captions = any(
             reference_caption_dropout(config, self.config.get('uncond_fraction', 0)) > 0 for config in dataset_configs)
         self.encodes_text_on_the_fly = not self.has_references
-        if 'max_reference_images' in self.model_config and not self.has_references and not self.sample_references():
-            warn_ignored('[model] max_reference_images is ignored: no dataset directory has a control_path.')
+        if not self.has_references and not self.sample_references():
+            for key in ('max_reference_images', 'max_reference_tokens'):
+                if key in self.model_config:
+                    warn_ignored(f'[model] {key} is ignored: no dataset directory has a control_path.')
         training = dataset_configs[0].get('directory', [])
         with_references = ['control_path' in directory for directory in training]
         if self.distill is not None and self.distill.references:
@@ -1379,6 +1420,11 @@ class MossImagePipeline(ComfyPipeline):
                          'trained on but not given to that node.')
         self.max_control_images = count
         self.vae_latent_keys = ('latents', *map(control_key, range(count)))
+        tokens = mc.get('max_reference_tokens', MAX_REFERENCE_TOKENS)
+        if type(tokens) is not int or tokens < 0 or 0 < tokens < REFERENCE_IMAGE_LIMIT:
+            raise ValueError(f'max_reference_tokens must be a whole number of at least {REFERENCE_IMAGE_LIMIT}, or 0 for no limit, '
+                             f'got {tokens!r}')
+        self.max_reference_tokens = tokens
         references = mc.get('sample_reference_images', [])
         if not isinstance(references, list) or not all(isinstance(path, str) for path in references) or len(references) > count:
             raise ValueError(f'sample_reference_images must be a list of at most {count} image paths (max_reference_images), '
@@ -1729,12 +1775,25 @@ class MossImagePipeline(ComfyPipeline):
                 raise ValueError(f'{directory.get("path")} has {count} reference images per sample (control_path, '
                                  f'control_path_2, ...) and [model] max_reference_images is {self.max_control_images}: '
                                  f'raise it (up to {REFERENCE_IMAGE_LIMIT}), or remove some.')
+            sizes = directory.get('size_buckets', dataset_config.get('size_buckets'))
+            if sizes is None:
+                sizes = directory.get('resolutions', dataset_config.get('resolutions', []))
+            for size in sizes if count else []:
+                bucket = tuple(size[:2]) if isinstance(size, (list, tuple)) else (size, size)
+                full = int(count * bucket[0] * bucket[1] / 256)
+                if self.max_reference_tokens and full > self.max_reference_tokens and launcher_rank() == 0:
+                    side = round(math.sqrt(self.max_reference_tokens // count)) * 16
+                    print(f'{directory.get("path")}: {count} reference images at {bucket[0]} x {bucket[1]} are {full} tokens. '
+                          f'max_reference_tokens = {self.max_reference_tokens}: a sample with all of them gets each at the area of '
+                          f'{side} x {side}. Raise it, or 0 for no limit, to keep them at the size of the target.')
             if count and not self.has_references:
                 raise RuntimeError('MOSS-Image was not told of its reference images: prepare_for_datasets(dataset configs) '
                                    'comes before the datasets are built, as in train.py')
 
     def get_preprocess_media_file_fn(self):
-        return ImagePreprocess(self.config, support_video=False)
+        preprocess = ImagePreprocess(self.config, support_video=False)
+        preprocess.max_reference_tokens = self.max_reference_tokens
+        return preprocess
 
     def prepare_inputs(self, inputs, timestep_quantile=None):
         latents = inputs['latents'].float()
@@ -2015,13 +2074,13 @@ class MossImagePipeline(ComfyPipeline):
     @torch.no_grad()
     def encode_sample_references(self, w, h, device):
         """The sample_reference_images as the model takes them (pack_references), sized as in training: scaled to the
-        area of the image to make, whose size they do not change. () without any."""
+        area of the image to make (max_reference_tokens), whose size they do not change. () without any."""
         paths = self.sample_references()
         if not paths:
             return ()
         preprocess = self.get_preprocess_media_file_fn()
         self.vae.load_model_if_needed()
-        latents = [self.vae_encode(preprocess.preprocess_control(path, (w, h, 1))[None].to(device), None)[0] for path in paths]
+        latents = [self.vae_encode(pixels[None].to(device), None)[0] for pixels in preprocess.preprocess_controls(paths, (w, h, 1))]
         return tuple(t.to(device) for t in pack_references([latents]))
 
     @torch.no_grad()

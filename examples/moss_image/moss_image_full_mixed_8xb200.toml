@@ -84,6 +84,9 @@ cache_text_embeddings = false
 
 # How many reference images a sample may have (control_path, control_path_2, ...).
 max_reference_images = 10
+# Tokens the references of a sample may have together (one per 16 x 16 pixels; a 1024 x 1024 one is 4096). Above it all of
+# the sample's references are scaled down alike: at 1024 from the sixth on. 0: no limit.
+max_reference_tokens = 20480
 
 # The noise levels of the report's last stage.
 timestep_sample_method = 'logit_normal'

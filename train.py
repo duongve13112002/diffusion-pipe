@@ -129,6 +129,8 @@ def set_config_defaults(config):
         config['save_dtype'] = DTYPE_MAP[config['save_dtype']]
 
     model_config = config['model']
+    if model_config.get('type') != 'moss_image' and 'max_reference_tokens' in model_config:
+        warn_ignored("[model] max_reference_tokens is ignored: it is a key of type = 'moss_image'.")
     refuse_compute_dtype_off_moss(model_config)
     model_dtype_str = model_config['dtype']
     model_config['dtype'] = DTYPE_MAP[model_dtype_str]

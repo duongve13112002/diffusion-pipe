@@ -1330,13 +1330,20 @@ models on the CPU; nothing here has run on a GPU or with the released weights ye
   `Picture 1: ... Picture 2: ...`. Captions can name them that way ("the dress of Picture 2 on the woman of Picture 1"). A
   picture that an image lacks leaves no gap: the ones after it move up a number.
 - Size: every reference is scaled, up or down, to the pixel area of the target's bucket, keeping its own aspect ratio and
-  without a crop; its sides are rounded to multiples of 16. The node uses the pictures at the size they come in, so
+  without a crop; its sides are rounded to multiples of 16 (smaller when `max_reference_tokens`, below, asks for it). The node uses the pictures at the size they come in, so
   **scale them to the area of the image you make first** (ComfyUI's Scale Image to Total Pixels), or the model sees
   sizes it was not trained on.
 - `max_reference_images` in `[model]` (default 10, at most 20) is how many `control_path` keys a directory may have. Above
   10 a warning says that the node has ten inputs only.
-- Cost: a reference has about as many tokens as the target. At 1024 x 1024 the image is 4096 tokens, and ten references
-  40960 more, all kept for the backward pass; use a smaller `micro_batch_size_per_gpu` for a dataset with many of them.
+- `max_reference_tokens` in `[model]` (default 20480, the number Ideogram 4.6 accepts; `0`: no limit) is how many tokens
+  the references of a sample may have together. A token covers 16 x 16 pixels (Ideogram's 32 x 32), so at 1024 x 1024 up to
+  five references keep the target's area. With more, all of the sample's are scaled down alike: six get the area of about
+  928 x 928 each, ten of about 720 x 720. The start-up log says it for each `[[directory]]` it applies to. `--test_sample` and
+  `[preview]` do the same; in ComfyUI scale the pictures to that size yourself. A changed value makes the cached latents again
+  of the directories and buckets where it changes a size, and only of those.
+- Cost: a reference has about as many tokens as the target, at 1024 x 1024 4096 each, all kept for the backward pass. They
+  attend to each other, which grows with the square of their number: use a smaller `micro_batch_size_per_gpu` for a dataset
+  with many of them, or a lower `max_reference_tokens`.
 - Caption dropout keeps the pictures: a dropped caption is the empty prompt with its pictures, which is what the node's
   negative prompt is.
 - Text embeddings: with references in any dataset (eval included) and `cache_text_embeddings = false`, captions are encoded
