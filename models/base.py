@@ -689,10 +689,16 @@ class CommonPipeline:
     # nothing for this model.
     preview_defaults = {}
     preview_unused = ('guidance',)
+    # The [model] key prepare_inputs reads the embedded guidance from.
+    preview_guidance_key = 'guidance'
 
     def preview_settings(self, edits):
         """The defaults of a sample's settings; `edits`: it has reference images."""
         return {'frames': 1, 'steps': 30, 'cfg': 4.0, 'shift': 3.0, 'negative_prompt': '', **self.preview_defaults}
+
+    def preview_trained_levels(self):
+        """The lowest and the highest noise level the run trains."""
+        return self.model_config.get('min_t', 0), self.model_config.get('max_t', 1)
 
     def preview_check(self, sample):
         """Raise ValueError for a sample this model cannot make, or utils.preview.Unsupported when it can make none."""

@@ -20,7 +20,8 @@ SCRIPT = Path(__file__).with_name('train_tiny_moss.py')
 TEACHER = {'loss_weight': 0.5, 'references': True}
 
 
-def launch(root, options, *flags, ranks=1):
+def start(root, options, *flags, ranks=1):
+    """[(process, its log)] of a run."""
     with socket.socket() as free:
         free.bind(('127.0.0.1', 0))
         port = free.getsockname()[1]
@@ -33,6 +34,11 @@ def launch(root, options, *flags, ranks=1):
             processes.append(subprocess.Popen(
                 [sys.executable, str(SCRIPT), str(root), json.dumps(options), *flags],
                 env={**env, 'RANK': str(rank), 'LOCAL_RANK': str(rank)}, stdout=out, stderr=subprocess.STDOUT))
+    return list(zip(processes, logs))
+
+
+def launch(root, options, *flags, ranks=1):
+    processes, logs = zip(*start(root, options, *flags, ranks=ranks))
     try:
         for process in processes:
             process.wait(timeout=400)
@@ -182,3 +188,36 @@ def test_previews_on_two_ranks_are_the_ones_of_one(previewed, setup, tmp_path):
             assert abs(made[step][name] - image).max() <= 1, (step, name)
     last = made[max(made)]
     assert all((last[f'{i:02d}_model'] != last[f'{i:02d}_ema']).any() for i in range(3))
+
+
+def test_a_lora_with_cached_latents_and_references_gets_previews(tmp_path):
+    [text] = launch(tmp_path / 'run', {**PREVIEW_RUN, 'data': 'mixed', 'max_steps': 3,
+                                       'model': {**PREVIEW_RUN['model'], 'cache_latents': True},
+                                       'preview': {**PREVIEWS, 'every_n_epochs': 0, 'weights': 'ema'},
+                                       'adapter': {'type': 'lora', 'rank': 2, 'dtype': 'float32'}})
+    assert 'WARNING: the preview' not in text and text.count('UNCHANGED BY make') == 2
+    made = previews(tmp_path / 'run')
+    assert sorted(made) == [0, 3] and set(made[3]) == {'00', '01', '02'}
+
+
+@pytest.mark.parametrize('stages', [1, 2], ids=['replicas', 'stages'])
+def test_sigterm_to_one_rank_during_a_preview_saves_the_step_before_it(stages, tmp_path):
+    # Minutes of sampling, were it not for the signal.
+    options = {**PREVIEW_RUN, 'pipeline_stages': stages, 'epochs': 9, 'max_steps': 9, 'checkpoint_every_n_epochs': 100,
+               'save_every_n_epochs': 100, 'preview': {'every_n_steps': 1, 'prompts': ['a cat', 'a dog'], 'steps': 100000}}
+    runs = start(tmp_path / 'run', options, ranks=2)
+    try:
+        deadline = time.time() + 200
+        while 'step 1: loss' not in runs[0][1].read_text():
+            assert all(process.poll() is None for process, _ in runs) and time.time() < deadline, runs[0][1].read_text()[-5000:]
+            time.sleep(0.1)
+        time.sleep(2)
+        runs[1][0].send_signal(signal.SIGTERM)
+        assert [process.wait(timeout=60) for process, _ in runs] == [143, 143]
+    finally:
+        for process, _ in runs:
+            process.kill()
+    text = runs[0][1].read_text()
+    assert 'Previews of step 1: stopped for SIGTERM' in text and [s['step'] for s in steps(text)] == [1]
+    [run] = (tmp_path / 'run/out').iterdir()
+    assert (run / 'latest').read_text() == 'global_step1' and not (run / 'previews/step1').exists()

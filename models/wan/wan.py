@@ -318,11 +318,21 @@ class WanPipeline(BasePipeline):
         )
 
     def preview_settings(self, edits):
-        # The released settings: shift 8 for the 14B 2.1 text-to-video model, 5 for the image-to-video ones.
+        # The released settings: configs.py for 2.2, and for 2.1 shift 8 (text to video) and 5 (image to video).
         settings = {**super().preview_settings(edits), 'cfg': 5.0, 'shift': 8.0}
+        if self.model_type == 'ti2v':
+            settings.update(shift=5.0)
+        elif self.model_type == 't2v' and self.is_wan22_a14b():
+            settings.update(shift=12.0, cfg=4.0 if self.model_config.get('min_t', 0) > 0 else 3.0)
+        elif self.model_type == 'i2v_v2':
+            settings.update(cfg=3.5)
         if self.preview_starts_from_references():
             settings.update(frames=33, shift=5.0)
         return settings
+
+    def is_wan22_a14b(self):
+        """Its two experts are in directories of their own; text to video tells itself from 2.1 by nothing else."""
+        return self.original_model_config_path.parent.name in ('low_noise_model', 'high_noise_model')
 
     @contextlib.contextmanager
     def preview_noise_levels(self):

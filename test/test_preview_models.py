@@ -184,6 +184,10 @@ def comfy(module, cls, shape, model_config=None, **attributes):
     return build
 
 
+flux2_dev = comfy('flux2', 'Flux2Pipeline', IMAGE, is_32b=True)
+flux2_dev.__name__ = 'flux2_dev'
+
+
 def hunyuan_video_15():
     from models.hunyuan_video_15 import HunyuanVideo15Pipeline as cls
     return bare(cls), VIDEO, {'text_embeds': TEXT, 'attention_mask': MASK, 'byt5_embeds': TEXT, 'byt5_attention_mask': MASK}
@@ -226,7 +230,7 @@ FLOW = [flux, flux_control, chroma, lumina_2, omnigen2, sd3, auraflow, hidream, 
         ltx_video, hunyuan_video, wan, hunyuan_video_15, minimax_h3, ideogram46, moss,
         h3_image('minimax_h3_image', 'MiniMaxH3ImagePipeline'), h3_image('p_h3_image', 'PH3ImagePipeline'),
         comfy('z_image', 'ZImagePipeline', IMAGE, {'shift': 2.0, 'max_t': 0.5}), comfy('krea2', 'Krea2Pipeline', STILL),
-        comfy('ernie_image', 'ErnieImagePipeline', IMAGE), comfy('flux2', 'Flux2Pipeline', IMAGE, is_32b=False),
+        comfy('ernie_image', 'ErnieImagePipeline', IMAGE), comfy('flux2', 'Flux2Pipeline', IMAGE, is_32b=False), flux2_dev,
         comfy('qwen_image21', 'QwenImage21Pipeline', IMAGE), comfy('ltx2', 'LTX2Pipeline', VIDEO)]
 OTHERS = [cosmos, sdxl, sdxl_v]
 
@@ -358,6 +362,57 @@ def test_what_prepare_inputs_draws_besides_the_noise_is_the_same_each_time():
         with preview._noise(0.0, 1.0):
             drawn.append(torch.rand(3))
     assert torch.equal(*drawn)
+
+
+@pytest.mark.parametrize('built', [chroma], indirect=True, ids=['chroma'])
+def test_a_target_that_is_not_a_rearrangement_of_the_latents_is_refused(built, monkeypatch):
+    pipe, sample = built
+    prepare = pipe.prepare_inputs
+
+    def weighted(*args, **kwargs):
+        features, (target, *rest) = prepare(*args, **kwargs)
+        weight = torch.ones(target.shape)
+        weight[..., 1:] = 2
+        return features, (target * weight, *rest)
+    monkeypatch.setattr(pipe, 'prepare_inputs', weighted)
+    with sampling_noise_levels(pipe), torch.no_grad(), pytest.raises(preview.Unsupported, match='not a rearrangement'):
+        pipe.preview_probe(sample)
+
+
+@pytest.mark.parametrize('is_32b', [True, False])
+def test_flux2_dev_has_embedded_guidance_and_klein_none(is_32b, importable):
+    pipe, shape, batch = comfy('flux2', 'Flux2Pipeline', IMAGE, is_32b=is_32b)()
+    settings = pipe.preview_settings(False)
+    assert (settings['cfg'], settings.get('guidance')) == ((1.0, 4.0) if is_32b else (4.0, None))
+    assert pipe.preview_unused == (() if is_32b else ('guidance',))
+    previews = preview.Previews.__new__(preview.Previews)
+    previews.model = pipe
+    batch = {**batch, 'latents': torch.zeros(shape)}
+    # Training is at guidance 1, whatever [model] guidance says.
+    pipe.model_config['guidance'] = 7.0
+    assert pipe.get_conds(batch)[1].tolist() == [1.0]
+    with previews._guidance(Sample('a cat', settings=settings)):
+        assert pipe.get_conds(batch)[1].tolist() == [4.0 if is_32b else 1.0]
+    assert pipe.get_conds(batch)[1].tolist() == [1.0]
+
+
+@pytest.mark.parametrize('model_type, folder, model_config, shift, cfg', [
+    ('t2v', 'Wan2.1-T2V-14B', {}, 8.0, 5.0), ('t2v', 'low_noise_model', {'max_t': 0.875}, 12.0, 3.0),
+    ('t2v', 'high_noise_model', {'min_t': 0.875}, 12.0, 4.0), ('t2v', 'low_noise_model', {'min_t': 0.875}, 12.0, 4.0),
+    ('ti2v', 'Wan2.2-TI2V-5B', {}, 5.0, 5.0), ('i2v', 'Wan2.1-I2V', {}, 5.0, 5.0), ('i2v_v2', 'low_noise_model', {}, 5.0, 3.5)])
+def test_wan_previews_have_the_settings_of_the_release(model_type, folder, model_config, shift, cfg, importable):
+    from models.wan.wan import WanPipeline as cls
+    pipe = bare(cls, model_config, model_type=model_type, original_model_config_path=Path('/models') / folder / 'config.json')
+    settings = pipe.preview_settings(False)
+    assert (settings['shift'], settings['cfg']) == (shift, cfg)
+
+
+@pytest.mark.parametrize('built', [chroma], indirect=True, ids=['chroma'])
+def test_a_schedule_that_does_not_fall_is_refused(built, monkeypatch):
+    pipe, sample = built
+    monkeypatch.setattr(pipe, 'preview_sigmas', lambda sample: [1.0, 0.4, 0.4])
+    with sampling_noise_levels(pipe), torch.no_grad(), pytest.raises(preview.Unsupported, match='do not fall'):
+        denoise(pipe, sample, None)
 
 
 def test_flow_sigmas_are_the_shifted_schedule():

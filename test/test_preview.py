@@ -298,6 +298,7 @@ def test_wan_animates_its_reference_images(kind, references, frames, message, mo
     monkeypatch.setattr(torch.cuda, 'current_device', lambda: 0)
     from models.wan.wan import WanPipeline
     pipe = object.__new__(WanPipeline)
+    pipe.original_model_config_path = Path('/models/wan/config.json')
     pipe.model_type = kind
     files = tuple(f'{n}.png' for n in range(references))
     preprocess = Preprocess(support_video=True)
@@ -480,6 +481,45 @@ def test_an_image_too_large_for_the_gpu_is_decoded_in_tiles_and_then_on_the_cpu(
     run.vae.fails = lambda vae: out_of_memory(vae) if len(vae.seen) < 3 else None
     run.previews.make(4)
     assert [tiled for _, tiled in run.vae.seen] == [False, True, False] and (run.folder / 'step4/00.png').exists()
+
+
+def test_a_tiled_decode_that_fails_is_followed_by_the_cpu(tmp_path):
+    run = one_rank(tmp_path, samples=1)
+
+    def fails(vae):
+        if vae.tiled:
+            raise IndexError('too many indices for tensor of dimension 4')
+        if len(vae.seen) == 1:
+            out_of_memory(vae)
+    run.vae.fails = fails
+    run.previews.make(2)
+    assert [tiled for _, tiled in run.vae.seen] == [False, True, False] and (run.folder / 'step2/00.png').exists()
+
+
+def test_an_expert_of_a_part_of_the_noise_levels_is_named(tmp_path, capsys):
+    run = one_rank(tmp_path)
+    assert 'noise levels' not in capsys.readouterr().out
+    run.model.model_config = {'min_t': 0.875}
+    run.previews.start(run.previews.engine, run.network, None, tmp_path)
+    assert 'trains the noise levels 0.875 to 1 only' in capsys.readouterr().out
+
+
+def test_what_the_loaded_checkpoint_has_no_use_for_goes_at_the_start(tmp_path):
+    run = one_rank(tmp_path)
+    run.model.preview_unused = ('guidance', 'negative_prompt')
+    run.previews.start(run.previews.engine, run.network, None, tmp_path)
+    assert all('negative_prompt' not in sample.settings for sample in run.previews.samples)
+
+
+def test_replicas_share_the_samples_out(tmp_path):
+    previews = one_rank(tmp_path, samples=5).previews
+    previews.replicas, mine = 2, []
+    for previews.replica in range(2):
+        mine.append(previews._mine())
+    assert mine == [[0, 2, 4], [1, 3]]
+    # [zero] stage = 3: a forward takes all of them.
+    previews.together = True
+    assert previews._mine() == [0, 1, 2, 3, 4]
 
 
 def test_an_image_that_fits_nowhere_is_a_warning(tmp_path, capsys):

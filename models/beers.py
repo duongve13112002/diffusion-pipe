@@ -641,6 +641,9 @@ class BeersPipeline(BasePipeline):
         return {**super().preview_settings(edits), 'steps': int(config.get('sample_steps', beers_sampling.DEFAULT_STEPS)),
                 'shift': float(config.get('sample_shift', shift)), 'cfg': float(config.get('sample_cfg', cfg))}
 
+    def preview_trained_levels(self):
+        return 0, 1
+
     def preview_probe(self, sample):
         """Beers has a sampler of its own (preview_sample)."""
 

@@ -17,7 +17,7 @@ from comfy.ldm.flux.layers import timestep_embedding, ModulationOut
 
 class Flux2Pipeline(ComfyPipeline):
     name = 'flux2'
-    preview_defaults = {'shift': 7.5}
+    preview_guidance_key = 'preview_guidance'
     official_max_text_tokens = 512
     checkpointable_layers = ['DoubleTransformerLayer', 'SingleTransformerLayer']
     adapter_target_modules = ['DoubleStreamBlock', 'SingleStreamBlock']
@@ -71,6 +71,14 @@ class Flux2Pipeline(ComfyPipeline):
                 return te
 
             te_wrapper._load_fn = new_load_fn
+
+    @property
+    def preview_unused(self):
+        return () if self.is_32b else ('guidance',)
+
+    def preview_settings(self, edits):
+        # FLUX.2-dev is guidance-distilled; the Kleins have no guidance embedding.
+        return {**super().preview_settings(edits), 'shift': 7.5, **({'cfg': 1.0, 'guidance': 4.0} if self.is_32b else {})}
 
     def load_diffusion_model(self):
         if self.is_32b:
@@ -142,7 +150,8 @@ class Flux2Pipeline(ComfyPipeline):
         bs = text_embeds.shape[0]
         device = text_embeds.device
 
-        guidance = torch.ones((bs,), device=device, dtype=torch.float32)
+        # Training is at guidance 1.
+        guidance = torch.full((bs,), float(self.model_config.get('preview_guidance', 1)), device=device, dtype=torch.float32)
         return text_embeds, guidance, txt_mask
 
     def prepare_inputs(self, inputs, timestep_quantile=None):

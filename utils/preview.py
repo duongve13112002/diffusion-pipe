@@ -558,6 +558,10 @@ class Previews:
         write_atomic(folder / 'prompts.txt', ('\n'.join(lines) + '\n').encode('utf-8', 'surrogateescape'))
         when = [f'{key} = {self.table[key]}' for key in WHEN_KEYS if self.table[key]]
         print(f'Previews: {len(self.samples)} samples in {folder} ({", ".join(when)}, weights = {self.table["weights"]})')
+        low, high = self.model.preview_trained_levels()
+        if low > 0 or high < 1:
+            print(f'Previews: this run trains the noise levels {low} to {high} only ([model] min_t, max_t). A preview goes '
+                  'through all of them with this one model, so what it does outside that range is in the pictures too.')
 
     def due(self, step=None, finished_epoch=None):
         """Whether to make them after this step, or after the epoch that ended with it."""
@@ -690,7 +694,7 @@ class Previews:
         config = getattr(self.model, 'model_config', None)
         if 'guidance' not in sample.settings or not isinstance(config, dict):
             return contextlib.nullcontext()
-        return _replaced(config, {'guidance': sample['guidance']})
+        return _replaced(config, {self.model.preview_guidance_key: sample['guidance']})
 
     @contextlib.contextmanager
     def _weights(self, which):
@@ -811,8 +815,9 @@ class Previews:
                     self.vae.enable_tiling()
                 images = self.model.preview_decode(x, self.vae)
                 break
-            except RuntimeError as error:
-                if not is_out_of_memory(error) or number + 1 == len(attempts):
+            except Exception as error:  # noqa: BLE001
+                # HunyuanImage's tiled decode fails for a reason of its own: after the first, any error means the next.
+                if number + 1 == len(attempts) or (number == 0 and not is_out_of_memory(error)):
                     raise
             finally:
                 if attempt == 'tiled':
