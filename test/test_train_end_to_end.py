@@ -5,6 +5,7 @@ import base64
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -113,6 +114,25 @@ def test_a_run_whose_launcher_gets_sigterm_saves_a_checkpoint_and_resumes(tmp_pa
 
     texts = launch(tmp_path / 'run', {**options, 'max_steps': int(saved) + 2}, '--resume_from_checkpoint', ranks=2)
     assert [s['step'] for s in steps(texts[0])] == [int(saved) + 1, int(saved) + 2]
+
+
+def test_a_finished_run_without_its_model_saves_it_on_the_resume(tmp_path):
+    options = {'data': 'plain', 'max_steps': 3, 'ema_decay': 0.5, 'eval_datasets': [], 'eval_before_first_step': False,
+               'save_every_n_steps': 1, 'checkpoint_every_n_epochs': 100, 'save_every_n_epochs': 100, 'keep_last_n_checkpoints': 2}
+    launch(tmp_path / 'run', options)
+    [run] = (tmp_path / 'run/out').iterdir()
+
+    def kept():
+        return sorted(p.name for p in run.iterdir() if p.name.startswith(('step', 'global')))
+    assert kept() == ['global_step3', 'step2', 'step3']
+    saved = {p.name: p.read_bytes() for p in (run / 'step3/ema').iterdir()}
+    # As a kill between the last checkpoint and the model leaves it.
+    shutil.rmtree(run / 'step3')
+    [text] = launch(tmp_path / 'run', options, '--resume_from_checkpoint')
+    assert 'nothing left to train' in text and steps(text) == [] and kept() == ['global_step3', 'step2', 'step3']
+    assert {p.name: p.read_bytes() for p in (run / 'step3/ema').iterdir()} == saved
+    [text] = launch(tmp_path / 'run', options, '--resume_from_checkpoint')
+    assert 'Saving model' not in text
 
 
 def test_two_pipeline_stages_train_past_a_broken_reference_and_a_broken_picture(tmp_path):

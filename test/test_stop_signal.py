@@ -122,6 +122,53 @@ def test_the_checkpoint_goes_before_a_model_that_is_due(installed, monkeypatch):
     assert calls == ['step7', 'checkpoint 14', 'step14', 'flushed']
 
 
+def test_at_the_end_of_an_epoch_the_checkpoint_goes_first_and_once(installed, monkeypatch):
+    alone(monkeypatch)
+    calls = []
+    s = make_saver(calls, epochs=3, save_every_n_epochs=1, checkpoint_every_n_epochs=1)
+    s.train_dataloader = types.SimpleNamespace(epoch=2)
+    assert s.process_epoch(1, 10, 0) == (2, True, True) and calls == ['epoch1', 'checkpoint 10']
+    calls.clear()
+    os.kill(os.getpid(), signal.SIGTERM)
+    s.train_dataloader.epoch = 3
+    assert s.process_epoch(2, 20, 0) == (3, True, True) and calls == ['checkpoint 20', 'epoch2']
+    with pytest.raises(SystemExit):
+        s.process_step(20, 0)
+    assert calls == ['checkpoint 20', 'epoch2', 'flushed']
+    calls.clear()
+    # The end of the last epoch is the end of the run: its model goes first, train.py does the rest.
+    s.train_dataloader.epoch = 4
+    assert s.process_epoch(3, 30, 0) == (None, True, True) and calls == ['epoch3', 'checkpoint 30']
+
+
+@pytest.mark.parametrize('asked', ['SIGTERM', 'save_quit', 'the clock'])
+def test_the_last_step_of_max_steps_is_left_to_the_end_of_the_run(asked, installed, monkeypatch):
+    """A checkpoint without the final model would be resumed as a finished run, and the model never saved."""
+    alone(monkeypatch, (asked == 'save_quit', 0 if asked == 'save_quit' else None))
+    if asked == 'the clock':
+        monkeypatch.setattr(saver_util, 'need_to_checkpoint', lambda *args: True)
+    calls = []
+    s = make_saver(calls, max_steps=10, save_every_n_steps=5)
+    if asked == 'SIGTERM':
+        os.kill(os.getpid(), signal.SIGTERM)
+    assert s.process_step(10, 0) == (False, True) and calls == ['step10']
+    del s.config['save_every_n_steps']
+    assert s.process_step(10, 0) == (False, False)
+
+
+def test_whether_the_final_model_is_there(tmp_path, monkeypatch):
+    alone(monkeypatch)
+    s = make_saver([])
+    s.save_root, s.ema = tmp_path, None
+    assert s.is_missing('step3')
+    (tmp_path / 'step3').mkdir()
+    assert not s.is_missing('step3')
+    s.ema = object()
+    assert s.is_missing('step3')
+    (tmp_path / 'step3/ema').mkdir()
+    assert not s.is_missing('step3')
+
+
 def test_a_signal_during_previews_saves_the_step_they_belong_to(installed, monkeypatch, capsys):
     alone(monkeypatch)
     calls = []

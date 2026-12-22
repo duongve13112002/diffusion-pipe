@@ -280,6 +280,9 @@ def evaluate_single(model_engine, eval_dataloader, eval_gradient_accumulation_st
             pbar.update(1)
         total_loss += loss
         count += 1
+        if stop_signal.requested():
+            # The run saves and quits next, and has thirty seconds for it.
+            return None
         if eval_dataloader.epoch == 2:
             break
 
@@ -302,6 +305,11 @@ def _evaluate(model_engine, eval_dataloaders, tb_writer, step, eval_gradient_acc
         losses = []
         for quantile in TIMESTEP_QUANTILES_FOR_EVAL:
             loss = evaluate_single(model_engine, eval_dataloader, eval_gradient_accumulation_steps, quantile, pbar=pbar)
+            if loss is None:
+                if is_main_process():
+                    pbar.close()
+                    print('Evaluation stopped for SIGTERM', flush=True)
+                return
             losses.append(loss)
             if is_main_process():
                 tb_writer.add_scalar(f'{name}/loss_quantile_{quantile:.2f}', loss, step)
@@ -1551,12 +1559,15 @@ if __name__ == '__main__':
     empty_cuda_cache()
     final_model_name = None
     already_complete = training_is_complete(epoch, step, config)
-    # Nothing was trained here, so nothing is saved either.
+    # Nothing is trained here, so nothing is saved either, but for the model of a run that was cut off before it.
     saved = checkpointed = already_complete
     if already_complete and is_main_process():
         print(f'The checkpoint is the end of a finished run (epoch {epoch} of {config["epochs"]}, step {step - 1}'
               + (f', max_steps {config["max_steps"]}' if 'max_steps' in config else '')
               + '): nothing left to train. Raise epochs or max_steps to continue it.')
+    if already_complete:
+        final_model_name = f'epoch{epoch - 1}' if epoch > config['epochs'] else f'step{step - 1}'
+        saved = not saver.is_missing(final_model_name)
     while not already_complete:
         step_started = time.monotonic()
         model_engine.reset_activation_shape()
@@ -1674,7 +1685,9 @@ if __name__ == '__main__':
                     tb_writer.add_histogram(f'train/automagic_lrs', lrs, x_axis)
                     tb_writer.add_scalar(f'train/automagic_avg_lr', avg_lr, x_axis)
 
-        if (config['eval_every_n_steps'] and step % config['eval_every_n_steps'] == 0) or (finished_epoch and config['eval_every_n_epochs'] and epoch % config['eval_every_n_epochs'] == 0):
+        eval_due = ((config['eval_every_n_steps'] and step % config['eval_every_n_steps'] == 0)
+                    or (finished_epoch and config['eval_every_n_epochs'] and epoch % config['eval_every_n_epochs'] == 0))
+        if eval_due and not stop_signal.requested():
             evaluate(model, model_engine, eval_dataloaders, tb_writer, x_axis, config['eval_gradient_accumulation_steps'], disable_block_swap_for_eval)
 
         if finished_epoch:
@@ -1705,9 +1718,11 @@ if __name__ == '__main__':
         saver.save_model(final_model_name)
     if not checkpointed:
         saver.save_checkpoint(step, examples)
-    if not already_complete and preview_due:
-        # After the final save, which must not wait for them.
-        previews.make(step, x_axis)
+    if not already_complete:
+        utils.saver.prune_all_checkpoint_kinds(config, run_dir)
+        if preview_due:
+            # After the final save, which must not wait for them.
+            previews.make(step, x_axis)
     attention_util.report()
     fp8_training.report()
 

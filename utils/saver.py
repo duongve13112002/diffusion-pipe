@@ -520,14 +520,30 @@ class Saver:
         all_ok(error)
         self.checkpointed_step = step
 
+    def _is_last(self, step):
+        return 'max_steps' in self.config and step >= self.config['max_steps']
+
+    def is_missing(self, name):
+        """Whether the model of that name was never saved, or not with its average. A collective."""
+        folder = Path(self.save_root) / name
+        result = [is_main_process() and not (folder.is_dir() and (self.ema is None or (folder / 'ema').is_dir()))]
+        if torch.distributed.is_initialized():
+            torch.distributed.broadcast_object_list(result, src=0)
+        return result[0]
+
     def process_epoch(self, epoch, step, examples):
         checkpointed, saved = False, False
         if self.train_dataloader.epoch != epoch:
+            over = self.train_dataloader.epoch > self.config['epochs'] or self._is_last(step)
+            if stop_signal.requested() and not over:
+                # As in process_step: with the launcher's thirty seconds, what the run goes on from comes first.
+                self.save_checkpoint(step, examples)
+                checkpointed = True
             # The model before the checkpoint: resuming from that checkpoint never skips a save.
             if 'save_every_n_epochs' in self.config and epoch % self.config['save_every_n_epochs'] == 0:
                 self.save_model(f'epoch{epoch}')
                 saved = True
-            if need_to_checkpoint(self.config, epoch):
+            if need_to_checkpoint(self.config, epoch) and not checkpointed:
                 self.save_checkpoint(step, examples)
                 checkpointed = True
             if checkpointed or saved:
@@ -571,6 +587,10 @@ class Saver:
         # Look at some simple "signal files" the user can write to save and optionally quit manually
         should_manually_save, manual_exit_code = manual_save_signal(self.save_root)
         terminated = stop_signal.requested()
+        if self._is_last(step):
+            # The run ends by itself now, with its model and then a checkpoint. Not the other way round: a run resumed from
+            # that checkpoint has nothing left to do.
+            should_manually_save, manual_exit_code, terminated = False, None, False
         # Thirty seconds are no time to write the same checkpoint twice (process_epoch may just have).
         save_and_go = terminated and self.checkpointed_step != step
 
@@ -583,7 +603,7 @@ class Saver:
             self.save_model(f'step{step}')
             saved = True
 
-        if not checkpointed and (need_to_checkpoint(self.config) or should_manually_save):
+        if not checkpointed and not self._is_last(step) and (need_to_checkpoint(self.config) or should_manually_save):
             self.save_checkpoint(step, examples)
             checkpointed = True
 
