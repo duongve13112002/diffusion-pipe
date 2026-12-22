@@ -17,6 +17,7 @@ from PIL import Image
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
+import utils.common  # noqa: E402
 import utils.dataset as dataset_util  # noqa: E402
 from models.base import CommonPipeline, PreprocessMediaFile  # noqa: E402
 from utils import vae_dtype as vae_dtype_lib  # noqa: E402
@@ -338,6 +339,7 @@ def test_the_vae_dtype_the_user_set_is_the_dtype_it_runs_in(capsys):
     class Fake:
         vae_latent_keys = ('latents',)
         vae_dtypes = vae_dtype_lib.LatentDtypes({'vae_dtype': 'float16', 'latent_cache_dtype': 'bfloat16'})
+        model_config = {'cache_latents': False}
 
         def get_call_vae_fn(self, vae):
             def fn(tensor):
@@ -351,6 +353,11 @@ def test_the_vae_dtype_the_user_set_is_the_dtype_it_runs_in(capsys):
     fn = CommonPipeline.get_loader_vae_fn(Fake(), None)
     assert fn(torch.zeros(1, 3, 2, 2))['latents'].dtype == torch.float16
     assert 'latent_cache_dtype in [model] is ignored' in capsys.readouterr().out
+    # [preview] encodes with it too, in a run that does cache its latents.
+    utils.common._warned.clear()
+    Fake.model_config = {}
+    CommonPipeline.get_loader_vae_fn(Fake(), None)
+    assert 'ignored' not in capsys.readouterr().out
     cache_fn = CommonPipeline.get_cached_vae_fn(types.SimpleNamespace(
         get_call_vae_fn=Fake().get_call_vae_fn, vae_dtypes=Fake.vae_dtypes, vae_latent_keys=('latents',),
         fallback_call_vae_fn=None), None)

@@ -12,7 +12,9 @@ import sys
 import time
 from pathlib import Path
 
+import numpy as np
 import pytest
+from PIL import Image
 
 SCRIPT = Path(__file__).with_name('train_tiny_moss.py')
 TEACHER = {'loss_weight': 0.5, 'references': True}
@@ -123,3 +125,60 @@ def test_a_run_with_one_kind_of_batch_has_the_common_average_alone(tmp_path):
         'type': 'lora', 'rank': 2, 'dtype': 'float32'}})
     assert len(steps(text)) == 4
     assert 'loss_avg=' in text and 'loss_avg_no_reference' not in text
+
+
+PREVIEWS = {'every_n_steps': 3, 'every_n_epochs': 1, 'before_first_step': True, 'weights': 'both', 'steps': 3, 'sample': [
+    {'prompt': 'a cat'},
+    {'prompt': 'a red house', 'reference_images': ['{data}/ref1/1.png', '{data}/ref2/2.png'], 'width': 128, 'height': 64,
+     'seed': 5, 'cfg': 1.0},
+    {'prompt': 'a dog', 'steps': 2, 'negative_prompt': 'blurry'}]}
+# The tiny model has three layers; two batches a step with two replicas or one.
+PREVIEW_RUN = {'data': 'plain', 'ema_decay': 0.5, 'max_steps': 4, 'gradient_accumulation_steps': 1,
+               'model': {'cache_latents': False, 'sample_uncond_skip_layers': [1]}}
+
+
+def previews(root):
+    """{step: {file name: pixels}}"""
+    [run] = (root / 'out').iterdir()
+    return {int(folder.name[4:]): {p.stem: np.asarray(Image.open(p)).astype(int) for p in folder.iterdir()}
+            for folder in (run / 'previews').iterdir() if folder.is_dir()}
+
+
+@pytest.fixture(scope='module')
+def previewed(tmp_path_factory):
+    root = tmp_path_factory.mktemp('previews') / 'run'
+    [text] = launch(root, {**PREVIEW_RUN, 'preview': PREVIEWS})
+    assert 'WARNING: the preview' not in text, text
+    return text, previews(root)
+
+
+def test_previews_are_made_when_asked_and_leave_the_training_as_it_was(previewed):
+    text, made = previewed
+    # train_tiny_moss.py compares the weights and the random state around each.
+    assert [text.count(f'UNCHANGED BY {name}') for name in ('prepare', 'start', 'make')] == [1, 1, 3]
+    assert [s['step'] for s in steps(text)] == [1, 2, 3, 4]
+    # Before the first step, every third step, and at the end of the epoch, which is the last step.
+    assert sorted(made) == [0, 3, 4]
+    names = {f'{i:02d}_{kind}' for i in range(3) for kind in ('model', 'ema')}
+    assert all(set(images) == names for images in made.values())
+    assert made[0]['00_model'].shape == (64, 64, 3) and made[0]['01_model'].shape == (64, 128, 3)
+    # The average starts as the weights and then lags behind them.
+    for name in ('00', '01', '02'):
+        assert (made[0][f'{name}_model'] == made[0][f'{name}_ema']).all()
+        assert (made[4][f'{name}_model'] != made[4][f'{name}_ema']).any()
+        assert (made[4][f'{name}_model'] != made[0][f'{name}_model']).any()
+
+
+@pytest.mark.parametrize('setup', [{'pipeline_stages': 2}, {}, {'zero': {'stage': 3}}], ids=['stages', 'replicas', 'zero3'])
+def test_previews_on_two_ranks_are_the_ones_of_one(previewed, setup, tmp_path):
+    texts = launch(tmp_path / 'run', {**PREVIEW_RUN, **setup, 'preview': PREVIEWS}, ranks=2)
+    assert not any('WARNING: the preview' in text for text in texts), texts
+    assert all(text.count('UNCHANGED BY make') == (3 if 'pipeline_stages' in setup else 2) for text in texts)
+    made, alone = previews(tmp_path / 'run'), previewed[1]
+    # Two replicas get through the epoch in half the steps.
+    assert sorted(made) == ([0, 3, 4] if 'pipeline_stages' in setup else [0, 2])
+    for step in (0, 3, 4) if 'pipeline_stages' in setup else (0,):
+        for name, image in alone[step].items():
+            assert abs(made[step][name] - image).max() <= 1, (step, name)
+    last = made[max(made)]
+    assert all((last[f'{i:02d}_model'] != last[f'{i:02d}_ema']).any() for i in range(3))

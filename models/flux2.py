@@ -17,6 +17,7 @@ from comfy.ldm.flux.layers import timestep_embedding, ModulationOut
 
 class Flux2Pipeline(ComfyPipeline):
     name = 'flux2'
+    preview_defaults = {'shift': 7.5}
     official_max_text_tokens = 512
     checkpointable_layers = ['DoubleTransformerLayer', 'SingleTransformerLayer']
     adapter_target_modules = ['DoubleStreamBlock', 'SingleStreamBlock']

@@ -154,6 +154,8 @@ def bypass_flux_guidance(transformer):
 class FluxPipeline(BasePipeline):
     # Unique name, used to make the cache_dir path.
     name = 'flux'
+    preview_defaults = {'cfg': 1.0, 'guidance': 3.5, 'shift': 3.16}
+    preview_unused = ()
     merge_adapter_is_a_file = True
     vae_config_keys = ('diffusers_path',)
     vae_latent_keys = ('latents', 'control_latents')

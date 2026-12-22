@@ -974,6 +974,13 @@ class NoiseLevelSampler:
         return self.sigmas[idx].float()
 
 
+class GivenNoiseLevel:
+    """In the place of a NoiseLevelSampler while previews are made: the quantile is the noise level."""
+
+    def sample(self, bs, quantile):
+        return torch.full((bs,), float(quantile))
+
+
 CLEAN_END_SIGMA = 0.5
 
 
@@ -2027,13 +2034,7 @@ class MossImagePipeline(ComfyPipeline):
         cfg = self.sample_cfg
         uncond_skip = self._skip_set('sample_uncond_skip_layers')
         slg_layers = self._skip_set('sample_slg_layers')
-        slg_scale = float(self.sample_setting('sample_slg_scale'))
-        slg_start = float(self.sample_setting('sample_slg_start'))
-        slg_stop = float(self.sample_setting('sample_slg_stop'))
-        if not 0 <= slg_start <= slg_stop <= 1:
-            raise ValueError('Need 0 <= sample_slg_start <= sample_slg_stop <= 1')
-        if not math.isfinite(slg_scale) or slg_scale < 0:
-            raise ValueError('sample_slg_scale must be finite and nonnegative')
+        slg_scale, slg_start, slg_stop = self._guidance_settings()
         h, w = h // 16 * 16, w // 16 * 16
         device = self.conds[0].device
         if noise is None:
@@ -2057,6 +2058,76 @@ class MossImagePipeline(ComfyPipeline):
         img = self.vae_decode(x)
         comfy.model_management.unload_all_models()
         return img
+
+    def preview_settings(self, edits):
+        return {**super().preview_settings(edits), 'seed': int(self.sample_setting('sample_seed')),
+                'steps': int(self.sample_setting('sample_steps')), 'cfg': float(self.sample_setting('sample_cfg')),
+                'shift': float(self.sample_setting('sample_shift')),
+                'negative_prompt': self.sample_setting('sample_negative_prompt')}
+
+    def preview_text_encoders(self, references):
+        # Its prompts are encoded at start-up also when the first layer encodes the captions of the batches.
+        if references and not self.has_references:
+            # The training data has no pictures, so the encoder it was given has no vision tower.
+            return [ModelWrapper(lambda: load_text_encoder(self.text_encoder_path, vision=True))]
+        return self.text_encoders
+
+    @contextmanager
+    def preview_noise_levels(self):
+        sampler, self.noise_sampler = self.noise_sampler, GivenNoiseLevel()
+        try:
+            yield
+        finally:
+            self.noise_sampler = sampler
+            self.layer_state.reference_cache = None
+
+    def preview_sigmas(self, sample):
+        return inference_sigmas(sample['steps'], sample['shift']).tolist()
+
+    def _guidance_settings(self):
+        start, stop = float(self.sample_setting('sample_slg_start')), float(self.sample_setting('sample_slg_stop'))
+        scale = float(self.sample_setting('sample_slg_scale'))
+        if not 0 <= start <= stop <= 1:
+            raise ValueError('Need 0 <= sample_slg_start <= sample_slg_stop <= 1')
+        if not math.isfinite(scale) or scale < 0:
+            raise ValueError('sample_slg_scale must be finite and nonnegative')
+        return scale, start, stop
+
+    def preview_check(self, sample):
+        self._guidance_settings()
+
+    def preview_probe(self, sample):
+        for key in ('sample_uncond_skip_layers', 'sample_slg_layers'):
+            self._skip_set(key)
+        super().preview_probe(sample)
+
+    def preview_guidance(self, predict, step, steps, sample):
+        """_sample_steps' guidance; preview_branch skips the layers the names stand for."""
+        scale, start, stop = self._guidance_settings()
+        active = start <= step / steps < stop
+        conditional = prediction = predict('cond')
+        if sample['cfg'] != 1:
+            uncond = predict('uncond_skip' if active else 'uncond', 'uncond')
+            prediction = uncond + sample['cfg'] * (conditional - uncond)
+        if active and scale > 0 and self.sample_setting('sample_slg_layers'):
+            skipped = predict('skip')
+            if sample['cfg'] == 1:
+                prediction = skipped
+            prediction = prediction + scale * (conditional - skipped)
+        return prediction
+
+    @contextmanager
+    def preview_branch(self, branch, step):
+        state = self.layer_state
+        key = {'uncond_skip': 'sample_uncond_skip_layers', 'skip': 'sample_slg_layers'}.get(branch)
+        if step == 0 and branch == 'cond':
+            # The references' keys and values are the same at every step of a sample and for both prompts.
+            state.reference_cache = {}
+        state.skip_layers, state.sampling = self._skip_set(key) if key else frozenset(), True
+        try:
+            yield
+        finally:
+            state.skip_layers, state.sampling = frozenset(), False
 
     def _sample_steps(self, x, sigmas, cfg, uncond_skip, slg_layers, slg_scale, slg_start, slg_stop):
         num_steps = len(sigmas)

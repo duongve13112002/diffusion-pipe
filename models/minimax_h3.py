@@ -229,6 +229,7 @@ class PreprocessMediaFileMinimax(PreprocessMediaFile):
 
 class MinimaxH3Pipeline(ComfyPipeline):
     name = 'minimax_h3'
+    preview_defaults = {'shift': 12.0}
 
     def teacher_targets_of(self, output):
         # (video prediction, audio prediction), against the label's (target, audio_target).
@@ -351,6 +352,15 @@ class MinimaxH3Pipeline(ComfyPipeline):
         return latents, audio_latents
 
     vae_latent_keys = ('latents', 'audio_latents')
+
+    def preview_settings(self, edits):
+        # With cfg in [model] the last layer returns the guided prediction with that guidance taken out again.
+        return {**super().preview_settings(edits), **({'cfg': float(self.cfg)} if getattr(self, 'cfg', 1) > 1 else {})}
+
+    def preview_decode(self, latents, vae):
+        # The video VAE, without the audio one.
+        vae = vars(vae)['_model'] if isinstance(vae, ModelWrapper) else vae
+        return self.vae_decode(latents, vae[0] if isinstance(vae, (list, tuple)) else vae)
 
     def get_call_vae_fn(self, vae):
         def fn(images: torch.Tensor, audio: list):

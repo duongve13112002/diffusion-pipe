@@ -211,6 +211,8 @@ def vae_encode(tensor, vae):
 
 class HunyuanVideoPipeline(BasePipeline):
     name = 'hunyuan-video'
+    preview_defaults = {'cfg': 1.0, 'guidance': 6.0, 'shift': 7.0}
+    preview_unused = ()
     vae_config_keys = ('vae_path', 'ckpt_path',)
     framerate = 24
     checkpointable_layers = ['DoubleBlock', 'SingleBlock']

@@ -141,6 +141,7 @@ class BeersPipeline(BasePipeline):
     merges_adapters_on_load = True
 
     name = 'beers'
+    preview_unused = ('guidance', 'negative_prompt')
     framerate = None
     encodes_text_on_the_fly = True
     pixels_round_to_multiple = 32
@@ -632,6 +633,41 @@ class BeersPipeline(BasePipeline):
             self.offloader.disable_block_swap()
         self.offloader.set_forward_only(True)
         self.offloader.prepare_block_devices_before_forward()
+
+    def preview_settings(self, edits):
+        config = self.model_config
+        shift, cfg = ((beers_sampling.EDIT_DEFAULTS['shift'], beers_sampling.EDIT_DEFAULTS['cfg']) if edits else
+                      (beers_sampling.DEFAULT_SHIFT, beers_sampling.DEFAULT_CFG))
+        return {**super().preview_settings(edits), 'steps': int(config.get('sample_steps', beers_sampling.DEFAULT_STEPS)),
+                'shift': float(config.get('sample_shift', shift)), 'cfg': float(config.get('sample_cfg', cfg))}
+
+    def preview_probe(self, sample):
+        """Beers has a sampler of its own (preview_sample)."""
+
+    def preview_sample(self, sample, run):
+        hp, wp = sample['height'] // 16, sample['width'] // 16
+        instruction = bs.resolve_instruction(self.build_settings.instruction, random.Random(sample['seed']))
+        batch = sample.batches['cond']
+        references = [batch[key][0] for key in CONTROL_KEYS if key in batch]
+        steps = {}
+
+        def predict(drop):
+            def fn(x, t):
+                item = bd.sampling_item(self.encoder, x, (hp, wp), float(t[0]) / 1000.0, sample.prompt, instruction, references,
+                                        drop=drop)
+                return run(bd.collate([item])[0], drop, steps.setdefault(float(t[0]), len(steps)))
+            return fn
+
+        tokens = beers_sampling.sample(
+            predict('none'), hp, wp, torch.Generator().manual_seed(sample['seed']), 'cpu', steps=sample['steps'], shift=sample['shift'],
+            kappa=float(self.model_config.get('sample_kappa', beers_sampling.DEFAULT_KAPPA)), cfg_scale=sample['cfg'],
+            uncond_fn=predict('all'), image_only_fn=predict('text') if references else None,
+            image_cfg_scale=beers_sampling.EDIT_DEFAULTS['image_cfg'] if references else 1.0)
+        return beers_sampling.tokens_to_image(tokens, hp, wp)
+
+    def preview_decode(self, latents, vae):
+        # preview_sample gives the image itself.
+        return latents
 
     def prepare_sample_test(self, prompt, negative_prompt=None, cfg=None, device='cuda'):
         self.sample_prompt = prompt

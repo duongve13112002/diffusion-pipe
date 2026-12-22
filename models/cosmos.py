@@ -1,3 +1,4 @@
+import math
 import sys
 from pprint import pprint
 import os.path
@@ -136,6 +137,8 @@ def dataset_config_validation(config):
 
 class CosmosPipeline(BasePipeline):
     name = 'cosmos'
+    preview_defaults = {'steps': 35, 'cfg': 7.0}
+    preview_unused = ('guidance', 'shift')
     vae_config_keys = ('vae_path',)
     framerate = FRAMERATE
     checkpointable_layers = ['InitialLayer', 'TransformerLayer', 'FinalLayer']
@@ -216,6 +219,25 @@ class CosmosPipeline(BasePipeline):
     def load_vae(self, dtype):
         vae = load_custom_video_vae(self.model_config['vae_path'])
         return vae if dtype is None else vae.to(dtype)
+
+    def preview_sigmas(self, sample):
+        # The EDM schedule of the released sampler, rho 7 from sigma 80, down to 0.02 rather than 0.002: prepare_inputs
+        # draws the level in float32, which has nothing that far down the tail.
+        steps = sample['steps']
+        high, low = 80 ** (1 / 7), 0.02 ** (1 / 7)
+        return [(high + i / max(steps - 1, 1) * (low - high)) ** 7 for i in range(steps)]
+
+    def preview_quantile(self, sigma):
+        # prepare_inputs draws log(sigma) from a normal distribution.
+        return float(torch.special.ndtr(torch.tensor(math.log(sigma), dtype=torch.float64)))
+
+    def preview_noisy_input(self, features):
+        # The first one is scaled for the network.
+        return features[1]
+
+    def preview_decode(self, latents, vae):
+        p = next(vae.parameters())
+        return (vae.decode(latents.to(p.device, p.dtype)).movedim(1, -1).float() + 1) / 2
 
     def get_call_vae_fn(self, vae):
         def fn(tensor):

@@ -177,6 +177,7 @@ class QwenDoubleStreamAttnProcessor2_0:
 
 class QwenImagePipeline(BasePipeline):
     name = 'qwen_image'
+    preview_defaults = {'shift': 3.16}
     vae_config_keys = ('diffusers_path', 'vae_path',)
     checkpointable_layers = ['TransformerLayer']
     adapter_target_modules = ['QwenImageTransformerBlock']
@@ -298,6 +299,10 @@ class QwenImagePipeline(BasePipeline):
 
     vae_latent_keys = ('latents', 'control_latents')
     max_control_images = 1
+
+    def preview_decode(self, latents, vae):
+        latents = latents.to(vae.device, vae.dtype) * vae.latents_std_tensor + vae.latents_mean_tensor
+        return (vae.decode(latents).sample.movedim(1, -1).float() + 1) / 2
 
     def get_call_vae_fn(self, vae):
         def fn(*args):

@@ -15,7 +15,7 @@ from ltx_video.pipelines.pipeline_ltx_video import LTXVideoPipeline as OriginalL
 from ltx_video.models.transformers.symmetric_patchifier import SymmetricPatchifier
 from ltx_video.models.autoencoders.causal_video_autoencoder import CausalVideoAutoencoder
 from ltx_video.models.transformers.transformer3d import Transformer3DModel
-from ltx_video.models.autoencoders.vae_encode import vae_encode
+from ltx_video.models.autoencoders.vae_encode import vae_decode, vae_encode
 
 
 KEEP_IN_HIGH_PRECISION = ['norm', 'bias', 'scale_shift_table', 'patchify_proj', 'proj_out', 'adaln_single', 'caption_projection']
@@ -24,6 +24,7 @@ KEEP_IN_HIGH_PRECISION = ['norm', 'bias', 'scale_shift_table', 'patchify_proj', 
 class LTXVideoPipeline(BasePipeline):
     teacher_path_key = 'single_file_path'
     name = 'ltx-video'
+    preview_defaults = {'cfg': 3.0, 'shift': 2.37}
     vae_config_keys = ('diffusers_path',)
     framerate = 25
     pixels_round_to_multiple = 32
@@ -100,6 +101,13 @@ class LTXVideoPipeline(BasePipeline):
     def load_vae(self, dtype):
         vae = CausalVideoAutoencoder.from_pretrained(Path(self.model_config['single_file_path']))
         return vae if dtype is None else vae.to(dtype)
+
+    def preview_decode(self, latents, vae):
+        # The VAEs from 0.9.1 on denoise a little while they decode: 0.05 is the released pipeline's setting.
+        timestep = torch.tensor([0.05], device=vae.device) if vae.decoder.timestep_conditioning else None
+        pixels = vae_decode(latents.to(vae.device, vae.dtype), vae, is_video=latents.shape[2] > 1, vae_per_channel_normalize=True,
+                            timestep=timestep)
+        return (pixels.movedim(1, -1).float() + 1) / 2
 
     def get_call_vae_fn(self, vae):
         def fn(tensor):

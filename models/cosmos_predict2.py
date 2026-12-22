@@ -41,7 +41,7 @@ from models.teacher_guidance import (
 from utils.common import load_state_dict, AUTOCAST_DTYPE, is_main_process, iterate_safetensors, all_ok, serialized_per_node
 from utils.offloading import ModelOffloader
 from utils.text_encoding import free_text_encoder_off_first_stage
-from models.wan.vae2_1 import WanVAE_
+from models.wan.vae2_1 import WanVAE_, decode_wan_latents
 
 
 KEEP_IN_HIGH_PRECISION = ['x_embedder', 't_embedder', 't_embedding_norm', 'final_layer', 'context_refiner']
@@ -1098,6 +1098,9 @@ class CosmosPredict2Pipeline(BasePipeline):
         wan_vae.model.to(dtype or self.model_config['dtype'])
         wan_vae.model.scale = wan_vae.scale
         return wan_vae.model
+
+    def preview_decode(self, latents, vae):
+        return decode_wan_latents(latents, vae, getattr(vae, 'scale', self.vae.scale))
 
     def get_call_vae_fn(self, vae):
         def fn(tensor):

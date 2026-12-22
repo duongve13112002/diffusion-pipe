@@ -1,5 +1,6 @@
 import json
 import re
+import contextlib
 import types
 import os.path
 from pathlib import Path
@@ -16,7 +17,7 @@ from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, get_t_dis
 from utils.offloading import ModelOffloader
 from utils.text_encoding import free_text_encoder_off_first_stage
 from .t5 import T5EncoderModel
-from .vae2_1 import Wan2_1_VAE
+from .vae2_1 import Wan2_1_VAE, decode_wan_latents
 from .vae2_2 import Wan2_2_VAE
 from .model import (
     WanModel, sinusoidal_embedding_1d
@@ -315,6 +316,47 @@ class WanPipeline(BasePipeline):
             round_height=round_side,
             round_width=round_side,
         )
+
+    def preview_settings(self, edits):
+        # The released settings: shift 8 for the 14B 2.1 text-to-video model, 5 for the image-to-video ones.
+        settings = {**super().preview_settings(edits), 'cfg': 5.0, 'shift': 8.0}
+        if self.preview_starts_from_references():
+            settings.update(frames=33, shift=5.0)
+        return settings
+
+    @contextlib.contextmanager
+    def preview_noise_levels(self):
+        trained, self.t_dist = self.t_dist, torch.linspace(0, 1, 10_001)
+        try:
+            yield
+        finally:
+            self.t_dist = trained
+
+    def preview_starts_from_references(self):
+        return self.model_type in ('i2v', 'flf2v', 'i2v_v2')
+
+    def preview_check(self, sample):
+        if not self.preview_starts_from_references():
+            return
+        wanted = 2 if self.model_type == 'flf2v' else 1
+        if len(sample.reference_images) != wanted:
+            raise ValueError(f'[preview]: this Wan model animates images: every sample must be a [[preview.sample]] with '
+                             + ('two reference_images, the first and the last frame' if wanted == 2 else
+                                'one reference_images entry, the first frame')
+                             + f'; the sample {sample.prompt[:60]!r} has {len(sample.reference_images)}')
+        if sample['frames'] < 2:
+            raise ValueError('[preview]: this Wan model makes videos: set frames to 5 or more')
+
+    def preview_start_image(self, pixels, sample, preprocess):
+        if not self.preview_starts_from_references():
+            return pixels, sample.reference_images
+        for frame, path in zip((0, -1), sample.reference_images):
+            image = preprocess((None, path), None, (sample['width'], sample['height'], 1))[0][0]
+            pixels[:, frame] = image[:, 0]
+        return pixels, ()
+
+    def preview_decode(self, latents, vae):
+        return decode_wan_latents(latents, vae.vae, getattr(vae.vae, 'scale', self.vae.scale))
 
     def get_call_vae_fn(self, vae_and_clip):
         is_i2v = self.model_type in ('i2v', 'flf2v', 'i2v_v2')

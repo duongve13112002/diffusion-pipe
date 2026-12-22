@@ -13,6 +13,8 @@ DEFAULT_STEPS = 75
 DEFAULT_SHIFT = 3.0
 DEFAULT_KAPPA = 0.35
 DEFAULT_CFG = 4.0
+# Beers' own settings for editing with reference images.
+EDIT_DEFAULTS = {'shift': 6.0, 'cfg': 6.0, 'image_cfg': 1.25}
 
 
 def initial_noise(h_patches, w_patches, generator, device):

@@ -6,6 +6,7 @@ test_train_end_to_end.py starts one process of it per rank.
 import contextlib
 import json
 import os
+import random
 import runpy
 import sys
 import time
@@ -17,6 +18,7 @@ sys.path.insert(0, str(REPO))
 os.chdir(REPO)
 
 import test.conftest  # noqa: E402, F401
+import numpy as np  # noqa: E402
 import safetensors.torch  # noqa: E402
 import toml  # noqa: E402
 import torch  # noqa: E402
@@ -51,6 +53,7 @@ from comfy.text_encoders import moss_image as comfy_moss_image  # noqa: E402
 from comfy.text_encoders import qwen35  # noqa: E402
 
 from models import moss_image  # noqa: E402
+from utils import preview  # noqa: E402
 from test.test_moss_image import tiny_reference, tiny_state, write_transformer_dir  # noqa: E402
 from test.test_moss_reference_run import make_data, tiny_qwen  # noqa: E402
 
@@ -64,14 +67,48 @@ class Vae:
     dtype = torch.float32
 
     def __init__(self):
-        self.first_stage_model = torch.nn.Linear(1, 1)
+        # Without random weights: when it is loaded must not decide what the training draws.
+        self.first_stage_model = torch.nn.Module()
+        self.first_stage_model.register_parameter('x', torch.nn.Parameter(torch.zeros(1)))
         self.patcher = types.SimpleNamespace(model=self.first_stage_model, load_device=torch.device('cpu'))
 
     def encode(self, pixels):
         return torch.nn.functional.avg_pool2d(pixels.movedim(-1, 1), 16).repeat(1, 43, 1, 1)[:, :128]
 
+    def decode(self, latents):
+        return latents[:, :3].float().sigmoid().repeat_interleave(16, 2).repeat_interleave(16, 3).movedim(1, -1)
+
+    def throw_exception_if_invalid(self):
+        pass
+
 
 moss_image.MossImagePipeline.load_vae = lambda self, dtype: Vae()
+
+
+def state_of(previews):
+    """What previews must leave as it was: the random state, the weights and the model's settings."""
+    torch_state, (_, numpy_state, *position), python_state = torch.get_rng_state(), np.random.get_state(), random.getstate()
+    state = [torch_state.numpy().tobytes(), numpy_state.tobytes(), position, python_state, str(previews.model.model_config)]
+    if hasattr(previews, 'pipeline_model'):
+        module = previews.pipeline_model
+        state += [getattr(p, 'ds_tensor', p).detach().float().numpy().tobytes() for p in module.parameters()]
+        state += [p.requires_grad for p in module.parameters()] + [module.training]
+    return state
+
+
+def checked(method):
+    def call(self, *args, **kwargs):
+        before = state_of(self)
+        result = method(self, *args, **kwargs)
+        # start() is what gives them the model.
+        assert state_of(self)[:len(before)] == before, f'{method.__name__} changed the training'
+        print(f'UNCHANGED BY {method.__name__}')
+        return result
+    return call
+
+
+for name in ('prepare', 'start', 'make'):
+    setattr(preview.Previews, name, checked(getattr(preview.Previews, name)))
 
 
 def write_model():
@@ -115,7 +152,8 @@ def write_configs():
         'model': {'type': 'moss_image', 'transformer_path': str(root / 'transformer'), 'dtype': 'float32',
                   'text_encoder_path': str(root / 'te.safetensors'), 'vae_path': str(root / 'vae.safetensors'),
                   'vae_dtype': 'float32', **options.get('model', {})}}
-    (root / 'config.toml').write_text(toml.dumps(config))
+    # With {data} for the folder of the pictures.
+    (root / 'config.toml').write_text(toml.dumps(config).replace('{data}', str(data)))
 
 
 ready = root / f'ready_{os.environ["TINY_LAUNCH"]}'

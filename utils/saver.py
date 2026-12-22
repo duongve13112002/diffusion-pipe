@@ -548,6 +548,24 @@ class Saver:
         torch.distributed.barrier()
         sys.exit(code)
 
+    def _quit_terminated(self, step):
+        if is_main_process():
+            print(f'SIGTERM: the training checkpoint of step {step} is saved; resume with --resume_from_checkpoint', flush=True)
+        self._quit(stop_signal.EXIT_CODE)
+
+    def quit_if_terminated(self, step, examples):
+        """After work that follows process_step and may take minutes (previews): save and quit if SIGTERM has arrived."""
+        if not stop_signal.requested():
+            return
+        if step == 0:
+            if is_main_process():
+                print('SIGTERM before the first step: there is nothing to save', flush=True)
+            self._quit(stop_signal.EXIT_CODE)
+        if self.checkpointed_step != step:
+            self.save_checkpoint(step, examples)
+            prune_all_checkpoint_kinds(self.config, self.save_root)
+        self._quit_terminated(step)
+
     def process_step(self, step, examples):
         checkpointed, saved = False, False
         # Look at some simple "signal files" the user can write to save and optionally quit manually
@@ -573,10 +591,7 @@ class Saver:
             prune_all_checkpoint_kinds(self.config, self.save_root)
 
         if terminated:
-            if is_main_process():
-                print(f'SIGTERM: the training checkpoint of step {step} is saved; resume with --resume_from_checkpoint',
-                      flush=True)
-            self._quit(stop_signal.EXIT_CODE)
+            self._quit_terminated(step)
         if manual_exit_code is not None:
             print('Manually quitting')
             self._quit(manual_exit_code)

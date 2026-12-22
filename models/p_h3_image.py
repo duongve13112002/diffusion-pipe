@@ -116,6 +116,8 @@ def edit_prompt(caption):
 
 class PH3ImagePipeline(MinimaxH3Pipeline):
     name = 'p_h3_image'
+    preview_defaults = {'steps': 8, 'cfg': 1.0}
+    preview_unused = ('guidance', 'steps', 'shift')
     is_video_vae = False
 
     def teacher_targets_of(self, output):
@@ -198,6 +200,9 @@ class PH3ImagePipeline(MinimaxH3Pipeline):
         images = images.to('cuda', self.comfy_vae_pixel_dtype)
         latents = [vae.encode(images[i:i + 1].movedim(1, -1)) for i in range(images.shape[0])]
         return self.latent_format.process_in(torch.cat(latents))
+
+    def preview_sigmas(self, sample):
+        return SAMPLE_SIGMAS[:-1]
 
     def vae_encode(self, img, vae=None):
         return self.encode_images(img, vae)

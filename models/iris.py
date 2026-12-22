@@ -464,6 +464,8 @@ class IrisPipeline(BasePipeline):
     # block reaches one through a hidden tuple (SharedCoreBias._core) that pack_modulation looks up by identity.
     fp8_keep_modules = ['modulation_cores']
     name = 'iris'
+    preview_unused = ('guidance', 'shift')
+    previewing = False
 
     def teacher_unsupported(self):
         if self.repa_weight > 0:
@@ -608,6 +610,30 @@ class IrisPipeline(BasePipeline):
             self._text_encoder_dtype(self.iris_config.text_encoder), 'trimmed-v1'))
 
     # ---- model loading ---------------------------------------------------------------------------
+
+    def preview_settings(self, edits):
+        settings = self.iris_config.sample
+        return {**super().preview_settings(edits), 'steps': self.model_config.get('sample_steps', settings.steps),
+                'cfg': settings.cfg_scale, 'negative_prompt': settings.negative_prompt}
+
+    @contextlib.contextmanager
+    def preview_noise_levels(self):
+        method, self.timestep_sample_method, self.previewing = self.timestep_sample_method, 'uniform', True
+        try:
+            yield
+        finally:
+            self.timestep_sample_method, self.previewing = method, False
+
+    def preview_sigmas(self, sample):
+        # The schedule of prepare_inputs shifts them, by the image's size.
+        return [1 - i / sample['steps'] for i in range(sample['steps'])]
+
+    def preview_latents(self, state):
+        # Its batches hold pixels in 0..1.
+        return (state + 1) / 2
+
+    def preview_decode(self, latents, vae):
+        return (latents.movedim(1, -1) + 1) / 2
 
     def _schedule(self, shift):
         if shift not in self._schedules:
@@ -929,7 +955,11 @@ class IrisPipeline(BasePipeline):
         if self.repa is not None:
             # uint8, so it is not part of the pipeline's gradient exchange (only the teacher,
             # under no_grad, ever reads it).
-            features += (pixels if pixels.dtype == torch.uint8 else pixels_to_uint8(pixels),)
+            if self.previewing:
+                # Nothing compares a preview with a clean image.
+                features += (torch.zeros((bs, 1, 1, 1), dtype=torch.uint8, device=x0.device),)
+            else:
+                features += (pixels if pixels.dtype == torch.uint8 else pixels_to_uint8(pixels),)
         return features, (target, mask)
 
     # ---- pipeline --------------------------------------------------------------------------------

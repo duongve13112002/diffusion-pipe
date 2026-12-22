@@ -5346,10 +5346,13 @@ class DatasetManager:
     # Use the third-party multiprocess library because HF Datasets uses it for the map() calls.
     # Mix and match native multiprocessing / torch.multiprocessing and multiprocess at your peril! Things can break.
     # In patches.py we register reductions so Tensors sent over Queues and Pipes are efficient just like in torch.multiprocessing.
-    def cache(self, unload_models=True, metadata_only=False):
+    def cache(self, unload_models=True, metadata_only=False, before_unload=None, keep_vae=False):
         """metadata_only (--metadata_only): scan the directories, group them into buckets and
         cache that, with no latents or text embeddings, so neither the VAE nor a text encoder
-        runs. A later run reads this metadata as it reads any metadata cache."""
+        runs. A later run reads this metadata as it reads any metadata cache.
+
+        before_unload: called on every rank after the encoders' last use here and before they are freed. keep_vae: the
+        VAE's weights stay, on the CPU."""
         check_shared_legacy_caches(self.datasets)
         node, nodes, leader = _node_layout() if self.multi_node else (0, 1, is_main_process())
         if nodes == 1:
@@ -5379,6 +5382,9 @@ class DatasetManager:
             all_ok(error)
             return
 
+        if before_unload is not None:
+            before_unload()
+
         if unload_models:
             # Free memory in all unneeded submodels. This is easier than trying to delete every reference.
             # TODO: check if this is actually freeing memory.
@@ -5387,7 +5393,7 @@ class DatasetManager:
                     continue
                 if model is self.vae and self.vae_in_loader:
                     continue
-                if (self.model.name == 'sdxl' and model is self.vae) or self.keep_models_loaded:
+                if ((self.model.name == 'sdxl' or keep_vae) and model is self.vae) or self.keep_models_loaded:
                     # If full fine tuning SDXL, we need to keep the VAE weights around for saving the model.
                     model.to('cpu')
                 else:

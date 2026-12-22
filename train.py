@@ -26,6 +26,7 @@ from utils import attention as attention_util
 from utils import fp8_training
 from utils import startup_timing
 from utils import stop_signal
+from utils import preview
 from utils import common
 from utils.common import is_main_process, get_rank, DTYPE_MAP, empty_cuda_cache, all_ok, serialized_per_node, warn_ignored
 import utils.saver
@@ -169,6 +170,7 @@ def set_config_defaults(config):
     # EMA of the trained weights (utils/ema.py): validated here so a typo fails before any
     # model is loaded.
     apply_ema_config_defaults(config)
+    preview.apply_preview_config_defaults(config)
 
     # Outlier decay of the base weights of a full fine-tune (utils/outlier_decay.py); refused
     # next to an [adapter].
@@ -691,6 +693,12 @@ if __name__ == '__main__':
             batch_fill_overrides=batch_fill_overrides)
         dataset_manager.register(eval_data_map[name])
 
+    previews = None
+    if preview.KEY in config and not (args.cache_only or args.cache_status or args.metadata_only or args.dump_dataset
+                                      or args.test_sample):
+        # Before the caching, which can take hours: a sample this model cannot make stops the run here.
+        previews = preview.Previews(config, model, dataset_config)
+
     # For testing
 
     # import imageio
@@ -782,7 +790,11 @@ if __name__ == '__main__':
         dist.barrier()
         quit()
 
-    dataset_manager.cache()
+    if previews is None:
+        dataset_manager.cache()
+    else:
+        # The prompts are encoded while the text encoders are still there, and the VAE stays to decode.
+        dataset_manager.cache(before_unload=previews.prepare, keep_vae=True)
     if args.cache_only:
         quit()
     # After caching, so the VAE and text encoders cache with PyTorch's own attention.
@@ -1526,6 +1538,13 @@ if __name__ == '__main__':
     if config['save_on_sigterm']:
         stop_signal.install()
 
+    if previews is not None:
+        previews.start(model_engine, pipeline_model, ema, run_dir, tb_writer, wandb if wandb_enable and is_main_process() else None,
+                       vae_in_loader=vae_encoding is not None)
+        if config[preview.KEY]['before_first_step'] and not resume_from_checkpoint:
+            previews.make(0)
+            saver.quit_if_terminated(0, 0)
+
     startup_timing.mark('EMA, saver and the rest')
     startup_timing.report()
     attention_reported = False
@@ -1665,13 +1684,18 @@ if __name__ == '__main__':
                     wandb.log({'train/epoch_loss': epoch_loss, 'epoch': epoch})
             if new_epoch is None:
                 final_model_name = f'epoch{epoch}'
+                preview_due = previews is not None and previews.due(step, epoch)
                 break
-            epoch = new_epoch
+        preview_due = previews is not None and previews.due(step, epoch if finished_epoch else None)
+        epoch = new_epoch
 
         checkpointed, saved = saver.process_step(step, examples)
         if 'max_steps' in config and step >= config['max_steps']:
             final_model_name = f'step{step}'
             break
+        if preview_due:
+            previews.make(step, x_axis)
+            saver.quit_if_terminated(step, examples)
         step += 1
         examples += global_batch_size
 
@@ -1681,6 +1705,9 @@ if __name__ == '__main__':
         saver.save_model(final_model_name)
     if not checkpointed:
         saver.save_checkpoint(step, examples)
+    if not already_complete and preview_due:
+        # After the final save, which must not wait for them.
+        previews.make(step, x_axis)
     attention_util.report()
     fp8_training.report()
 

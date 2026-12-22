@@ -26,6 +26,7 @@ class SD3Pipeline(BasePipeline):
     # [teacher] path: another diffusers directory (its transformer folder).
     teacher_path_key = 'diffusers_path'
     name = 'sd3'
+    preview_defaults = {'cfg': 4.5}
     vae_config_keys = ('diffusers_path',)
     checkpointable_layers = ['TransformerLayer']
     adapter_target_modules = ['JointTransformerBlock']

@@ -1035,6 +1035,31 @@ def test_sample_matches_iris_generate(ckpt, tiny_qwen, cfg_scale):
     torch.testing.assert_close(got, ((expected + 1) / 2).permute(0, 2, 3, 1), rtol=1e-4, atol=1e-4)
 
 
+@pytest.mark.parametrize('cfg_scale', [1.0, 3.0])
+def test_previews_go_where_the_sampler_goes(ckpt, tiny_qwen, cfg_scale):
+    """[preview] takes Euler steps on the training's own inputs, sample() the solver of the release: with enough steps both
+    are at the end of the same path."""
+    from utils import preview
+    path, _ = ckpt
+    pipe = make_pipeline(path, text_encoder_path=tiny_qwen, text_encoder_dtype='float32')
+    pipe.load_diffusion_model()
+    layers = pipe.to_layers()
+    pipe.pipeline_model = lambda inputs: run_layers(layers, inputs)
+    pipe.prepare_sample_test('a cat on a mat', negative_prompt='blurry', cfg=cfg_scale, device='cpu')
+    sample = preview.Sample('a cat on a mat', settings={
+        'width': 48, 'height': 32, 'frames': 1, 'seed': 3, **pipe.preview_settings(False), 'steps': 200, 'cfg': cfg_scale})
+    sample.batches = {name: {'latents': torch.zeros(1, 3, 32, 48), 'mask': None, 'caption': [caption]}
+                      for name, caption in (('cond', 'a cat on a mat'), ('uncond', 'blurry'))}
+    with torch.no_grad(), preview.sampling_noise_levels(pipe):
+        latents = pipe.preview_sample(sample, lambda features, branch, step: preview.Previews._prediction(run_layers(layers, features)))
+    assert not pipe.previewing
+    noise = torch.randn(1, 3, 32, 48, generator=torch.Generator().manual_seed(3))
+    expected = pipe.sample(w=48, h=32, steps=100, noise=noise)
+    got = pipe.preview_decode(latents, None).clamp(0, 1)
+    assert got.std() > 0.05
+    torch.testing.assert_close(got, expected, rtol=0, atol=2e-2)
+
+
 def test_repa_projector_loads_from_iris_checkpoint(tmp_path, fake_hub):
     raw = tiny_raw_config()
     ref = write_checkpoint(tmp_path / 'ckpt', raw)

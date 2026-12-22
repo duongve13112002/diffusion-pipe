@@ -63,6 +63,7 @@ class OmniGen2Pipeline(BasePipeline):
     # [teacher] path: another diffusers directory (its transformer folder).
     teacher_path_key = 'diffusers_path'
     name = 'omnigen2'
+    preview_defaults = {'cfg': 5.0, 'shift': 2.6}
     vae_config_keys = ('diffusers_path',)
     checkpointable_layers = ['TransformerLayer']
     adapter_target_modules = ['OmniGen2TransformerBlock']

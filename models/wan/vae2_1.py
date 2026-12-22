@@ -612,6 +612,13 @@ def _video_vae(pretrained_path=None, z_dim=None, device='cpu', **kwargs):
     return model
 
 
+def decode_wan_latents(latents, vae, scale):
+    """Pixels in 0..1, [1, F, H, W, 3], of latents [1, C, f, h, w]; vae is a WanVAE_ (2.1 or 2.2), scale its [mean, 1/std]."""
+    p = next(vae.parameters())
+    scale = [s.to(p.device, p.dtype) if torch.is_tensor(s) else s for s in scale]
+    return (vae.decode(latents.to(p.device, p.dtype), scale).movedim(1, -1).float() + 1) / 2
+
+
 class Wan2_1_VAE:
 
     def __init__(self,

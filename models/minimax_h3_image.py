@@ -23,6 +23,7 @@ noise-augmented to t = 0.999, pinned at max(t, 0.999). Samples with references o
 sequences are padded at the end and the padding is masked.
 """
 
+import contextlib
 import re
 
 import numpy as np
@@ -119,6 +120,8 @@ def load_vision_image(path):
 
 class MiniMaxH3ImagePipeline(MinimaxH3Pipeline):
     name = 'minimax_h3_image'
+    # 6 with the PDD bank, one per step of its grid.
+    output_heads = 1
     is_video_vae = False
 
     def teacher_targets_of(self, output):
@@ -170,9 +173,29 @@ class MiniMaxH3ImagePipeline(MinimaxH3Pipeline):
         self.is_video_vae = False
         self.pdd_offsets = None
 
+    @property
+    def preview_unused(self):
+        return ('guidance', 'steps', 'shift') if self.output_heads > 1 else ('guidance',)
+
+    def preview_settings(self, edits):
+        settings = {**super().preview_settings(edits), 'cfg': 1.0}
+        return settings if self.output_heads > 1 else {**settings, 'shift': 3.0}
+
+    def preview_sigmas(self, sample):
+        return list(self.diffusion_model.pdd_sigmas[:-1]) if self.output_heads > 1 else super().preview_sigmas(sample)
+
+    @contextlib.contextmanager
+    def preview_branch(self, branch, step):
+        self.final_layer_module.head = step if self.output_heads > 1 else 0
+        try:
+            yield
+        finally:
+            self.final_layer_module.head = None
+
     def refuse_unsupported_checkpoint(self):
         layout, heads = weights.inspect_checkpoint(self.model_config['diffusion_model'], self.model_config.get('diffusion_model_format'),
                                                    self.model_config.get('pdd_heads'))
+        self.output_heads = heads
         if getattr(self, 'grid_by_default', False):
             if heads > 1:
                 self.model_config['timestep_sample_method'] = 'pdd_grid'

@@ -35,7 +35,7 @@ sys.path.insert(0, str(ROOT))
 from models import beers, beers_data as bd, beers_modeling as bm, beers_sampling  # noqa: E402
 
 EDIT_MAX_PIXELS = 1048576
-EDIT_DEFAULTS = {'shift': 6.0, 'cfg': 6.0, 'image_cfg': 1.25}
+EDIT_DEFAULTS = beers_sampling.EDIT_DEFAULTS
 DTYPES = {'bf16': torch.bfloat16, 'fp16': torch.float16, 'fp32': torch.float32}
 
 

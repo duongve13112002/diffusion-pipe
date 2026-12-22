@@ -21,6 +21,7 @@ from utils.adapter_merge import adapter_file, parse_merge_adapters, repeated_ada
 from utils.broken_media import BrokenMedia, media_name
 from utils.common import warn_ignored, is_main_process, VIDEO_EXTENSIONS, round_to_nearest_multiple, round_down_to_multiple, AUTOCAST_DTYPE, empty_cuda_cache
 from utils.table_source import is_table_file, open_media, open_member
+from utils.vae_on_the_fly import cache_latents_setting
 
 sys.path.insert(0, os.path.join(os.path.abspath(os.path.dirname(__file__)), '../submodules/ComfyUI'))
 
@@ -435,7 +436,8 @@ class CommonPipeline:
         round them for, so latent_cache_dtype is ignored."""
         fn = self.get_call_vae_fn(vae)
         dtypes = self.vae_dtypes
-        if dtypes.cache is not None or dtypes.int8:
+        # Previews encode their reference images with this too, in runs whose latents are cached.
+        if (dtypes.cache is not None or dtypes.int8) and not cache_latents_setting(self.model_config):
             warn_ignored('latent_cache_dtype in [model] is ignored: cache_latents = false stores no latents, so there '
                          'is nothing to round. vae_dtype still sets the dtype the VAE runs in.')
         if dtypes.encode is None:
@@ -682,6 +684,82 @@ class CommonPipeline:
         TeacherForward): [fp8_training] teacher = true applies to it where the model converts it itself."""
         return False
 
+    # What utils/preview.py needs to know of a model to sample from it during training. preview_defaults: the settings
+    # of a sample that names none (steps, cfg, shift of a flow schedule, guidance). preview_unused: the settings that do
+    # nothing for this model.
+    preview_defaults = {}
+    preview_unused = ('guidance',)
+
+    def preview_settings(self, edits):
+        """The defaults of a sample's settings; `edits`: it has reference images."""
+        return {'frames': 1, 'steps': 30, 'cfg': 4.0, 'shift': 3.0, 'negative_prompt': '', **self.preview_defaults}
+
+    def preview_check(self, sample):
+        """Raise ValueError for a sample this model cannot make, or utils.preview.Unsupported when it can make none."""
+
+    def preview_starts_from_references(self):
+        """Whether reference images are frames of the video, for a model that takes no control images."""
+        return False
+
+    def preview_start_image(self, pixels, sample, preprocess):
+        """(the pixels the latents' shape and an image-to-video model's conditioning come from, the reference images the
+        model takes as control images)."""
+        return pixels, sample.reference_images
+
+    def preview_text_encoders(self, references):
+        """The text encoders that encode the prompts at start-up; the others run inside the layers."""
+        return self.get_text_encoders()
+
+    def preview_noise_levels(self):
+        """Context in which prepare_inputs(batch, timestep_quantile=q) gives the noise level q itself."""
+        return contextlib.nullcontext()
+
+    def preview_sigmas(self, sample):
+        """The noise levels of the steps, from pure noise down, without the final 0."""
+        from utils.preview import flow_sigmas
+        return flow_sigmas(sample['steps'], sample['shift'])
+
+    def preview_quantile(self, sigma):
+        """The timestep_quantile at which prepare_inputs gives this noise level."""
+        return sigma
+
+    def preview_latents(self, state):
+        """The batch's `latents` for a sampler state. They differ where prepare_inputs maps them before it adds noise."""
+        return state
+
+    def preview_noisy_input(self, features):
+        """The noisy latents among prepare_inputs' features."""
+        return features[0]
+
+    def preview_guidance(self, predict, step, steps, sample):
+        """The guided prediction of a step. predict(branch, conditioning) runs the layers on the sample's 'cond' or
+        'uncond' batch inside preview_branch(branch, step)."""
+        prediction = predict('cond')
+        if sample['cfg'] == 1:
+            return prediction
+        unconditional = predict('uncond', 'uncond')
+        return unconditional + sample['cfg'] * (prediction - unconditional)
+
+    def preview_branch(self, branch, step):
+        """Context around every forward, on every pipeline stage."""
+        return contextlib.nullcontext()
+
+    def preview_probe(self, sample):
+        """Find out at start-up whether this model can be sampled from (utils.preview.Unsupported if not)."""
+        from utils.preview import Denoiser
+        denoiser = Denoiser(self, sample.batches)
+        denoiser.features(denoiser.like, 0.5, 'cond')
+        denoiser.unpack(denoiser.like.new_zeros(denoiser._prepare(denoiser.like, 0.0, 0.0, 0.5)[1][0].shape))
+
+    def preview_sample(self, sample, run):
+        """The clean latents of a sample. run(features, branch, step) is one forward of the layers."""
+        from utils.preview import denoise
+        return denoise(self, sample, run)
+
+    def preview_decode(self, latents, vae):
+        """Pixels in 0..1, [1, H, W, 3] or [1, F, H, W, 3], of one sample's latents; vae is what get_vae gives."""
+        raise NotImplementedError(f'{self.name} has no decoder for previews')
+
     def free_unused_text_encoder(self, engine):
         """Called once the pipeline engine exists. A model whose first layer encodes the captions (it has no
         cached text embeddings) frees the text encoder's weights on the stages that never run it."""
@@ -871,6 +949,13 @@ class BasePipeline(CommonPipeline):
 
     def load_diffusion_model(self):
         pass
+
+    def preview_decode(self, latents, vae):
+        """The way back of the diffusers VAEs' encoding (get_call_vae_fn): scale, shift, pixels in -1..1."""
+        latents = latents.to(vae.device, vae.dtype) / vae.config.scaling_factor
+        if getattr(vae.config, 'shift_factor', None) is not None:
+            latents = latents + vae.config.shift_factor
+        return (vae.decode(latents).sample.movedim(1, -1).float() + 1) / 2
 
     def get_vae(self):
         raise NotImplementedError()
@@ -1354,10 +1439,13 @@ class ComfyPipeline(CommonPipeline):
         latents = self.latent_format.process_in(latents)
         return latents
 
-    def vae_decode(self, latents):
+    def vae_decode(self, latents, vae=None):
         if self.latent_format is not None:
             latents = self.latent_format.process_out(latents)
-        return self.vae.decode(latents)
+        return (self.vae if vae is None else vae).decode(latents)
+
+    def preview_decode(self, latents, vae):
+        return self.vae_decode(latents, vae)
 
     def configure_adapter(self, adapter_config):
         super().configure_adapter(self.diffusion_model, adapter_config)

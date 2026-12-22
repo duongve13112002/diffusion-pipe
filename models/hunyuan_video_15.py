@@ -47,6 +47,7 @@ def official_glyph_texts(prompt):
 
 class HunyuanVideo15Pipeline(ComfyPipeline):
     name = 'hunyuan_video_1.5'
+    preview_defaults = {'cfg': 6.0, 'shift': 7.0}
     official_max_text_tokens = 1108
     framerate = 24
     checkpointable_layers = ['TransformerLayer']
