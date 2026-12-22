@@ -1794,8 +1794,8 @@ class MossImagePipeline(ComfyPipeline):
                                    'loss; distillation would silently be off. This is a bug in the layer tuple.')
             loss = flow_loss(output, (target, mask))
             if stream is None and teacher is None:
-                if self.stream_metrics is not None and torch.is_grad_enabled():
-                    # A batch with reference images, in a run whose other batches have the teacher term.
+                if self.distill is not None and sigma is None and torch.is_grad_enabled():
+                    # A training batch with reference images, in a run whose other batches have the teacher term.
                     self.stream_metrics.record({'flow_loss': loss})
                 return loss
             values = {'flow_loss': loss}

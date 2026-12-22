@@ -1978,9 +1978,13 @@ def test_models_that_encode_in_their_first_layer_name_the_encoder_unless_embeddi
 def test_moss_image_names_its_comfyui_encoder_unless_embeddings_are_cached():
     import types
     cls = model_class('models.moss_image', 'MossImagePipeline')
-    moss = types.SimpleNamespace(text_encoders=['wrapper'], cache_text_embeddings=False)
+    moss = types.SimpleNamespace(text_encoders=['wrapper'], cache_text_embeddings=False, has_references=False)
+    moss.layer_encodes_text = lambda: cls.layer_encodes_text(moss)
     assert cls.fp8_text_encoders(moss) == [('text_encoder', 'wrapper')]
-    moss.cache_text_embeddings = True
+    # With reference images the loader encodes the captions, and prepares its encoder itself.
+    moss.has_references = True
+    assert cls.fp8_text_encoders(moss) == []
+    moss.cache_text_embeddings, moss.has_references = True, False
     assert cls.fp8_text_encoders(moss) == []
 
 

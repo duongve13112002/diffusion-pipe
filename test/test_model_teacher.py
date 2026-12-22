@@ -605,7 +605,8 @@ def test_the_teacher_reads_what_on_the_fly_text_encoding_makes_of_the_batch():
     raw = {'ids': batch['x'] * 0 + 7.0, 't': batch['t'], 'x_source': batch['x']}
     encoded = []
 
-    def text_encoding(b):
+    def text_encoding(b, evaluating):
+        assert not evaluating
         encoded.append(1)
         return {'x': b['x_source'] + b['ids'], 't': b['t']}
 
