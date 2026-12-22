@@ -606,6 +606,17 @@ if __name__ == '__main__':
 
     with open(config['dataset']) as f:
         dataset_config = toml.load(f)
+    # The same two forms the loader below accepts: a path, or {name, config}.
+    eval_dataset_configs = []
+    for eval_dataset in config['eval_datasets']:
+        with open(eval_dataset if isinstance(eval_dataset, str) else eval_dataset['config']) as f:
+            eval_dataset_configs.append(toml.load(f))
+    if hasattr(model, 'prepare_for_datasets'):
+        # A model that is set up by what its data holds (MOSS-Image: reference images), before the dataset manager
+        # takes its text encoders and functions.
+        for run_dataset_config in [dataset_config, *eval_dataset_configs]:
+            dataset_util.resolve_table_directories(run_dataset_config)
+        model.prepare_for_datasets([dataset_config, *eval_dataset_configs])
 
     micro_batch_size_per_gpu = config.get('micro_batch_size_per_gpu', 1)
     if isinstance(micro_batch_size_per_gpu, int):
@@ -676,14 +687,10 @@ if __name__ == '__main__':
     for i, eval_dataset in enumerate(config['eval_datasets']):
         if type(eval_dataset) == str:
             name = f'eval{i}'
-            config_path = eval_dataset
         else:
             name = eval_dataset['name']
-            config_path = eval_dataset['config']
-        with open(config_path) as f:
-            eval_dataset_config = toml.load(f)
         eval_data_map[name] = dataset_util.Dataset(
-            eval_dataset_config, model, skip_dataset_validation=args.i_know_what_i_am_doing, augment=False,
+            eval_dataset_configs[i], model, skip_dataset_validation=args.i_know_what_i_am_doing, augment=False,
             # Eval should be the same set every time it runs, so a figure from epoch 7 is
             # comparable with one from epoch 3. Rotating the tail would move part of the eval
             # set between runs for reasons that have nothing to do with the model.

@@ -1,0 +1,468 @@
+"""MOSS-Image with reference images around the layers: the text encoder with its vision tower against ComfyUI's Text
+Encode MOSS-Image Edit node, the dataset (cached and on the fly), the noisy batch, the teacher, the previews."""
+
+import json
+import math
+import types
+
+import numpy as np
+import pytest
+import torch
+import torch.multiprocessing as mp
+from PIL import Image
+
+import comfy.model_management
+import comfy.sd
+import comfy.supported_models_base
+from comfy.text_encoders import moss_image as comfy_moss
+from comfy.text_encoders import qwen35
+from comfy_extras import nodes_moss_image
+
+import utils.dataset as dataset_util
+from models import moss_image as mi
+from test.test_distillation import cfg, distilling_pipeline
+from test.test_moss_image import (SAMPLE_CASES, TINY_TEXT, bare_pipeline, diffusers_dir, forward_inputs, make_pipeline,
+                                  reference_loop, sampling_pipeline, tiny_reference)
+from test.test_moss_image import single_process  # noqa: F401  (autouse here too)
+from test.test_moss_reference import comfy_forward, latents_of
+from test.test_vae_on_the_fly import local_workers, run_caching  # noqa: F401
+from utils import fp8_training, model_teacher
+from utils.stream_loss import StreamMetrics
+from utils.text_encoding import TextEncodingOnTheFly, encodes_text_in_loader
+from utils.vae_on_the_fly import VaeOnTheFly, encodes_vae_in_loader
+
+TINY_VISION = dict(hidden_size=32, num_heads=2, intermediate_size=48, depth=2)
+
+
+def tiny_qwen():
+    overrides = {k: v for k, v in TINY_TEXT.items() if k != 'linear_conv_kernel_dim'}
+    return dict(overrides, lm_head=False, vision=TINY_VISION)
+
+
+@pytest.fixture(scope='module')
+def encoders():
+    """(ours loaded by load_text_encoder, ComfyUI's own MOSS-Image text encoder), one tiny Qwen3.5 with random weights."""
+    patch = pytest.MonkeyPatch()
+    patch.setitem(qwen35.QWEN35_MODELS, 'qwen35_9b', tiny_qwen())
+    try:
+        target = comfy.supported_models_base.ClipTarget(comfy_moss.MOSSImageTokenizer, comfy_moss.te(torch.float32))
+        theirs = comfy.sd.CLIP(target, state_dict=[], disable_dynamic=True)
+        torch.manual_seed(0)
+        model = theirs.cond_stage_model.qwen35_9b.transformer
+        with torch.no_grad():
+            for name, p in model.named_parameters():
+                p.copy_((1.0 if p.ndim == 1 and 'norm' in name else 0.0) + 0.05 * torch.randn_like(p))
+        state = {k: v.clone() for k, v in model.state_dict().items()}
+        patch.setattr(mi, 'read_component', lambda path, name: (dict(state), None))
+        patch.setattr(mi, 'text_encoder_state', mi.qwen35_comfy_layout)
+        yield mi.load_text_encoder('tiny', vision=True), theirs, state
+    finally:
+        patch.undo()
+
+
+def write_image(path, size, seed=0):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pixels = np.random.default_rng(seed).integers(0, 256, (size[1], size[0], 3), dtype=np.uint8)
+    Image.fromarray(pixels).save(path)
+    return str(path)
+
+
+def text_pipeline(clip, **model_config):
+    pipe = bare_pipeline(model_config)
+    pipe.text_dim = 64
+    pipe.text_encoders = [clip]
+    return pipe
+
+
+@pytest.mark.parametrize('caption', ['make the sky red', '  two spaces before, one after ', '', 'says <|image_pad|> itself'])
+@pytest.mark.parametrize('sizes', [[], [(900, 500)], [(40, 70), (384, 384), (1000, 333)]], ids=['none', 'one', 'three'])
+def test_the_text_encoder_sees_the_pictures_as_comfyuis_node_shows_them(encoders, tmp_path, sizes, caption):
+    if 'image_pad' in caption and not sizes:
+        pytest.skip('a caption that spells the token needs a picture to be told apart from')
+    ours, theirs, _ = encoders
+    paths = [write_image(tmp_path / f'{i}.png', size, i) for i, size in enumerate(sizes)]
+    pipe = text_pipeline(ours)
+    got = pipe.encode_prompt(ours, caption, [mi.load_vision_picture(path) for path in paths])
+    if sizes:
+        images = {f'image_{i}': mi.to_pixels(Image.open(path))[None] for i, path in enumerate(paths)}
+        expected = nodes_moss_image.TextEncodeMOSSImageEdit.execute(theirs, caption, 'ai-toolkit', images)[0][0][0]
+    else:
+        expected = theirs.encode_from_tokens(theirs.tokenize(caption))
+    torch.testing.assert_close(got.float(), expected[0].float(), rtol=1e-5, atol=1e-5)
+    # The count the cut works with is the embedding's length.
+    assert ours.tokenizer.last_untruncated_length == got.shape[0]
+
+
+def test_the_cut_takes_the_caption_and_never_a_picture(encoders):
+    ours, _, _ = encoders
+    pictures = [torch.rand(1, 384, 384, 3) for _ in range(3)]
+    pipe = text_pipeline(ours)
+    tokens = pipe.tokenize('word ' * 6000, ours.tokenizer, pictures)['qwen35_9b'][0]
+    images = [t[0]['data'] for t in tokens if isinstance(t[0], dict)]
+    assert [id(i) for i in images] == [id(p) for p in pictures]
+    assert len(tokens) - 3 + sum(map(mi.vision_tokens, pictures)) == mi.MAX_TEXT_TOKENS
+    assert ours.tokenizer.last_untruncated_length > mi.MAX_TEXT_TOKENS
+
+
+def test_the_largest_number_of_pictures_leaves_room_for_a_caption():
+    # The most vision tokens a picture of VISION_PIXELS can have, whatever its shape.
+    most = max(mi.vision_tokens(torch.empty(1, max(1, round(384 * r)), max(1, round(384 / r)), 3))
+               for r in np.linspace(0.2, 5, 400))
+    assert mi.REFERENCE_IMAGE_LIMIT * (most + 6) < mi.MAX_TEXT_TOKENS - 200
+
+
+def test_a_text_encoder_file_without_its_vision_tower_is_named(encoders, monkeypatch):
+    _, _, state = encoders
+    monkeypatch.setitem(qwen35.QWEN35_MODELS, 'qwen35_9b', tiny_qwen())
+    monkeypatch.setattr(mi, 'text_encoder_state', mi.qwen35_comfy_layout)
+    text_only = {k: v for k, v in state.items() if not k.startswith('visual.')}
+    monkeypatch.setattr(mi, 'read_component', lambda path, name: (dict(text_only), None))
+    with pytest.raises(ValueError, match='some/te.safetensors is a Qwen3.5-9B without its vision tower'):
+        mi.load_text_encoder('some/te.safetensors', vision=True)
+    broken = {k: v for k, v in state.items() if k != 'visual.pos_embed.weight'}
+    monkeypatch.setattr(mi, 'read_component', lambda path, name: (dict(broken), None))
+    with pytest.raises(ValueError, match='1 weights of the vision tower are missing, e.g. visual.pos_embed.weight'):
+        mi.load_text_encoder('some/te.safetensors', vision=True)
+    # Without references neither file is refused, and no tower is built.
+    clip = mi.load_text_encoder('some/te.safetensors')
+    assert clip.cond_stage_model.qwen35_9b.transformer.visual is None
+
+
+def test_fp8_leaves_the_vision_tower_in_its_dtype(encoders):
+    ours, _, _ = encoders
+    names = fp8_training._layer_stack_linears(ours.cond_stage_model)
+    assert names and not any('visual' in name for name in names)
+    ours.cond_stage_model.qwen35_9b.transformer.visual.fp8_keep_dtype = False
+    try:
+        assert any('visual' in name for name in fp8_training._layer_stack_linears(ours.cond_stage_model))
+    finally:
+        ours.cond_stage_model.qwen35_9b.transformer.visual.fp8_keep_dtype = True
+
+
+# The dataset: a text-to-image directory next to one with references, an image of which lacks its second picture.
+
+@pytest.fixture
+def on_cpu(monkeypatch):
+    to = torch.Tensor.to
+    monkeypatch.setattr(torch.Tensor, 'to', lambda self, *args, **kwargs: to(
+        self, *['cpu' if isinstance(a, str) and a.startswith('cuda') else a for a in args], **kwargs))
+
+
+def make_data(root, count=2):
+    for i in range(count):
+        for name, size in (('plain', (64, 64)), ('edit', (64, 64)), ('ref1', (200, 100)), ('ref2', (50, 90))):
+            if name == 'ref2' and i == 1:
+                continue
+            write_image(root / name / f'{i}.png', size, seed=hash((name, i)) % 1000)
+        for name in ('plain', 'edit'):
+            (root / name / f'{i}.txt').write_text(f'{name} number {i}')
+
+
+def mixed_config(root, **edit):
+    return {'resolutions': [64], 'enable_ar_bucket': False, 'directory': [
+        {'path': str(root / 'plain'), 'num_repeats': 1, 'size_buckets': [[64, 64, 1]], 'caption_dropout_rate': 0.0},
+        {'path': str(root / 'edit'), 'num_repeats': 1, 'size_buckets': [[64, 64, 1]], 'caption_dropout_rate': 0.0,
+         'control_path': str(root / 'ref1'), 'control_path_2': str(root / 'ref2'), 'allow_missing_controls': True, **edit}]}
+
+
+def run_pipeline(clip, config, monkeypatch, **model_config):
+    pipe = text_pipeline(clip, vae_dtype='float32', **model_config)
+    pipe.config = {'model': pipe.model_config}
+    pipe.cache_text_embeddings = model_config.get('cache_text_embeddings', True)
+    pipe.vae = types.SimpleNamespace(load_model_if_needed=lambda: None)
+    clip.load_model_if_needed = lambda: None
+    pipe.text_encoder_path = 'tiny'
+    # 16 x 16 pixels -> 128 channels, a stand-in for the VAE that keeps where each pixel was.
+    pipe.vae_encode = lambda pixels, vae: torch.nn.functional.avg_pool2d(pixels, 16).repeat(1, 43, 1, 1)[:, :128]
+    pipe.noise_sampler = mi.NoiseLevelSampler('logit_normal', 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0)
+    monkeypatch.setattr(type(pipe), 'vae_cache_key', lambda self: 'tiny')
+    monkeypatch.setattr(type(pipe), 'text_encoder_cache_key', lambda self, i: 'tiny')
+    pipe.prepare_for_datasets([config])
+    return pipe
+
+
+def run_batches(pipe, config):
+    ds = dataset_util.Dataset(config, pipe)
+    text = TextEncodingOnTheFly(pipe) if encodes_text_in_loader(pipe) else None
+    vae = VaeOnTheFly(pipe, 1) if encodes_vae_in_loader(pipe) else None
+    manager = run_caching(pipe, ds, config)
+    for i in range(1, len(manager.text_encoders) + 1):
+        ds.cache_text_embeddings(None, i)
+    ds.post_init(0, 1, {None: 2}, 1, {None: 2})
+    result = []
+    for k in range(len(ds)):
+        batch = ds[k]
+        for step in (vae, text):
+            batch = batch if step is None else step(batch)
+        result.append(batch)
+    return ds, result
+
+
+def by_kind(result):
+    plain, = [b for b in result if 'control_latents' not in b]
+    edit, = [b for b in result if 'control_latents' in b]
+    return plain, edit
+
+
+def rows_by_name(batch, key):
+    return {spec[1].rsplit('/', 1)[-1]: batch[key][i] for i, spec in enumerate(batch['image_spec'])}
+
+
+@pytest.mark.parametrize('cache_latents', [True, False], ids=['cached latents', 'VAE on the fly'])
+@pytest.mark.parametrize('cache_text', [True, False], ids=['cached text', 'text on the fly'])
+def test_a_mixed_dataset_gives_text_to_image_and_reference_batches(encoders, tmp_path, monkeypatch, on_cpu, cache_text, cache_latents):
+    ours, _, _ = encoders
+    make_data(tmp_path)
+    config = mixed_config(tmp_path)
+    pipe = run_pipeline(ours, config, monkeypatch, cache_text_embeddings=cache_text, cache_latents=cache_latents)
+    _, result = run_batches(pipe, config)
+    assert len(result) == 2
+    plain, edit = by_kind(result)
+
+    latents = rows_by_name(edit, 'control_latents')
+    # 200 x 100 at the area of 64 x 64: 90.5 x 45.3 -> 96 x 48 pixels, enlarged or shrunk alike, in latents of 16.
+    assert {k: tuple(v.shape) for k, v in latents.items()} == {'0.png': (128, 3, 6), '1.png': (128, 3, 6)}
+    second = rows_by_name(edit, 'control_latents_2')
+    assert tuple(second['0.png'].shape) == (128, 5, 3) and second['1.png'] is None
+    image = mi.scale_to_area(Image.open(tmp_path / 'ref2' / '0.png').convert('RGB'), 64 * 64)
+    expected = pipe.vae_encode(mi.to_pixels(image).movedim(-1, 0)[None], None)[0]
+    torch.testing.assert_close(second['0.png'].float(), expected, rtol=0, atol=1e-6)
+
+    # The text: with the pictures the sample has, and none in the other directory.
+    embeds = rows_by_name(edit, 'prompt_embeds')
+    for i, names in enumerate((['ref1', 'ref2'], ['ref1'])):
+        pictures = [mi.load_vision_picture(tmp_path / name / f'{i}.png') for name in names]
+        torch.testing.assert_close(embeds[f'{i}.png'].float(), pipe.encode_prompt(ours, f'edit number {i}', pictures).float())
+    plain_embeds = rows_by_name(plain, 'prompt_embeds')
+    torch.testing.assert_close(plain_embeds['0.png'].float(), pipe.encode_prompt(ours, 'plain number 0').float())
+    assert not any(key.startswith('empty_') for batch in result for key in batch)
+
+    features, label = pipe.prepare_inputs(plain)
+    assert len(features) == 4 and len(label) == 2
+    features, label = pipe.prepare_inputs(edit)
+    assert len(features) == 6 and len(label) == 2 and features[5].shape == (2, 2, 2)
+
+
+@pytest.mark.parametrize('cache_text', [True, False], ids=['cached text', 'text on the fly'])
+def test_a_dropped_caption_keeps_its_pictures(encoders, tmp_path, monkeypatch, on_cpu, cache_text):
+    ours, _, _ = encoders
+    make_data(tmp_path)
+    config = mixed_config(tmp_path, caption_dropout_rate=1.0)
+    config['directory'][0]['caption_dropout_rate'] = 1.0
+    pipe = run_pipeline(ours, config, monkeypatch, cache_text_embeddings=cache_text)
+    assert pipe.drops_reference_captions
+    _, result = run_batches(pipe, config)
+    plain, edit = by_kind(result)
+    embeds = rows_by_name(edit, 'prompt_embeds')
+    for i, names in enumerate((['ref1', 'ref2'], ['ref1'])):
+        pictures = [mi.load_vision_picture(tmp_path / name / f'{i}.png') for name in names]
+        torch.testing.assert_close(embeds[f'{i}.png'].float(), pipe.encode_prompt(ours, '', pictures).float())
+    torch.testing.assert_close(plain['prompt_embeds'][0].float(), pipe.encode_prompt(ours, '').float())
+    assert set(plain['caption'] + edit['caption']) == {''}
+    assert not any(key.startswith('empty_') for batch in result for key in batch)
+
+
+def test_only_a_directory_with_references_gets_another_text_cache(encoders, tmp_path, monkeypatch):
+    ours, _, _ = encoders
+    make_data(tmp_path)
+    keys = []
+    monkeypatch.setattr(dataset_util.DirectoryDataset, 'cache_text_embeddings', lambda self, *args, **kwargs: (
+        setattr(self, 'uncond_dict', {}),
+        keys.append((self.control_path is not None, kwargs['text_encoder_key'], kwargs['identity']))))
+
+    def cached_keys(config):
+        keys.clear()
+        pipe = run_pipeline(ours, config, monkeypatch)
+        dataset_util.Dataset(config, pipe).cache_text_embeddings(None, 1)
+        return dict((is_edit, rest) for is_edit, *rest in keys)
+
+    alone = mixed_config(tmp_path)
+    del alone['directory'][1]
+    before = cached_keys(alone)[False]
+    mixed = cached_keys(mixed_config(tmp_path))
+    assert mixed[False] == before and all(key.endswith('|pictures-v1|147456') for key in mixed[True])
+    dropping = cached_keys(mixed_config(tmp_path, caption_dropout_rate=0.1))
+    assert dropping[False] == before and all(key.endswith('|pictures-v1|147456|empty-prompt') for key in dropping[True])
+
+
+def test_a_run_without_references_keeps_encoding_in_the_layer(tmp_path, encoders, monkeypatch):
+    make_data(tmp_path)
+    mixed = mixed_config(tmp_path)
+    alone = {**mixed, 'directory': mixed['directory'][:1]}
+    pipe = run_pipeline(encoders[0], alone, monkeypatch, cache_text_embeddings=False)
+    assert pipe.layer_encodes_text() and pipe.encodes_text_on_the_fly and pipe.get_text_encoders() == []
+    assert not encodes_text_in_loader(pipe) and not pipe.drops_reference_captions
+    # An eval dataset with references is enough to need the pictures.
+    pipe.prepare_for_datasets([alone, mixed])
+    assert not pipe.layer_encodes_text() and encodes_text_in_loader(pipe) and pipe.fp8_text_encoders() == []
+
+
+def test_the_number_of_references_is_checked(tmp_path):
+    pipe = bare_pipeline()
+    pipe.max_control_images = 2
+    directory = {'path': 'a', 'control_path': 'b', 'control_path_2': 'c', 'control_path_3': 'd'}
+    pipe.prepare_for_datasets([{'directory': [directory]}])
+    with pytest.raises(ValueError, match='a has 3 reference images .* max_reference_images is 2'):
+        pipe.model_specific_dataset_config_validation({'directory': [directory]})
+    del directory['control_path_3']
+    pipe.model_specific_dataset_config_validation({'directory': [directory]})
+    with pytest.raises(RuntimeError, match='prepare_for_datasets'):
+        bare_pipeline().model_specific_dataset_config_validation({'directory': [directory]})
+
+
+@pytest.mark.parametrize('value', [0, 21, 2.0, True, 'ten'])
+def test_max_reference_images_must_be_a_number_the_text_encoder_has_room_for(value, tmp_path):
+    with pytest.raises(ValueError, match='max_reference_images must be a whole number from 1 to 20'):
+        make_pipeline({'diffusers_path': str(diffusers_dir(tmp_path)), 'max_reference_images': value})
+
+
+def test_max_reference_images_sets_the_keys_and_warns_past_comfyuis_node(tmp_path, capsys):
+    root = str(diffusers_dir(tmp_path))
+    pipe = make_pipeline({'diffusers_path': root})
+    assert pipe.max_control_images == 10 and len(pipe.vae_latent_keys) == 11 and 'images at most' not in capsys.readouterr().out
+    pipe = make_pipeline({'diffusers_path': root, 'max_reference_images': 12})
+    assert pipe.max_control_images == 12 and pipe.vae_latent_keys[-1] == 'control_latents_12'
+    assert 'takes 10 images at most' in capsys.readouterr().out
+    with pytest.raises(ValueError, match='sample_reference_images must be a list of at most 1'):
+        make_pipeline({'diffusers_path': root, 'max_reference_images': 1, 'sample_reference_images': ['a', 'b']})
+
+
+@pytest.mark.parametrize('size', [(200, 100), (30, 30), (4000, 3000), (2000, 20)])
+def test_a_reference_is_scaled_to_the_targets_area_uncropped(tmp_path, size):
+    path = write_image(tmp_path / 'a.png', size)
+    pixels = mi.ImagePreprocess({}, support_video=False).preprocess_control(path, (512, 768, 1), 0)
+    _, height, width = pixels.shape
+    assert width % 16 == 0 and height % 16 == 0
+    scale = math.sqrt(512 * 768 / (size[0] * size[1]))
+    assert abs(width - size[0] * scale) <= 8 and abs(height - size[1] * scale) <= 8
+    assert pixels.min() >= 0 and pixels.max() <= 1 and torch.equal(pixels * 255, (pixels * 255).round())
+
+
+# The teacher and the metrics
+
+def mixed_micro_batches():
+    """Two steps' worth: a text-to-image batch with the teacher's label, then one with references."""
+    features = forward_inputs(seed=2)
+    target = torch.randn(2, 128, 3, 5, generator=torch.Generator().manual_seed(10))
+    references = mi.pack_references(latents_of([[(3, 5)], [(2, 4), (5, 2)]]))
+    return [(features, (target, features[1], torch.empty(0))), ((*features, *references), (target, torch.empty(0)))]
+
+
+def build_student(num_stages):
+    from test.test_moss_teacher_pipeline import _perturb
+    distill = cfg(loss_weight=1.0)
+    pipe, _ = distilling_pipeline(distill=distill, stages=num_stages)
+    _perturb(pipe)
+    return pipe, distill
+
+
+def _worker(rank, init_file, out_dir):
+    import os
+
+    import deepspeed
+
+    from utils.patches import apply_patches
+    from utils.pipeline import ManualPipelineModule
+    os.environ['LOCAL_RANK'] = str(rank)
+    deepspeed.init_distributed('gloo', auto_mpi_discovery=False, init_method=f'file://{init_file}', rank=rank,
+                               world_size=2, verbose=False)
+    apply_patches()
+    pipe, distill = build_student(2)
+    teacher = model_teacher.build_teacher(pipe, distill, torch.device('cpu'), place=False)
+    teacher.set_step(1)
+
+    def module(layers, loss_fn):
+        return ManualPipelineModule(layers=layers, num_stages=2, partition_method='uniform', loss_fn=loss_fn, dynamic_shape=True)
+
+    student = module(pipe.pipeline_model.layers, pipe.get_loss_fn())
+    params = [p for p in student.parameters() if p.requires_grad]
+    config = {'train_micro_batch_size_per_gpu': 2, 'gradient_accumulation_steps': 1, 'gradient_clipping': 0.0,
+              'steps_per_print': 10**9}
+    engine, *_ = deepspeed.initialize(model=student, model_parameters=params, optimizer=torch.optim.SGD(params, lr=0.0),
+                                      config=config)
+    engine._support_torch_style_backward = True
+    teacher_engine, *_ = deepspeed.initialize(model=module(teacher.layers, None), config=dict(config))
+    pipeline = model_teacher.TeacherPipeline(teacher, teacher_engine, hooks=model_teacher.label_hooks_for(pipe, True))
+    batches = mixed_micro_batches()
+    losses = []
+    for i in (0, 1, 0, 1, 1, 0):
+        engine.reset_activation_shape()
+        attached = pipeline.attach([batches[i]])
+        losses.append(engine.train_batch(iter(attached)).item())
+    with open(f'{out_dir}/{rank}.json', 'w') as f:
+        json.dump(losses, f)
+
+
+def test_two_stages_train_mixed_batches_with_a_teacher_as_one_stage_does(tmp_path):
+    pipe, _ = build_student(1)
+    loss_fn = pipe.get_loss_fn()
+    one = [loss_fn(pipe.pipeline_model(features), label).item() for features, label in mixed_micro_batches()]
+    assert one[0] != one[1]
+    mp.spawn(_worker, args=(str(tmp_path / 'init'), str(tmp_path)), nprocs=2)
+    for rank in range(2):
+        losses = json.loads((tmp_path / f'{rank}.json').read_text())
+        assert losses == pytest.approx([one[i] for i in (0, 1, 0, 1, 1, 0)], rel=1e-4)
+
+
+def test_a_reference_batch_has_no_teacher_term():
+    pipe, _ = build_student(1)
+    (_, plain), (features, label) = mixed_micro_batches()
+    prediction = pipe.pipeline_model(features)
+    assert torch.is_tensor(prediction)
+    loss = pipe.get_loss_fn()(prediction, label)
+    torch.testing.assert_close(loss, torch.nn.functional.mse_loss(prediction.float(), label[0]).to(loss.dtype), rtol=1e-5, atol=1e-6)
+    hooks = pipe.teacher_label_hooks()
+    velocity = [torch.zeros_like(label[0])]
+    assert len(hooks.inputs(features, label)) == 4
+    assert len(hooks.with_teacher(label, velocity)) == 2 and len(hooks.without_teacher(label)) == 2
+    assert len(hooks.with_teacher(plain, velocity)) == 4 and len(hooks.without_teacher(plain)) == 4
+
+
+def test_a_metric_is_averaged_over_the_batches_that_have_it():
+    metrics = StreamMetrics(['flow_loss', 'distill_loss', 'never'])
+    metrics.record({'flow_loss': torch.tensor(1.0), 'distill_loss': torch.tensor(4.0)})
+    metrics.record({'flow_loss': torch.tensor(3.0)})
+    assert metrics.reduce() == {'train/flow_loss': 2.0, 'train/distill_loss': 4.0}
+    assert metrics.reduce() == {}
+
+
+# Previews
+
+@pytest.mark.parametrize('settings', SAMPLE_CASES)
+def test_previews_with_references_match_comfyuis_forward(settings, monkeypatch):
+    from test import test_moss_image
+    reference = tiny_reference()
+    pipe = sampling_pipeline(reference, settings)
+    noise = torch.randn(1, 128, 3, 4, generator=torch.Generator().manual_seed(7))
+    plain = pipe.sample(w=64, h=48, noise=noise, decode=False)
+    references = latents_of([[(3, 5), (2, 4)]])
+    monkeypatch.setattr(pipe, 'encode_sample_references', lambda w, h, device: mi.pack_references(references))
+    runs = []
+    block = pipe.diffusion_model.layers[0]
+    forward = type(block).forward
+    monkeypatch.setattr(type(block), 'forward', lambda self, x, *args, **kwargs: (
+        runs.append(kwargs.get('kv_out') is not None), forward(self, x, *args, **kwargs))[1])
+    got = pipe.sample(w=64, h=48, noise=noise, decode=False)
+    # The references run through each block once in the whole sampling.
+    assert sum(runs) == len(pipe.diffusion_model.layers)
+    monkeypatch.undo()
+    monkeypatch.setattr(test_moss_image, 'reference_forward',
+                        lambda model, x, sigma, text, mask, transformer_options=None: comfy_forward(
+                            model, (x, sigma, text, mask), references, transformer_options, inference=True))
+    s = {**mi.SAMPLE_DEFAULTS, **settings}
+    with torch.no_grad():
+        expected = reference_loop(reference, noise, pipe.conds, pipe.unconds, 6, 5.0, s['sample_cfg'],
+                                  s['sample_uncond_skip_layers'], s['sample_slg_layers'], s['sample_slg_scale'],
+                                  s['sample_slg_start'], s['sample_slg_stop'])
+    torch.testing.assert_close(got, expected, rtol=1e-4, atol=1e-4)
+    assert not torch.allclose(got, plain, atol=1e-3)
+    assert pipe.layer_state.reference_cache is None and pipe.sample_reference_tokens == ()
+
+
+def test_the_preview_pictures_are_sized_to_the_image_to_make(tmp_path):
+    pipe = bare_pipeline({'sample_reference_images': [write_image(tmp_path / 'a.png', (200, 100)), write_image(tmp_path / 'b.png', (64, 64))]})
+    pipe.vae = types.SimpleNamespace(load_model_if_needed=lambda: None)
+    pipe.vae_encode = lambda pixels, vae: torch.nn.functional.avg_pool2d(pixels, 16).repeat(1, 43, 1, 1)[:, :128]
+    _, sizes = pipe.encode_sample_references(128, 128, torch.device('cpu'))
+    assert sizes.tolist() == [[[6, 11], [8, 8]]]
+    assert bare_pipeline().encode_sample_references(128, 128, torch.device('cpu')) == ()

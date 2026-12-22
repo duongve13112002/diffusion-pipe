@@ -255,10 +255,13 @@ class StreamMetrics:
         self.sums = None
 
     def record(self, values):
-        """Add one micro-batch: `values` maps every name to a number or a scalar tensor. Kept on the
-        values' device, so recording does not wait for the GPU."""
-        row = torch.stack([torch.as_tensor(values[name]).detach().double().reshape(()) for name in self.names])
-        row = torch.cat([row, row.new_ones(1)])
+        """Add one micro-batch: `values` maps names to a number or a scalar tensor. A name it lacks (the teacher's on a
+        batch with reference images) is averaged over the micro-batches that have it. Kept on the values' device, so
+        recording does not wait for the GPU."""
+        device = next((v.device for v in values.values() if torch.is_tensor(v)), None)
+        row = torch.stack([torch.as_tensor(values.get(name, 0.0), device=device).detach().double().reshape(())
+                           for name in self.names])
+        row = torch.cat([row, row.new_tensor([float(name in values) for name in self.names])])
         self.sums = row if self.sums is None else self.sums + row.to(self.sums.device)
 
     def reduce(self):
@@ -267,10 +270,10 @@ class StreamMetrics:
         totals, self.sums = self.sums, None
         if dist.is_available() and dist.is_initialized():
             device = torch.device('cuda', torch.cuda.current_device()) if torch.cuda.is_available() else 'cpu'
-            totals = (torch.zeros(len(self.names) + 1, dtype=torch.float64, device=device) if totals is None
+            totals = (torch.zeros(2 * len(self.names), dtype=torch.float64, device=device) if totals is None
                       else totals.to(device))
             dist.all_reduce(totals)
-        if totals is None or totals[-1] == 0:
+        if totals is None:
             return {}
-        count = float(totals[-1])
-        return {f'train/{name}': float(totals[i]) / count for i, name in enumerate(self.names)}
+        sums, counts = totals.tolist()[:len(self.names)], totals.tolist()[len(self.names):]
+        return {f'train/{name}': total / count for name, total, count in zip(self.names, sums, counts) if count}

@@ -1574,11 +1574,6 @@ def test_transformers_comfyui_cannot_run_are_refused(change, match):
         mi.comfy_unet_config({**config, **change})
 
 
-def test_control_datasets_are_refused():
-    with pytest.raises(NotImplementedError, match='control'):
-        bare_pipeline().model_specific_dataset_config_validation({'directory': [{'path': 'a', 'control_path': 'b'}]})
-
-
 LOCAL_VAE = Path('/home/user/moss-weights/Base/vae')
 
 

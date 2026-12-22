@@ -1,9 +1,6 @@
 """MOSS-Image with reference images (control_path, control_path_2, ...) against ComfyUI's own forward with
 ref_latents (index_timestep_zero_isolated, the node's `ai-toolkit` format), on CPU and tiny random models."""
 
-import copy
-import math
-
 import pytest
 import torch
 from torch.utils.checkpoint import checkpoint
@@ -11,9 +8,8 @@ from torch.utils.checkpoint import checkpoint
 import comfy.model_management
 
 from models import moss_image as mi
-from utils import fp8_training, stream_loss
-from test.test_moss_image import (Runner, assert_grad_close, bare_pipeline, forward_inputs, loaded_pipeline, reference_loop,
-                                  sampling_pipeline, split_run, text_batch, tiny_reference, trained_lora_pipeline)
+from test.test_moss_image import (assert_grad_close, forward_inputs, loaded_pipeline, split_run, text_batch, tiny_reference,
+                                  trained_lora_pipeline)
 from test.test_moss_image import single_process  # noqa: F401  (autouse here too)
 
 # Two samples of different text lengths with 1 and 3 references of different sizes.

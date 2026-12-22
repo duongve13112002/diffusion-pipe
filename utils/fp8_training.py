@@ -1044,9 +1044,12 @@ def prepare_teachers(model, teacher):
 def _layer_stack_linears(module):
     """The Linear layers inside a stack of identical layers (an nn.ModuleList of two or more modules of one
     class): the attention and MLP projections of a text encoder's layers, not its embeddings, its output
-    head or its final projection."""
+    head or its final projection. A part marked fp8_keep_dtype (MOSS-Image's vision tower) is left out."""
     names = []
+    kept = tuple(f'{name}.' for name, part in module.named_modules() if getattr(part, 'fp8_keep_dtype', False))
     for name, stack in module.named_modules():
+        if kept and f'{name}.'.startswith(kept):
+            continue
         if isinstance(stack, nn.ModuleList) and len(stack) >= 2 and len({type(m) for m in stack}) == 1:
             for child_name, child in stack.named_modules(prefix=name):
                 if isinstance(child, nn.Linear) and not isinstance(child, Fp8Linear) and child_name not in names:

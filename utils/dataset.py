@@ -244,6 +244,11 @@ def resolve_table_directory(directory_config, dataset_config):
     directory_config['_table_resolved'] = True
 
 
+def resolve_table_directories(dataset_config):
+    for directory_config in dataset_config.get('directory', []):
+        resolve_table_directory(directory_config, dataset_config)
+
+
 def check_control_columns(metadata_dataset, directory_dataset):
     """The metadata a directory loads must say what its config says about further reference images: a metadata cache
     from before control_path_2 was added (or removed), reused under --trust_cache, would train with the wrong number."""
@@ -1855,12 +1860,25 @@ class SizeBucketDataset:
                     # Tokenized from this string: rewrite a layout caption for this bucket.
                     caption = self._rewrite_layout(caption, entry['image_spec'])
 
+        # A model whose dropped caption keeps its reference images (MOSS-Image): the row holds its own empty caption's
+        # embeddings, empty_<key> next to <key>.
+        keeps_references = getattr(self.directory_dataset, 'keeps_references_on_caption_dropout', False)
         for ds, uncond_ds in zip(self.text_embedding_datasets, self.uncond_text_embeddings):
-            emb_dict = uncond_ds[0] if use_uncond else ds.get_text_embeddings(tuple(entry['image_spec']), caption_number)
+            if use_uncond and not keeps_references:
+                emb_dict = uncond_ds[0]
+            else:
+                emb_dict = ds.get_text_embeddings(tuple(entry['image_spec']), caption_number)
+            if keeps_references:
+                empty = {key.removeprefix('empty_'): value for key, value in emb_dict.items() if key.startswith('empty_')}
+                if use_uncond and not empty:
+                    raise RuntimeError(f"{self.path}: a caption is dropped and the cached text embeddings have none for the "
+                                       'empty caption with its reference images. Run once with --regenerate_cache.')
+                emb_dict = {key: empty.get(key, value) if use_uncond else value
+                            for key, value in emb_dict.items() if not key.startswith('empty_')}
             ret.update(emb_dict)
         ret['caption'] = caption
         if self.encode_text_in_loader:
-            if use_uncond:
+            if use_uncond and not keeps_references:
                 # As caching encodes the empty caption: not a video, no control image.
                 ret[IS_VIDEO_KEY], ret[CONTROL_FILE_KEY] = False, None
             else:
@@ -4042,9 +4060,8 @@ class Dataset:
         # restating the table; train passes nothing and gets the shipped defaults.
         self.batch_fill = resolve_batch_fill_config(
             dataset_config, batch_fill_defaults, batch_fill_overrides)
-        for directory_config in dataset_config.get('directory', []):
-            # Before the model's checks: they count a table's reference images by its control_path keys.
-            resolve_table_directory(directory_config, dataset_config)
+        # Before the model's checks: they count a table's reference images by its control_path keys.
+        resolve_table_directories(dataset_config)
         if not skip_dataset_validation:
             self.model.model_specific_dataset_config_validation(self.dataset_config)
             max_controls = getattr(self.model, 'max_control_images', 1)
@@ -4114,6 +4131,9 @@ class Dataset:
                 eval_dataset=not augment,
             )
             directory_dataset._tag_pool_owned = True
+            directory_dataset.keeps_references_on_caption_dropout = (
+                directory_dataset.control_path is not None
+                and getattr(model, 'keeps_references_on_caption_dropout', False))
             self.directory_datasets.append(directory_dataset)
         check_pooled_tag_balance(self.directory_datasets)
         if 'max_ar_crop' in dataset_config and not any(
@@ -4348,15 +4368,19 @@ class Dataset:
             text_encoder_key += f'|text_embedding_dtype={embedding_dtype}'
             text_encoder_identity += f'|text_embedding_dtype={embedding_dtype}'
         require_identity = getattr(self.model, 'text_encoder_requires_identity', lambda _i: False)(i)
+        # What only the embeddings of a directory with reference images depend on.
+        control_key = getattr(self.model, 'text_encoder_control_cache_key', lambda _i: '')(i)
+        control_key = f'|{control_key}' if control_key else ''
         for ds in self.directory_datasets:
+            suffix = control_key if getattr(ds, 'control_path', None) is not None else ''
             ds.cache_text_embeddings(
                 map_fn, i, regenerate_cache=regenerate_cache,
-                caching_batch_size=caching_batch_size, text_encoder_key=text_encoder_key,
+                caching_batch_size=caching_batch_size, text_encoder_key=text_encoder_key + suffix,
                 # Two different questions, so two calls. The fingerprint catches a change the
                 # cache must react to by rebuilding; the manifest only says whose contents
                 # these are. A model that keeps something out of its fingerprint, to avoid
                 # moving every existing install's cache path, can still declare it here.
-                identity=text_encoder_identity,
+                identity=text_encoder_identity + suffix,
                 require_identity=require_identity,
                 takes=takes, uncond=uncond,
             )
