@@ -234,13 +234,14 @@ def test_a_file_added_leaves_the_other_groups_known(tool):
 
 
 def test_it_runs_on_a_machine_without_a_gpu(tmp_path):
-    """By itself: conftest.py tells ComfyUI, for every other test, that there is no GPU."""
+    """By itself, without what conftest.py does to ComfyUI for the other tests and for the processes they start."""
     (tmp_path / 'data').mkdir()
     (tmp_path / 'data/a.png').write_bytes(picture())
     (tmp_path / 'data/b.png').write_bytes(half(picture()))
     (tmp_path / 'dataset.toml').write_text(toml.dumps({'directory': [{'path': str(tmp_path / 'data')}]}))
+    env = {key: value for key, value in os.environ.items() if key != 'PYTHONPATH'}
     done = subprocess.run([sys.executable, str(ROOT / 'tools/check_dataset.py'), '--config', 'dataset.toml', '--workers', '1'], cwd=tmp_path,
-                          env={**os.environ, 'CUDA_VISIBLE_DEVICES': ''}, capture_output=True, text=True, timeout=300)
+                          env={**env, 'CUDA_VISIBLE_DEVICES': ''}, capture_output=True, text=True, timeout=300)
     assert done.returncode == 1 and '2 files read, 1 broken' in done.stdout, done.stdout + done.stderr
     [line] = (tmp_path / 'broken.txt').read_text().splitlines()
     assert line.startswith(str(tmp_path / 'data/b.png') + '\t')
