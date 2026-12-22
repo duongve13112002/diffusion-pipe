@@ -336,7 +336,7 @@ class TestModelsAndCheckpointsCountedApart:
 
 def test_a_run_taken_back_to_an_earlier_checkpoint_keeps_what_it_saves(tmp_path, monkeypatch):
     monkeypatch.setattr(saver, 'is_main_process', lambda: True)
-    for name in ('step1000', 'step2000', 'step4000', 'step5000', 'epoch1', 'epoch2', 'epoch7', 'epoch8', 'global_step2000', 'step3²'):
+    for name in ('step1000', 'step2000', 'step4000', 'step5000', 'epoch1', 'epoch2', 'epoch4', 'epoch7', 'epoch8', 'global_step2000', 'step3²'):
         (tmp_path / name).mkdir()
     (tmp_path / 'latest').write_text('global_step2000')
     run = saver.Saver.__new__(saver.Saver)
@@ -348,7 +348,7 @@ def test_a_run_taken_back_to_an_earlier_checkpoint_keeps_what_it_saves(tmp_path,
     (tmp_path / 'epoch3').mkdir()
     run.train_dataloader = type('Loader', (), {'epoch': 4})
     run.prune(2500)
-    assert kept('step') == [2000, 2500, 4000, 5000] and kept('epoch') == [2, 3, 7, 8]
+    assert kept('step') == [2000, 2500, 4000, 5000] and kept('epoch') == [2, 3, 4, 7, 8]
     # Once the run has passed them they are its past.
     (tmp_path / 'step5500').mkdir()
     run.prune(5500)

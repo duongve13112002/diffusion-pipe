@@ -444,7 +444,7 @@ def one_rank(tmp_path, samples=2, ema=None, **table):
     previews.vae = Vae()
     grid = types.SimpleNamespace(get_data_parallel_rank=lambda: 0, get_data_parallel_world_size=lambda: 1,
                                  get_data_parallel_group=lambda: None)
-    engine = types.SimpleNamespace(grid=grid, num_stages=1, module=network, device=torch.device('cpu'))
+    engine = types.SimpleNamespace(grid=grid, num_stages=1, module=network, device=torch.device('cpu:0'))
     board = Board()
     previews.start(engine, network, ema, tmp_path, tb_writer=board)
     return types.SimpleNamespace(previews=previews, model=model, network=network, vae=previews.vae, board=board, folder=tmp_path / 'previews')
@@ -477,7 +477,11 @@ def test_the_vae_stays_where_the_data_loader_uses_it(tmp_path):
     run = one_rank(tmp_path)
     run.previews.vae_in_loader = True
     run.previews.make(2)
-    assert run.vae.where == str(torch.device('cpu')) and run.vae.seen
+    assert run.vae.where == 'cpu:0' and run.vae.seen
+    # Also after a decode that had to go to the CPU.
+    run.vae.fails = lambda vae: out_of_memory(vae) if vae.where == 'cpu:0' else None
+    run.previews.make(4)
+    assert run.vae.seen[-1] == ('cpu', False) and run.vae.where == 'cpu:0'
 
 
 def test_one_sample_that_fails_does_not_stop_the_others_or_the_training(tmp_path, capsys):
@@ -534,12 +538,12 @@ def test_an_image_too_large_for_the_gpu_is_decoded_in_tiles_and_then_on_the_cpu(
     run = one_rank(tmp_path, samples=1)
     run.vae.fails = lambda vae: out_of_memory(vae) if not vae.tiled else None
     run.previews.make(2)
-    assert run.vae.seen == [('cpu', False), ('cpu', True)] and not run.vae.tiled and (run.folder / 'step2/00.png').exists()
+    assert run.vae.seen == [('cpu:0', False), ('cpu:0', True)] and not run.vae.tiled and (run.folder / 'step2/00.png').exists()
 
     run.vae.seen.clear()
     run.vae.fails = lambda vae: out_of_memory(vae) if len(vae.seen) < 3 else None
     run.previews.make(4)
-    assert [tiled for _, tiled in run.vae.seen] == [False, True, False] and (run.folder / 'step4/00.png').exists()
+    assert run.vae.seen == [('cpu:0', False), ('cpu:0', True), ('cpu', False)] and (run.folder / 'step4/00.png').exists()
 
 
 def test_a_tiled_decode_that_fails_is_followed_by_the_cpu(tmp_path):
@@ -581,6 +585,28 @@ def test_replicas_share_the_samples_out(tmp_path):
     assert previews._mine() == [0, 1, 2, 3, 4]
 
 
+def test_with_zero3_only_the_first_replica_decodes_and_saves(tmp_path):
+    run = one_rank(tmp_path)
+    run.previews.together, run.previews.replica = True, 1
+    run.previews.make(2)
+    # It took its part in every forward.
+    assert len(run.network.modes) == 6 and run.vae.seen == [] and not (run.folder / 'step2').exists()
+
+
+def test_an_fp8_run_samples_without_its_fp8_casts(tmp_path, monkeypatch):
+    run, inside = one_rank(tmp_path, samples=1), []
+
+    @contextlib.contextmanager
+    def disabled():
+        inside.append('off')
+        yield
+        inside.append('on')
+    monkeypatch.setattr(preview.fp8_training, 'disabled', disabled)
+    run.network.fails = lambda call: inside.append(call)
+    run.previews.make(2)
+    assert inside == ['off', 1, 2, 3, 'on']
+
+
 def test_an_image_that_fits_nowhere_is_a_warning(tmp_path, capsys):
     run = one_rank(tmp_path, samples=1)
     run.vae.fails = out_of_memory
@@ -597,8 +623,11 @@ def test_a_vae_that_overflows_is_replaced_by_an_fp32_one(tmp_path, capsys):
         return good
     run.model.load_vae = load_vae
     run.vae.decode = lambda x: x * float('nan')
+    run.previews.vae_in_loader = True
     run.previews.make(2)
     assert asked == [torch.float32] and len(good.seen) == 2 and (run.folder / 'step2/01.png').exists()
+    # The loader keeps its own on the GPU; the new one is only for the previews.
+    assert run.vae.where == 'cpu:0' and good.where == 'cpu'
     good.decode = lambda x: x / 0 * 0
     run.previews.make(4)
     assert len(asked) == 1 and 'the VAE gave NaN or inf' in capsys.readouterr().out

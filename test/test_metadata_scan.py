@@ -184,10 +184,10 @@ def test_a_volume_error_on_an_entry_is_raised_not_read_as_no_file():
     --trust_cache would then keep; a symlink loop or a vanished target is "not a file", as for
     Path.is_file()."""
     for error in (errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP):
-        assert dataset_module._is_file(_Entry(error)) is False
+        assert dataset_module.is_file(_Entry(error)) is False
     for error in (errno.EIO, errno.ESTALE, errno.EACCES):
         with pytest.raises(OSError):
-            dataset_module._is_file(_Entry(error))
+            dataset_module.is_file(_Entry(error))
 
 
 def test_a_caption_found_only_by_a_filesystem_that_ignores_case(tmp_path, monkeypatch):

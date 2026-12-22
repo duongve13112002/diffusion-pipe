@@ -1,4 +1,5 @@
 from contextlib import contextmanager, nullcontext
+import errno
 import gc
 import time
 import math
@@ -454,3 +455,15 @@ def all_ok(error):
         if error is not None:
             raise RuntimeError('; '.join(failed)) from error
         raise RuntimeError('; '.join(failed))
+
+
+def is_file(entry):
+    """Path.is_file() for an os.scandir entry, without a stat unless the entry is a symlink."""
+    try:
+        return entry.is_file()
+    except OSError as e:
+        # The errors Path.is_file() reads as "not a file" (ELOOP: a symlink loop). Anything else,
+        # a stale handle or an I/O error on the volume, must not silently drop the file.
+        if e.errno in (errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP):
+            return False
+        raise

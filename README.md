@@ -1011,7 +1011,8 @@ is the way to see them all before a large run.
 What was in order is remembered in `broken.txt.progress`: a check that was stopped, or one after the broken files were
 replaced, reads the rest only (`--recheck` reads everything). On several machines give each `--shard 0/4`, `--shard 1/4`,
 ...: each writes its own `broken.txt.0of4`. The disk sets the pace, so raise `--workers` on network storage. An I/O error of the
-volume is waited out and then stops the check: it says nothing about the file.
+volume is waited out and then stops the check: it says nothing about the file. A worker process that dies (a decoder that
+crashes, or no memory left with many workers) does not stop it: what it was reading is read again alone, and the file it dies of is listed.
 
 ### VAE precision and latent cache dtype
 

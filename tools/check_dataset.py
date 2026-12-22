@@ -15,12 +15,14 @@ replaced, only reads the rest. --recheck forgets it. For several machines, give 
 """
 
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import multiprocessing
 import os
 import sys
 import tarfile
+from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -31,7 +33,7 @@ from tqdm import tqdm
 
 from utils import broken_media, table_source
 from utils.captions import NON_MEDIA_SUFFIXES
-from utils.common import VIDEO_EXTENSIONS, write_atomic
+from utils.common import VIDEO_EXTENSIONS, is_file, write_atomic
 
 FILES_PER_UNIT = 256
 # A video whose container promises more frames than this share of what decodes is one whose download broke off. Headers
@@ -155,9 +157,8 @@ def file_units(directory, names):
 
 
 def media_in(directory):
-    from utils.dataset import _is_file
     with os.scandir(directory) as entries:
-        return [entry.name for entry in entries if _is_file(entry) and Path(entry.name).suffix not in NON_MEDIA_SUFFIXES]
+        return [entry.name for entry in entries if is_file(entry) and Path(entry.name).suffix not in NON_MEDIA_SUFFIXES]
 
 
 def conversation_images(directory):
@@ -244,6 +245,54 @@ def unit_size(unit):
     return 0
 
 
+def readers(count):
+    # A fresh interpreter for each: listing the dataset leaves threads and open tables behind.
+    return concurrent.futures.ProcessPoolExecutor(count, mp_context=multiprocessing.get_context('spawn'))
+
+
+def read_units(units, workers, check=check_unit):
+    """(key, (files read, broken)) of every unit, as they are done. A process that dies (a decoder that crashes, the kernel's
+    out-of-memory killer) takes the pool with it: what was being read is then read again, one group at a time."""
+    left = dict(units)
+    while left:
+        reading = {}
+        with readers(workers) as pool:
+            waiting = iter(list(left.items()))
+            try:
+                while True:
+                    # No more than the workers can read now, so that few are in doubt when one dies.
+                    while len(reading) < workers and (item := next(waiting, None)) is not None:
+                        reading[pool.submit(check, item[1])] = item[0]
+                    if not reading:
+                        break
+                    for future in concurrent.futures.wait(reading, return_when=concurrent.futures.FIRST_COMPLETED).done:
+                        result = future.result()
+                        key = reading.pop(future)
+                        del left[key]
+                        yield key, result
+            except BrokenProcessPool:
+                print(f'WARNING: a process that reads files died (out of memory, or a crash in a decoder). The {len(reading)} '
+                      'groups being read are read again, one at a time.', flush=True)
+        for key in reading.values():
+            yield key, read_alone(left.pop(key), check)
+
+
+def read_alone(unit, check):
+    """check(unit) in a process of its own; the file it dies of is found by halving the group."""
+    with readers(1) as pool:
+        try:
+            return pool.submit(check, unit).result()
+        except BrokenProcessPool:
+            pass
+    kind, where, detail = unit
+    if kind == 'files' and len(detail) > 1:
+        middle = len(detail) // 2
+        parts = [read_alone((kind, where, part), check) for part in (detail[:middle], detail[middle:])]
+        return sum(count for count, _ in parts), [found for _, broken in parts for found in broken]
+    name = os.path.join(where, detail[0]) if kind == 'files' else where + (f': row group {detail[0]}' if kind == 'table' else '')
+    return unit_size(unit), [(name, 'the process that read it died (a crash in the decoder, or out of memory)')]
+
+
 def parse_shard(value):
     try:
         index, count = map(int, value.split('/'))
@@ -276,11 +325,9 @@ def main(argv=None):
 
     broken, files = [], 0
     output.parent.mkdir(parents=True, exist_ok=True)
-    # A fresh interpreter per worker: the listing above leaves threads and open tables behind.
-    with multiprocessing.get_context('spawn').Pool(max(args.workers, 1)) as pool, \
-            open(progress, 'w' if args.recheck else 'a') as done, \
+    with open(progress, 'w' if args.recheck else 'a') as done, \
             tqdm(total=sum(map(unit_size, left.values())), unit='file', smoothing=0.05) as bar:
-        for key, (read, found) in pool.imap_unordered(_check_keyed, left.items()):
+        for key, (read, found) in read_units(left, max(args.workers, 1)):
             files += read
             bar.update(read)
             for name, reason in found:
@@ -293,11 +340,6 @@ def main(argv=None):
     write_atomic(output, ''.join(line + '\n' for line in lines).encode('utf-8', 'surrogateescape'))
     print(f'{files} files read, {len(lines)} broken: {output}' if lines else f'{files} files read, none is broken')
     return 1 if lines else 0
-
-
-def _check_keyed(item):
-    key, unit = item
-    return key, check_unit(unit)
 
 
 if __name__ == '__main__':

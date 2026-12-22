@@ -11,7 +11,6 @@ from queue import Empty
 from datetime import timedelta
 import json
 import contextlib
-import errno
 import shutil
 import socket
 import tarfile
@@ -42,7 +41,7 @@ from comfy_api.latest import InputImpl
 from utils import startup_timing
 from utils import stop_signal
 from utils.broken_media import MAX_BROKEN_IN_A_ROW, BrokenMedia, read_or_find_broken
-from utils.common import all_ok, fsync_dir, is_main_process, VIDEO_EXTENSIONS, round_to_nearest_multiple, warn_ignored
+from utils.common import all_ok, fsync_dir, is_file, is_main_process, VIDEO_EXTENSIONS, round_to_nearest_multiple, warn_ignored
 from utils.cache import Cache
 from utils.embedding_dtype import check_text_embedding_dtype, encode_results
 from utils.cache_profiles import (align_legacy_metadata, IndexedTextEmbeddingDataset, RowsByImage, open_prefix_cache,
@@ -127,18 +126,6 @@ def _rows_in_threads(row_fn, threads):
     return fn
 
 
-def _is_file(entry):
-    """Path.is_file() for an os.scandir entry, without a stat unless the entry is a symlink."""
-    try:
-        return entry.is_file()
-    except OSError as e:
-        # The errors Path.is_file() reads as "not a file" (ELOOP: a symlink loop). Anything else,
-        # a stale handle or an I/O error on the volume, must not silently drop the file.
-        if e.errno in (errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP):
-            return False
-        raise
-
-
 # {(pid, key): Lock}. Keyed by pid: a forked map worker must not wait on a lock some thread of
 # its parent held at the fork. dict.setdefault is atomic, so threads agree on one lock.
 _process_locks = {}
@@ -166,7 +153,7 @@ def _files_by_stem(directory):
     """{stem: path} of the files in directory, a later file of a stem replacing an earlier one,
     in the order Path.glob('*') lists them."""
     with os.scandir(directory) as entries:
-        return {Path(entry.name).stem: directory / entry.name for entry in entries if _is_file(entry)}
+        return {Path(entry.name).stem: directory / entry.name for entry in entries if is_file(entry)}
 
 
 ABSENT_CONTROL = ''  # in control_extra_file: this sample has no file for that control_path_N (allow_missing_controls)
@@ -3532,7 +3519,7 @@ class DirectoryDataset:
                     for entry in entries:
                         if entry.name.endswith('.txt'):
                             caption_names[entry.name] = entry.is_symlink()
-                        if _is_file(entry) and Path(entry.name).suffix not in NON_MEDIA_SUFFIXES:
+                        if is_file(entry) and Path(entry.name).suffix not in NON_MEDIA_SUFFIXES:
                             files.append(self.path / entry.name)
                 # deterministic order
                 files.sort()

@@ -1,6 +1,9 @@
 import importlib.util
 import io
 import json
+import os
+import signal
+import subprocess
 import sys
 import tarfile
 from pathlib import Path
@@ -228,3 +231,41 @@ def test_a_file_added_leaves_the_other_groups_known(tool):
     before = {tool.unit_key(unit) for unit in tool.file_units('/d', names)}
     after = {tool.unit_key(unit) for unit in tool.file_units('/d', [*names, 'new.png'])}
     assert len(before) == 4 and len(before & after) == 3
+
+
+def test_it_runs_on_a_machine_without_a_gpu(tmp_path):
+    """By itself: conftest.py tells ComfyUI, for every other test, that there is no GPU."""
+    (tmp_path / 'data').mkdir()
+    (tmp_path / 'data/a.png').write_bytes(picture())
+    (tmp_path / 'data/b.png').write_bytes(half(picture()))
+    (tmp_path / 'dataset.toml').write_text(toml.dumps({'directory': [{'path': str(tmp_path / 'data')}]}))
+    done = subprocess.run([sys.executable, str(ROOT / 'tools/check_dataset.py'), '--config', 'dataset.toml', '--workers', '1'], cwd=tmp_path,
+                          env={**os.environ, 'CUDA_VISIBLE_DEVICES': ''}, capture_output=True, text=True, timeout=300)
+    assert done.returncode == 1 and '2 files read, 1 broken' in done.stdout, done.stdout + done.stderr
+    [line] = (tmp_path / 'broken.txt').read_text().splitlines()
+    assert line.startswith(str(tmp_path / 'data/b.png') + '\t')
+
+
+def dies_of_some(unit):
+    """check_unit of a decoder that crashes; at top level for the worker processes."""
+    kind, where, detail = unit
+    if kind == 'files' and 'crash' in detail or where == 'crash.tar':
+        os.kill(os.getpid(), signal.SIGKILL)
+    if kind == 'files' and 'once' in detail and not os.path.exists(os.path.join(where, 'died')):
+        Path(where, 'died').touch()
+        os.kill(os.getpid(), signal.SIGKILL)
+    return len(detail or ()), [(name, 'bad') for name in detail or () if name == 'bad']
+
+
+def test_a_process_that_dies_does_not_stop_the_check_and_names_its_file(tool, tmp_path, capsys):
+    where = str(tmp_path)
+    units = {'a': ('files', where, ['1', 'bad', 'crash', '2', '3']), 'b': ('files', where, ['4', 'once']), 'c': ('tar', 'crash.tar', None),
+             **{str(n): ('files', where, [str(n)]) for n in range(10, 14)}}
+    results = list(tool.read_units(units, 2, dies_of_some))
+    assert sorted(key for key, _ in results) == sorted(units)
+    results = dict(results)
+    died = 'the process that read it died (a crash in the decoder, or out of memory)'
+    assert results['a'] == (5, [('bad', 'bad'), (str(tmp_path / 'crash'), died)])
+    # Killed for its memory perhaps: it reads well alone.
+    assert results['b'] == (2, []) and results['c'] == (0, [('crash.tar', died)]) and results['13'] == (1, [])
+    assert 'WARNING: a process that reads files died' in capsys.readouterr().out
