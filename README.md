@@ -23,6 +23,9 @@ Models supported: SDXL, Flux, LTX-Video, HunyuanVideo (t2v), Cosmos, Lumina Imag
   - Evaluation with captions encoded per batch encodes each batch once instead of once per timestep quantile.
   - `control_path` (or a table with reference images) for a model that is trained without control / reference images stops the run at start-up with a message naming the directory, instead of an unrelated error while caching. Models that take them: `flux` (Kontext), `flux2`, `qwen_image` (Edit) with one image per sample; `ideogram46`, `beers`, `p_h3_image`, `minimax_h3_image`, `moss_image` with several.
   - `[teacher] references = true` (MOSS-Image, default `false`): the distillation term also acts on batches with reference images, and the teacher sees them. For a teacher that was itself trained with references. Other models' teachers always see them.
+  - A picture or video that opens but cannot be decoded (a download that broke off) no longer stops a run with `cache_latents = false`, or one of a model that reads its media while training: another sample of the same size bucket takes its place, and a warning names the file. It used to stop the run without the name, and again at the same batch after every resume. I/O errors of the volume are waited out and tried again, then stop the run. The caching run still stops at such a file, now with its name.
+  - A run with both kinds of batches (with and without reference images) logs `train/loss_avg_reference` and `train/loss_avg_no_reference` next to `train/loss_avg`.
+  - Fixed: `cache_latents = false` with `pipeline_stages > 1` and masks for only some images of a directory failed on the last stage (`KeyError: '_vae_audio'`).
   - `tools/tag_balance_report.py` reads `table = '...'` directories, and reports only the directories with `tag_balance = true` when some have it. The MOSS-Image example for 15M images turns `tag_balance` on for its anime directory.
 - 2026-12-14
   - ZeRO-2 and ZeRO-3 (`[zero] stage = 2` or `3`, with `pipeline_stages = 1`): DeepSpeed shards the gradients and the optimizer state (stage 2) and the weights too (stage 3) across the data-parallel GPUs, for every model that trains through `train.py`, with a LoRA / LoKr / DoRA or any other adapter, or a full fine-tune, `[fp8_training]`, activation checkpointing, EMA, evaluation, `[teacher]` distillation, and on one GPU, several GPUs and several nodes. The gradients are reduced in the trained weights' dtype and the optimizer steps float32 master copies. Needs an elementwise optimizer (`adamw`, `adamw_optimi`, `sgd`, `adamw8bit`, `adamw8bitkahan`, `Lion`); `pipeline_stages`, `gradient_release`, `blocks_to_swap`, `skip_nonfinite_steps`, `[outlier_decay]`, `weight_decay_target`, OPLoRA, `--nan_check` and, with stage 3, a GPU EMA are ignored with a warning; float16 compute (`loss_scale`), optimizers that need whole parameters, and with stage 3 a float8 base or trained parameters of different dtypes are refused (stage 2 takes both). The exported models and adapters are the same files as without ZeRO; a training checkpoint is DeepSpeed's ZeRO checkpoint and resumes only in the same mode and stage and on the same number of GPUs (stage 2 also on another number, with `--reset_optimizer`). `tools/zero_smoke_test.py` checks it on your GPUs in a few minutes without any model or dataset. Tested on the CPU with real gloo process groups; not run on a GPU. See [docs/training-options.md](docs/training-options.md#zero-2-and-zero-3) and `examples/main_example.toml`.
@@ -438,6 +441,9 @@ Every `logging_steps` steps Tensorboard (and wandb) get, besides `train/loss`, t
   loss depends more on the timesteps and noise it drew than on the weights, so it jumps around; the average is
   the one to read for whether the loss is still going down. `train/epoch_loss`, logged at the end of each epoch,
   is the average over the epoch. The checkpoint carries both, so a resumed run goes on with them.
+- `train/loss_avg_reference` and `train/loss_avg_no_reference`: the same average for the steps with reference (control)
+  images and for those without, each over its own last `loss_average_steps` steps. Only in a run that has both. The two
+  losses are not on one level, so `train/loss_avg` also moves with the mix of the steps.
 - `train/step_time` and `train/samples_per_sec`: the wall-clock seconds of the whole step (reading the batches, the
   `[teacher]`'s forward, the student's step) and the samples per second they make. DeepSpeed's own `steps: ... iter
   time (s) ... samples/sec` line times only `train_batch`: with a `[teacher]` on a pipeline it leaves the teacher's
@@ -877,6 +883,9 @@ when the buckets or the VAE change.
 - **Sampling variance.** The VAEs of Chroma, Flux, HiDream, Lumina-2, OmniGen2, SD3, SDXL and
   Hunyuan Video draw a sample of the latent distribution: encoded on the fly, each pass sees a new
   sample instead of the one the cache froze (and the eval loss is a little noisier).
+- **Broken files.** The scan at start-up reads the header of a picture only. One that turns out to be cut off when a batch
+  wants it is replaced by the next sample of its size bucket (with a mask only if the first had one, so that every
+  pipeline stage picks the same), and a warning names it once per DataLoader worker. 16 in a row stop the run.
 - `use_cached_latents_only` is ignored with a warning (there is no cache); `--cache_only` still
   caches the text embeddings and the metadata; `--cache_status` reports no latent cache.
 

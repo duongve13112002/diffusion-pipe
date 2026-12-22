@@ -85,15 +85,25 @@ class LossAverage:
         self.recent = deque(maxlen=window)
         self.epoch_sum = 0.0
         self.epoch_steps = 0
+        self.by_kind = {}
 
-    def add(self, loss):
+    def add(self, loss, kind=None):
+        """`kind`: which kind of batch the step had, in a run with several (PipelineDataLoader.kind). Each kind has an
+        average of its own, over its last `window` steps: their losses are not on one level, and the common average
+        moves with the mix as much as with the training. Only the ranks that load batches know the kind."""
         self.recent.append(loss)
+        if kind is not None:
+            self.by_kind.setdefault(kind, deque(maxlen=self.recent.maxlen)).append(loss)
         self.epoch_sum += loss
         self.epoch_steps += 1
 
     def average(self):
         # Empty when every step so far was skipped by the non-finite step guard.
         return sum(self.recent) / len(self.recent) if self.recent else float('nan')
+
+    def averages_by_kind(self):
+        """{'train/loss_avg_<kind>': average}, empty in a run with one kind of batch."""
+        return {f'train/loss_avg_{kind}': sum(losses) / len(losses) for kind, losses in sorted(self.by_kind.items())}
 
     def end_epoch(self):
         average = self.epoch_sum / self.epoch_steps if self.epoch_steps else float('nan')
@@ -102,10 +112,14 @@ class LossAverage:
         return average
 
     def state_dict(self):
-        return {'recent': list(self.recent), 'epoch_sum': self.epoch_sum, 'epoch_steps': self.epoch_steps}
+        return {'recent': list(self.recent), 'epoch_sum': self.epoch_sum, 'epoch_steps': self.epoch_steps,
+                'by_kind': {kind: list(losses) for kind, losses in self.by_kind.items()}}
 
     def load_state_dict(self, state):
         # With a smaller window than the run had, the newest losses.
         self.recent = deque(state['recent'], maxlen=self.recent.maxlen)
+        # A checkpoint from before the averages by kind has none.
+        self.by_kind = {kind: deque(losses, maxlen=self.recent.maxlen)
+                        for kind, losses in state.get('by_kind', {}).items()}
         self.epoch_sum = state['epoch_sum']
         self.epoch_steps = state['epoch_steps']

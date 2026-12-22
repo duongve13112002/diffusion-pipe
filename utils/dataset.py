@@ -40,6 +40,7 @@ from tqdm import tqdm
 from comfy_api.latest import InputImpl
 
 from utils import startup_timing
+from utils.broken_media import MAX_BROKEN_IN_A_ROW, BrokenMedia, read_or_find_broken
 from utils.common import all_ok, fsync_dir, is_main_process, VIDEO_EXTENSIONS, round_to_nearest_multiple, warn_ignored
 from utils.cache import Cache
 from utils.embedding_dtype import check_text_embedding_dtype, encode_results
@@ -1230,6 +1231,15 @@ def collapse_to_one_entry_per_image(iteration_order_list):
     return list(by_image.values())
 
 
+def media_files(row):
+    """Every file a metadata row is made of, as (tar, table or None, member) pairs."""
+    files = [tuple(row['image_spec'])]
+    for file in (row.get('mask_file'), row.get('control_file'), *(row.get('control_extra_file') or ())):
+        if file and file != ABSENT_CONTROL:
+            files.append((None, file))
+    return files
+
+
 class OnTheFlyMediaDataset:
     """Stands in for a latent cache when the media is read at __getitem__ time.
 
@@ -1297,10 +1307,17 @@ class OnTheFlyMediaDataset:
         digest = hashlib.md5(repr((tuple(image_spec), self.epoch, int(draw))).encode()).digest()
         return random.Random(int.from_bytes(digest[:8], 'little'))
 
+    def has_mask(self, idx):
+        return bool(self.metadata_dataset[int(idx)]['mask_file'])
+
     def sample(self, idx, draw):
         """Metadata row idx. `draw` is which draw of the epoch it is (an image drawn twice, as with
-        num_repeats or several captions, is cropped and flipped differently each time)."""
+        num_repeats or several captions, is cropped and flipped differently each time). BrokenMedia when one of its
+        files cannot be decoded."""
         row = self.metadata_dataset[int(idx)]
+        return read_or_find_broken(lambda: self._sample(idx, draw, row), media_files(row))
+
+    def _sample(self, idx, draw, row):
         if not self.pixels_needed and self.encode_fn is None and not row['mask_file']:
             # Nothing of this sample is read here but its caption: the latents come from another stage.
             return {PIXELS_KEY: torch.zeros(1, dtype=torch.uint8), 'mask': None,
@@ -1324,6 +1341,10 @@ class OnTheFlyMediaDataset:
         flip = rng is not None and self.random_flip and rng.random() < 0.5
         out = {PIXELS_KEY: self._ship(tensor, flip), 'mask': mask if mask is None or not flip else mask.flip(-1),
                'image_spec': row['image_spec'], 'caption': row['caption']}
+        if not self.pixels_needed and self.encode_fn is None:
+            # The mask is all this stage needs of the sample, which has the same keys as one without a mask (above).
+            out[PIXELS_KEY] = torch.zeros(1, dtype=torch.uint8)
+            return out
         if control is not None:
             out[CONTROL_KEY] = ([None if c is None else self._ship(c, flip) for c in control] if isinstance(control, list)
                                 else self._ship(control, flip))
@@ -1786,14 +1807,50 @@ class SizeBucketDataset:
         if isinstance(latent_dataset, OnTheFlyMediaDataset):
             latent_dataset.set_epoch(epoch)
 
+    def _read_media(self, idx, draw):
+        """The iteration-order entry at idx and its media, decoded now. An entry with a file that cannot be decoded gives
+        its place to the next one, which every pipeline stage picks alike: it depends on the files alone, and it has a
+        mask only if the first one had (the last stage of a pipeline decodes nothing but the samples with a mask)."""
+        media = self.latent_dataset
+        known = self.__dict__.setdefault('_broken_rows', {})
+        masked = None
+        found = 0
+        for step in range(len(self.iteration_order)):
+            entry = self.iteration_order[(idx + step) % len(self.iteration_order)]
+            row = entry['latents_idx']
+            if row in known:
+                # Broken when it was last drawn: the substitute follows its mask as it did then.
+                masked = media.has_mask(row) if masked is None else masked
+                continue
+            if masked is not None and media.has_mask(row) != masked:
+                continue
+            try:
+                return entry, media.sample(row, draw)
+            except BrokenMedia as broken:
+                known[row] = broken
+                found += 1
+                if masked is None:
+                    masked = media.has_mask(row)
+                print(f'WARNING: {broken}. It cannot be decoded, so another sample takes its place. Replace or remove the '
+                      'file.', flush=True)
+                if found == MAX_BROKEN_IN_A_ROW:
+                    raise RuntimeError(f'{found} samples in a row have a file that cannot be decoded, the last one '
+                                       f'{broken}. Is the directory still there?') from broken
+        raise RuntimeError(f'{self.path}: no sample of the size bucket {self.size_bucket} can be decoded'
+                           + (f', the last one tried was {list(known.values())[-1]}' if known else ''))
+
+    @property
+    def has_references(self):
+        return 'control_file' in self.metadata_dataset.column_names
+
     def __getitem__(self, idx):
         draw = idx
         idx = idx % len(self.iteration_order)
-        entry = self.iteration_order[idx]
 
         if isinstance(self.latent_dataset, OnTheFlyMediaDataset):
-            ret = self.latent_dataset.sample(entry['latents_idx'], draw)
+            entry, ret = self._read_media(idx, draw)
         else:
+            entry = self.iteration_order[idx]
             ret = self.latent_dataset[entry['latents_idx']]
 
         if self.caption_sampling == 'random_per_epoch':
@@ -1972,6 +2029,10 @@ class ConcatenatedBatchedDataset:
             self.sample_weights = np.ones(len(self.iteration_order), dtype=np.float32)
         self.batch_size = self.global_batch_size // self.data_parallel_world_size
         self.post_init_called = True
+
+    @property
+    def has_references(self):
+        return getattr(self.datasets[0], 'has_references', False)
 
     def __len__(self):
         assert self.post_init_called
@@ -4270,6 +4331,14 @@ class Dataset:
     def set_eval_quantile(self, quantile):
         self.eval_quantile = quantile
 
+    def has_both_kinds(self):
+        """Whether some batches have reference (control) images and others none."""
+        return len({bucket.has_references for bucket in self.buckets}) == 2
+
+    def batch_kind(self, idx):
+        """'reference' or 'no_reference': what the batch at idx is made of. One batch is one kind (see post_init)."""
+        return 'reference' if self.buckets[self.iteration_order[idx][0]].has_references else 'no_reference'
+
     def __len__(self):
         assert self.post_init_called
         return len(self.iteration_order)
@@ -4560,6 +4629,14 @@ def _cache_stage(datasets, queue, preprocess_media_file_fn, num_text_encoders, r
     preprocess_control = getattr(preprocess_media_file_fn, 'preprocess_control', None)
     own_size_controls = preprocess_control is not None
 
+    def decoded(read, files):
+        try:
+            return read_or_find_broken(read, files)
+        except BrokenMedia as broken:
+            # A plain message: this exception crosses processes.
+            raise RuntimeError(f'{broken}. Replace or remove the file and start again: what is cached already is '
+                               'kept.') from None
+
     def latents_map_fn(example, rank):
         is_edit_dataset = ('control_file' in example)
         first_size_bucket = example['size_bucket'][0]
@@ -4571,7 +4648,9 @@ def _cache_stage(datasets, queue, preprocess_media_file_fn, num_text_encoders, r
             zip(example['image_spec'], example['mask_file'], example['size_bucket'], example['caption'])
         ):
             assert size_bucket == first_size_bucket
-            items = preprocess_media_file_fn(image_spec, mask_path, size_bucket)
+            files = media_files({key: example[key][i] for key in ('image_spec', 'mask_file', 'control_file',
+                                                                  'control_extra_file') if key in example})
+            items = decoded(lambda: preprocess_media_file_fn(image_spec, mask_path, size_bucket), files)
             tensors_and_masks.extend(items)
             image_specs.extend([image_spec] * len(items))
             captions.extend([caption] * len(items))
@@ -4583,10 +4662,12 @@ def _cache_stage(datasets, queue, preprocess_media_file_fn, num_text_encoders, r
                 if own_size_controls:
                     # The model sizes each reference itself; the images of a batch may differ in size, so a
                     # sample's references are a list.
-                    control_tensors_and_masks.append([None if file == ABSENT_CONTROL else preprocess_control(file, size_bucket, n)
-                                                      for n, file in enumerate(control_files)])
+                    control_tensors_and_masks.append(decoded(lambda: [
+                        None if file == ABSENT_CONTROL else preprocess_control(file, size_bucket, n)
+                        for n, file in enumerate(control_files)], files))
                 else:
-                    control_items = preprocess_media_file_fn((None, control_files[0]), None, size_bucket)
+                    control_items = decoded(
+                        lambda: preprocess_media_file_fn((None, control_files[0]), None, size_bucket), files)
                     assert len(control_items) == 1
                     control_tensors_and_masks.append(control_items[0])
             else:
@@ -5604,6 +5685,8 @@ class PipelineDataLoader:
         self.num_dataloader_workers = num_dataloader_workers
         self.iter_called = False
         self.eval_quantile = None
+        # In a run that has both kinds of batches, the kind (Dataset.batch_kind) of the one __next__ gave last.
+        self.kind = self._pulled_kind = None
         self.epoch = 1
         self.num_batches_pulled = 0
         self.next_micro_batch = None
@@ -5662,6 +5745,8 @@ class PipelineDataLoader:
         if self.next_micro_batch == None:
             self.next_micro_batch = next(self.data)
         ret = self.next_micro_batch
+        # Before the next pull, which may already be of the step after this one.
+        self.kind = self._pulled_kind
         try:
             self.next_micro_batch = next(self.data)
         except StopIteration:
@@ -5693,7 +5778,9 @@ class PipelineDataLoader:
         )
 
     def _pull_batches_from_dataloader(self):
+        both_kinds = getattr(self.dataset, 'has_both_kinds', lambda: False)()
         for batch in self.dataloader:
+            self._pulled_kind = self.dataset.batch_kind(self.num_batches_pulled) if both_kinds else None
             # For models whose training noise levels follow an epoch schedule (MOSS-Image's
             # clean_end_share); eval batches are prepared with a quantile instead.
             if self.eval_quantile is None and hasattr(self.model, 'set_training_epoch'):

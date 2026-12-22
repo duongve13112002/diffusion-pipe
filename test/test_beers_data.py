@@ -39,11 +39,11 @@ def test_smart_resize_leaves_a_fitting_image():
     assert bd.smart_resize(4000, 4000) == (1024, 1024)
 
 
-def test_load_image_matches_image_size(tmp_path):
+def test_load_image_has_the_size_of_smart_resize(tmp_path):
     Image.new('RGBA', (300, 170), (10, 20, 30, 0)).save(tmp_path / 'a.png')
     image = bd.load_image(tmp_path / 'a.png', 50176, 1048576)
     assert image.dtype == torch.uint8 and image.shape[0] == 3
-    assert tuple(image.shape[-2:]) == bd.image_size(tmp_path / 'a.png', 50176, 1048576)
+    assert tuple(image.shape[-2:]) == bd.smart_resize(170, 300, 32, 50176, 1048576)
 
 
 def test_rows_with_placeholders_and_with_none():

@@ -1,0 +1,136 @@
+"""Not a test: runs train.py's own main program on the CPU, with a MOSS-Image of a few hundred kilobytes.
+test_train_end_to_end.py starts one process of it per rank.
+
+    python train_tiny_moss.py <folder> '<json: config keys, "data": mixed | plain | edit>' [train.py flags]"""
+
+import contextlib
+import json
+import os
+import runpy
+import sys
+import time
+import types
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO))
+os.chdir(REPO)
+
+import test.conftest  # noqa: E402, F401
+import safetensors.torch  # noqa: E402
+import toml  # noqa: E402
+import torch  # noqa: E402
+
+root, options, flags = Path(sys.argv[1]), json.loads(sys.argv[2]), sys.argv[3:]
+rank = int(os.environ['RANK'])
+
+
+def on_cpu(argument):
+    is_cuda = (isinstance(argument, str) and argument.startswith('cuda')) or (
+        isinstance(argument, torch.device) and argument.type == 'cuda')
+    return 'cpu' if is_cuda else argument
+
+
+def without_cuda(to):
+    return lambda self, *args, **kwargs: to(self, *map(on_cpu, args), **{k: on_cpu(v) for k, v in kwargs.items()})
+
+
+for cls in (torch.Tensor, torch.nn.Module):
+    cls.to = without_cuda(cls.to)
+torch.Tensor.cuda = lambda self, *args, **kwargs: self
+torch.cuda.set_device = lambda *args: None
+torch.cuda.current_device = lambda: 0
+for name in ('memory_allocated', 'max_memory_allocated', 'memory_reserved', 'max_memory_reserved'):
+    setattr(torch.cuda, name, lambda *args, **kwargs: 0)
+torch.cuda.reset_peak_memory_stats = torch.cuda.synchronize = torch.cuda.empty_cache = lambda *args, **kwargs: None
+torch.cuda.stream = lambda *args: contextlib.nullcontext()
+
+import comfy.sd  # noqa: E402
+import comfy.supported_models_base  # noqa: E402
+from comfy.text_encoders import moss_image as comfy_moss_image  # noqa: E402
+from comfy.text_encoders import qwen35  # noqa: E402
+
+from models import moss_image  # noqa: E402
+from test.test_moss_image import tiny_reference, tiny_state, write_transformer_dir  # noqa: E402
+from test.test_moss_reference_run import make_data, tiny_qwen  # noqa: E402
+
+qwen35.QWEN35_MODELS['qwen35_9b'] = tiny_qwen()
+moss_image.text_encoder_state = moss_image.qwen35_comfy_layout
+moss_image.TEXT_DIM = 64
+
+
+class Vae:
+    """128 channels at a sixteenth of the size, as MOSS-Image's."""
+    dtype = torch.float32
+
+    def __init__(self):
+        self.first_stage_model = torch.nn.Linear(1, 1)
+        self.patcher = types.SimpleNamespace(model=self.first_stage_model, load_device=torch.device('cpu'))
+
+    def encode(self, pixels):
+        return torch.nn.functional.avg_pool2d(pixels.movedim(-1, 1), 16).repeat(1, 43, 1, 1)[:, :128]
+
+
+moss_image.MossImagePipeline.load_vae = lambda self, dtype: Vae()
+
+
+def write_model():
+    root.mkdir(parents=True, exist_ok=True)
+    torch.manual_seed(0)
+    write_transformer_dir(tiny_state(tiny_reference(text_dim=64)), root / 'transformer')
+    target = comfy.supported_models_base.ClipTarget(comfy_moss_image.MOSSImageTokenizer, comfy_moss_image.te(torch.float32))
+    encoder = comfy.sd.CLIP(target, state_dict=[], disable_dynamic=True).cond_stage_model.qwen35_9b.transformer
+    with torch.no_grad():
+        for name, p in encoder.named_parameters():
+            p.copy_((1.0 if p.ndim == 1 and 'norm' in name else 0.0) + 0.05 * torch.randn_like(p))
+    safetensors.torch.save_file({k: v.clone().contiguous() for k, v in encoder.state_dict().items()}, root / 'te.safetensors')
+    safetensors.torch.save_file({'x': torch.zeros(1)}, root / 'vae.safetensors')
+
+
+def write_configs():
+    data = root / 'data'
+    if not data.exists():
+        make_data(data, 4)
+    for name in options.pop('truncate', []):
+        content = (data / name).read_bytes()
+        (data / name).write_bytes(content[:len(content) // 2])
+
+    def directory(name, **keys):
+        return {'path': str(data / name), 'num_repeats': 1, 'size_buckets': [[64, 64, 1]], **keys}
+
+    plain = directory('plain')
+    edit = directory('edit', control_path=str(data / 'ref1'), control_path_2=str(data / 'ref2'), allow_missing_controls=True)
+    directories = {'mixed': [plain, edit], 'plain': [plain], 'edit': [edit]}[options.pop('data', 'mixed')]
+    common = {'resolutions': [64], 'enable_ar_bucket': False}
+    (root / 'dataset.toml').write_text(toml.dumps({**common, 'caption_dropout_rate': 0.3, 'directory': directories}))
+    (root / 'eval.toml').write_text(toml.dumps({**common, 'directory': [edit]}))
+    config = {
+        'output_dir': str(root / 'out'), 'dataset': str(root / 'dataset.toml'), 'epochs': 1,
+        'micro_batch_size_per_gpu': 1, 'pipeline_stages': 1, 'gradient_accumulation_steps': 1, 'gradient_clipping': 1.0,
+        'warmup_steps': 1, 'save_every_n_epochs': 1, 'checkpoint_every_n_epochs': 1, 'activation_checkpointing': True,
+        'caching_batch_size': 1, 'steps_per_print': 1, 'save_dtype': 'bfloat16', 'dataloader_workers': 1,
+        'eval_datasets': [{'name': 'ref', 'config': str(root / 'eval.toml')}], 'eval_every_n_epochs': 1,
+        'eval_before_first_step': True, 'eval_micro_batch_size_per_gpu': 1, 'eval_gradient_accumulation_steps': 1,
+        'optimizer': {'type': 'adamw', 'lr': 1e-3}, **options,
+        'model': {'type': 'moss_image', 'transformer_path': str(root / 'transformer'), 'dtype': 'float32',
+                  'text_encoder_path': str(root / 'te.safetensors'), 'vae_path': str(root / 'vae.safetensors'),
+                  'vae_dtype': 'float32', **options.get('model', {})}}
+    (root / 'config.toml').write_text(toml.dumps(config))
+
+
+ready = root / f'ready_{os.environ["TINY_LAUNCH"]}'
+if rank == 0:
+    if not (root / 'vae.safetensors').exists():
+        write_model()
+    write_configs()
+    ready.touch()
+while not ready.exists():
+    time.sleep(0.1)
+
+import deepspeed  # noqa: E402
+
+init_distributed = deepspeed.init_distributed
+deepspeed.init_distributed = lambda *args, **kwargs: init_distributed('gloo', auto_mpi_discovery=False)
+sys.argv = ['train.py', '--deepspeed', '--config', str(root / 'config.toml'), *flags]
+runpy.run_path('train.py', run_name='__main__')
+print('TRAINED TO THE END')

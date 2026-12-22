@@ -19,6 +19,7 @@ from pathlib import Path
 
 import torch
 from PIL import Image
+from utils.broken_media import MAX_BROKEN_IN_A_ROW, BrokenMedia, read_or_find_broken
 from utils.table_source import open_media
 
 from models import beers_sequence as bs
@@ -62,12 +63,6 @@ def load_image(path, min_pixels, max_pixels):
             img = img.resize((w, h), Image.BICUBIC)
         data = torch.frombuffer(bytearray(img.tobytes()), dtype=torch.uint8)
     return data.view(h, w, 3).permute(2, 0, 1).contiguous()
-
-
-def image_size(path, min_pixels, max_pixels):
-    """(H, W) load_image gives, from the file header alone."""
-    with Image.open(open_media(path)) as img:
-        return smart_resize(img.height, img.width, 32, min_pixels, max_pixels)
 
 
 @dataclass
@@ -232,6 +227,9 @@ class ConversationBucket:
     def set_epoch(self, epoch):
         pass
 
+    # Conversations ask about their pictures: those are not references to draw from.
+    has_references = False
+
     def set_pixels_needed(self, needed):
         self.pixels_needed = needed
 
@@ -241,7 +239,19 @@ class ConversationBucket:
     def __getitem__(self, idx):
         assert self.post_init_called
         start = idx * self.global_batch_size + self.data_parallel_rank * self.batch_size
-        return [self.sample(self.order[i]) for i in range(start, start + self.batch_size)]
+        return [self._readable_sample(i) for i in range(start, start + self.batch_size)]
+
+    def _readable_sample(self, position):
+        """The sample at `position` of the order, or the next one whose pictures can all be decoded."""
+        for step in range(MAX_BROKEN_IN_A_ROW):
+            try:
+                return self.sample(self.order[(position + step) % len(self.order)])
+            except BrokenMedia as error:
+                broken = error
+                print(f'WARNING: {broken}. It cannot be decoded, so another conversation takes its place. Replace or '
+                      'remove the file.', flush=True)
+        raise RuntimeError(f'{self.path}: {MAX_BROKEN_IN_A_ROW} conversations in a row have a picture that cannot be '
+                           f'decoded, the last one {broken}. Is the directory still there?')
 
     def sample(self, index):
         line, start = self.entries[index]
@@ -260,13 +270,10 @@ class ConversationBucket:
         for relative in paths:
             file = Path(relative)
             file = file if file.is_absolute() else self.root / file
-            if self.pixels_needed:
-                image = load_image(file, low, high)
-                sizes.append(tuple(image.shape[-2:]))
-                images.append(image)
-            else:
-                sizes.append(image_size(file, low, high))
-                images.append(None)
+            # Decoded where only the size is needed as well: every pipeline stage has to see alike which pictures are broken.
+            image = read_or_find_broken(lambda: load_image(file, low, high), [(None, str(file))])
+            sizes.append(tuple(image.shape[-2:]))
+            images.append(image if self.pixels_needed else None)
         out['conversation'] = {'fragments': fragments, 'images': images, 'sizes': sizes}
         return out
 

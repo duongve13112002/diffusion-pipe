@@ -8,8 +8,9 @@
 #   [step1x] the Step1X-Image team's ReasonEdit (arXiv 2511.22625): its DiT stage trains text to image and editing
 #            together, 14.4M + 2.4M samples at lr 1e-5
 #   [choice] a judgement made for this data set, explained where it stands
-# Watch the first 5000 steps before letting it run: train/flow_loss, train/distill_loss, train/stream_rms,
-# train/outlier_max, and previews of both kinds from the ema/ folder.
+# Watch the first 5000 steps before letting it run: train/loss_avg_no_reference and train/loss_avg_reference (each kind
+# of batch on its own), train/distill_loss, train/stream_rms, train/outlier_max, and previews of both kinds from the ema/
+# folder. Look through the log for "cannot be decoded" too: it names the broken pictures the run stepped over.
 #
 # Memory per GPU (estimated, not measured): weights 10 GB, gradients 10, optimizer 20, teacher 10, text encoder 19,
 # plus activations. Reference batches are the largest ones; lower micro_batch_size_per_gpu (and raise

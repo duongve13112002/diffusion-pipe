@@ -42,6 +42,24 @@ def test_a_resumed_run_goes_on_with_the_same_averages():
     assert resumed.end_epoch() == average.end_epoch() == pytest.approx(3.6)
 
 
+def test_each_kind_of_batch_has_its_own_average_which_a_resume_keeps():
+    average = LossAverage(2)
+    average.add(7.0)
+    assert average.averages_by_kind() == {}
+    for loss, kind in ((1.0, 'reference'), (10.0, 'no_reference'), (2.0, 'reference'), (4.0, 'reference')):
+        average.add(loss, kind)
+    expected = {'train/loss_avg_no_reference': 10.0, 'train/loss_avg_reference': 3.0}
+    assert average.averages_by_kind() == expected and average.average() == 3.0
+    resumed = LossAverage(2)
+    resumed.load_state_dict(average.state_dict())
+    assert resumed.averages_by_kind() == expected
+    resumed.add(6.0, 'reference')
+    assert resumed.averages_by_kind()['train/loss_avg_reference'] == 5.0
+    old = {key: value for key, value in average.state_dict().items() if key != 'by_kind'}
+    resumed.load_state_dict(old)        # a checkpoint from before
+    assert resumed.averages_by_kind() == {}
+
+
 def test_a_smaller_window_keeps_the_newest_losses():
     average = LossAverage(4)
     for loss in (1.0, 2.0, 3.0, 4.0):
