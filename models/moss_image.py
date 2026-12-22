@@ -733,10 +733,10 @@ class MossImageTokenizer(comfy.sd1_clip.SD1Tokenizer):
         for i, picture in zip(places, images):
             row[i] = ({'type': 'image', 'data': picture, 'original_type': 'image'}, *row[i][1:])
         length, kept = 0, []
-        for i, item in enumerate(row):
+        for item in row:
             length += vision_tokens(item[0]['data']) if isinstance(item[0], dict) else 1
-            # The cut takes text only, never a picture.
-            if length <= MAX_TEXT_TOKENS or (places and i <= places[-1] + 1):
+            # REFERENCE_IMAGE_LIMIT pictures fit, and they come first: the cut only takes text.
+            if length <= MAX_TEXT_TOKENS:
                 kept.append(item)
         self.last_untruncated_length = length
         tokens['qwen35_9b'] = [kept]

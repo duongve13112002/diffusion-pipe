@@ -486,3 +486,26 @@ def test_the_mixed_example_turns_on_what_it_says():
     pipe.prepare_for_datasets([dataset])
     assert pipe.has_references and pipe.drops_reference_captions
     pipe.model_specific_dataset_config_validation(dataset)
+
+
+def test_both_preview_prompts_see_the_pictures(encoders, tmp_path):
+    ours, _, _ = encoders
+    path = write_image(tmp_path / 'a.png', (200, 100))
+    pipe = text_pipeline(ours, sample_reference_images=[path], sample_cfg=3.0)
+    ours.load_model_if_needed = lambda: None
+    pipe.prepare_sample_test('a cat', 'blurry', device='cpu')
+    pictures = [mi.load_vision_picture(path)]
+    for conds, prompt in ((pipe.conds, 'a cat'), (pipe.unconds, 'blurry')):
+        torch.testing.assert_close(conds[0][0].float(), pipe.encode_prompt(ours, prompt, pictures).float())
+
+
+def test_the_vision_tower_is_loaded_only_for_references(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(mi, 'load_text_encoder', lambda path, vision=False: calls.append(vision) or types.SimpleNamespace())
+    root = str(diffusers_dir(tmp_path))
+    plain, edit = {'directory': [{'path': 'a'}]}, {'directory': [{'path': 'a', 'control_path': 'b'}]}
+    for model, datasets in (({}, [plain]), ({}, [plain, edit]), ({'sample_reference_images': ['a.png']}, [plain])):
+        pipe = make_pipeline({'diffusers_path': root, **model})
+        pipe.prepare_for_datasets(datasets)
+        pipe.text_encoders[0].load_model_if_needed()
+    assert calls == [False, True, True]
