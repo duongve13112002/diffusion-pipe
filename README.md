@@ -449,6 +449,9 @@ Please note that resuming from checkpoint uses the **config file on the command 
 - **SIGTERM**, which is how Kubernetes, Slurm and the spot markets take a machine back: the same, on every rank and node,
   even when only one process got the signal. The exit code is 143, so a job with a restart policy starts again; keep
   `--resume_from_checkpoint` in its command. `save_on_sigterm = false` at the top level restores the immediate end.
+  An evaluation or a round of previews under way is cut short, and the checkpoint is written before a model that is due.
+- In the last step of a run neither changes anything: it saves its final model and a checkpoint and ends by itself. If it was
+  killed before that model was complete, the resume saves it and ends.
 
 What to know for a cluster:
 - `deepspeed` and `torchrun` pass the signal on and **kill the training processes 30 seconds later**; that is not a setting
