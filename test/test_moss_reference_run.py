@@ -466,3 +466,23 @@ def test_the_preview_pictures_are_sized_to_the_image_to_make(tmp_path):
     _, sizes = pipe.encode_sample_references(128, 128, torch.device('cpu'))
     assert sizes.tolist() == [[[6, 11], [8, 8]]]
     assert bare_pipeline().encode_sample_references(128, 128, torch.device('cpu')) == ()
+
+
+def test_the_mixed_example_turns_on_what_it_says():
+    from pathlib import Path
+
+    import toml
+
+    from utils import distillation, outlier_decay, stream_loss
+    root = Path(__file__).resolve().parent.parent
+    config = toml.load(root / 'examples' / 'moss_image' / 'moss_image_full_mixed_8xb200.toml')
+    dataset = toml.load(root / config['dataset'])
+    assert distillation.parse_distill_config(config).decay_steps == 40000
+    assert stream_loss.parse_stream_loss(config['model']) is not None
+    outlier_decay.apply_outlier_decay_config_defaults(config)
+    fp8_training.apply_fp8_training_config_defaults(config)
+    assert config['fp8_training']['recipe'] == 'mxfp8' and config['fp8_training']['teacher']
+    pipe = bare_pipeline(config['model'], config)
+    pipe.prepare_for_datasets([dataset])
+    assert pipe.has_references and pipe.drops_reference_captions
+    pipe.model_specific_dataset_config_validation(dataset)

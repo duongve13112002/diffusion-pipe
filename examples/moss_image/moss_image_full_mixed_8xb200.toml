@@ -1,0 +1,136 @@
+# MOSS-Image full fine-tune on about 15M text-to-image pictures (anime and realistic) and 1M samples with reference
+# images (editing, subjects, styles, several pictures at once), on 8 x B200 or B300, from MOSS-Image-SFT.
+#   deepspeed --num_gpus=8 train.py --deepspeed --config examples/moss_image/moss_image_full_mixed_8xb200.toml
+#
+# Nobody has published this exact run and it was not tuned here. Where the numbers come from:
+#   [heal]   the MOSS-Image-heal card: MOSS-Image fine-tuned on 1M anime pictures, 64 per step, AdamW 1e-5
+#   [report] the MOSS-Image technical report (arXiv 2610.23374): pretraining, betas 0.9/0.95, EMA 0.9999, clipping 1.0
+#   [step1x] the Step1X-Image team's ReasonEdit (arXiv 2511.22625): its DiT stage trains text to image and editing
+#            together, 14.4M + 2.4M samples at lr 1e-5
+#   [choice] a judgement made for this data set, explained where it stands
+# Watch the first 5000 steps before letting it run: train/flow_loss, train/distill_loss, train/stream_rms,
+# train/outlier_max, and previews of both kinds from the ema/ folder.
+#
+# Memory per GPU (estimated, not measured): weights 10 GB, gradients 10, optimizer 20, teacher 10, text encoder 19,
+# plus activations. Reference batches are the largest ones; lower micro_batch_size_per_gpu (and raise
+# gradient_accumulation_steps to match) if they run out of memory.
+output_dir = '/pvc/runs/moss_image_mixed'
+dataset = 'examples/moss_image/moss_image_mixed_dataset.toml'
+
+# One epoch: 15M + 3 x 1M samples (the dataset repeats the references) / 128 = about 140k steps. The schedules below
+# count steps: rescale them if you change the length.
+epochs = 1
+# 8 GPUs x 4 x 4 = 128 pictures per step [choice]: twice [heal]'s, for data that is far more mixed.
+micro_batch_size_per_gpu = 4
+gradient_accumulation_steps = 4
+pipeline_stages = 1
+gradient_clipping = 1.0
+warmup_steps = 2000
+lr_scheduler = 'cosine'
+# Down to 10% of the lr at the end.
+lr_scheduler_min_ratio = 0.1
+skip_nonfinite_steps = true
+
+# The average of the weights, saved next to them in ema/: the one to use and to compare [report].
+ema_decay = 0.9999
+ema_update_every = 10
+ema_device = 'cpu'
+
+save_every_n_steps = 5000
+checkpoint_every_n_minutes = 60
+keep_last_n_checkpoints = 3
+activation_checkpointing = true
+save_dtype = 'bfloat16'
+caching_batch_size = 4
+steps_per_print = 10
+# Per GPU. With cache_latents = false they decode and resize every picture: raise it until train/step_time stops falling.
+dataloader_workers = 8
+
+# Held-out pictures of both kinds, never trained on. Their loss is the number to compare runs by.
+#eval_datasets = [
+#    {name = 'text_to_image', config = '/pvc/data/eval_t2i.toml'},
+#    {name = 'reference', config = '/pvc/data/eval_reference.toml'},
+#]
+#eval_every_n_steps = 5000
+#eval_before_first_step = true
+#eval_micro_batch_size_per_gpu = 1
+#eval_gradient_accumulation_steps = 1
+
+[model]
+type = 'moss_image'
+# Its text encoder must be complete (with the vision tower), as the released one is.
+diffusers_path = '/pvc/models/MOSS-Image-SFT'
+dtype = 'bfloat16'
+
+# The VAE: false encodes the pictures and references during training, true caches their latents first.
+#   false: no cache (it would be about 1 MB per 1024 x 1024 picture, 15 to 20 TB here) and no caching run. Over one
+#          epoch it costs no extra VAE work for the text-to-image pictures: caching encodes each of them once as well.
+#   true:  better from about three epochs on, or when the CPUs cannot decode pictures fast enough.
+cache_latents = false
+vae_dtype = 'float16'
+# With cache_latents = true only: 'int8_rot' halves the cache.
+#latent_cache_dtype = 'float16'
+
+# Captions are encoded during training, so the caption line, the dropped tags and the dropped captions differ every time.
+cache_text_embeddings = false
+
+# How many reference images a sample may have (control_path, control_path_2, ...).
+max_reference_images = 10
+# Pictures for --test_sample.
+#sample_reference_images = ['/pvc/previews/person.png', '/pvc/previews/style.png']
+
+# The noise levels of the report's last stage.
+timestep_sample_method = 'logit_normal'
+
+# Leave the text refiner (text_embedder) training: the pictures the text encoder sees reach the model through it.
+# Freezing it, as [heal] did, would hold back what the references teach.
+#text_refiner_lr = 0
+
+# Healing, for the whole run [heal]: keeps the residual stream small, which is what makes the model safe in float16.
+[model.stream_loss.write]
+weight = 5e-3
+target = 0.5
+anneal = 2000
+
+[model.stream_loss.rms]
+weight = 5e-5
+
+# Holds the model near MOSS-Image-SFT while the first steps heal it, then lets go: cosine from 0.5 to 0 at step 40000,
+# the first 30% of the run [choice]. After that the teacher is freed and the steps get faster. It acts on the
+# text-to-image batches only: SFT cannot follow references, so it has nothing to teach there.
+# Longer (or loss_weight = 1.0) keeps more of SFT; shorter learns the anime data sooner.
+[teacher]
+loss_weight = 0.5
+decay = 'cosine'
+decay_steps = 40000
+
+# Pulls outlier weights back, for the whole run. The rate goes with 1 / lr: 6 at 2e-5, 12 at 1e-5.
+[outlier_decay]
+rate = 6.0
+cap = 16.0
+cap_start = 64.0
+cap_anneal = 20000
+warmup = 1000
+
+# MXFP8 matrix products; the weights stay bfloat16. B200, GB200 and B300 only. Check the install first:
+#   python tools/check_fp8_training.py --help
+[fp8_training]
+recipe = 'mxfp8'
+text_encoder = true
+teacher = true
+# fp8 attention stays off: the MXFP8 kernel takes sequence lengths in multiples of 128, which captions rarely give.
+#attention = true
+#attention_recipe = 'mxfp8'
+
+# [heal] used 1e-5 at 64 pictures per step and [step1x] 1e-5; doubled with the batch [choice]. If train/flow_loss
+# climbs or the previews fall apart, go to 1e-5 (and outlier_decay rate = 12).
+# 8-bit moments, and Kahan summation so that bfloat16 weights keep updates this small.
+[optimizer]
+type = 'adamw8bitkahan'
+lr = 2e-5
+betas = [0.9, 0.95]
+weight_decay = 0.01
+eps = 1e-8
+
+[monitoring]
+enable_wandb = false

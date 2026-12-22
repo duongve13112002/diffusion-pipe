@@ -1,0 +1,61 @@
+# The data of moss_image_full_mixed_8xb200.toml: 15M text-to-image pictures and 1M samples with reference images.
+resolutions = [1024]
+enable_ar_bucket = true
+min_ar = 0.5
+max_ar = 2.0
+num_ar_buckets = 9
+
+# Each line of a .txt is a caption of its own. A line that starts with "Special:" is a tag list: the marker is removed,
+# and only such lines get the tag options; the others are sentences and stay as they are.
+multiline_captions = true
+prefix_tag_caption = 'Special:'
+# One line drawn at random each time a picture comes up. The default, 'all', makes every line a sample of its own: with
+# 3 lines per picture an epoch would be three times as long.
+caption_sampling = 'random_per_epoch'
+# Each tag is dropped with this probability, drawn again every time (cache_text_embeddings = false).
+tag_dropout_rate = 0.1
+#shuffle_tags = true
+# The whole caption is dropped, for classifier-free guidance. With references the pictures stay.
+caption_dropout_rate = 0.1
+
+# Anime and realistic pictures in directories of their own, so that num_repeats can balance them. Tables (table = '...'
+# instead of path, see examples/dataset.toml) read much faster than millions of files on a network volume; with
+# cache_latents = false make them Arrow, or Parquet with small row groups.
+[[directory]]
+path = '/pvc/data/t2i_anime'
+num_repeats = 1
+
+[[directory]]
+path = '/pvc/data/t2i_realistic'
+num_repeats = 1
+
+# References: num_repeats = 3 makes them one sample in six. The data alone gives one in sixteen; ReasonEdit trained
+# text to image and editing together at one in seven. Each batch has one number of control_path keys, so keep
+# directories with the same number of pictures together where you can.
+
+# Editing: the picture before the edit, and the instruction as the caption.
+[[directory]]
+path = '/pvc/data/edit/target'
+control_path = '/pvc/data/edit/source'
+num_repeats = 3
+
+# Characters and subjects: one picture of who or what to draw.
+[[directory]]
+path = '/pvc/data/subject/target'
+control_path = '/pvc/data/subject/reference'
+num_repeats = 3
+
+# Style: one picture whose style to follow.
+[[directory]]
+path = '/pvc/data/style/target'
+control_path = '/pvc/data/style/reference'
+num_repeats = 3
+
+# Several pictures at once. The captions should name them ("the woman of Picture 1 in the room of Picture 2").
+[[directory]]
+path = '/pvc/data/multi/target'
+control_path = '/pvc/data/multi/ref_1'
+control_path_2 = '/pvc/data/multi/ref_2'
+control_path_3 = '/pvc/data/multi/ref_3'
+allow_missing_controls = true
+num_repeats = 3
