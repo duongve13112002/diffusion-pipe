@@ -952,6 +952,35 @@ class TestDistillResumeIsComplete:
         # A refiner distilled before this existed must still be usable as a warm start.
         assert load_training_state(tmp_path / 'context_refiner.safetensors', opt, sched, False) == 0
 
+    @pytest.mark.parametrize('strategy, suffixes', [('ddp', ['']), ('zero1', ['_rank0', '_rank1'])])
+    def test_latest_is_the_newest_checkpoint_with_its_training_state(self, strategy, suffixes, tmp_path, monkeypatch, capsys):
+        from tools import distill_refiner
+
+        def resolve(value='latest'):
+            config = {'student': {'resume_from': value}, 'distill': {'distributed_strategy': strategy}}
+            distill_refiner.resolve_latest(config, tmp_path, 2, True)
+            return config['student'].get('resume_from')
+        monkeypatch.setattr(distill_refiner.dist, 'broadcast_object_list', lambda box, src: None)
+
+        def save(tag, when, suffixes):
+            (tmp_path / f'context_refiner{tag}.safetensors').touch()
+            for suffix in suffixes:
+                path = tmp_path / f'distill_state{tag}{suffix}.pt'
+                path.touch()
+                os.utime(path, (when, when))
+        # Nothing yet: the first start.
+        assert resolve() is None and 'starting from the beginning' in capsys.readouterr().out
+        # Killed before the state was written: not one to go on from, nor a reason to start over.
+        save('_step10', 10, suffixes[:-1])
+        with pytest.raises(RuntimeError, match='none of the 1 checkpoints'):
+            resolve()
+        save('_step9', 20, suffixes)
+        save('_epoch2', 30, suffixes)
+        save('_step30', 40, suffixes[:-1])
+        save('', 50, suffixes)
+        assert resolve() == str(tmp_path / 'context_refiner_epoch2.safetensors')
+        assert resolve('/my/refiner.safetensors') == '/my/refiner.safetensors'
+
     def test_the_refiner_is_saved_in_fp32(self, tmp_path):
         # dtype describes the frozen modules; the trainable refiner has always been fp32, and
         # saving through bf16 threw away sixteen mantissa bits on every periodic save.

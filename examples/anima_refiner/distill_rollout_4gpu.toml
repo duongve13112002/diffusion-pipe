@@ -111,6 +111,9 @@ n_refiner_layers = 6
 # Resume from an interrupted run. Point it at a refiner checkpoint and the optimizer moments,
 # the LR schedule position, the step counter and the augmentation RNG all come back from the
 # distill_state file beside it. This key is read from [student], not [distill].
+# 'latest' takes the newest checkpoint in output_dir, and starts from the beginning when there is none: the same command then
+# goes on after a restart (a job that Kubernetes or Slurm starts again).
+#resume_from = 'latest'
 #resume_from = '/data/output/anima_refiner_distill_rollout/context_refiner_epoch7.safetensors'
 
 # An ALTERNATIVE to flat lr / betas / weight_decay under [distill], never an addition -- setting

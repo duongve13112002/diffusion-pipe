@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
+import torch.multiprocessing as mp
 from PIL import Image
 
 from utils import preview, stop_signal
@@ -506,6 +507,49 @@ def test_a_forward_that_fails_on_one_of_several_gpus_ends_the_run(tmp_path):
     run.network.fails = fails
     with pytest.raises(ValueError, match='no such layer'):
         run.previews.make(2)
+
+
+def _zero3_rank(rank, folder, where, bad):
+    import deepspeed
+    import torch.distributed as dist
+    deepspeed.init_distributed('gloo', auto_mpi_discovery=False, init_method=f'file://{folder}/init', rank=rank, world_size=2,
+                               verbose=False)
+    preview._object_device = lambda: None
+    run = one_rank(Path(folder), samples=3)
+    run.previews.together, run.previews.replica = True, rank
+    run.network.fails = lambda call: dist.barrier()     # the gathers of ZeRO-3
+    sampler = run.model.preview_sample
+
+    def preview_sample(sample, forward):
+        calls = 0
+
+        def counted(*args):
+            nonlocal calls
+            calls += 1
+            if rank in bad and sample is run.previews.samples[1] and calls == where:
+                raise MemoryError('no host memory left')
+            return forward(*args)
+        x = sampler(sample, counted)
+        if rank in bad and sample is run.previews.samples[1] and where == 'end':
+            raise MemoryError('no host memory left')
+        return x
+    run.model.preview_sample = preview_sample
+    assert run.previews.make(2) is True
+    Path(folder, f'forwards{rank}').write_text(str(len(run.network.modes)))
+
+
+@pytest.mark.parametrize('where, bad, forwards', [(1, [1], 6), (3, [1], 8), ('end', [0], 9), (2, [0, 1], 7)])
+def test_with_zero3_a_sample_one_gpu_gives_up_is_given_up_by_all(where, bad, forwards, tmp_path, capfd):
+    """They used to be in different samples from there on, and to wait for each other for ever."""
+    context = mp.spawn(_zero3_rank, args=(str(tmp_path), where, bad), nprocs=2, join=False)
+    ended = [process.join(60) or process.exitcode for process in context.processes]
+    for process in context.processes:
+        process.kill()
+    out = capfd.readouterr().out
+    assert ended == [0, 0], out
+    assert [(tmp_path / f'forwards{rank}').read_text() for rank in range(2)] == [str(forwards)] * 2
+    assert sorted(p.name for p in (tmp_path / 'previews/step2').iterdir()) == ['00.png', '02.png']
+    assert out.count('the preview of sample 1 (model) at step 2 failed: MemoryError: no host memory left') == 1
 
 
 def test_a_model_that_gives_nan_is_named(tmp_path, capsys):

@@ -1526,6 +1526,7 @@ def main():
     output_dir = Path(config['distill']['output_dir'])
     if is_main:
         output_dir.mkdir(parents=True, exist_ok=True)
+    resolve_latest(config, output_dir, world_size, is_main)
 
     # Every rank draws different captions, so the effective batch is
     # batch_size * gradient_accumulation_steps * world_size. The model seed stays shared, so
@@ -2026,8 +2027,7 @@ def main():
             if world_size > 1:
                 dist.barrier()
             if is_main:
-                print(f'SIGTERM: step {step + 1} is saved; resume with resume_from = '
-                      f'"{output_dir / "context_refiner.safetensors"}" in [student]', flush=True)
+                print(f'SIGTERM: step {step + 1} is saved; resume with resume_from = "latest" in [student]', flush=True)
             sys.exit(stop_signal.EXIT_CODE)
     stop_signal.uninstall()
 
@@ -2129,6 +2129,44 @@ def refiner_provenance(config, cap_feat_dim, max_text_length, step=None):
     if step is not None:
         metadata['step'] = str(step)
     return metadata
+
+
+def newest_checkpoint(output_dir, world_size, sharded):
+    """The tagged refiner written last whose training state is there too (of every rank under ZeRO), or None when
+    the directory holds no tagged one."""
+    ranks = range(world_size) if sharded else [None]
+    tagged = [path for kind in ('epoch', 'step') for path in Path(output_dir).glob(f'context_refiner_{kind}*.safetensors')]
+    whole = [path for path in tagged if all(training_state_path(path, rank).exists() for rank in ranks)]
+    if tagged and not whole:
+        # Never from step 0 over what is there.
+        raise RuntimeError(
+            f'resume_from = "latest": none of the {len(tagged)} checkpoints in {output_dir} has the training state this run '
+            f'needs ({training_state_path(tagged[0], ranks[0]).name}, ...). Was it another distributed_strategy or number of GPUs?')
+    return max(whole, key=lambda path: training_state_path(path, ranks[0]).stat().st_mtime_ns, default=None)
+
+
+def resolve_latest(config, output_dir, world_size, is_main):
+    """[student] resume_from = "latest": the same command goes on after a restart, and starts from the beginning the first time."""
+    if config['student'].get('resume_from') != 'latest':
+        return
+    result = [None, None]
+    if is_main:
+        try:
+            sharded = config['distill'].get('distributed_strategy', 'ddp').lower() in SHARDED_STATE_STRATEGIES
+            result[0] = newest_checkpoint(output_dir, world_size, sharded)
+        except (OSError, RuntimeError) as error:
+            result[1] = str(error)
+    if world_size > 1:
+        dist.broadcast_object_list(result, src=0)
+    path, error = result
+    if error is not None:
+        raise RuntimeError(error)
+    if is_main:
+        print(f'resume_from = "latest": {path or "no checkpoint yet, starting from the beginning"}')
+    if path is None:
+        del config['student']['resume_from']
+    else:
+        config['student']['resume_from'] = str(path)
 
 
 def save_refiner(refiner, path, dtype, metadata=None):

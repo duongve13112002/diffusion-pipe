@@ -19,7 +19,7 @@ Models supported: SDXL, Flux, LTX-Video, HunyuanVideo (t2v), Cosmos, Lumina Imag
 - 2026-12-22
   - `[preview]`: pictures (or videos) from your own prompts and reference images while the model trains, from the EMA when there is one, for every model and every way to train. See [Previews while training](#previews-while-training).
   - A file `save_restart` in the run directory saves a training checkpoint like `save_quit` and quits with exit code 143, so that a job with a restart policy starts again.
-  - SIGTERM (a pod that is evicted, a preempted job) finishes the step, saves a training checkpoint on all ranks and quits with exit code 143, for `train.py`, the refiner distillation and the Turbo LoRA. `save_on_sigterm = false` turns it off. See [Stopping a run](#stopping-a-run).
+  - SIGTERM (a pod that is evicted, a preempted job) finishes the step, saves a training checkpoint on all ranks and quits with exit code 143, for `train.py`, the refiner distillation and the Turbo LoRA. `save_on_sigterm = false` turns it off for `train.py`. See [Stopping a run](#stopping-a-run).
   - `keep_last_n_models`, `keep_model_every_n_steps` and `keep_model_every_n_epochs` say how many of the saved models (`epoch<N>/`, `step<N>/`) stay, apart from the training checkpoints. Without them `keep_last_n_checkpoints` counts the models too, as before. See [Which saves stay](#which-saves-stay).
   - `tools/check_dataset.py` decodes every file of a dataset before training and lists the broken ones. See [Checking a dataset for broken files](#checking-a-dataset-for-broken-files).
   - MOSS-Image trains with reference images (`control_path`, `control_path_2`, ... in a `[[directory]]`): editing, subjects, styles, up to `max_reference_images` (default 10) per sample, in the layout of ai-toolkit and of ComfyUI's Text Encode MOSS-Image Edit node. LoRA and the other adapters and full fine-tuning; one run can mix text-to-image and reference directories. Works with cached and on-the-fly latents and text embeddings, `[fp8_training]`, `[teacher]` (its term is on the text-to-image batches), block swap, pipeline stages and several GPUs and nodes. A run without references is unchanged. Tested on the CPU with tiny models against ComfyUI's own forward; not run on a GPU or with the released weights yet. See [Reference images](docs/supported_models.md#reference-images-moss-image).
@@ -471,6 +471,8 @@ What to know for a cluster:
   with `exec deepspeed ...`.
 - `--resume_from_checkpoint` refuses to start when there is no checkpoint yet, so the first start leaves it out:
   `if ls /output/run/*/latest >/dev/null 2>&1; then RESUME=--resume_from_checkpoint; fi`, and `$RESUME` in the command.
+- The refiner distillation goes on with `resume_from = 'latest'` in its `[student]` table. Without it a restarted job begins
+  at step 0 again. The Turbo LoRA goes on by itself.
 - Iris's own trainer for the full Turbo distillation does not save on SIGTERM (it saves every `save_every` steps and goes
   on with `--auto-resume`).
 
@@ -513,7 +515,8 @@ use for is named in the log and ignored.
 - **Memory**: a preview runs next to the gradients' and the optimizer's memory. A sample that does not fit is skipped with a
   warning and training goes on; a VAE that does not fit decodes in tiles, or an image on the CPU. With `pipeline_stages`
   above 1 or `[zero] stage = 3` running out of memory in the model itself ends the run, because the other GPUs wait in the
-  middle of it: set `before_first_step = true` to find out at the start.
+  middle of it: set `before_first_step = true` to find out at the start. While the average (`weights = 'ema'` or `'both'`) is
+  sampled the trained weights wait in RAM: the size of the adapter, or of the whole model in a full fine-tune.
 - With `min_t` / `max_t` in `[model]` (one of the two Wan 2.2 A14B experts) the run trains a part of the noise levels, and a
   preview still takes this one model through all of them: compare the steps of the run with each other, not with the release.
 - `disable_block_swap_for_eval` applies to previews. `[fp8_training]` does not: they run in the model's own dtype.

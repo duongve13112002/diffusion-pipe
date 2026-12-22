@@ -200,7 +200,8 @@ n_refiner_layers = 6
 # Resume a refiner from anywhere: a bare context_refiner.safetensors, or a full
 # model.safetensors saved by refiner_only / refiner_crossattn / a full fine tune. The
 # teacher stays the stock Anima checkpoint either way, which is what makes distillation
-# reachable again from a model trained by any other mode.
+# reachable again from a model trained by any other mode. 'latest' takes the newest checkpoint in
+# output_dir with its training state, and starts from the beginning when there is none.
 #resume_from = '/data/output/anima_refiner_refiner_crossattn/<run>/model.safetensors'
 
 # Denoising rollout. OFF by default, and off means off: at loss_weight = 0 the DiT is thrown

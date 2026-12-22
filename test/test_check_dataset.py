@@ -270,3 +270,20 @@ def test_a_process_that_dies_does_not_stop_the_check_and_names_its_file(tool, tm
     # Killed for its memory perhaps: it reads well alone.
     assert results['b'] == (2, []) and results['c'] == (0, [('crash.tar', died)]) and results['13'] == (1, [])
     assert 'WARNING: a process that reads files died' in capsys.readouterr().out
+
+
+def dies_always(unit):
+    os.kill(os.getpid(), signal.SIGKILL)
+
+
+def dies_of_every_file(unit):
+    if unit[2]:
+        os.kill(os.getpid(), signal.SIGKILL)
+    return 0, []
+
+
+@pytest.mark.parametrize('check, message', [(dies_always, 'before it has read any'), (dies_of_every_file, '3 files killed the process')])
+def test_a_machine_that_kills_every_process_is_not_taken_for_broken_files(check, message, tool, monkeypatch):
+    monkeypatch.setattr(tool, 'MAX_DEADLY_FILES', 2)
+    with pytest.raises(SystemExit, match=message):
+        list(tool.read_units({'a': ('files', '/d', ['1', '2', '3', '4'])}, 1, check))

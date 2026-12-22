@@ -39,6 +39,8 @@ FILES_PER_UNIT = 256
 # A video whose container promises more frames than this share of what decodes is one whose download broke off. Headers
 # that are off by a frame are common.
 VIDEO_FRAMES_SHARE = 0.95
+# More files than this that kill the process reading them are a fault of the machine.
+MAX_DEADLY_FILES = 20
 
 
 def check_video(file):
@@ -253,7 +255,7 @@ def readers(count):
 def read_units(units, workers, check=check_unit):
     """(key, (files read, broken)) of every unit, as they are done. A process that dies (a decoder that crashes, the kernel's
     out-of-memory killer) takes the pool with it: what was being read is then read again, one group at a time."""
-    left = dict(units)
+    left, deadly = dict(units), []
     while left:
         reading = {}
         with readers(workers) as pool:
@@ -273,11 +275,17 @@ def read_units(units, workers, check=check_unit):
             except BrokenProcessPool:
                 print(f'WARNING: a process that reads files died (out of memory, or a crash in a decoder). The {len(reading)} '
                       'groups being read are read again, one at a time.', flush=True)
+                try:
+                    with readers(1) as pool:
+                        pool.submit(check, ('files', '', [])).result()
+                except BrokenProcessPool:
+                    raise SystemExit('A process that reads files dies before it has read any: the machine is out of memory, or '
+                                     'a library it loads crashes. This says nothing about the files.') from None
         for key in reading.values():
-            yield key, read_alone(left.pop(key), check)
+            yield key, read_alone(left.pop(key), check, deadly)
 
 
-def read_alone(unit, check):
+def read_alone(unit, check, deadly):
     """check(unit) in a process of its own; the file it dies of is found by halving the group."""
     with readers(1) as pool:
         try:
@@ -287,9 +295,13 @@ def read_alone(unit, check):
     kind, where, detail = unit
     if kind == 'files' and len(detail) > 1:
         middle = len(detail) // 2
-        parts = [read_alone((kind, where, part), check) for part in (detail[:middle], detail[middle:])]
+        parts = [read_alone((kind, where, part), check, deadly) for part in (detail[:middle], detail[middle:])]
         return sum(count for count, _ in parts), [found for _, broken in parts for found in broken]
     name = os.path.join(where, detail[0]) if kind == 'files' else where + (f': row group {detail[0]}' if kind == 'table' else '')
+    deadly.append(name)
+    if len(deadly) > MAX_DEADLY_FILES:
+        raise SystemExit(f'{len(deadly)} files killed the process that read them, each alone, among them {name}. So many are more '
+                         'likely a fault of the machine (too little memory, a broken decoder library) than of the files.')
     return unit_size(unit), [(name, 'the process that read it died (a crash in the decoder, or out of memory)')]
 
 

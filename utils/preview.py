@@ -69,6 +69,10 @@ class Interrupted(Exception):
     """SIGTERM arrived."""
 
 
+class FailedElsewhere(Exception):
+    """[zero] stage = 3: another GPU could not go on with the sample all of them make."""
+
+
 @dataclasses.dataclass
 class Sample:
     prompt: str
@@ -579,15 +583,23 @@ class Previews:
         """The samples this replica makes."""
         return [i for i in range(len(self.samples)) if self.together or i % self.replicas == self.replica]
 
-    def _tick(self, busy):
+    def _tick(self, busy, failed=False):
         """Before every forward, on every rank, and by ranks that are done until all are: whether to stop for SIGTERM,
-        and whether any rank still runs."""
+        whether any rank still runs, and whether one gave up the sample all of them make."""
         received = stop_signal.received()
         if not _distributed():
-            return received, busy
-        counts = torch.tensor([int(received), int(busy)], device=_object_device() or 'cpu')
+            return received, busy, failed
+        counts = torch.tensor([int(received), int(busy), int(failed)], device=_object_device() or 'cpu')
         torch_dist.all_reduce(counts)
-        return bool(counts[0]), bool(counts[1])
+        return bool(counts[0]), bool(counts[1]), bool(counts[2])
+
+    def _go_on(self):
+        stop, _, failed = self._tick(True)
+        if stop:
+            raise Interrupted()
+        if failed:
+            self._in_forward = False
+            raise FailedElsewhere()
 
     def _command(self, command):
         """What the first stage does next, on every stage of the replica."""
@@ -601,15 +613,13 @@ class Previews:
     def _run(self, features, branch, step):
         """One forward for the first stage's features; its prediction, on the first stage."""
         self._command((branch, step))
-        if self._tick(True)[0]:
-            raise Interrupted()
+        self._go_on()
         return self._forward(features, branch, step)
 
     def _follow(self):
         """The other stages: run what the first stage runs."""
         while (command := self._command(None)) is not None:
-            if self._tick(True)[0]:
-                raise Interrupted()
+            self._go_on()
             self._forward(None, *command)
 
     def _forward(self, features, branch, step):
@@ -663,9 +673,16 @@ class Previews:
         else:
             for index in self._mine():
                 try:
-                    made[index] = self._one(self.samples[index])
+                    x = self._one(self.samples[index])
+                    if self.together:
+                        # No GPU starts the next sample before all are done with this one.
+                        self._go_on()
+                    made[index] = x
                 except Interrupted:
                     raise
+                except FailedElsewhere:
+                    # The GPU it failed on has the reason.
+                    pass
                 except Exception as error:  # noqa: BLE001
                     if self._in_forward and (self.together or self.stages > 1):
                         # The other GPUs are in the middle of the same forward: nothing brings them back.
@@ -673,9 +690,11 @@ class Previews:
                     self._in_forward = False
                     errors[index] = _short(error)
                     empty_cuda_cache()
+                    if self.together and self._tick(True, failed=True)[0]:
+                        raise Interrupted()
             self._command(None)
         while True:
-            stop, busy = self._tick(False)
+            stop, busy, _ = self._tick(False)
             if stop:
                 raise Interrupted()
             if not busy:
