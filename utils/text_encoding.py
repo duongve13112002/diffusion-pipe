@@ -30,9 +30,10 @@ ERROR_KEY = '_text_encoder_error'
 def encodes_text_in_loader(model):
     """Whether this model's captions are encoded per batch by TextEncodingOnTheFly."""
     model_config = (getattr(model, 'config', None) or {}).get('model', {})
-    return (not model_config.get('cache_text_embeddings', True)
-            and not getattr(model, 'encodes_text_on_the_fly', False)
-            and len(model.get_text_encoders()) > 0)
+    if model_config.get('cache_text_embeddings', True) or getattr(model, 'encodes_text_on_the_fly', False):
+        return False
+    # Set by TextEncodingOnTheFly: once it holds the encoders, train.py takes them from the model (free_vae_and_te).
+    return getattr(model, 'text_encoded_in_loader', False) or len(model.get_text_encoders()) > 0
 
 
 def _row_to_cpu(value):
@@ -66,6 +67,7 @@ class TextEncodingOnTheFly:
 
     def __init__(self, model, caching_batch_size=1):
         self.model = model
+        model.text_encoded_in_loader = True
         self.text_encoders = list(model.get_text_encoders())
         self.call_fns = [model.get_call_text_encoder_fn(text_encoder) for text_encoder in self.text_encoders]
         self.takes_control_file = [len(signature(fn).parameters) == 3 for fn in self.call_fns]

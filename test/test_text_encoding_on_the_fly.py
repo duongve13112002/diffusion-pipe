@@ -497,3 +497,22 @@ def test_objects_travel_through_the_gpu_only_under_nccl(monkeypatch, backend, cu
     monkeypatch.setattr(text_encoding.torch.cuda, 'current_device', lambda: 0)
     found = TextEncodingOnTheFly._object_device()
     assert (found.type if found is not None else None) == device
+
+
+def test_fp8_text_encoder_is_asked_about_after_the_model_gave_its_encoders_up(monkeypatch, capsys):
+    """train.py's order: TextEncodingOnTheFly, free_vae_and_te, then fp8_training.prepare_model, which asks whether any
+    text encoder runs during training."""
+    from models.base import ComfyPipeline
+    from utils import fp8_training
+    model = ComfyPipeline.__new__(ComfyPipeline)
+    model.config = {'model': {'cache_text_embeddings': False}}
+    model.vae, model.text_encoders = object(), [torch.nn.Linear(2, 2)]
+    monkeypatch.setattr(ComfyPipeline, 'get_call_text_encoder_fn', lambda self, te: lambda captions, is_video: {})
+    encoding = TextEncodingOnTheFly(model)
+    model.free_vae_and_te()
+    fp8_training.prepare_text_encoders(model)
+    assert len(encoding.text_encoders) == 1 and 'is ignored' not in capsys.readouterr().out
+    # A run that caches its embeddings is still told that the key does nothing.
+    model.config = {'model': {'cache_text_embeddings': True}}
+    fp8_training.prepare_text_encoders(model)
+    assert 'text_encoder is ignored' in capsys.readouterr().out
