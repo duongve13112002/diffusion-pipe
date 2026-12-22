@@ -396,6 +396,22 @@ def test_flux2_dev_has_embedded_guidance_and_klein_none(is_32b, importable):
     assert pipe.get_conds(batch)[1].tolist() == [1.0]
 
 
+def test_ideogram4_has_the_schedule_of_its_comfyui_node():
+    from comfy_extras.nodes_ideogram4 import Ideogram4Scheduler
+    from models.ideogram4 import Ideogram4Pipeline
+    pipe = bare(Ideogram4Pipeline, {})
+    steps = pipe.preview_settings(False)['steps']
+    got = pipe.preview_sigmas({'steps': steps, 'width': 1344, 'height': 768})
+    node = Ideogram4Scheduler.execute(20, 1344, 768, 0.0, 1.75, 0.5).args[0]
+    assert len(got) == 20 and got == pytest.approx(node[:-1].tolist())
+
+
+def test_minimax_h3_guidance_is_put_back_against_the_empty_caption_it_was_taken_out_with():
+    from models.minimax_h3 import MinimaxH3Pipeline
+    assert 'negative_prompt' in bare(MinimaxH3Pipeline, {}, cfg=3.0).preview_unused
+    assert 'negative_prompt' not in bare(MinimaxH3Pipeline, {}, cfg=1.0).preview_unused
+
+
 @pytest.mark.parametrize('model_type, folder, model_config, shift, cfg', [
     ('t2v', 'Wan2.1-T2V-14B', {}, 8.0, 5.0), ('t2v', 'low_noise_model', {'max_t': 0.875}, 12.0, 3.0),
     ('t2v', 'high_noise_model', {'min_t': 0.875}, 12.0, 4.0), ('t2v', 'low_noise_model', {'min_t': 0.875}, 12.0, 4.0),

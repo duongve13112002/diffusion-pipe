@@ -91,6 +91,12 @@ def state_of(previews):
     state = [torch_state.numpy().tobytes(), numpy_state.tobytes(), position, python_state, str(previews.model.model_config)]
     if hasattr(previews, 'pipeline_model'):
         module = previews.pipeline_model
+        for p in module.parameters():
+            if getattr(p, 'ds_tensor', None) is not None and p.data.numel():
+                # [zero] stage = 3 and gathered at the moment: what the next forward reads is what the shards hold.
+                shard, start = p.ds_tensor.flatten(), rank * p.ds_tensor.numel()
+                held = p.data.flatten()[start:start + shard.numel()]
+                assert torch.equal(held, shard[:held.numel()]), 'a gathered parameter is not what its shards hold'
         state += [getattr(p, 'ds_tensor', p).detach().float().numpy().tobytes() for p in module.parameters()]
         state += [p.requires_grad for p in module.parameters()] + [module.training]
     return state

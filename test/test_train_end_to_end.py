@@ -190,6 +190,15 @@ def test_previews_on_two_ranks_are_the_ones_of_one(previewed, setup, tmp_path):
     assert all((last[f'{i:02d}_model'] != last[f'{i:02d}_ema']).any() for i in range(3))
 
 
+@pytest.mark.parametrize('zero', [{}, {'zero': {'stage': 3}}], ids=['replicas', 'zero3'])
+def test_previews_without_an_evaluation_that_loads_the_vae_on_every_rank(zero, tmp_path):
+    # Without skip layers the forwards of a step are all alike, and DeepSpeed keeps the small parameters gathered.
+    texts = launch(tmp_path / 'run', {**PREVIEW_RUN, **zero, 'model': {'cache_latents': False, 'sample_uncond_skip_layers': []},
+                                      'eval_datasets': [], 'eval_before_first_step': False, 'preview': PREVIEWS}, ranks=2)
+    assert not any('WARNING: the preview' in text for text in texts), texts
+    assert all(text.count('UNCHANGED BY make') == 2 for text in texts) and sorted(previews(tmp_path / 'run')) == [0, 2]
+
+
 def test_a_lora_with_cached_latents_and_references_gets_previews(tmp_path):
     [text] = launch(tmp_path / 'run', {**PREVIEW_RUN, 'data': 'mixed', 'max_steps': 3,
                                        'model': {**PREVIEW_RUN['model'], 'cache_latents': True},

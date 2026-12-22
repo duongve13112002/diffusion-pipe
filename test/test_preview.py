@@ -141,6 +141,53 @@ def test_reference_images_for_a_model_that_takes_none_or_fewer(capsys):
         preview.complete_samples(base_pipeline(max_control_images=1), [Sample('a', ('1.png', '2.png'), {})], (512, 512), Preprocess())
 
 
+@pytest.mark.parametrize('video', [False, True])
+def test_a_control_image_goes_through_the_datasets_preprocessing_and_to_the_text_encoder(video, monkeypatch):
+    asked, captions = [], []
+
+    class Pre(Preprocess):
+        def __call__(self, spec, mask, bucket):
+            asked.append((spec, mask, bucket))
+            return [(torch.full((3, bucket[1], bucket[0]), 0.25), None)]
+
+    def encode_pixels(pixels, control=None):
+        out = {'latents': pixels.mean(1, keepdim=True)}
+        return out if control is None else {**out, 'control_latents': control.mean(1, keepdim=True)}
+
+    def encode_text(caption, is_video, control):
+        captions.append((caption, is_video, control))
+        return {'embeds': torch.full((1, 2), float(len(caption[0])))}
+    monkeypatch.setattr(torch.nn.Module, 'to', lambda self, *args, **kwargs: self)
+    pipe = base_pipeline(max_control_images=1)
+    pipe.get_vae = pipe.get_text_encoder = lambda: torch.nn.Linear(1, 1)
+    pipe.get_loader_vae_fn = lambda vae: encode_pixels
+    pipe.get_text_encoders = lambda: [torch.nn.Linear(1, 1)]
+    pipe.get_call_text_encoder_fn = lambda text_encoder: encode_text
+    size = {'width': 64, 'height': 32}
+    samples = [Sample('a cat', ('ref.png',), {**size, 'negative_prompt': 'dull'}), Sample('a big dog', (), {**size, 'frames': 9, 'cfg': 1})]
+    preprocess = Pre(support_video=video)
+    preview.complete_samples(pipe, samples, (512, 512), preprocess)
+    preview.encode_samples(pipe, samples, preprocess)
+    assert asked == [((None, 'ref.png'), None, (64, 32, 1))]
+    assert captions == [(['a cat'], [False], ['ref.png']), (['dull'], [False], ['ref.png']), (['a big dog'], [video], None)]
+    cond, uncond = samples[0].batches['cond'], samples[0].batches['uncond']
+    assert cond['latents'].shape == ((1, 1, 1, 32, 64) if video else (1, 1, 32, 64)) and torch.equal(cond['latents'], uncond['latents'])
+    assert cond['control_latents'].shape == (1, 1, 32, 64) and cond['control_latents'].eq(0.25).all()
+    assert cond['embeds'].tolist() == [[5, 5]] and uncond['embeds'].tolist() == [[4, 4]]
+    assert set(samples[1].batches) == {'cond'} and 'control_latents' not in samples[1].batches['cond']
+    assert samples[1].batches['cond']['latents'].shape == ((1, 1, 9, 32, 64) if video else (1, 1, 32, 64))
+
+
+def test_a_model_without_a_use_for_the_negative_prompt_still_gets_an_unconditional_batch(monkeypatch):
+    pipe = base_pipeline(preview_unused=('negative_prompt',), get_vae=lambda: None, get_text_encoders=lambda: [])
+    pipe.get_loader_vae_fn = lambda vae: lambda pixels: {'latents': pixels}
+    monkeypatch.setattr(preview, '_unload_comfy', lambda model: None)
+    samples = [Sample('a cat', (), {'negative_prompt': 'dull'})]
+    preview.complete_samples(pipe, samples, (32, 32), Preprocess())
+    preview.encode_samples(pipe, samples, Preprocess())
+    assert samples[0].batches['uncond']['caption'] == ['']
+
+
 # The models' own samplers.
 
 def through(pipe):
@@ -443,6 +490,18 @@ def test_one_sample_that_fails_does_not_stop_the_others_or_the_training(tmp_path
     assert run.previews.make(2) is True
     assert 'the preview of sample 0 (model) at step 2 failed: ValueError: no such layer (test_preview.py:' in capsys.readouterr().out
     assert sorted(p.name for p in (run.folder / 'step2').iterdir()) == ['01.png'] and run.network.training
+
+
+def test_a_forward_that_fails_on_one_of_several_gpus_ends_the_run(tmp_path):
+    """The others are in the same forward and would wait for it."""
+    run = one_rank(tmp_path)
+    run.previews.together = True
+
+    def fails(call):
+        raise ValueError('no such layer')
+    run.network.fails = fails
+    with pytest.raises(ValueError, match='no such layer'):
+        run.previews.make(2)
 
 
 def test_a_model_that_gives_nan_is_named(tmp_path, capsys):

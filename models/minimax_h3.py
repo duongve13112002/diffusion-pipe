@@ -353,6 +353,11 @@ class MinimaxH3Pipeline(ComfyPipeline):
 
     vae_latent_keys = ('latents', 'audio_latents')
 
+    @property
+    def preview_unused(self):
+        # The layers take their guidance out against the empty caption, so that is the one to put it back with.
+        return ('guidance', 'negative_prompt') if getattr(self, 'cfg', 1) > 1 else ('guidance',)
+
     def preview_settings(self, edits):
         # With cfg in [model] the last layer returns the guided prediction with that guidance taken out again.
         return {**super().preview_settings(edits), **({'cfg': float(self.cfg)} if getattr(self, 'cfg', 1) > 1 else {})}
@@ -367,7 +372,7 @@ class MinimaxH3Pipeline(ComfyPipeline):
             if images.shape[2] > 1:
                 # check videos for missing audio and warn
                 missing_audio = sum(1 if a is None else 0 for a in audio)
-                if missing_audio > 0:
+                if missing_audio > 0 and not self.encoding_previews:
                     print(f'WARNING: this batch had {missing_audio} videos without audio. The videos could have no audio track, or it could be a bug in the code.')
             images = images.to('cuda', self.comfy_vae_pixel_dtype)
             latents, audio_latents = self.vae_encode(images, audio, vae)

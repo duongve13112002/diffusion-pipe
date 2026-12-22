@@ -175,7 +175,7 @@ class MiniMaxH3ImagePipeline(MinimaxH3Pipeline):
 
     @property
     def preview_unused(self):
-        return ('guidance', 'steps', 'shift') if self.output_heads > 1 else ('guidance',)
+        return (*super().preview_unused, *(('steps', 'shift') if self.output_heads > 1 else ()))
 
     def preview_settings(self, edits):
         settings = {**super().preview_settings(edits), 'cfg': 1.0}

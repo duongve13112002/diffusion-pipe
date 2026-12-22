@@ -44,6 +44,15 @@ class Ideogram4Pipeline(ComfyPipeline):
     }
     FROZEN_WITH_ADAPTER = ('text_projection_lr', 'patch_embed_lr', 'reference_lr', 'head_lr')
 
+    # ComfyUI takes the unconditional half of its guidance (7) from a second model, which a run does not have.
+    preview_defaults = {'steps': 20}
+    preview_unused = ('guidance', 'shift')
+
+    def preview_sigmas(self, sample):
+        """ComfyUI's Ideogram4Scheduler at its defaults."""
+        from models.ideogram46 import ideogram46_sigmas
+        return ideogram46_sigmas(sample['steps'], sample['width'], sample['height'], 0.0, 1.75, 0.5)[:-1].tolist()
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.refuse_unsupported_checkpoint()

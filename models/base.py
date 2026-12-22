@@ -691,6 +691,7 @@ class CommonPipeline:
     preview_unused = ('guidance',)
     # The [model] key prepare_inputs reads the embedded guidance from.
     preview_guidance_key = 'guidance'
+    encoding_previews = False
 
     def preview_settings(self, edits):
         """The defaults of a sample's settings; `edits`: it has reference images."""

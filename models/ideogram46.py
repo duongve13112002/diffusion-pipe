@@ -233,8 +233,6 @@ class Ideogram46Pipeline(Ideogram4Pipeline):
             z = torch.randn(bs, device=device, dtype=torch.float64)
         return torch.special.expit(mean + std * z).clamp(SIGMA_MIN, SIGMA_MAX).float()
 
-    preview_unused = ('guidance', 'shift')
-
     def preview_settings(self, edits):
         return {**super().preview_settings(edits), 'steps': int(self.model_config.get('sample_steps', SAMPLE_STEPS)), 'cfg': 1.0}
 

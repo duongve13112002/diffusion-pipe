@@ -357,6 +357,7 @@ def _unload_comfy(model):
     import comfy.model_management as mm
     from models.base import ModelWrapper
     if isinstance(model, ModelWrapper):
+        # None on a rank that never used it.
         model = vars(model)['_model']
     patchers = [m.patcher for m in (model if isinstance(model, (list, tuple)) else [model]) if hasattr(m, 'patcher')]
     for i in reversed(range(len(mm.current_loaded_models))):
@@ -403,7 +404,7 @@ def encode_samples(model, samples, preprocess):
     for sample in samples:
         sample.batches = {'cond': {'caption': [sample.prompt], 'mask': None}}
         if sample['cfg'] != 1:
-            sample.batches['uncond'] = {'caption': [sample['negative_prompt']], 'mask': None}
+            sample.batches['uncond'] = {'caption': [sample.settings.get('negative_prompt', '')], 'mask': None}
 
     vae_encoding = VaeOnTheFly(model)
     if isinstance(vae_encoding.vae, nn.Module):
@@ -478,12 +479,15 @@ class Previews:
         if is_main_process():
             try:
                 with isolate_rng():
+                    self.model.encoding_previews = True
                     encode_samples(self.model, self.samples, self.preprocess)
                 encoded = self.samples, getattr(self.model, 'uncond_dict', None)
             except Unsupported as e:
                 reason = str(e)
             except Exception as e:  # noqa: BLE001
                 error = e
+            finally:
+                self.model.encoding_previews = False
         all_ok(error)
         encoded, reason = _from_rank_0((encoded, reason))
         if reason is not None:
@@ -524,7 +528,7 @@ class Previews:
             if isinstance(self.vae, nn.Module) and not vae_in_loader and self.model.name != 'sdxl':
                 empty_weights([self.vae])
             self.vae = None
-        elif getattr(self.vae, 'clip', None) is not None and not vae_in_loader:
+        elif isinstance(self.vae, nn.Module) and getattr(self.vae, 'clip', None) is not None and not vae_in_loader:
             # Wan's image encoder has done its part.
             empty_weights([self.vae.clip])
         reason, error = None, None
@@ -863,6 +867,7 @@ class _EmaWeights:
         from utils.zero_engine import is_partitioned
         grid = engine.grid
         self.ema = ema
+        self.engine = engine
         self.device = engine.device
         self.holds = grid.get_data_parallel_rank() == 0
         self.group = grid.get_data_parallel_group()
@@ -907,6 +912,9 @@ class _EmaWeights:
 
     @torch.no_grad()
     def restore(self):
+        if self.partitioned:
+            # DeepSpeed leaves small parameters gathered after a forward: the average, which the next step would train with.
+            self.engine.optimizer.parameter_offload.partition_all_parameters()
         for key, value in self.backup.items():
             p = self.params[key]
             (p.ds_tensor if self.partitioned else p.data).copy_(value)

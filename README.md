@@ -492,15 +492,16 @@ same noise at every step, so the pictures of two steps can be compared.
 | Key | Default | |
 | --- | --- | --- |
 | `width`, `height` | the first size of the dataset | rounded to what the model can make |
-| `frames` | 1 | video models; 1 is an image |
-| `seed` | 0 | |
+| `frames` | 1 (33 for image-to-video models) | video models; 1 is an image |
+| `seed` | 0 (MOSS-Image: `sample_seed` in `[model]`) | |
 | `steps`, `cfg`, `shift`, `negative_prompt`, `guidance` | the model's own | `cfg = 1` runs one forward per step instead of two; `guidance` is the embedded guidance of FLUX.1-dev, FLUX.2-dev and HunyuanVideo |
 | `weights` | `'ema'` with `ema_decay`, else `'model'` | `'both'` makes two of each |
 
 All but `weights` can stand in `[preview]` for every sample and in a `[[preview.sample]]` for itself. A key the model has no
 use for is named in the log and ignored.
 
-- **What it costs**: `steps` forwards per sample, twice that with `cfg` other than 1. With several GPUs each takes some of the
+- **What it costs**: `steps` forwards per sample, twice that with `cfg` other than 1 (three times for
+  a Beers edit; MOSS-Image adds one in the steps of its skip-layer guidance). With several GPUs each takes some of the
   samples, so as many samples as GPUs cost no more time than one. The GPUs of a pipeline, and all GPUs with
   `[zero] stage = 3`, make every sample together.
 - **What it does not change**: the weights are the same bits afterwards, the random state too, so the run goes on as it would
@@ -513,6 +514,7 @@ use for is named in the log and ignored.
 - With `min_t` / `max_t` in `[model]` (one of the two Wan 2.2 A14B experts) the run trains a part of the noise levels, and a
   preview still takes this one model through all of them: compare the steps of the run with each other, not with the release.
 - `disable_block_swap_for_eval` applies to previews. `[fp8_training]` does not: they run in the model's own dtype.
+- Videos have no sound, for the models that make both.
 - One sampler serves all models: Euler steps on the model's schedule (DDIM for SDXL). It is made for comparing the steps of a
   run. A model's own pipeline, with its own solver, can give somewhat better pictures from the same save.
 - `cache_latents`, `cache_text_embeddings`, adapters, full fine-tuning, block swap, pipeline stages, `[zero]` and several
