@@ -1013,7 +1013,8 @@ Muon), [dataset](../examples/moss_image/moss_image_dataset.toml), and a
 LoRA, LoKr, OPLoRA and full fine-tuning are supported, as are fp8 (`diffusion_model_dtype`) and
 ComfyUI quantized checkpoints (adapters only), block swap (adapters only), pipeline parallelism,
 activation checkpointing, eval, masks, `merge_adapters`, any diffusion-pipe optimizer (including
-`genericoptim` with `muon = true`) and `--test_sample`. Edit/control datasets are not supported.
+`genericoptim` with `muon = true`) and `--test_sample`. Reference images (editing, subjects, styles) train too,
+alone or mixed with text to image: see [Reference images](#reference-images-moss-image).
 
 Captions are encoded on the fly by default (`cache_text_embeddings = false`): only the latents
 are cached, and the Qwen3.5-9B encoder (about 18 GB in bf16, frozen, never trained or saved)
@@ -1296,6 +1297,57 @@ rather than loaded with layers' weights in their neighbours.
   MOSS-Image takes sigma itself, and the images come out broken.
 - ComfyUI's MOSS-Image text encoder does not cut prompts at 4096 tokens as training does; keep
   prompts within that length in ComfyUI.
+
+### Reference images (MOSS-Image)
+A `[[directory]]` with `control_path` trains MOSS-Image to make the target image from a prompt and reference images: an
+image to edit, a character or subject, a style, several of them at once. A directory without `control_path` trains text
+to image, and one dataset can hold both kinds; each batch is of one kind, with one number of `control_path` keys.
+```toml
+# dataset.toml
+[[directory]]                              # text to image
+path = '/data/images'
+
+[[directory]]                              # the target images; the captions are the instructions
+path = '/data/edit/target'
+control_path = '/data/edit/source'         # Picture 1, the same file names as the targets
+control_path_2 = '/data/edit/subject'      # Picture 2 (optional), then control_path_3, ...
+allow_missing_controls = true              # an image may lack its Picture 2, 3, ...
+```
+Examples: [LoRA with references](../examples/moss_image/moss_image_reference_lora.toml) and its
+[dataset](../examples/moss_image/moss_image_reference_dataset.toml), and a
+[full fine-tune on 15M images and 1M reference samples](../examples/moss_image/moss_image_full_mixed_8xb200.toml).
+Parquet and Arrow tables with a `control_image` column work as well.
+
+MOSS-Image was not released with a reference mode. The layout is the one ai-toolkit trains and ComfyUI runs: no weight
+is added, and a model or LoRA trained here is used in ComfyUI with the node Text Encode MOSS-Image Edit,
+`edit_format = 'ai-toolkit'`, for the prompt and the negative prompt.
+- The references' latents run through the same blocks at noise level 0 and attend only to each other; the text and the
+  image attend to them too (`index_timestep_zero_isolated`). They do not depend on the image being made, so a sampler
+  computes them once.
+- The text encoder sees them too, each shrunk to 384 x 384 pixels of area at most, in front of the caption as
+  `Picture 1: ... Picture 2: ...`. Captions can name them that way ("the dress of Picture 2 on the woman of Picture 1"). A
+  picture that an image lacks leaves no gap: the ones after it move up a number.
+- Size: every reference is scaled, up or down, to the pixel area of the target's bucket, keeping its own aspect ratio and
+  without a crop; its sides are rounded to multiples of 16. The node uses the pictures at the size they come in, so
+  **scale them to the area of the image you make first** (ComfyUI's Scale Image to Total Pixels), or the model sees
+  sizes it was not trained on.
+- `max_reference_images` in `[model]` (default 10, at most 20) is how many `control_path` keys a directory may have. Above
+  10 a warning says that the node has ten inputs only.
+- Cost: a reference has about as many tokens as the target. At 1024 x 1024 the image is 4096 tokens, and ten references
+  40960 more, all kept for the backward pass; use a smaller `micro_batch_size_per_gpu` for a dataset with many of them.
+- Caption dropout keeps the pictures: a dropped caption is the empty prompt with its pictures, which is what the node's
+  negative prompt is.
+- Text embeddings: with references in any dataset (eval included) and `cache_text_embeddings = false`, captions are encoded
+  where a batch is loaded instead of in the first pipeline layer, and the encoder is loaded with its vision tower (about
+  0.9 GB more). `text_encoder_path` must then be a complete Qwen3.5-9B. `cache_text_embeddings = true` caches them, for the
+  directories with references under a cache key of their own; the caches of the others stay as they are.
+- `cache_latents` works either way. `random_flip` is ignored in a directory with references.
+- `[teacher]`: a batch with references has no teacher term, since the starting model cannot follow references. The loss of
+  the text-to-image batches is what holds the model near it; `train/distill_loss` is averaged over those batches.
+- `[fp8_training]`: `text_encoder = true` leaves the vision tower in its dtype. `attention = true` keeps separate scales for
+  the pass over the references and for the calls that read them.
+- `--test_sample`: `sample_reference_images = ['a.png', 'b.png']` in `[model]` are Picture 1, 2, ...; the image keeps the
+  size asked for.
 
 ### Layout (JSON) captions
 A caption file can hold a MOSS-Image layout prompt instead of text: the JSON object its prompt

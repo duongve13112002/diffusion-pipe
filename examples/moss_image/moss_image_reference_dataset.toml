@@ -1,0 +1,33 @@
+# MOSS-Image dataset with reference images, next to a text-to-image directory (leave that one out to train on
+# references alone). See docs/supported_models.md#reference-images-moss-image.
+resolutions = [1024]
+enable_ar_bucket = true
+min_ar = 0.5
+max_ar = 2.0
+num_ar_buckets = 9
+
+# A dropped caption keeps its pictures, as the negative prompt does in ComfyUI.
+caption_dropout_rate = 0.1
+
+# Text to image: keeps what the model can already do while it learns the references.
+[[directory]]
+path = '/data/datasets/my_images'
+num_repeats = 1
+
+# Editing: path holds the results, control_path the images before the edit (same file names, any image
+# extension), and the .txt next to each result is the instruction ("make the sky red").
+[[directory]]
+path = '/data/datasets/edit/target'
+control_path = '/data/datasets/edit/source'
+num_repeats = 1
+
+# Several references: Picture 1 is control_path, Picture 2 control_path_2, ... up to [model] max_reference_images.
+# Captions can name them ("the woman of Picture 1 in the style of Picture 2"). With allow_missing_controls an
+# image may lack its file in control_path_2, ...; control_path is always needed.
+[[directory]]
+path = '/data/datasets/multi/target'
+control_path = '/data/datasets/multi/subject'
+control_path_2 = '/data/datasets/multi/style'
+#control_path_3 = '/data/datasets/multi/pose'
+allow_missing_controls = true
+num_repeats = 1
