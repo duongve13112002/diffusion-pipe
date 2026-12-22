@@ -192,6 +192,28 @@ def extra_control_paths(directory_config):
     return [numbered[n] for n in range(2, max(numbered) + 1)]
 
 
+# The [model] types whose max_control_images is not 0.
+MODELS_WITH_CONTROL_IMAGES = ('flux', 'flux2', 'qwen_image', 'ideogram46', 'beers', 'p_h3_image', 'minimax_h3_image',
+                              'moss_image')
+
+
+def check_model_takes_control_images(directory_config, model_name):
+    """For a model without control images: a directory that has them stops the run here, naming it, not in the caching
+    (whose VAE function takes no second argument)."""
+    given = sorted(key for key in directory_config if re.fullmatch(r'control_path(_\d+)?', key))
+    if 'conversations' in directory_config or not given:
+        return
+    if is_table_directory(directory_config):
+        found = f"the table {directory_config['table']} has reference images (control_image / control_video)"
+        remedy = 'use a table without those columns'
+    else:
+        found = f"the directory {directory_config.get('path')} has {', '.join(given)}"
+        remedy = f"remove {', '.join(given)} from this directory"
+    raise ValueError(f'{found}, but {model_name} is trained without control / reference images. To train it on these '
+                     f'pictures and captions alone, {remedy}. Models that take reference images: '
+                     f"{', '.join(MODELS_WITH_CONTROL_IMAGES)}.")
+
+
 def is_table_directory(directory_config):
     return 'table' in directory_config
 
@@ -4066,11 +4088,13 @@ class Dataset:
             self.model.model_specific_dataset_config_validation(self.dataset_config)
             max_controls = getattr(self.model, 'max_control_images', 1)
             for directory_config in dataset_config.get('directory', []):
+                if max_controls == 0:
+                    check_model_takes_control_images(directory_config, self.model_name)
                 extras = [key for key in directory_config if re.fullmatch(r'control_path_\d+', key)]
                 if extras and max_controls == 1:
                     raise ValueError(f"{', '.join(sorted(extras))} in the directory {directory_config.get('path')}: "
                                      f"{self.model_name} takes one control image per sample (control_path)")
-                if 1 + len(extras) > max_controls:
+                if extras and 1 + len(extras) > max_controls:
                     raise ValueError(f"{', '.join(sorted(extras))} in the directory {directory_config.get('path')}: "
                                      f"{self.model_name} takes at most {max_controls} control images per sample")
                 extra_control_paths(directory_config)

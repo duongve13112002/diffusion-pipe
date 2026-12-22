@@ -503,6 +503,13 @@ def test_the_mixed_example_turns_on_what_it_says():
     pipe.prepare_for_datasets([dataset])
     assert pipe.has_references and pipe.drops_reference_captions
     pipe.model_specific_dataset_config_validation(dataset)
+    # Tag balance on the pictures with tag captions only, with numbers for millions of them.
+    from utils import tag_balance
+    balanced = [d for d in dataset['directory'] if d.get('tag_balance', dataset.get('tag_balance', False))]
+    assert [d['path'] for d in balanced] == ['/pvc/data/t2i_anime']
+    settings = {key: balanced[0][f'tag_balance_{key}'] for key in ('min_tag_count', 'max_repeat', 'max_growth')}
+    assert settings == {'min_tag_count': 50, 'max_repeat': 4, 'max_growth': 1.25}
+    tag_balance.TagBalanceSettings(**settings, prefix_tag_caption=dataset['prefix_tag_caption']).validate()
 
 
 def test_both_preview_prompts_see_the_pictures(encoders, tmp_path, monkeypatch):

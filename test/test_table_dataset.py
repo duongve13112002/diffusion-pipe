@@ -119,6 +119,29 @@ def test_reference_images_reach_the_vae_and_the_text_encoder(tmp_path):
                                                         'control_image_2.png'] for batch in names for sample in batch)
 
 
+def test_a_model_without_control_images_refuses_a_table_that_has_them(tmp_path):
+    images = make_images(tmp_path / 'images', CAPTIONS[:3])
+    first = make_controls(tmp_path / 'ref1', 3, (32, 32))
+    model = Model()
+    model.max_control_images = 0
+    plain = convert(images, tmp_path / 'plain')
+    dataset_util.Dataset(as_table(dataset_config(images), plain), model)
+    table = convert(images, tmp_path / 'table', '--control', str(first))
+    with pytest.raises(ValueError, match='the table .* has reference images .*use a table without those columns'):
+        dataset_util.Dataset(as_table(dataset_config(images), table), model)
+
+
+def test_the_tag_balance_report_reads_tables(tmp_path, capsys):
+    import tag_balance_report
+    import toml
+    images = make_images(tmp_path / 'images', CAPTIONS[:3])
+    config = as_table(dataset_config(images), convert(images, tmp_path / 'table'), tag_balance_min_tag_count=1)
+    file = tmp_path / 'dataset.toml'
+    file.write_text(toml.dumps(config))
+    assert tag_balance_report.main(['--dataset', str(file), '--model', 'fake', '--round-to-multiple', '16']) == 0
+    assert '3 images' in capsys.readouterr().out
+
+
 class TableOptionalReferenceModel(OptionalReferenceModel):
     def get_preprocess_media_file_fn(self):
         return TableOwnSize({})

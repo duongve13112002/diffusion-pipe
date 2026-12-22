@@ -157,6 +157,7 @@ class FluxPipeline(BasePipeline):
     merge_adapter_is_a_file = True
     vae_config_keys = ('diffusers_path',)
     vae_latent_keys = ('latents', 'control_latents')
+    max_control_images = 1
 
     # layers that will participate in activation checkpointing
     checkpointable_layers = [

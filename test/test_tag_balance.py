@@ -655,6 +655,32 @@ class TestReportTool:
         assert run.tag_repeat_table.report['images'] == 30 and 'seconds' not in run.tag_repeat_table.report
         close(run)
 
+    def test_only_the_directories_with_tag_balance_are_reported(self, tmp_path, capsys):
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'tools'))
+        import tag_balance_report
+        on, off = make_dataset_dir(tmp_path / 'on'), make_dataset_dir(tmp_path / 'off')
+        directory = "[[directory]]\npath = '{}'\nnum_repeats = 1\nsize_buckets = [[64, 64, 1]]\n"
+        config = tmp_path / 'dataset.toml'
+        args = ['--dataset', str(config), '--model', 'tag_balance_test', '--round-to-multiple', '32']
+
+        def reported():
+            assert tag_balance_report.main(args) == 0
+            lines = capsys.readouterr().out.splitlines()
+            left_out = {name for name in ('on', 'off') if any(f'/{name}: left out' in line for line in lines)}
+            counted = {name for name in ('on', 'off') if any(f'/{name}: ' in line and '30 images' in line for line in lines)}
+            return counted, left_out
+
+        config.write_text("resolutions = [64]\n" + directory.format(on) + 'tag_balance = true\n' + directory.format(off))
+        assert reported() == ({'on'}, {'off'})
+        # on for the whole dataset, off for one directory
+        config.write_text("resolutions = [64]\ntag_balance = true\n" + directory.format(on) + directory.format(off)
+                          + 'tag_balance = false\n')
+        assert reported() == ({'on'}, {'off'})
+        # nobody has it: what it would do to each
+        config.write_text("resolutions = [64]\n" + directory.format(on) + directory.format(off))
+        assert reported() == ({'on', 'off'}, set())
+
     def test_overrides_give_another_table(self, tmp_path, capsys):
         import sys
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'tools'))

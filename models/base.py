@@ -380,6 +380,10 @@ class CommonPipeline:
     default_vae_dtype = None
     # The entries of call_vae_fn's result that the VAE produced (the rest are not rounded).
     vae_latent_keys = ('latents',)
+    # How many control / reference images a sample may have (control_path, control_path_2, ... in a [[directory]]):
+    # 0 for a model without them, which the dataset then refuses at start-up. A model that raises it also belongs in
+    # MODELS_WITH_CONTROL_IMAGES (utils/dataset.py), the list the message names.
+    max_control_images = 0
     # Why the model cannot take vae_dtype / latent_cache_dtype (it has no latents to cache).
     vae_dtype_refusal = None
 

@@ -297,6 +297,7 @@ class QwenImagePipeline(BasePipeline):
         return vae
 
     vae_latent_keys = ('latents', 'control_latents')
+    max_control_images = 1
 
     def get_call_vae_fn(self, vae):
         def fn(*args):

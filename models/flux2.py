@@ -82,6 +82,7 @@ class Flux2Pipeline(ComfyPipeline):
             super().load_diffusion_model()
 
     vae_latent_keys = ('latents', 'control_latents')
+    max_control_images = 1
 
     def get_call_vae_fn(self, vae):
         """

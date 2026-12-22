@@ -17,8 +17,9 @@
 output_dir = '/pvc/runs/moss_image_mixed'
 dataset = 'examples/moss_image/moss_image_mixed_dataset.toml'
 
-# One epoch: 15M + 3 x 1M samples (the dataset repeats the references) / 128 = about 140k steps. The schedules below
-# count steps: rescale them if you change the length.
+# One epoch: 15M + 3 x 1M samples (the dataset repeats the references) / 128 = about 140k steps, and up to 170k with
+# tag_balance, which adds a quarter of the anime pictures (155k if half of the 15M are anime). The schedules below count
+# steps: rescale them if you change the length.
 epochs = 1
 # 8 GPUs x 4 x 4 = 128 pictures per step [choice]: twice [heal]'s, for data that is far more mixed.
 micro_batch_size_per_gpu = 4
@@ -96,7 +97,7 @@ anneal = 2000
 weight = 5e-5
 
 # Holds the model near MOSS-Image-SFT while the first steps heal it, then lets go: cosine from 0.5 to 0 at step 40000,
-# the first 30% of the run [choice]. After that the teacher is freed and the steps get faster. It acts on the
+# about the first quarter of the run [choice]. After that the teacher is freed and the steps get faster. It acts on the
 # text-to-image batches only: SFT cannot follow references, so it has nothing to teach there.
 # Longer (or loss_weight = 1.0) keeps more of SFT; shorter learns the anime data sooner.
 [teacher]

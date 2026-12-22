@@ -24,12 +24,26 @@ caption_dropout_rate = 0.1
 [[directory]]
 path = '/pvc/data/t2i_anime'
 num_repeats = 1
+# Repeats the pictures of rare tags (characters, artists, poses), counted from the "Special:" lines. Measured on 1.5M
+# Danbooru posts with these numbers: tags on 50 to 100 pictures are seen 1.8 times as often, the directory grows by 25%.
+#   min_tag_count  the default 4 is for small datasets: over millions of pictures nearly all the repeats would go to
+#                  tags with 4 to 20 pictures, too few to learn from. With a few hundred thousand pictures use 20.
+#   max_growth     how much longer this directory may make the epoch. 1.5 sees those tags 2.4 times as often.
+#   max_repeat     the most one picture is repeated.
+# Counting needs about 5 GB of RAM per million pictures, once: the result is kept in the cache. See it before the run:
+#   python tools/tag_balance_report.py --dataset examples/moss_image/moss_image_mixed_dataset.toml --model moss_image --round-to-multiple 16
+tag_balance = true
+tag_balance_min_tag_count = 50
+tag_balance_max_repeat = 4
+tag_balance_max_growth = 1.25
 
 [[directory]]
 path = '/pvc/data/t2i_realistic'
 num_repeats = 1
+# Sentences are not counted, so tag balance does nothing for a directory without "Special:" lines. If these pictures have
+# them, copy the four tag_balance lines from above. The reference directories go without: num_repeats raises them already.
 
-# References: num_repeats = 3 makes them one sample in six. The data alone gives one in sixteen; ReasonEdit trained
+# References: num_repeats = 3 makes them one sample in six or seven. The data alone gives one in sixteen; ReasonEdit trained
 # text to image and editing together at one in seven. Each batch has one number of control_path keys, so keep
 # directories with the same number of pictures together where you can.
 

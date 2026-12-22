@@ -139,7 +139,7 @@ frame_buckets = [1, 33]
 # prefix_tag_caption = "Special: "
 
 # Repeat the images that carry rare tags, so that every tag is seen about as often (see README "Balancing rare tags").
-# Off by default. Dataset-wide here, or inside any [[directory]]. Needs reuse_metadata_cache = true (the default).
+# Off by default. Dataset-wide here, or inside any [[directory]].
 # The statistics are the source tag captions: cache_shuffle_num, shuffle_tags, tag_dropout_rate and caption_prefix do not
 # change them, and no latent or text embedding cache is rebuilt. Multiplies num_repeats.
 # tag_balance = true

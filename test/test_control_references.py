@@ -142,6 +142,44 @@ def test_a_model_that_takes_one_control_image_refuses_the_others(tmp_path):
         dataset_util.Dataset(config, ReferenceModel())
 
 
+class PlainModel(Model):
+    """A text-to-image model: BasePipeline's max_control_images."""
+    max_control_images = 0
+
+
+def test_a_model_without_control_images_refuses_them_at_start_up(tmp_path):
+    images = make_images(tmp_path / 'images', CAPTIONS[:3])
+    first = make_controls(tmp_path / 'ref1', 3, (32, 32))
+    dataset_util.Dataset(dataset_config(images), PlainModel())
+    with pytest.raises(ValueError, match=r'the directory .*images has control_path, but fake is trained without .*moss_image') as error:
+        dataset_util.Dataset(dataset_config(images, control_path=str(first)), PlainModel())
+    assert 'remove control_path from this directory' in str(error.value)
+    with pytest.raises(ValueError, match='has control_path, control_path_2, but fake is trained without'):
+        dataset_util.Dataset(dataset_config(images, control_path=str(first), control_path_2=str(first)), PlainModel())
+    # a further reference without the first one is no other mistake for such a model
+    with pytest.raises(ValueError, match='has control_path_2, but fake is trained without'):
+        dataset_util.Dataset(dataset_config(images, control_path_2=str(first)), PlainModel())
+    # a conversations directory (Beers) says itself what it ignores
+    dataset_util.check_model_takes_control_images({'conversations': 'a.jsonl', 'control_path': 'b'}, 'fake')
+
+
+def test_the_models_named_as_taking_control_images_are_the_ones_that_do():
+    """The source is read, not imported (see the test at the end of this file)."""
+    import re
+    from models.base import BasePipeline, ComfyPipeline
+    assert BasePipeline.max_control_images == ComfyPipeline.max_control_images == 0
+    declared, reads = set(), set()
+    for path in [*(REPO / 'models').glob('*.py'), REPO / 'models' / 'wan' / 'wan.py']:
+        text = path.read_text()
+        if re.search(r'^    max_control_images\s*=(?!\s*0\b)', text, flags=re.M):
+            declared.add(path.stem)
+        if re.search(r"def fn\(images, control_images=None\)", text) or "'control_latents')" in text:
+            reads.add(path.stem)
+    assert declared == reads == set(dataset_util.MODELS_WITH_CONTROL_IMAGES)
+    train = (REPO / 'train.py').read_text()
+    assert all(f"model_type == '{name}'" in train for name in declared)
+
+
 def test_directories_with_another_number_of_references_do_not_share_a_batch(tmp_path):
     one = make_images(tmp_path / 'one', CAPTIONS[:3])
     two = make_images(tmp_path / 'two', CAPTIONS[:3])
@@ -318,7 +356,7 @@ def test_every_model_that_takes_several_references_takes_images_without_some_of_
     several, optional = set(), set()
     for path in (REPO / 'models').glob('*.py'):
         text = path.read_text()
-        if re.search(r'^\s+max_control_images\s*=\s*(?!1\b)', text, flags=re.M):
+        if re.search(r'^\s+max_control_images\s*=(?!\s*[01]\b)', text, flags=re.M):
             several.add(path.stem)
         if re.search(r'^\s+optional_control_images\s*=\s*True\b', text, flags=re.M):
             optional.add(path.stem)
