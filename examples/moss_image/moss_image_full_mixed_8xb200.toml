@@ -9,8 +9,8 @@
 #            together, 14.4M + 2.4M samples at lr 1e-5
 #   [choice] a judgement made for this data set, explained where it stands
 # Watch the first 5000 steps before letting it run: train/loss_avg_no_reference and train/loss_avg_reference (each kind
-# of batch on its own), train/distill_loss, train/stream_rms, train/outlier_max, and previews of both kinds from the ema/
-# folder. Look through the log for "cannot be decoded" too: it names the broken pictures the run stepped over.
+# of batch on its own), train/distill_loss, train/stream_rms, train/outlier_max, and pictures of both kinds made in ComfyUI
+# with a save from the ema/ folder (--test_sample has one fixed prompt, no use for references). Look through the log for "cannot be decoded" too: it names the broken pictures the run stepped over.
 #
 # Memory per GPU (estimated, not measured): weights 10 GB, gradients 10, optimizer 20, teacher 10, text encoder 19,
 # plus activations. Reference batches are the largest ones; lower micro_batch_size_per_gpu (and raise
@@ -38,6 +38,8 @@ ema_decay = 0.9999
 ema_update_every = 10
 ema_device = 'cpu'
 
+# Every save stays: about 20 GB (the weights and ema/) x 28 to 34 saves = 560 to 680 GB. keep_last_n_checkpoints is about
+# the training checkpoints alone.
 save_every_n_steps = 5000
 checkpoint_every_n_minutes = 60
 keep_last_n_checkpoints = 3
@@ -78,7 +80,7 @@ cache_text_embeddings = false
 
 # How many reference images a sample may have (control_path, control_path_2, ...).
 max_reference_images = 10
-# Pictures for --test_sample.
+# Pictures for --test_sample, whose prompt is fixed: it shows that the references load, not how well they are followed.
 #sample_reference_images = ['/pvc/previews/person.png', '/pvc/previews/style.png']
 
 # The noise levels of the report's last stage.
