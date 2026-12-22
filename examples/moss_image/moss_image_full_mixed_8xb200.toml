@@ -9,8 +9,9 @@
 #            together, 14.4M + 2.4M samples at lr 1e-5
 #   [choice] a judgement made for this data set, explained where it stands
 # Watch the first 5000 steps before letting it run: train/loss_avg_no_reference and train/loss_avg_reference (each kind
-# of batch on its own), train/distill_loss, train/stream_rms, train/outlier_max, and pictures of both kinds made in ComfyUI
-# with a save from the ema/ folder (--test_sample has one fixed prompt, no use for references). Look through the log for "cannot be decoded" too: it names the broken pictures the run stepped over.
+# of batch on its own), train/distill_loss, train/stream_rms, train/outlier_max, and the previews of both kinds ([preview]
+# below). Look through the log for "cannot be decoded" too: it names the broken pictures the run stepped over, which
+# tools/check_dataset.py finds beforehand.
 #
 # Memory per GPU (estimated, not measured): weights 10 GB, gradients 10, optimizer 20, teacher 10, text encoder 19,
 # plus activations. Reference batches are the largest ones; lower micro_batch_size_per_gpu (and raise
@@ -83,8 +84,6 @@ cache_text_embeddings = false
 
 # How many reference images a sample may have (control_path, control_path_2, ...).
 max_reference_images = 10
-# Pictures for --test_sample, whose prompt is fixed: it shows that the references load, not how well they are followed.
-#sample_reference_images = ['/pvc/previews/person.png', '/pvc/previews/style.png']
 
 # The noise levels of the report's last stage.
 timestep_sample_method = 'logit_normal'
@@ -145,3 +144,31 @@ eps = 1e-8
 
 [monitoring]
 enable_wandb = false
+
+# The pictures to judge the run by, from the average of the weights: <run dir>/previews/step<N>/ and TensorBoard. Eight
+# samples on eight GPUs take the time of one. Write captions as in the dataset, tags included, and keep both kinds: a run
+# can get better at one and worse at the other. Replace the paths by pictures of yours that are not in the dataset.
+[preview]
+every_n_steps = 2500
+before_first_step = true
+width = 1024
+height = 1024
+prompts = [
+    '1girl, solo, long silver hair, school uniform, standing on a rooftop at sunset, wind, looking back',
+    '2boys, sword fight, motion blur, night, rain, dynamic angle',
+    'A photograph of an old fisherman mending a net on a wooden pier, early morning fog, soft light.',
+    'A storefront with a hand-painted sign that reads "OPEN LATE", neon reflections on wet asphalt.',
+]
+# Uncomment once the paths are yours: a file that does not exist stops the run at the start.
+#[[preview.sample]]
+#prompt = 'Make it snow and keep everything else as it is.'
+#reference_images = ['/pvc/previews/street.png']
+#[[preview.sample]]
+#prompt = 'The same person reading a book in a library.'
+#reference_images = ['/pvc/previews/person.png']
+#[[preview.sample]]
+#prompt = 'A mountain village in the style of the reference.'
+#reference_images = ['/pvc/previews/style.png']
+#[[preview.sample]]
+#prompt = 'The person of the first picture wearing the jacket of the second, in front of the building of the third.'
+#reference_images = ['/pvc/previews/person.png', '/pvc/previews/jacket.png', '/pvc/previews/building.png']

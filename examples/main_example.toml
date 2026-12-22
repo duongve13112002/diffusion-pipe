@@ -134,6 +134,7 @@ checkpoint_every_n_minutes = 120
 # On top of those, the saves whose step (or epoch) is a multiple of this are never deleted.
 #keep_model_every_n_steps = 10000
 #keep_model_every_n_epochs = 10
+# Pictures from your own prompts while the model trains: see [preview] at the end of this file.
 # SIGTERM (an evicted pod, a preempted job) saves a training checkpoint before the run quits. The launchers kill it after 30
 # seconds: README, "Stopping a run". false: it ends at once.
 #save_on_sigterm = false
@@ -420,3 +421,26 @@ enable_wandb = false
 wandb_api_key = ''
 wandb_tracker_name = ''
 wandb_run_name = ''
+
+# Pictures (or videos) from your own prompts every so many steps, in <run dir>/previews/, TensorBoard and wandb. For every
+# model. README, "Previews while training".
+#[preview]
+#every_n_steps = 500               # and/or every_n_epochs
+#before_first_step = true
+#prompts = ['a red fox in the snow', 'a street at night, rain']
+## Of every sample below, which a [[preview.sample]] can set for itself. Left out, the size is the dataset's and the rest
+## the model's own.
+#width = 1024
+#height = 1024
+##frames = 33                      # video models
+##seed = 0
+##steps = 30
+##cfg = 4.0                        # 1: one forward per step instead of two
+##shift = 3.0
+##negative_prompt = ''
+## 'ema' (the default with ema_decay), 'model' or 'both'.
+##weights = 'ema'
+#[[preview.sample]]
+#prompt = 'the same person, reading in a library'
+#reference_images = ['/data/person.png']   # models with control / reference images
+#seed = 7

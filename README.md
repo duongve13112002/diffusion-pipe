@@ -17,6 +17,8 @@ Models supported: SDXL, Flux, LTX-Video, HunyuanVideo (t2v), Cosmos, Lumina Imag
 ## Recent changes
 
 - 2026-12-22
+  - `[preview]`: pictures (or videos) from your own prompts and reference images while the model trains, from the EMA when there is one, for every model and every way to train. See [Previews while training](#previews-while-training).
+  - A file `save_restart` in the run directory saves a training checkpoint like `save_quit` and quits with exit code 143, so that a job with a restart policy starts again.
   - SIGTERM (a pod that is evicted, a preempted job) finishes the step, saves a training checkpoint on all ranks and quits with exit code 143, for `train.py`, the refiner distillation and the Turbo LoRA. `save_on_sigterm = false` turns it off. See [Stopping a run](#stopping-a-run).
   - `keep_last_n_models`, `keep_model_every_n_steps` and `keep_model_every_n_epochs` say how many of the saved models (`epoch<N>/`, `step<N>/`) stay, apart from the training checkpoints. Without them `keep_last_n_checkpoints` counts the models too, as before. See [Which saves stay](#which-saves-stay).
   - `tools/check_dataset.py` decodes every file of a dataset before training and lists the broken ones. See [Checking a dataset for broken files](#checking-a-dataset-for-broken-files).
@@ -468,6 +470,52 @@ What to know for a cluster:
   `if ls /output/run/*/latest >/dev/null 2>&1; then RESUME=--resume_from_checkpoint; fi`, and `$RESUME` in the command.
 - Iris's own trainer for the full Turbo distillation does not save on SIGTERM (it saves every `save_every` steps and goes
   on with `--auto-resume`).
+
+### Previews while training
+```toml
+[preview]
+every_n_steps = 500               # and/or every_n_epochs
+before_first_step = true          # also the model as it starts (default false; not repeated by a resume)
+prompts = ['a red fox in the snow', 'a street at night, rain']
+width = 1024
+height = 1024
+
+[[preview.sample]]                # a prompt with settings of its own and, for models that take them, reference images
+prompt = 'the same person, reading in a library'
+reference_images = ['/data/person.png']
+seed = 7
+```
+They are saved as `<run dir>/previews/step<N>/00.png`, `01.png`, ... (`.mp4` for more than one frame) and logged to
+TensorBoard and wandb. `previews/prompts.txt` lists the prompt and the settings behind each number. The same number has the
+same noise at every step, so the pictures of two steps can be compared.
+
+| Key | Default | |
+| --- | --- | --- |
+| `width`, `height` | the first size of the dataset | rounded to what the model can make |
+| `frames` | 1 | video models; 1 is an image |
+| `seed` | 0 | |
+| `steps`, `cfg`, `shift`, `negative_prompt`, `guidance` | the model's own | `cfg = 1` runs one forward per step instead of two; `guidance` is the embedded guidance of FLUX.1 and HunyuanVideo |
+| `weights` | `'ema'` with `ema_decay`, else `'model'` | `'both'` makes two of each |
+
+All but `weights` can stand in `[preview]` for every sample and in a `[[preview.sample]]` for itself. A key the model has no
+use for is named in the log and ignored.
+
+- **What it costs**: `steps` forwards per sample, twice that with `cfg` other than 1. With several GPUs each takes some of the
+  samples, so as many samples as GPUs cost no more time than one. The GPUs of a pipeline, and all GPUs with
+  `[zero] stage = 3`, make every sample together.
+- **What it does not change**: the weights are the same bits afterwards, the random state too, so the run goes on as it would
+  have without previews. The VAE waits in RAM. The text encoder is not needed again: prompts and references are encoded once,
+  at start-up. A changed `[preview]` counts from the next start.
+- **Memory**: a preview runs next to the gradients' and the optimizer's memory. A sample that does not fit is skipped with a
+  warning and training goes on; a VAE that does not fit decodes in tiles, or an image on the CPU. With `pipeline_stages`
+  above 1 or `[zero] stage = 3` running out of memory in the model itself ends the run, because the other GPUs wait in the
+  middle of it: set `before_first_step = true` to find out at the start.
+- `disable_block_swap_for_eval` applies to previews. `[fp8_training]` does not: they run in the model's own dtype.
+- One sampler serves all models: Euler steps on the model's schedule (DDIM for SDXL). It is made for comparing the steps of a
+  run. A model's own pipeline, with its own solver, can give somewhat better pictures from the same save.
+- `cache_latents`, `cache_text_embeddings`, adapters, full fine-tuning, block swap, pipeline stages, `[zero]` and several
+  nodes all work with it. Turbo configs do not use it: a Turbo LoRA has `sample_every` and `sample_prompts` in `[turbo]`.
+  A wrong path or setting stops the run before the caching starts, not after it.
 
 ### Which saves stay
 `keep_last_n_checkpoints = 3` keeps the last three training checkpoints (`global_step<N>/`) and, counted apart, the last

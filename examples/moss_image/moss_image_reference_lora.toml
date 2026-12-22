@@ -137,3 +137,12 @@ eps = 1e-8
 
 [monitoring]
 enable_wandb = false
+
+# Pictures from your own prompts and references while it trains, in <run dir>/previews/ (README, "Previews while training").
+#[preview]
+#every_n_steps = 250
+#before_first_step = true
+#prompts = ['a portrait of a woman in a red coat, city street, evening']
+#[[preview.sample]]
+#prompt = 'The same person reading a book in a library.'
+#reference_images = ['/pvc/previews/person.png']
