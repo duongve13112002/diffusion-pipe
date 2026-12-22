@@ -14,7 +14,7 @@ sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / 'tools'))
 
 import folder_to_table  # noqa: E402
-from test_multinode_launch import (  # noqa: E402
+from test.test_multinode_launch import (  # noqa: E402
     BUCKET_IMAGES, DIRECTORIES, _dataset_caching_worker, _dataset_config, _image_dir,
 )
 
