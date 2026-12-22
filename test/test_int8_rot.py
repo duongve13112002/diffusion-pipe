@@ -237,7 +237,11 @@ class TestDtypes:
     def test_the_loader_vae_fn_ignores_it_with_a_warning(self, capsys):
         model = type('M', (), {'vae_dtypes': dtypes(latent_cache_dtype='int8_rot'), 'vae_latent_keys': ('latents',),
                                'get_call_vae_fn': lambda self, vae: (lambda x: {'latents': x}),
-                               'fallback_call_vae_fn': None})()
+                               'fallback_call_vae_fn': None, 'model_config': {}})()
+        # A run that caches its latents: only the previews encode with it, and the key does its work in the cache.
+        CommonPipeline.get_loader_vae_fn(model, None)
+        assert 'is ignored' not in capsys.readouterr().out
+        model.model_config['cache_latents'] = False
         fn = CommonPipeline.get_loader_vae_fn(model, None)
         assert 'latent_cache_dtype in [model] is ignored' in capsys.readouterr().out
         x = torch.randn(2, 3, 4, 4)
