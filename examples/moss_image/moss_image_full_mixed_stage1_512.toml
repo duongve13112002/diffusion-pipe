@@ -1,0 +1,180 @@
+# Stage 1 of 2 at 512 x 512: MOSS-Image-SFT fine-tuned on about 15M text-to-image pictures and 1M samples with reference
+# images, on 8 x B200 or B300. Stage 2 (moss_image_full_mixed_stage2_1024.toml) goes on from its result at 1024 x 1024.
+#   deepspeed --num_gpus=8 train.py --deepspeed --config examples/moss_image/moss_image_full_mixed_stage1_512.toml
+#
+# What the two stages are for: a 512 x 512 picture is 1024 tokens, a quarter of a 1024 x 1024 one, so the new tags,
+# characters and styles, the healing and the first steps with references are learned on cheaper steps; stage 2 then
+# restores and refines the details on fewer pictures. There is no stage at 256: MOSS-Image was pretrained at 256 and 512
+# before 1024 (its report, arXiv 2610.23374, table 1), and going back that far only risks its details.
+# Nobody has measured this against moss_image_full_mixed_8xb200.toml, which trains at 1024 from the start and is the
+# simpler choice when its one epoch fits your time. That file explains where the numbers shared with it come from.
+#
+# Watch the first 5000 steps: train/loss_avg_no_reference, train/loss_avg_reference, train/distill_loss,
+# train/stream_rms, train/outlier_max, and the previews, the 1024 x 1024 ones too: they show what is being forgotten.
+output_dir = '/pvc/runs/moss_image_stage1_512'
+dataset = 'examples/moss_image/moss_image_mixed_stage1_512_dataset.toml'
+
+# One epoch: 15M + 2 x 1M samples (the dataset repeats the references) / 128 = about 133k steps, and up to 162k with
+# tag_balance. The schedules below count steps: rescale them if you change the length.
+epochs = 1
+# 8 GPUs x 8 x 2 = 128 pictures per step, as at 1024, so that the lr and the healing keep their numbers. If memory is
+# left, 16 x 1 is faster.
+micro_batch_size_per_gpu = 8
+gradient_accumulation_steps = 2
+pipeline_stages = 1
+gradient_clipping = 1.0
+warmup_steps = 2000
+lr_scheduler = 'cosine'
+# Down to 10% of the lr at the end.
+lr_scheduler_min_ratio = 0.1
+skip_nonfinite_steps = true
+
+# The average of the weights, saved next to them in ema/: the one to use and to compare.
+ema_decay = 0.9999
+ema_update_every = 10
+ema_device = 'cpu'
+
+# A save is about 20 GB (the weights and ema/). The last 4 stay, and every 25000 steps one for good. The model at the end
+# is saved as epoch1/, whose ema/ stage 2 starts from.
+save_every_n_steps = 5000
+keep_last_n_models = 4
+keep_model_every_n_steps = 25000
+checkpoint_every_n_minutes = 60
+keep_last_n_checkpoints = 3
+activation_checkpointing = true
+save_dtype = 'bfloat16'
+caching_batch_size = 4
+steps_per_print = 10
+# Per GPU. With cache_latents = false they decode and resize every picture: raise it until train/step_time stops falling.
+dataloader_workers = 8
+
+# Held-out pictures of both kinds, never trained on. Their loss is the number to compare runs by.
+#eval_datasets = [
+#    {name = 'text_to_image', config = '/pvc/data/eval_t2i.toml'},
+#    {name = 'reference', config = '/pvc/data/eval_reference.toml'},
+#]
+#eval_every_n_steps = 5000
+#eval_before_first_step = true
+#eval_micro_batch_size_per_gpu = 1
+#eval_gradient_accumulation_steps = 1
+
+[model]
+type = 'moss_image'
+# Its text encoder must be complete (with the vision tower), as the released one is.
+diffusers_path = '/pvc/models/MOSS-Image-SFT'
+dtype = 'bfloat16'
+
+# The VAE: false encodes the pictures and references during training, true caches their latents first.
+#   false: no cache (it would be about 260 KB per 512 x 512 picture, 4 to 5 TB here) and no caching run. Over one
+#          epoch it costs no extra VAE work for the text-to-image pictures: caching encodes each of them once as well.
+#   true:  better from about three epochs on, or when the CPUs cannot decode pictures fast enough. Steps are short at
+#          512, so the CPUs are the limit sooner than at 1024: watch the GPU utilization.
+cache_latents = false
+vae_dtype = 'float16'
+# With cache_latents = true only: 'int8_rot' halves the cache.
+#latent_cache_dtype = 'float16'
+
+# Captions are encoded during training, so the caption line, the dropped tags and the dropped captions differ every time.
+cache_text_embeddings = false
+
+# How many reference images a sample may have (control_path, control_path_2, ...).
+max_reference_images = 10
+# Tokens the references of a sample may have together (one per 16 x 16 pixels). A reference has the target's area, 1024
+# tokens here, so this scales none of them down.
+max_reference_tokens = 20480
+
+# The noise levels of the report's last stage.
+timestep_sample_method = 'logit_normal'
+
+# Leave the text refiner (text_embedder) training: the pictures the text encoder sees reach the model through it.
+# Freezing it, as the MOSS-Image-heal recipe did, would hold back what the references teach.
+#text_refiner_lr = 0
+
+# Healing, for the whole run: keeps the residual stream small, which is what makes the model safe in float16.
+[model.stream_loss.write]
+weight = 5e-3
+target = 0.5
+anneal = 2000
+
+[model.stream_loss.rms]
+weight = 5e-5
+
+# Holds the model near MOSS-Image-SFT while the first steps heal it, then lets go: cosine from 0.5 to 0 at step 40000,
+# nearly the first third of the run. After that the teacher is freed and the steps get faster. It acts on the
+# text-to-image batches only: SFT cannot follow references, so it has nothing to teach there.
+# Longer (or loss_weight = 1.0) keeps more of SFT; shorter learns the anime data sooner.
+[teacher]
+loss_weight = 0.5
+decay = 'cosine'
+decay_steps = 40000
+# Only when the teacher was itself trained with reference images (a later run that starts from this one's result, or a
+# path to such a model): the term then acts on the reference batches as well, which get slower and need more memory.
+#references = true
+
+# Pulls outlier weights back, for the whole run. The rate goes with 1 / lr: 6 at 2e-5, 12 at 1e-5.
+[outlier_decay]
+rate = 6.0
+cap = 16.0
+cap_start = 64.0
+cap_anneal = 20000
+warmup = 1000
+
+# MXFP8 matrix products; the weights stay bfloat16. B200, GB200 and B300 only. Check the GPU and the install first (no
+# weights needed, 5 to 15 minutes; --quick is shorter):
+#   python tools/check_fp8_training.py
+[fp8_training]
+recipe = 'mxfp8'
+text_encoder = true
+teacher = true
+# fp8 attention stays off: the MXFP8 kernel takes sequence lengths in multiples of 128, which captions rarely give.
+#attention = true
+#attention_recipe = 'mxfp8'
+
+# If train/flow_loss climbs or the previews fall apart, go to 1e-5 (and outlier_decay rate = 12).
+# 8-bit moments, and Kahan summation so that bfloat16 weights keep updates this small.
+[optimizer]
+type = 'adamw8bitkahan'
+lr = 2e-5
+betas = [0.9, 0.95]
+weight_decay = 0.01
+eps = 1e-8
+
+[monitoring]
+enable_wandb = false
+
+# The pictures to judge the run by, from the average of the weights: <run dir>/previews/step<N>/ and TensorBoard. Eight
+# samples on eight GPUs take the time of one. Write captions as in the dataset, tags included, and keep both kinds: a run
+# can get better at one and worse at the other. Replace the paths by pictures of yours that are not in the dataset.
+[preview]
+every_n_steps = 2500
+before_first_step = true
+width = 512
+height = 512
+prompts = [
+    '1girl, solo, long silver hair, school uniform, standing on a rooftop at sunset, wind, looking back',
+    '2boys, sword fight, motion blur, night, rain, dynamic angle',
+    'A photograph of an old fisherman mending a net on a wooden pier, early morning fog, soft light.',
+    'A storefront with a hand-painted sign that reads "OPEN LATE", neon reflections on wet asphalt.',
+]
+# The size of stage 2. This stage does not train it: it may get a little softer, but must not fall apart.
+[[preview.sample]]
+prompt = '1girl, solo, long silver hair, school uniform, standing on a rooftop at sunset, wind, looking back'
+width = 1024
+height = 1024
+[[preview.sample]]
+prompt = 'A photograph of an old fisherman mending a net on a wooden pier, early morning fog, soft light.'
+width = 1024
+height = 1024
+# Uncomment once the paths are yours: a file that does not exist stops the run at the start.
+#[[preview.sample]]
+#prompt = 'Make it snow and keep everything else as it is.'
+#reference_images = ['/pvc/previews/street.png']
+#[[preview.sample]]
+#prompt = 'The same person reading a book in a library.'
+#reference_images = ['/pvc/previews/person.png']
+#[[preview.sample]]
+#prompt = 'A mountain village in the style of the reference.'
+#reference_images = ['/pvc/previews/style.png']
+#[[preview.sample]]
+#prompt = 'The person of the first picture wearing the jacket of the second, in front of the building of the third.'
+#reference_images = ['/pvc/previews/person.png', '/pvc/previews/jacket.png', '/pvc/previews/building.png']

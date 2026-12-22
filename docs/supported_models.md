@@ -1316,7 +1316,9 @@ allow_missing_controls = true              # an image may lack its Picture 2, 3,
 ```
 Examples: [LoRA with references](../examples/moss_image/moss_image_reference_lora.toml) and its
 [dataset](../examples/moss_image/moss_image_reference_dataset.toml), and a
-[full fine-tune on 15M images and 1M reference samples](../examples/moss_image/moss_image_full_mixed_8xb200.toml).
+[full fine-tune on 15M images and 1M reference samples](../examples/moss_image/moss_image_full_mixed_8xb200.toml),
+also in two stages: [512 x 512](../examples/moss_image/moss_image_full_mixed_stage1_512.toml), then
+[1024 x 1024](../examples/moss_image/moss_image_full_mixed_stage2_1024.toml).
 Parquet and Arrow tables with a `control_image` column work as well.
 
 MOSS-Image was not released with a reference mode. The layout is the one ai-toolkit trains and ComfyUI runs: no weight
