@@ -2,10 +2,15 @@
 stops with its name, and an I/O error of the volume is neither."""
 
 import errno
+import gc
 import io
 import json
+import os
+import pickle
 import tarfile
+import types
 
+import av
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -17,7 +22,9 @@ import utils.dataset as dataset_util
 from models import beers_data
 from test.test_vae_on_the_fly import (Model, batches, dataset_config, local_workers, make_controls,  # noqa: F401
                                       make_images)
-from utils import broken_media
+from models.base import PreprocessMediaFile
+from utils import broken_media, table_source
+from utils.broken_media import BrokenMedia
 
 
 def truncate(path):
@@ -75,34 +82,37 @@ def test_every_file_of_a_sample_counts(tmp_path, capsys, damage):
     assert 'controls/1.png' in capsys.readouterr().out
 
 
-@pytest.mark.parametrize('broken_has_mask', [True, False])
-def test_the_substitute_has_a_mask_only_if_the_broken_one_had(tmp_path, broken_has_mask):
-    """The last stage of a pipeline decodes only the samples with a mask, and takes the masks from its own samples."""
-    images = make_images(tmp_path / 'images', 8)
+@pytest.mark.parametrize('broken', ['the only one with a mask', 'the only one without'])
+def test_masks_do_not_limit_which_sample_takes_the_place(tmp_path, broken):
+    images = make_images(tmp_path / 'images', 5)
     masks = tmp_path / 'masks'
     masks.mkdir()
-    for i in range(4):
+    for i in ([2] if broken == 'the only one with a mask' else [0, 1, 3, 4]):
         Image.fromarray(np.full((32, 48, 3), 255, dtype=np.uint8)).save(masks / f'{i}.png')
-    broken = 0 if broken_has_mask else 7
-    truncate(images / f'{broken}.png')
-    seen = []
-    for needed in (True, False):
-        ds = dataset_util.Dataset(dataset_config(images, mask_path=str(masks)), Model(cache_latents=False))
-        ds.cache_metadata()
-        ds.cache_latents(None)
-        ds.post_init(0, 1, {None: 8}, 1, {None: 8})
-        ds.set_pixels_needed(needed)
-        # A batch is collated by the keys of its first sample, whichever that is.
-        assert len({tuple(sorted(sample)) for sample in ds.buckets[0][0]}) == 1
-        seen.append([int(name[0]) for name, _ in drawn([ds[0]])])
-        # Drawn again, as in the next epoch, when the file is known to be broken: the same substitute.
-        assert seen[-1] == [int(name[0]) for name, _ in drawn([ds[0]])]
-    first, last = seen
-    assert broken not in first and len(first) == 8
-    assert sum(i < 4 for i in first) == 4
-    for a, b in zip(first, last):
-        # The last stage may still name the broken picture where it has no mask: it reads nothing of it.
-        assert a == b or (b == broken and not broken_has_mask and a >= 4)
+    truncate(images / '2.png')
+    [batch], _ = batches(Model(cache_latents=False), {**dataset_config(images, mask_path=str(masks))}, size=5)
+    names = [name for name, _ in drawn([batch])]
+    assert '2.png' not in names and len(names) == 5
+    assert (batch['mask'] is None) == (broken == 'the only one with a mask')
+
+
+def test_a_broken_file_leaves_nothing_open_and_nothing_decoded(tmp_path):
+    images = make_images(tmp_path / 'images', 12)
+    for i in range(1, 12):
+        truncate(images / f'{i}.png')
+    ds = dataset_util.Dataset(dataset_config(images), Model(cache_latents=False))
+    ds.cache_metadata()
+    ds.cache_latents(None)
+    ds.post_init(0, 1, {None: 12}, 1, {None: 12})
+    gc.disable()        # what a worker holds between collections counts as well
+    try:
+        before = len(os.listdir('/proc/self/fd'))
+        ds[0]
+        assert len(os.listdir('/proc/self/fd')) == before
+    finally:
+        gc.enable()
+    known = ds.buckets[0].datasets[0]._broken_rows
+    assert len(known) == 11 and all(isinstance(why, str) for why in known.values())
 
 
 def test_a_directory_with_nothing_readable_stops_the_run(tmp_path, monkeypatch):
@@ -114,6 +124,16 @@ def test_a_directory_with_nothing_readable_stops_the_run(tmp_path, monkeypatch):
     monkeypatch.setattr(dataset_util, 'MAX_BROKEN_IN_A_ROW', 4)
     with pytest.raises(RuntimeError, match='4 samples in a row .* Is the directory still there'):
         batches(Model(cache_latents=False), dataset_config(images))
+
+
+@pytest.mark.parametrize('error', [OSError(errno.EMFILE, 'Too many open files'), MemoryError()])
+def test_a_process_that_ran_out_of_something_says_so_at_once(tmp_path, monkeypatch, no_waiting, error):
+    def out(*args, **kwargs):
+        raise error
+    monkeypatch.setattr(Image, 'open', out)
+    with pytest.raises(type(error)):
+        broken_media.read_or_find_broken(lambda: Image.open('x'), [(None, 'x')])
+    assert no_waiting == []
 
 
 def test_an_error_that_is_not_the_files_is_not_hidden(tmp_path, monkeypatch):
@@ -154,7 +174,7 @@ def test_an_io_error_of_the_volume_is_waited_out_and_never_costs_a_sample(tmp_pa
 
 
 def test_a_member_of_a_tar_and_a_cell_of_a_table_are_named(tmp_path):
-    whole, half = io.BytesIO(), io.BytesIO()
+    whole = io.BytesIO()
     Image.fromarray(np.random.default_rng(0).integers(0, 256, (32, 32, 3), dtype=np.uint8)).save(whole, 'png')
     half = whole.getvalue()[:len(whole.getvalue()) // 2]
     with tarfile.TarFile(tmp_path / 'a.tar', 'w') as tar:
@@ -167,6 +187,50 @@ def test_a_member_of_a_tar_and_a_cell_of_a_table_are_named(tmp_path):
     assert broken_media.find_broken([(tar, 'x/good.png')]) is None
     broken = broken_media.find_broken([(tar, 'x/good.png'), (tar, 'x/bad.png')])
     assert broken.name == f'{tar}: x/bad.png' and 'truncated' in str(broken)
+    table = str(tmp_path / 't.parquet')
+    members = [table_source.member_name(row, 'image', 'x.png') for row in range(2)]
+    broken = broken_media.find_broken([(table, member) for member in members])
+    assert broken.name == f'{table}: {members[1]}'
+    assert str(pickle.loads(pickle.dumps(broken))) == str(broken)       # it may have to cross processes
+
+
+def test_a_tar_is_opened_again_after_its_volume_came_back(tmp_path):
+    make_images(tmp_path / 'x', 1)
+    with tarfile.TarFile(tmp_path / 'a.tar', 'w') as tar:
+        tar.add(tmp_path / 'x/0.png', 'x/0.png')
+    loader = PreprocessMediaFile({})
+    path = str(tmp_path / 'a.tar')
+
+    def stale(name):
+        raise OSError(errno.ESTALE, 'Stale file handle')
+    loader.tarfile_map[path] = types.SimpleNamespace(extractfile=stale, close=lambda: None)
+    [(tensor, _, _)] = broken_media.read_or_find_broken(
+        lambda: loader((path, 'x/0.png'), None, (32, 32, 1)), [(path, 'x/0.png')], loader.close_tars)
+    assert tensor.shape == (3, 32, 32)
+
+
+def test_a_video_that_ends_early_is_broken_and_named(tmp_path):
+    loader = PreprocessMediaFile({}, support_video=True, framerate=8)
+    video = tmp_path / 'a.mp4'
+    with av.open(str(video), 'w') as out:
+        stream = out.add_stream('mpeg4', rate=8)
+        stream.width, stream.height, stream.pix_fmt = 32, 32, 'yuv420p'
+        for i in range(9):
+            for packet in stream.encode(av.VideoFrame.from_ndarray(np.full((32, 32, 3), i * 20, np.uint8), format='rgb24')):
+                out.mux(packet)
+        for packet in stream.encode():
+            out.mux(packet)
+
+    def read(frames):
+        def load():
+            reads.append(frames)
+            return loader((None, str(video)), None, (32, 32, frames))
+        return broken_media.read_or_find_broken(load, [(None, str(video))])
+    reads = []
+    assert read(9)[0][0].shape == (3, 9, 32, 32)
+    with pytest.raises(BrokenMedia, match=r'a\.mp4: only 9 frames can be decoded and the size bucket has 17'):
+        read(17)
+    assert reads == [9, 17]     # the loader said which file it is: no second look
 
 
 def test_a_table_with_a_broken_cell_trains_on_its_other_rows(tmp_path, capsys):
@@ -200,10 +264,35 @@ def test_caching_stops_with_the_name_of_the_file(tmp_path, file, own_size):
     with pytest.raises(Exception) as error:
         batches(model, dataset_config(images, control_path=str(controls)))
     shown = error.getrepr(chain=True)
-    assert f'{file}/1.png: OSError: image file is truncated' in str(shown) and 'Replace or remove the file' in str(shown)
+    assert f'{file}/1.png: OSError: image file is truncated' in str(shown) and '--regenerate_cache' in str(shown)
 
 
-def test_a_conversation_with_a_broken_picture_gives_its_place_on_every_stage(tmp_path, capsys):
+@pytest.mark.parametrize('row', ['a path', 'a list'])
+def test_a_text_encoder_that_looks_at_a_broken_reference_stops_with_its_name(tmp_path, row):
+    make_images(tmp_path / 'c', 2)
+    truncate(tmp_path / 'c/1.png')
+    good, bad = str(tmp_path / 'c/0.png'), str(tmp_path / 'c/1.png')
+    model = Model(control=True)
+    manager = dataset_util.DatasetManager(model)
+
+    def encode(captions, is_video, control_files):
+        for files in control_files:
+            for file in [files] if isinstance(files, str) else files or []:
+                with Image.open(file) as image:
+                    image.load()
+        return {'embeds': torch.zeros(len(captions), 1)}
+    manager.submodels = [None, types.SimpleNamespace(load_model_if_needed=lambda: None)]
+    manager.call_text_encoder_fns, manager.te_fn_requires_control_file = [encode], [True]
+    results = []
+    pipe = types.SimpleNamespace(send=results.append)
+    rows = [good, bad] if row == 'a path' else [None, [bad, good]]
+    manager._handle_task((1, ['a', 'b'], [False, False], [good, good], pipe))
+    assert len(results) == 1
+    with pytest.raises(RuntimeError, match=r'c/1\.png: OSError: image file is truncated.*--regenerate_cache'):
+        manager._handle_task((1, ['a', 'c'], [False, False], rows, pipe))
+
+
+def test_a_conversation_with_a_broken_picture_gives_its_place_on_every_stage(tmp_path, capsys, monkeypatch):
     rows = []
     for i in range(3):
         Image.fromarray(np.random.default_rng(i).integers(0, 256, (64, 64, 3), dtype=np.uint8)).save(tmp_path / f'{i}.png')
@@ -224,8 +313,14 @@ def test_a_conversation_with_a_broken_picture_gives_its_place_on_every_stage(tmp
     assert '1.png: OSError: image file is truncated' in capsys.readouterr().out
     for i in (0, 2):
         truncate(tmp_path / f'{i}.png')
-    with pytest.raises(RuntimeError, match='conversations in a row have a picture that cannot be decoded'):
+    assert set(bucket.broken) == {1}
+    monkeypatch.setattr(beers_data, 'MAX_BROKEN_IN_A_ROW', 1)
+    with pytest.raises(RuntimeError, match='no conversation left whose pictures can be decoded, after 1 more'):
         bucket[0]
+    monkeypatch.undo()
+    with pytest.raises(RuntimeError, match='no conversation left whose pictures can be decoded, after 1 more'):
+        bucket[0]
+    assert set(bucket.broken) == {0, 1, 2}
 
 
 def test_only_a_dataset_with_both_kinds_of_batches_says_which_one_a_batch_is(tmp_path):
@@ -249,3 +344,9 @@ def test_only_a_dataset_with_both_kinds_of_batches_says_which_one_a_batch_is(tmp
     one.cache_latents(None)
     one.post_init(0, 1, {None: 3}, 1, {None: 3})
     assert not one.has_both_kinds()
+    # Three references are too few for a batch of 6: no batch has any, so there is one kind.
+    few = dataset_util.Dataset(config, model)
+    few.cache_metadata()
+    few.cache_latents(None)
+    few.post_init(0, 1, {None: 6}, 1, {None: 6})
+    assert len(few) == 1 and not few.has_both_kinds()

@@ -12,11 +12,13 @@ batch drop the encoders they were built with.
 """
 
 from inspect import signature
+from pathlib import Path
 
 import torch
 import torch.distributed as torch_dist
 from torch import nn
 
+from utils.broken_media import read_or_find_broken
 from utils.common import all_ok
 
 # Put into each sample by the dataset for TextEncodingOnTheFly, which takes them out of the batch
@@ -228,7 +230,10 @@ class TextEncodingOnTheFly:
                     args = [captions[start:end], is_video[start:end]]
                     if takes_control_file:
                         args.append(None if control_files is None else control_files[start:end])
-                    result = call_fn(*args)
+                    files = [] if not takes_control_file or control_files is None else [
+                        (None, str(file)) for row in control_files[start:end]
+                        for file in ([row] if isinstance(row, (str, Path)) else row or ())]
+                    result = read_or_find_broken(lambda: call_fn(*args), files)
                     for key, value in result.items():
                         for i in range(end - start):
                             rows[start + i][key] = _row_to_cpu(value[i])

@@ -69,10 +69,14 @@ def test_a_mixed_run_with_a_teacher_and_a_broken_picture_trains_and_resumes(tmp_
     assert {'epoch1', 'epoch2'} <= {p.name for p in run.iterdir()}
 
 
-def test_two_pipeline_stages_pick_the_same_sample_for_a_broken_reference(tmp_path):
+def test_two_pipeline_stages_train_past_a_broken_reference_and_a_broken_picture(tmp_path):
     texts = launch(tmp_path / 'run', {'teacher': TEACHER, 'model': {'cache_latents': False}, 'pipeline_stages': 2,
-                                      'truncate': ['ref1/1.png']}, ranks=2)
-    assert 'ref1/1.png: OSError: image file is truncated' in texts[0]
+                                      'truncate': ['ref1/1.png', 'plain/2.png']}, ranks=2)
+    for file in ('ref1/1.png', 'plain/2.png'):
+        assert f'{file}: OSError: image file is truncated' in texts[0]
+    # The last stage takes the latents, the text and the masks of the first, and reads no picture itself. Its evaluation
+    # is of the same samples too.
+    assert 'cannot be decoded' not in texts[1]
     assert len(steps(texts[0])) == 8 and all('distill_loss' in s for s in steps(texts[0]))
 
 

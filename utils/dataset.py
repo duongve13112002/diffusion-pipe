@@ -295,6 +295,13 @@ def text_encoder_control_files(row):
     return first if not extras else [first, *extras]
 
 
+def reference_files(control_files):
+    """The files in what a batch of text_encoder_control_files is, for read_or_find_broken. `control_files` is None when no
+    row has any."""
+    rows = [[row] if isinstance(row, (str, Path)) else row or [] for row in control_files or []]
+    return [(None, str(file)) for row in rows for file in row if file and file != ABSENT_CONTROL]
+
+
 def shuffle_with_seed(l, seed=None):
     rng_state = random.getstate()
     random.seed(seed)
@@ -1240,6 +1247,13 @@ def media_files(row):
     return files
 
 
+def caching_stop(broken):
+    """What stops the caching run at a file it cannot decode: every row of the dataset has its row of the cache."""
+    return RuntimeError(f'{broken}. Put a readable file in its place, under the same name, and start again: what is cached '
+                        'already is kept. Or remove it from the dataset and start with --regenerate_cache, which caches '
+                        'everything again.')
+
+
 class OnTheFlyMediaDataset:
     """Stands in for a latent cache when the media is read at __getitem__ time.
 
@@ -1270,7 +1284,7 @@ class OnTheFlyMediaDataset:
         self.pixels_needed = True
 
     def set_pixels_needed(self, needed):
-        """False on the pipeline stage that receives its latents from the first: it needs the masks only."""
+        """False on the pipeline stage that receives its latents and masks from the first."""
         self.pixels_needed = needed
 
     @property
@@ -1307,21 +1321,19 @@ class OnTheFlyMediaDataset:
         digest = hashlib.md5(repr((tuple(image_spec), self.epoch, int(draw))).encode()).digest()
         return random.Random(int.from_bytes(digest[:8], 'little'))
 
-    def has_mask(self, idx):
-        return bool(self.metadata_dataset[int(idx)]['mask_file'])
-
     def sample(self, idx, draw):
         """Metadata row idx. `draw` is which draw of the epoch it is (an image drawn twice, as with
         num_repeats or several captions, is cropped and flipped differently each time). BrokenMedia when one of its
         files cannot be decoded."""
         row = self.metadata_dataset[int(idx)]
-        return read_or_find_broken(lambda: self._sample(idx, draw, row), media_files(row))
-
-    def _sample(self, idx, draw, row):
-        if not self.pixels_needed and self.encode_fn is None and not row['mask_file']:
-            # Nothing of this sample is read here but its caption: the latents come from another stage.
+        if not self.pixels_needed and self.encode_fn is None:
+            # Nothing of this sample is read here but its caption: the latents and the mask come from another stage.
             return {PIXELS_KEY: torch.zeros(1, dtype=torch.uint8), 'mask': None,
                     'image_spec': row['image_spec'], 'caption': row['caption']}
+        return read_or_find_broken(lambda: self._sample(idx, draw, row), media_files(row),
+                                   getattr(self.media_loader, 'close_tars', None))
+
+    def _sample(self, idx, draw, row):
         rng = self._rng(row['image_spec'], draw) if self.augments and not self._has_json_caption(idx, row) else None
         crop = rng is not None and self.random_crop and hasattr(self.media_loader, 'centering')
         if crop:
@@ -1341,10 +1353,6 @@ class OnTheFlyMediaDataset:
         flip = rng is not None and self.random_flip and rng.random() < 0.5
         out = {PIXELS_KEY: self._ship(tensor, flip), 'mask': mask if mask is None or not flip else mask.flip(-1),
                'image_spec': row['image_spec'], 'caption': row['caption']}
-        if not self.pixels_needed and self.encode_fn is None:
-            # The mask is all this stage needs of the sample, which has the same keys as one without a mask (above).
-            out[PIXELS_KEY] = torch.zeros(1, dtype=torch.uint8)
-            return out
         if control is not None:
             out[CONTROL_KEY] = ([None if c is None else self._ship(c, flip) for c in control] if isinstance(control, list)
                                 else self._ship(control, flip))
@@ -1809,33 +1817,25 @@ class SizeBucketDataset:
 
     def _read_media(self, idx, draw):
         """The iteration-order entry at idx and its media, decoded now. An entry with a file that cannot be decoded gives
-        its place to the next one, which every pipeline stage picks alike: it depends on the files alone, and it has a
-        mask only if the first one had (the last stage of a pipeline decodes nothing but the samples with a mask)."""
-        media = self.latent_dataset
+        its place to the next one. The last stage of a pipeline may not know (it decodes nothing), and need not: the
+        latents, the text and the mask all come from the first stage's sample."""
         known = self.__dict__.setdefault('_broken_rows', {})
-        masked = None
         found = 0
         for step in range(len(self.iteration_order)):
             entry = self.iteration_order[(idx + step) % len(self.iteration_order)]
             row = entry['latents_idx']
             if row in known:
-                # Broken when it was last drawn: the substitute follows its mask as it did then.
-                masked = media.has_mask(row) if masked is None else masked
-                continue
-            if masked is not None and media.has_mask(row) != masked:
                 continue
             try:
-                return entry, media.sample(row, draw)
+                return entry, self.latent_dataset.sample(row, draw)
             except BrokenMedia as broken:
-                known[row] = broken
+                known[row] = str(broken)
                 found += 1
-                if masked is None:
-                    masked = media.has_mask(row)
                 print(f'WARNING: {broken}. It cannot be decoded, so another sample takes its place. Replace or remove the '
                       'file.', flush=True)
                 if found == MAX_BROKEN_IN_A_ROW:
                     raise RuntimeError(f'{found} samples in a row have a file that cannot be decoded, the last one '
-                                       f'{broken}. Is the directory still there?') from broken
+                                       f'{broken}. Is the directory still there?') from None
         raise RuntimeError(f'{self.path}: no sample of the size bucket {self.size_bucket} can be decoded'
                            + (f', the last one tried was {list(known.values())[-1]}' if known else ''))
 
@@ -4333,7 +4333,8 @@ class Dataset:
 
     def has_both_kinds(self):
         """Whether some batches have reference (control) images and others none."""
-        return len({bucket.has_references for bucket in self.buckets}) == 2
+        # Of the batches there are: a bucket with too few images for one has none.
+        return len({self.buckets[i].has_references for i in {i for i, _ in self.iteration_order}}) == 2
 
     def batch_kind(self, idx):
         """'reference' or 'no_reference': what the batch at idx is made of. One batch is one kind (see post_init)."""
@@ -4631,11 +4632,9 @@ def _cache_stage(datasets, queue, preprocess_media_file_fn, num_text_encoders, r
 
     def decoded(read, files):
         try:
-            return read_or_find_broken(read, files)
+            return read_or_find_broken(read, files, getattr(preprocess_media_file_fn, 'close_tars', None))
         except BrokenMedia as broken:
-            # A plain message: this exception crosses processes.
-            raise RuntimeError(f'{broken}. Replace or remove the file and start again: what is cached already is '
-                               'kept.') from None
+            raise caching_stop(broken) from None
 
     def latents_map_fn(example, rank):
         is_edit_dataset = ('control_file' in example)
@@ -5508,7 +5507,12 @@ class DatasetManager:
             idx = id - 1
             if self.te_fn_requires_control_file[idx]:
                 args.append(control_file)
-            results = self.recent_text_encodings.encode(idx, self.call_text_encoder_fns[idx], args)
+            try:
+                results = read_or_find_broken(
+                    lambda: self.recent_text_encodings.encode(idx, self.call_text_encoder_fns[idx], args),
+                    reference_files(control_file))
+            except BrokenMedia as broken:
+                raise caching_stop(broken) from None
             if getattr(self, 'text_embedding_dtype', None) is not None:
                 results = encode_results(results, self.text_embedding_dtype)
         else:

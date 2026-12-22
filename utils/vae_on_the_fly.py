@@ -170,7 +170,9 @@ class VaeOnTheFly:
                 self._send({ERROR_KEY: f'{type(e).__name__}: {e}'})
             raise
         if self.relay is not None:
-            self._send(encoded)
+            # With the mask: the last stage's loss needs the one of the sample these latents are of, which another
+            # sample's may have replaced (SizeBucketDataset._read_media).
+            self._send({**encoded, 'mask': batch.get('mask')})
         batch.update(encoded)
         return batch
 

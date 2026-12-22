@@ -18,6 +18,7 @@ import copy
 # point that imports a model module before importing anything under utils/ itself would
 # otherwise hit 'ModuleNotFoundError: No module named utils.common'.
 from utils.adapter_merge import adapter_file, parse_merge_adapters, repeated_adapters
+from utils.broken_media import BrokenMedia, media_name
 from utils.common import warn_ignored, is_main_process, VIDEO_EXTENSIONS, round_to_nearest_multiple, round_down_to_multiple, AUTOCAST_DTYPE, empty_cuda_cache
 from utils.table_source import is_table_file, open_media, open_member
 
@@ -190,8 +191,12 @@ class PreprocessMediaFile:
         self.centering = (0.5, 0.5)
 
     def __del__(self):
-        for tar_f in self.tarfile_map.values():
-            tar_f.close()
+        self.close_tars()
+
+    def close_tars(self):
+        """Close the tars, which are opened again when the next member is read."""
+        while self.tarfile_map:
+            self.tarfile_map.popitem()[1].close()
 
     def align_frames(self, frames):
         return round_down_to_multiple(frames - 1, self.round_frames) + 1
@@ -288,6 +293,11 @@ class PreprocessMediaFile:
         height_rounded = round_to_nearest_multiple(size_bucket_height, self.round_height)
         width_rounded = round_to_nearest_multiple(size_bucket_width, self.round_width)
         frames_rounded = self.align_frames(size_bucket_frames)
+        if is_video and num_frames < frames_rounded:
+            # The scan counted enough of them in the header. A download that broke off decodes without an error up to
+            # where it ends.
+            raise BrokenMedia(media_name(*spec), f'only {num_frames} frames can be decoded and the size bucket has '
+                                                 f'{frames_rounded}')
         resize_wh = (width_rounded, height_rounded)
 
         if mask_filepath:

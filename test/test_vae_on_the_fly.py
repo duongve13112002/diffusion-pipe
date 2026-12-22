@@ -174,7 +174,7 @@ def run_caching(model, ds, config):
     return manager
 
 
-def batches(model, config, caching_batch_size=1, augment=True, epoch=None):
+def batches(model, config, caching_batch_size=1, augment=True, epoch=None, size=3):
     ds = dataset_util.Dataset(config, model, augment=augment)
     encoder = VaeOnTheFly(model, caching_batch_size) if encodes_vae_in_loader(model) else None
     if encoder is None:
@@ -183,7 +183,7 @@ def batches(model, config, caching_batch_size=1, augment=True, epoch=None):
         manager = dataset_util.DatasetManager(model)
         ds.cache_metadata()
         ds.cache_latents(None)
-    ds.post_init(0, 1, {None: 3}, 1, {None: 3})
+    ds.post_init(0, 1, {None: size}, 1, {None: size})
     if epoch is not None:
         ds.set_epoch(epoch)
     result = []
@@ -613,20 +613,21 @@ def _relay_worker(rank, world, init_file, out_dir):
 
     class Prepared:
         def prepare_inputs(self, batch, timestep_quantile=None):
-            return (batch['latents'],), (torch.full((len(batch['caption']),), float(rank)), None)
+            return (batch['latents'],), (torch.full((len(batch['caption']),), float(rank)), batch['mask'])
 
     batches_ = [{PIXELS_KEY: torch.full((2, 3, 4, 4), 10 * (k + 1), dtype=torch.uint8), 'caption': ['a', 'b'],
-                 'mask': None} for k in range(2)]
+                 'mask': torch.full((2, 4, 4), 0.5 + k) if rank == 0 else None} for k in range(2)]
     encoder = VaeOnTheFly(model)
     loader = dataset_util.PipelineDataLoader(batches_, engine, 1, Prepared(), num_dataloader_workers=0,
                                              vae_encoding=encoder)
-    result = {'calls': 0, 'features': [], 'targets': []}
+    result = {'calls': 0, 'features': [], 'targets': [], 'masks': []}
     if rank == 0 or rank == world - 1:
         for _ in batches_:
             features, label = next(loader)
             result['features'].append(features[0].float().tolist() if torch.is_tensor(features) is False
                                       else features.float().tolist())
             result['targets'].append(label[0].tolist())
+            result['masks'].append(label[1].tolist())
     result['calls'] = len(model.vae_calls)
     result['weights_left'] = model.vae.weight.numel()
     with open(f'{out_dir}/{rank}.json', 'w') as f:
@@ -644,6 +645,8 @@ def test_with_pipeline_stages_only_the_first_stage_encodes_and_the_last_receives
     assert last['calls'] == 0 and last['weights_left'] == 0
     assert last['features'] == first['features'] and len(first['features']) == 2
     assert first['targets'] == [[0.0, 0.0]] * 2 and last['targets'] == first['targets']
+    # The loss is on the last stage, whose own samples were not read: the masks come along.
+    assert first['masks'][1][0][0] == [1.5] * 4 and last['masks'] == first['masks']
     for middle in results[1:-1]:
         assert middle['calls'] == 0 and middle['weights_left'] == 0
 
@@ -733,7 +736,7 @@ def test_the_stage_that_receives_its_latents_does_not_decode_the_images(tmp_path
     assert ds[0][PIXELS_KEY].shape[1:] == (3, 32, 32) and len(calls) == 4
 
 
-def test_the_receiving_stage_asks_its_loader_for_masks_only():
+def test_the_receiving_stage_asks_its_loader_for_captions_only():
     seen = []
 
     class Data(list):

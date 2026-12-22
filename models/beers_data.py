@@ -175,6 +175,8 @@ class ConversationBucket:
         self.num_repeats = float(directory_config.get('num_repeats', dataset_config.get('num_repeats', 1)))
         self.nominal_size = float(directory_config.get('nominal_size', math.sqrt(settings.und_max_pixels)))
         self.pixels_needed = True
+        # {entry: why} of the conversations with a picture that cannot be decoded.
+        self.broken = {}
         self.post_init_called = False
         # Row i of the source: (line, character window of the text rows).
         self.entries = self._entries()
@@ -243,15 +245,22 @@ class ConversationBucket:
 
     def _readable_sample(self, position):
         """The sample at `position` of the order, or the next one whose pictures can all be decoded."""
-        for step in range(MAX_BROKEN_IN_A_ROW):
+        found = 0
+        for step in range(len(self.order)):
+            index = self.order[(position + step) % len(self.order)]
+            if index in self.broken:
+                continue
             try:
-                return self.sample(self.order[(position + step) % len(self.order)])
-            except BrokenMedia as error:
-                broken = error
+                return self.sample(index)
+            except BrokenMedia as broken:
+                self.broken[index] = str(broken)
+                found += 1
                 print(f'WARNING: {broken}. It cannot be decoded, so another conversation takes its place. Replace or '
                       'remove the file.', flush=True)
-        raise RuntimeError(f'{self.path}: {MAX_BROKEN_IN_A_ROW} conversations in a row have a picture that cannot be '
-                           f'decoded, the last one {broken}. Is the directory still there?')
+            if found == MAX_BROKEN_IN_A_ROW:
+                break
+        raise RuntimeError(f'{self.path}: no conversation left whose pictures can be decoded, after {found} more that '
+                           f'cannot, the last one {list(self.broken.values())[-1]}. Is the directory still there?')
 
     def sample(self, index):
         line, start = self.entries[index]

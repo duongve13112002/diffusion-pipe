@@ -1598,7 +1598,8 @@ if __name__ == '__main__':
         if stats and optimizer.param_groups:
             stats['train/lr'] = optimizer.param_groups[0]['lr']
         if logged_step:
-            stats = {'train/loss_avg': loss_average.average(), **loss_average.averages_by_kind(), **stats}
+            stats = {'train/loss_avg': loss_average.average(), 
+                     **(loss_average.averages_by_kind() if train_dataloader.kind else {}), **stats}
         if ema is not None and not step_skipped:
             ema.update(step)
         train_dataloader.sync_epoch()
