@@ -14,6 +14,7 @@ import pytest
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
+from utils import saver  # noqa: E402
 from utils.saver import prune_old_checkpoints, CHECKPOINT_PREFIXES  # noqa: E402
 
 
@@ -276,3 +277,58 @@ class TestDistillRetentionWithShardedState:
         assert not list(tmp_path.glob('distill_state_epoch1_rank*.pt'))
         assert len(list(tmp_path.glob('distill_state_epoch10_rank*.pt'))) == 2
         assert len(list(tmp_path.glob('distill_state_epoch11_rank*.pt'))) == 2
+
+
+class TestModelsAndCheckpointsCountedApart:
+    """keep_last_n_models: a run wants a few resume checkpoints and more of the models it will choose from."""
+
+    @staticmethod
+    def _left(root, config):
+        for n in range(1, 9):
+            for prefix in CHECKPOINT_PREFIXES:
+                (root / f'{prefix}{n}').mkdir()
+        (root / 'latest').write_text('global_step8')
+        saver.prune_all_checkpoint_kinds(config, root)
+        return {prefix: sorted(int(p.name[len(prefix):]) for p in root.iterdir() if p.name[len(prefix):].isdigit()
+                               and p.name.startswith(prefix)) for prefix in CHECKPOINT_PREFIXES}
+
+    @pytest.mark.parametrize('config, epochs, steps, checkpoints', [
+        ({}, range(1, 9), range(1, 9), range(1, 9)),
+        # As it was before keep_last_n_models: one number for all three.
+        ({'keep_last_n_checkpoints': 3}, (6, 7, 8), (6, 7, 8), (6, 7, 8)),
+        ({'keep_last_n_checkpoints': 3, 'keep_last_n_models': 'all'}, range(1, 9), range(1, 9), (6, 7, 8)),
+        ({'keep_last_n_checkpoints': 2, 'keep_last_n_models': 4}, (5, 6, 7, 8), (5, 6, 7, 8), (7, 8)),
+        ({'keep_last_n_models': 2}, (7, 8), (7, 8), range(1, 9)),
+        # The multiples stay on top of the last ones, which are not fewer for it.
+        ({'keep_last_n_models': 2, 'keep_model_every_n_steps': 3}, (7, 8), (3, 6, 7, 8), range(1, 9)),
+        ({'keep_last_n_checkpoints': 2, 'keep_model_every_n_epochs': 4}, (4, 7, 8), (7, 8), (7, 8)),
+    ])
+    def test_what_stays(self, tmp_path, monkeypatch, config, epochs, steps, checkpoints):
+        monkeypatch.setattr(saver, 'is_main_process', lambda: True)
+        saver.check_retention_settings(config)
+        assert self._left(tmp_path, config) == {'epoch': list(epochs), 'step': list(steps), 'global_step': list(checkpoints)}
+
+    @pytest.mark.parametrize('config, match', [
+        ({'keep_last_n_models': 1}, 'keep_last_n_models must be an integer >= 2 or "all", got 1'),
+        ({'keep_last_n_models': 'every'}, 'keep_last_n_models must be'),
+        ({'keep_last_n_models': True}, 'keep_last_n_models must be'),
+        ({'keep_last_n_checkpoints': 'all'}, 'keep_last_n_checkpoints must be an integer >= 2, got'),
+        ({'keep_last_n_models': 2, 'keep_model_every_n_steps': 0}, 'keep_model_every_n_steps must be'),
+    ])
+    def test_a_setting_that_makes_no_sense_is_refused(self, config, match):
+        with pytest.raises(ValueError, match=match):
+            saver.check_retention_settings(config)
+
+    def test_a_milestone_without_any_deletion_is_ignored_with_a_warning(self, capsys):
+        saver.check_retention_settings({'keep_model_every_n_steps': 10})
+        assert 'keep_model_every_n_steps is ignored' in capsys.readouterr().out
+        saver.check_retention_settings({'keep_model_every_n_steps': 10, 'keep_last_n_checkpoints': 2})
+        assert 'ignored' not in capsys.readouterr().out
+
+    def test_the_start_of_a_run_says_which_models_it_will_delete(self):
+        assert saver.describe_retention({}) is None
+        shared = saver.describe_retention({'keep_last_n_checkpoints': 3})
+        assert 'the last 3 epoch<N> and the last 3 step<N>' in shared and 'Set keep_last_n_models' in shared
+        apart = saver.describe_retention({'keep_last_n_checkpoints': 3, 'keep_last_n_models': 4, 'keep_model_every_n_steps': 50})
+        assert 'the last 4 step<N>, and every step<N> with N a multiple of 50' in apart and 'Set keep' not in apart
+        assert 'included): all stay' in saver.describe_retention({'keep_last_n_checkpoints': 3, 'keep_last_n_models': 'all'})

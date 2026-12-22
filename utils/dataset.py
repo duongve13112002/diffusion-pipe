@@ -40,6 +40,7 @@ from tqdm import tqdm
 from comfy_api.latest import InputImpl
 
 from utils import startup_timing
+from utils import stop_signal
 from utils.broken_media import MAX_BROKEN_IN_A_ROW, BrokenMedia, read_or_find_broken
 from utils.common import all_ok, fsync_dir, is_main_process, VIDEO_EXTENSIONS, round_to_nearest_multiple, warn_ignored
 from utils.cache import Cache
@@ -5779,6 +5780,7 @@ class PipelineDataLoader:
             num_workers=self.num_dataloader_workers,
             persistent_workers=(self.num_dataloader_workers > 0),
             prefetch_factor=2 if self.num_dataloader_workers > 0 else None,
+            worker_init_fn=stop_signal.let_worker_finish,
         )
 
     def _pull_batches_from_dataloader(self):

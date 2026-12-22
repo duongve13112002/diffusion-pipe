@@ -17,6 +17,9 @@ Models supported: SDXL, Flux, LTX-Video, HunyuanVideo (t2v), Cosmos, Lumina Imag
 ## Recent changes
 
 - 2026-12-22
+  - SIGTERM (a pod that is evicted, a preempted job) finishes the step, saves a training checkpoint on all ranks and quits with exit code 143, for `train.py`, the refiner distillation and the Turbo LoRA. `save_on_sigterm = false` turns it off. See [Stopping a run](#stopping-a-run).
+  - `keep_last_n_models`, `keep_model_every_n_steps` and `keep_model_every_n_epochs` say how many of the saved models (`epoch<N>/`, `step<N>/`) stay, apart from the training checkpoints. Without them `keep_last_n_checkpoints` counts the models too, as before. See [Which saves stay](#which-saves-stay).
+  - `tools/check_dataset.py` decodes every file of a dataset before training and lists the broken ones. See [Checking a dataset for broken files](#checking-a-dataset-for-broken-files).
   - MOSS-Image trains with reference images (`control_path`, `control_path_2`, ... in a `[[directory]]`): editing, subjects, styles, up to `max_reference_images` (default 10) per sample, in the layout of ai-toolkit and of ComfyUI's Text Encode MOSS-Image Edit node. LoRA and the other adapters and full fine-tuning; one run can mix text-to-image and reference directories. Works with cached and on-the-fly latents and text embeddings, `[fp8_training]`, `[teacher]` (its term is on the text-to-image batches), block swap, pipeline stages and several GPUs and nodes. A run without references is unchanged. Tested on the CPU with tiny models against ComfyUI's own forward; not run on a GPU or with the released weights yet. See [Reference images](docs/supported_models.md#reference-images-moss-image).
   - Fixed: block swap with activation checkpointing could swap a block twice in one backward pass (MOSS-Image with captions of several lengths in a batch) and leave two blocks with the same weights.
   - Fixed: `[zero] stage = 3` with MOSS-Image and a micro batch above 1 could stop or hang when the GPUs' captions had other lengths; `[fp8_training] text_encoder = true` crashed at start-up for models whose captions are encoded per batch (`cache_text_embeddings = false`); with `reuse_metadata_cache = false` one directory listed with other control or mask images corrupted its shared cache (now refused with the way round).
@@ -436,6 +439,47 @@ RTX 4000 series needs those 2 environment variables set. Other GPUs may not need
 If you enabled checkpointing, you can resume training from the latest checkpoint by simply re-running the exact same command but with the `--resume_from_checkpoint` flag. You can also specify a specific checkpoint folder name after the flag to resume from that particular checkpoint (e.g. `--resume_from_checkpoint "20250212_07-06-40"`). This option is particularly useful if you have run multiple training sessions with different datasets and want to resume from a specific training folder.
 
 Please note that resuming from checkpoint uses the **config file on the command line**, not the config file saved into the output directory. You are responsible for making sure that the config file you pass in matches what was previously used.
+
+### Stopping a run
+- **By hand**: create an empty file `save_quit` in the run directory (`touch <run dir>/save_quit`). After the step under way
+  the run saves a training checkpoint and quits. `save` instead of `save_quit` saves and goes on; `save_restart` saves and
+  quits with SIGTERM's exit code, which counts as a failure, so that a job with a restart policy starts again.
+- **SIGTERM**, which is how Kubernetes, Slurm and the spot markets take a machine back: the same, on every rank and node,
+  even when only one process got the signal. The exit code is 143, so a job with a restart policy starts again; keep
+  `--resume_from_checkpoint` in its command. `save_on_sigterm = false` at the top level restores the immediate end.
+
+What to know for a cluster:
+- `deepspeed` and `torchrun` pass the signal on and **kill the training processes 30 seconds later**; that is not a setting
+  of either. A save (plus the step under way) that takes longer is cut off, and the run resumes from the checkpoint before
+  it, which stays whole. For large checkpoints let the pod create `save_restart` before it is signalled, with a `preStop` hook
+  that waits for the training to end:
+  ```yaml
+  terminationGracePeriodSeconds: 1800
+  containers:
+    - lifecycle:
+        preStop:
+          exec:
+            command: ["bash", "-c", "touch \"$(ls -dt /output/run/*/ | head -1)save_restart\"; while pgrep -f '[t]rain.py' >/dev/null; do sleep 2; done"]
+  ```
+- `terminationGracePeriodSeconds` is 30 by default; the hook's time counts toward it.
+- The launcher must get the signal: a shell that is the container's first process does not pass it on, so end the script
+  with `exec deepspeed ...`.
+- `--resume_from_checkpoint` refuses to start when there is no checkpoint yet, so the first start leaves it out:
+  `if ls /output/run/*/latest >/dev/null 2>&1; then RESUME=--resume_from_checkpoint; fi`, and `$RESUME` in the command.
+- Iris's own trainer for the full Turbo distillation does not save on SIGTERM (it saves every `save_every` steps and goes
+  on with `--auto-resume`).
+
+### Which saves stay
+`keep_last_n_checkpoints = 3` keeps the last three training checkpoints (`global_step<N>/`) and, counted apart, the last
+three `epoch<N>/` and the last three `step<N>/` models. To treat the models otherwise:
+```toml
+keep_last_n_checkpoints = 3
+keep_last_n_models = 5              # or 'all'; unset: the same as keep_last_n_checkpoints
+keep_model_every_n_steps = 10000    # step10000, step20000, ... stay for good, on top of the last five
+keep_model_every_n_epochs = 10      # the same for the epoch<N>/ models
+```
+Both counts are at least 2. The start-up log says what will be kept. The newest save, the checkpoint `latest` names and
+everything that is not a save directory are never deleted.
 
 ## Output files
 A new directory will be created in ```output_dir``` for each training run. This contains the checkpoints, saved models, and Tensorboard metrics. Saved models/LoRAs will be in directories named like epoch1, epoch2, etc. Deepspeed checkpoints are in directories named like global_step1234. These checkpoints contain all training state, including weights, optimizer, and dataloader state, but can't be used directly for inference. The saved model directory will have the safetensors weights, PEFT adapter config JSON, as well as the diffusion-pipe config file for easier tracking of training run settings.
@@ -900,6 +944,21 @@ when the buckets or the VAE change.
 Not run on a GPU or against a real VAE: the tests use a stand-in VAE and check that the batch is
 byte-for-byte the cached batch, the uint8 transport, the augmentation, the pipeline relay (gloo) and
 the keys of every kind of model.
+
+### Checking a dataset for broken files
+```bash
+python tools/check_dataset.py --config examples/dataset.toml --workers 64 --output broken.txt
+```
+reads every file the training would decode to its end: the images and videos of each `[[directory]]`, members of tars, rows
+of a table, masks, reference images and the pictures of a `conversations` file. `--config` takes a dataset config, or a training config
+(then its eval datasets are checked too). It needs no GPU and changes nothing: `broken.txt` gets one line per broken file,
+the name, a tab and the reason, and the exit code is 1 when there is one. Caching stops at the first broken file, so this
+is the way to see them all before a large run.
+
+What was in order is remembered in `broken.txt.progress`: a check that was stopped, or one after the broken files were
+replaced, reads the rest only (`--recheck` reads everything). On several machines give each `--shard 0/4`, `--shard 1/4`,
+...: each writes its own `broken.txt.0of4`. The disk sets the pace, so raise `--workers` on network storage. An I/O error of the
+volume is waited out and then stops the check: it says nothing about the file.
 
 ### VAE precision and latent cache dtype
 

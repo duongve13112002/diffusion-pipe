@@ -65,6 +65,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'submodules' / 'iris-3b' / 'src'))
 sys.path.insert(0, str(ROOT))
 
+from utils import stop_signal  # noqa: E402
+
 FORMAT_VERSION = 1
 CHECKPOINT_RE = re.compile(r'^step_(\d{8})\.pt$')
 DEFAULT_RESOLUTIONS = [[1024, 1024], [752, 1344], [896, 1344], [896, 1200], [1200, 896], [1344, 896], [1344, 752]]
@@ -971,6 +973,7 @@ class LoraDistiller:
         rows, started, start_step = [], time.time(), self.step
         while self.step < cfg.max_steps:
             metrics = self.cycle()
+            terminated = stop_signal.requested()
             names = sorted(metrics)
             values = torch.stack([torch.as_tensor(metrics[k], device=self.device).float() for k in names])
             if self.world > 1:
@@ -985,8 +988,13 @@ class LoraDistiller:
                            eta_minutes=round(per_step * (cfg.max_steps - step) / 60, 1),
                            prompt_cursor=self.prompts.cursor)
                 print(json.dumps(row, sort_keys=True), flush=True)
-            if step % cfg.save_every == 0 or step == cfg.max_steps:
+            if step % cfg.save_every == 0 or step == cfg.max_steps or terminated:
                 self.save()
+            if terminated and step < cfg.max_steps:
+                if self.world > 1:
+                    torch.distributed.barrier()
+                log(f'SIGTERM: step {step} is saved; the same command resumes from it')
+                raise SystemExit(stop_signal.EXIT_CODE)
             if cfg.sample_every and (step % cfg.sample_every == 0 or step == cfg.max_steps):
                 self.preview(step)
 
@@ -1166,9 +1174,11 @@ def run(cfg, allow_cudnn_attention=False):
                 f'{cfg.fake_updates} fake updates per student update, {cfg.max_steps} student updates')
         if trainer.step == 0 and cfg.sample_prompts and cfg.sample_every:
             trainer.preview(0)  # the starting point: the teacher sampled in the student's few steps
+        stop_signal.install()
         trainer.train()
         return trainer
     finally:
+        stop_signal.uninstall()
         if torch.distributed.is_initialized():
             torch.distributed.destroy_process_group()
 

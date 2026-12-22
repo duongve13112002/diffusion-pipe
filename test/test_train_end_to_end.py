@@ -1,12 +1,15 @@
 """train.py from its command line to its last save, in processes of its own: a tiny MOSS-Image on the CPU, a dataset with
 and without reference images, evaluation, saves and a resume. The other tests call the pieces; here train.py joins them."""
 
+import base64
 import json
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -67,6 +70,41 @@ def test_a_mixed_run_with_a_teacher_and_a_broken_picture_trains_and_resumes(tmp_
     assert sum(before[k] == after[k] for k in ('loss_avg_reference', 'loss_avg_no_reference')) == 1
     [run] = (tmp_path / 'run/out').iterdir()
     assert {'epoch1', 'epoch2'} <= {p.name for p in run.iterdir()}
+
+
+def test_a_run_whose_launcher_gets_sigterm_saves_a_checkpoint_and_resumes(tmp_path):
+    """The real launcher: it sends SIGTERM to the DataLoader workers and to one training process after the other."""
+    world = base64.urlsafe_b64encode(json.dumps({'localhost': [0, 1]}).encode()).decode()
+    options = {'data': 'plain', 'model': {'cache_latents': False}, 'epochs': 500, 'save_every_n_epochs': 1000,
+               'checkpoint_every_n_epochs': 1000, 'eval_before_first_step': False, 'eval_every_n_epochs': 1000}
+    with socket.socket() as free:
+        free.bind(('127.0.0.1', 0))
+        port = free.getsockname()[1]
+    log = tmp_path / 'launcher.log'
+    with open(log, 'w') as out:
+        launcher = subprocess.Popen(
+            [sys.executable, '-m', 'deepspeed.launcher.launch', f'--world_info={world}', '--master_addr=127.0.0.1',
+             f'--master_port={port}', '--no_local_rank', str(SCRIPT), str(tmp_path / 'run'), json.dumps(options)],
+            env={**os.environ, 'TINY_LAUNCH': str(port), 'OMP_NUM_THREADS': '1'}, stdout=out, stderr=subprocess.STDOUT)
+    try:
+        deadline = time.time() + 200
+        while 'step 3: loss' not in log.read_text():
+            assert launcher.poll() is None and time.time() < deadline, log.read_text()[-5000:]
+            time.sleep(0.1)
+        launcher.send_signal(signal.SIGTERM)
+        launcher.wait(timeout=60)
+    finally:
+        launcher.kill()
+    text = log.read_text()
+    assert launcher.returncode != 0 and 'DataLoader worker' not in text
+    [saved] = re.findall(r'SIGTERM: the training checkpoint of step (\d+) is saved', text)
+    [run] = (tmp_path / 'run/out').iterdir()
+    assert (run / 'latest').read_text() == f'global_step{saved}'
+    # Nothing was trained after the save.
+    assert steps(text)[-1]['step'] == int(saved)
+
+    texts = launch(tmp_path / 'run', {**options, 'max_steps': int(saved) + 2}, '--resume_from_checkpoint', ranks=2)
+    assert [s['step'] for s in steps(texts[0])] == [int(saved) + 1, int(saved) + 2]
 
 
 def test_two_pipeline_stages_train_past_a_broken_reference_and_a_broken_picture(tmp_path):

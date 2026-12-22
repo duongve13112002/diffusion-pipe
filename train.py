@@ -25,6 +25,7 @@ from utils import dataset as dataset_util
 from utils import attention as attention_util
 from utils import fp8_training
 from utils import startup_timing
+from utils import stop_signal
 from utils import common
 from utils.common import is_main_process, get_rank, DTYPE_MAP, empty_cuda_cache, all_ok, serialized_per_node, warn_ignored
 import utils.saver
@@ -120,17 +121,9 @@ def set_config_defaults(config):
     if config['activation_checkpointing'] == 'unsloth':
         config['reentrant_activation_checkpointing'] = True
     config.setdefault('warmup_steps', 0)
-    if 'keep_last_n_checkpoints' in config:
-        # Validated here for the same reason tools/distill_refiner.py validates it: unset means
-        # keep everything, but 0 or a negative number reads as "keep none" and is silently
-        # treated as unset by prune_all_checkpoint_kinds. The two trainers share the option, so
-        # they should agree on what a typo does.
-        keep = config['keep_last_n_checkpoints']
-        if not isinstance(keep, int) or isinstance(keep, bool) or keep < 2:
-            raise ValueError(
-                f'keep_last_n_checkpoints must be an integer >= 2, got {keep!r}: with 1, a torn newest '
-                'checkpoint leaves nothing to resume from. Remove the key to keep every checkpoint.'
-            )
+    utils.saver.check_retention_settings(config)
+    if not isinstance(config.setdefault('save_on_sigterm', True), bool):
+        raise ValueError(f'save_on_sigterm must be true or false, got {config["save_on_sigterm"]!r}')
     if 'save_dtype' in config:
         config['save_dtype'] = DTYPE_MAP[config['save_dtype']]
 
@@ -1518,12 +1511,20 @@ if __name__ == '__main__':
     saver = utils.saver.Saver(args, config, is_adapter, run_dir, model, train_dataloader, model_engine, pipeline_model,
                               ema=ema, loss_average=loss_average)
 
+    if is_main_process() and (retention := utils.saver.describe_retention(config)):
+        print(retention)
+
     step_stats = StepStats(model_engine, config['log_update_norm'], config['optimizer'].get('gradient_release', False))
     steps_per_print = config.get('steps_per_print', 1)
 
     disable_block_swap_for_eval = config.get('disable_block_swap_for_eval', False)
     if config['eval_before_first_step'] and not resume_from_checkpoint:
         evaluate(model, model_engine, eval_dataloaders, tb_writer, 0, config['eval_gradient_accumulation_steps'], disable_block_swap_for_eval)
+
+    if tb_writer is not None:
+        saver.before_quit.append(tb_writer.flush)
+    if config['save_on_sigterm']:
+        stop_signal.install()
 
     startup_timing.mark('EMA, saver and the rest')
     startup_timing.report()

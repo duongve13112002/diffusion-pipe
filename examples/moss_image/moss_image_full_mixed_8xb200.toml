@@ -38,9 +38,12 @@ ema_decay = 0.9999
 ema_update_every = 10
 ema_device = 'cpu'
 
-# Every save stays: about 20 GB (the weights and ema/) x 28 to 34 saves = 560 to 680 GB. keep_last_n_checkpoints is about
-# the training checkpoints alone.
+# A save is about 20 GB (the weights and ema/), and there are 28 to 34 of them. The last 4 stay, and every 25000 steps one
+# for good: 9 or 10 saves, about 200 GB at the end. Without keep_last_n_models, keep_last_n_checkpoints counts the models
+# as well (the last 3 would be all that is left of the run); keep_last_n_models = 'all' keeps every one, 560 to 680 GB.
 save_every_n_steps = 5000
+keep_last_n_models = 4
+keep_model_every_n_steps = 25000
 checkpoint_every_n_minutes = 60
 keep_last_n_checkpoints = 3
 activation_checkpointing = true

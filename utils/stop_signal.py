@@ -1,0 +1,102 @@
+"""SIGTERM, which is how a cluster takes a machine back (a pod that is evicted or deleted, a preempted job): finish the
+step, save a training checkpoint, quit.
+
+One process of one node may be the only one told, and the save is a collective: `requested()` is asked on every rank after
+every step, and is true on all of them as soon as one got the signal. The run then ends with exit code 143, as a process
+ended by SIGTERM does, so that a job with a restart policy starts again (with --resume_from_checkpoint) instead of
+counting as finished.
+
+The launchers pass the signal on and kill what is left after 30 seconds (DeepSpeed's and torchrun's both; not a setting).
+A save that takes longer is cut off, which leaves the checkpoint before it as the one to resume from. For those there is
+the `save_quit` and `save_restart` files (utils/saver.py), which no launcher knows about."""
+
+import os
+import signal
+import threading
+
+import torch
+import torch.distributed as dist
+import torch.multiprocessing
+
+EXIT_CODE = 128 + signal.SIGTERM
+LAUNCHER_KILLS_AFTER = 30
+# How long a DataLoader worker outlives its own SIGTERM, so that the step under way gets its data.
+WORKER_GRACE_SECONDS = 60
+
+_received = False
+_pid = None
+
+
+def _on_sigterm(signum, frame):
+    global _received
+    if os.getpid() != _pid:
+        # A process forked from the training process, which has nothing to save.
+        signal.signal(signum, signal.SIG_DFL)
+        os.kill(os.getpid(), signum)
+        return
+    if not _received:
+        _received = True
+        # Not print: the signal may have interrupted one, and Python's buffered output does not nest.
+        os.write(2, (f'SIGTERM: rank {os.environ.get("RANK", 0)} finishes this step, saves a training checkpoint and quits. The '
+                     f'launcher kills it after {LAUNCHER_KILLS_AFTER} s; create the file save_quit in the run directory '
+                     'instead when a save takes longer.\n').encode())
+
+
+def _protect_shared_memory():
+    """With PyTorch's file_system sharing (train.py's choice), a helper process holds the memory the DataLoader's tensors
+    are in. The launcher signals it too, and a process whose helper is gone aborts at the next tensor it frees. Start it
+    now, ignoring SIGTERM, which it inherits; it leaves by itself when the last process using it does."""
+    if torch.multiprocessing.get_sharing_strategy() != 'file_system':
+        return
+    before = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    try:
+        torch.zeros(1).share_memory_()
+    finally:
+        signal.signal(signal.SIGTERM, before)
+
+
+def install():
+    """From here on SIGTERM no longer ends this process at once. Only for a loop that asks requested()."""
+    global _received, _pid
+    if threading.current_thread() is not threading.main_thread():
+        return
+    _received, _pid = False, os.getpid()
+    _protect_shared_memory()
+    signal.signal(signal.SIGTERM, _on_sigterm)
+
+
+def uninstall():
+    """SIGTERM ends the process at once again."""
+    global _received, _pid
+    if _pid == os.getpid():
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    _received, _pid = False, None
+
+
+def requested():
+    """Whether any rank got the signal. A collective when it was installed; False without one when it was not."""
+    if _pid is None:
+        return False
+    if not dist.is_available() or not dist.is_initialized() or dist.get_world_size() == 1:
+        return _received
+    device = torch.device('cuda', torch.cuda.current_device()) if dist.get_backend() == 'nccl' else 'cpu'
+    flag = torch.tensor([int(_received)], device=device)
+    dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+    return bool(flag.item())
+
+
+def let_worker_finish(worker_id=None):
+    """worker_init_fn of the training DataLoader. The launcher sends SIGTERM to the workers as well, and before the
+    training process; a worker that left at once would fail the step the training process is about to finish. The next one
+    comes from the training process as it exits, which then waits for its workers: that one is obeyed at once."""
+    def leave(signum, frame):
+        os._exit(0)
+
+    def later(signum, frame):
+        signal.signal(signal.SIGTERM, leave)
+        signal.signal(signal.SIGALRM, leave)
+        signal.alarm(WORKER_GRACE_SECONDS)
+
+    if hasattr(signal, 'SIGALRM'):
+        _protect_shared_memory()
+        signal.signal(signal.SIGTERM, later)

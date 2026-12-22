@@ -657,12 +657,13 @@ def _signal_worker(rank, init_file, out_dir, name):
         json.dump({'first': first, 'second': second, 'left': sorted(p.name for p in save_root.iterdir())}, f)
 
 
-@pytest.mark.parametrize('name, signal', [('save', [True, False]), ('save_quit', [True, True])])
+@pytest.mark.parametrize('name, signal', [('save', [True, None]), ('save_quit', [True, 0]),
+                                          ('save_restart', [True, 143])])
 def test_every_rank_acts_on_the_save_signal_rank_0_sees_once(name, signal, tmp_path):
     mp.spawn(_signal_worker, args=(str(tmp_path / 'init'), str(tmp_path), name), nprocs=2)
     results = [json.loads((tmp_path / f'{rank}.json').read_text()) for rank in range(2)]
     for result in results:
-        assert result['first'] == signal and result['second'] == [False, False]
+        assert result['first'] == signal and result['second'] == [False, None]
     assert results[0]['left'] == []
 
 

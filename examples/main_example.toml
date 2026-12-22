@@ -128,6 +128,15 @@ checkpoint_every_n_minutes = 120
 # triggers at different rates. The newest of each is never deleted -- DeepSpeed's `latest` file
 # names the global_step it resumes from. Unset keeps everything, which is what it did before.
 #keep_last_n_checkpoints = 3
+# Another number for the saved models (epoch<N>/ and step<N>/, with their ema/) than for the resume checkpoints: an integer,
+# or 'all' to delete none. Unset, keep_last_n_checkpoints counts them too.
+#keep_last_n_models = 5
+# On top of those, the saves whose step (or epoch) is a multiple of this are never deleted.
+#keep_model_every_n_steps = 10000
+#keep_model_every_n_epochs = 10
+# SIGTERM (an evicted pod, a preempted job) saves a training checkpoint before the run quits. The launchers kill it after 30
+# seconds: README, "Stopping a run". false: it ends at once.
+#save_on_sigterm = false
 # Always set to true unless you have a huge amount of VRAM.
 # This can also be 'unsloth' to reduce VRAM even more, with a slight performance hit.
 activation_checkpointing = true

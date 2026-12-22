@@ -9,8 +9,8 @@ import torch
 from deepspeed.runtime.checkpoint_engine.torch_checkpoint_engine import TorchCheckpointEngine
 from deepspeed.utils.logging import logger
 
-from utils.common import all_ok, fsync_dir, is_main_process, torch_save_atomic, write_atomic
-from utils import memory_partition
+from utils.common import all_ok, fsync_dir, is_main_process, torch_save_atomic, warn_ignored, write_atomic
+from utils import memory_partition, stop_signal
 from utils.checkpoint_layout import PARAM_GROUPS_FILE
 from utils.dora import saved_key, saved_value
 from utils.ema import EMA_SUBDIR, save_ema_checkpoint
@@ -122,7 +122,7 @@ class _CheckpointWrites:
             self._guard(self.engine.save, state_dict, path)
 
 
-def prune_old_checkpoints(save_root, prefix, keep, dry_run=False):
+def prune_old_checkpoints(save_root, prefix, keep, dry_run=False, keep_every=None, key='keep_last_n_checkpoints'):
     """Keep the `keep` highest-numbered `<prefix><N>` directories under save_root, delete the rest.
 
     Each kind is counted on its own, so keep=3 means three epoch* AND three step* AND three
@@ -136,6 +136,9 @@ def prune_old_checkpoints(save_root, prefix, keep, dry_run=False):
     deleting it turns a prunable cache into an unrecoverable run. A global_step* newer than
     `latest` is one whose save did not finish: it is neither counted nor removed here (its next
     save replaces it), so `keep` complete checkpoints remain.
+
+    keep_every: those whose number is a multiple of it stay as well, on top of the `keep` last ones.
+    key: the config key the messages name.
 
     Returns the paths removed (or that would be, under dry_run).
     """
@@ -157,15 +160,16 @@ def prune_old_checkpoints(save_root, prefix, keep, dry_run=False):
         latest = read_latest(save_root)
     except OSError as e:
         # Not knowing which one a resume loads, delete none of them.
-        logger.warning(f'keep_last_n_checkpoints: could not read {save_root / "latest"} ({e}); not pruning')
+        logger.warning(f'{key}: could not read {save_root / "latest"} ({e}); not pruning')
         return []
     if latest is not None and latest.startswith(prefix) and latest[len(prefix):].isdigit():
         numbered = [(n, path) for n, path in numbered if n <= int(latest[len(prefix):])]
     numbered.sort(key=lambda pair: pair[0])
-    doomed = [path for _, path in numbered[:-keep] if path.name != latest] if len(numbered) > keep else []
+    doomed = [path for n, path in numbered[:-keep]
+              if path.name != latest and not (keep_every and n % keep_every == 0)] if len(numbered) > keep else []
     if not dry_run:
         for path in doomed:
-            logger.info(f'keep_last_n_checkpoints: removing {path.name}')
+            logger.info(f'{key}: removing {path.name}')
             shutil.rmtree(path, ignore_errors=True)
     return doomed
 
@@ -176,15 +180,63 @@ def prune_old_checkpoints(save_root, prefix, keep, dry_run=False):
 CHECKPOINT_PREFIXES = ('epoch', 'step', 'global_step')
 
 
+# The kinds that are saved models or adapters, and the key that keeps every Nth of them for good.
+MODEL_PREFIXES = {'epoch': 'keep_model_every_n_epochs', 'step': 'keep_model_every_n_steps'}
+KEEP_ALL = 'all'
+
+
+def check_retention_settings(config):
+    """Refuse a retention setting that would delete what the user did not mean to lose, and say which saved models a
+    run will delete."""
+    for key in ('keep_last_n_checkpoints', 'keep_last_n_models'):
+        if key not in config or (key == 'keep_last_n_models' and config[key] == KEEP_ALL):
+            continue
+        keep = config[key]
+        if not isinstance(keep, int) or isinstance(keep, bool) or keep < 2:
+            raise ValueError(
+                f'{key} must be an integer >= 2' + (f' or "{KEEP_ALL}"' if key == 'keep_last_n_models' else '')
+                + f', got {keep!r}: with 1, a torn newest checkpoint leaves nothing to resume from. '
+                  'Remove the key to keep every checkpoint.')
+    for key in MODEL_PREFIXES.values():
+        if key not in config:
+            continue
+        every = config[key]
+        if not isinstance(every, int) or isinstance(every, bool) or every < 1:
+            raise ValueError(f'{key} must be an integer >= 1, got {every!r}')
+        if models_to_keep(config) is None:
+            warn_ignored(f'{key} is ignored: no saved model is ever deleted without keep_last_n_models '
+                         '(or keep_last_n_checkpoints).')
+
+
+def models_to_keep(config):
+    """How many saved models of each kind stay: keep_last_n_models, or keep_last_n_checkpoints without it. None: all."""
+    keep = config.get('keep_last_n_models', config.get('keep_last_n_checkpoints'))
+    return None if keep == KEEP_ALL else keep
+
+
+def describe_retention(config):
+    """What happens to old saves, for the startup log, or None when everything stays."""
+    models, checkpoints = models_to_keep(config), config.get('keep_last_n_checkpoints')
+    if not models and not checkpoints:
+        return None
+    every = ', '.join(f'{prefix}<N> with N a multiple of {config[key]}' for prefix, key in MODEL_PREFIXES.items() if key in config)
+    kept = f'the last {models} epoch<N> and the last {models} step<N>' + (f', and every {every}' if every else '')
+    return (f'Old saves: models (their ema/ included): {kept if models else "all stay"}; '
+            f'training checkpoints: {f"the last {checkpoints} stay" if checkpoints else "all stay"}'
+            + ('. Set keep_last_n_models to keep another number of models than of checkpoints ("all" for every one).'
+               if models and 'keep_last_n_models' not in config else ''))
+
+
 def prune_all_checkpoint_kinds(config, save_root):
-    """Apply keep_last_n_checkpoints to every kind that accumulates, each counted separately."""
-    keep = config.get('keep_last_n_checkpoints', None)
-    if not keep:
-        return
+    """Apply keep_last_n_checkpoints and keep_last_n_models to every kind that accumulates, each counted separately."""
     if not is_main_process():
         return
     for prefix in CHECKPOINT_PREFIXES:
-        prune_old_checkpoints(save_root, prefix, keep)
+        if prefix not in MODEL_PREFIXES:
+            prune_old_checkpoints(save_root, prefix, config.get('keep_last_n_checkpoints'))
+            continue
+        key = 'keep_last_n_models' if 'keep_last_n_models' in config else 'keep_last_n_checkpoints'
+        prune_old_checkpoints(save_root, prefix, models_to_keep(config), keep_every=config.get(MODEL_PREFIXES[prefix]), key=key)
 
 
 last_checkpoint_time = None
@@ -237,16 +289,17 @@ def stage_files(tmp_dir, num_stages):
 
 
 def manual_save_signal(save_root):
-    """(save, quit) from the signal files the user can create in save_root: `save`, or `save_quit`
-    to save and quit. Rank 0 alone looks and tells the others. Ranks reach this at different times
+    """(save, exit code or None) from the signal files the user can create in save_root: `save`, `save_quit`
+    to save and quit, or `save_restart` to do that with SIGTERM's exit code, which has a job with a restart
+    policy start again. Rank 0 alone looks and tells the others. Ranks reach this at different times
     (pipeline stages, other nodes), and a file seen by only some of them would send those into the
     save's collectives while the others go on training."""
-    signal = [(False, False)]
+    signal = [(False, None)]
     if is_main_process():
-        for name, quit in (('save', False), ('save_quit', True)):
+        for name, exit_code in (('save', None), ('save_quit', 0), ('save_restart', stop_signal.EXIT_CODE)):
             path = save_root / name
             if path.is_file():
-                signal[0] = (True, quit)
+                signal[0] = (True, exit_code)
                 try:
                     os.remove(path)
                 except OSError as e:
@@ -268,6 +321,9 @@ class Saver:
         self.config = config
         self.is_adapter = is_adapter
         self.save_root = Path(save_root)
+        # Called before the run quits early (what has to reach the disk).
+        self.before_quit = []
+        self.checkpointed_step = None
         self.model = model
         self.train_dataloader = train_dataloader
         self.model_engine = model_engine
@@ -462,6 +518,7 @@ class Saver:
             except Exception as e:
                 error = e
         all_ok(error)
+        self.checkpointed_step = step
 
     def process_epoch(self, epoch, step, examples):
         checkpointed, saved = False, False
@@ -484,24 +541,44 @@ class Saver:
                 print(f'Started new epoch: {epoch}')
         return epoch, checkpointed, saved
 
+    def _quit(self, code=None):
+        for flush in self.before_quit:
+            flush()
+        # The first process to leave with an error makes the launcher kill the others.
+        torch.distributed.barrier()
+        sys.exit(code)
+
     def process_step(self, step, examples):
         checkpointed, saved = False, False
         # Look at some simple "signal files" the user can write to save and optionally quit manually
-        should_manually_save, should_manually_quit = manual_save_signal(self.save_root)
+        should_manually_save, manual_exit_code = manual_save_signal(self.save_root)
+        terminated = stop_signal.requested()
+        # Thirty seconds are no time to write the same checkpoint twice (process_epoch may just have).
+        save_and_go = terminated and self.checkpointed_step != step
+
+        if save_and_go:
+            # Before a model that is due: this one is what the run goes on from.
+            self.save_checkpoint(step, examples)
+            checkpointed = True
 
         if 'save_every_n_steps' in self.config and step % self.config['save_every_n_steps'] == 0:
             self.save_model(f'step{step}')
             saved = True
 
-        if need_to_checkpoint(self.config) or should_manually_save:
+        if not checkpointed and (need_to_checkpoint(self.config) or should_manually_save):
             self.save_checkpoint(step, examples)
             checkpointed = True
 
         if checkpointed or saved:
             prune_all_checkpoint_kinds(self.config, self.save_root)
 
-        if should_manually_quit:
+        if terminated:
+            if is_main_process():
+                print(f'SIGTERM: the training checkpoint of step {step} is saved; resume with --resume_from_checkpoint',
+                      flush=True)
+            self._quit(stop_signal.EXIT_CODE)
+        if manual_exit_code is not None:
             print('Manually quitting')
-            sys.exit()
+            self._quit(manual_exit_code)
 
         return checkpointed, saved

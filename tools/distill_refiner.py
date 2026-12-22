@@ -59,6 +59,7 @@ from models.cosmos_predict2 import (get_dit_config, _tokenize as cosmos_tokenize
                                     normalise_hidden_layer)
 from models.cosmos_predict2_modeling import MiniTrainDIT
 from models.text_refiner import ContextRefiner, extract_refiner_state_dict
+from utils import stop_signal
 from utils.common import iterate_safetensors, load_state_dict
 from utils.caption_corpus import read_corpus
 # The batch fill keys mean the same thing here as in a dataset config and are validated by the
@@ -1771,6 +1772,7 @@ def main():
                         desc='distill', disable=not is_main)
 
     strategy.zero_grad()
+    stop_signal.install()
     # Resuming mid-epoch resumes at the right point in the right epoch's shuffle, because the
     # order is a pure function of (seed, epoch) rather than of how many draws have happened.
     current_epoch = start_step // sampler.steps_per_epoch
@@ -1965,6 +1967,9 @@ def main():
 
         checkpoint_tags = checkpoint_tags_for_step(
             step + 1, steps, sampler.steps_per_epoch, save_every, save_every_n_epochs)
+        terminated = stop_signal.requested()
+        if terminated and not checkpoint_tags:
+            checkpoint_tags = [f'_step{step + 1}']
         if checkpoint_tags:
             # Computed outside the rank guards because under ZeRO every rank writes its own
             # piece of each checkpoint. Step and epoch schedules can both be due here; keep
@@ -2016,6 +2021,15 @@ def main():
                                                       protect_tag=checkpoint_tags[-1],
                                                       protect_tags=tags_written_here):
                     print(f'keep_last_n_checkpoints: removed {gone.name}')
+
+        if terminated and step + 1 < steps:
+            if world_size > 1:
+                dist.barrier()
+            if is_main:
+                print(f'SIGTERM: step {step + 1} is saved; resume with resume_from = '
+                      f'"{output_dir / "context_refiner.safetensors"}" in [student]', flush=True)
+            sys.exit(stop_signal.EXIT_CODE)
+    stop_signal.uninstall()
 
     if is_main:
         # The loop's `step + 1 == steps` branch already wrote this file; no need to write the
