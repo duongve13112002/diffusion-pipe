@@ -47,6 +47,7 @@ import deepspeed.comm.comm as dist
 from tqdm import tqdm
 
 from models.base import ComfyPipeline, ModelWrapper, PreprocessMediaFile, make_contiguous
+from utils import fp8_training
 from utils.adapter_merge import parse_merge_adapters, repeated_adapters
 from utils.common import is_main_process, warn_ignored
 from utils.memory_partition import text_encoder_bytes
@@ -76,6 +77,8 @@ NUM_TRAIN_TIMESTEPS = 1000
 FREQ_DIM = 256
 ROPE_BASE = 10000.0
 MAX_TEXT_TOKENS = 4096
+# RoPE tables LayerState keeps at least; more for a batch of many (text length, reference sizes) groups.
+ROPE_TABLES = 8
 TEXT_DIM = 4096
 LATENT_CHANNELS = 128
 # Settings of the reference pipeline (pipeline_moss_image.py / the model cards).
@@ -965,17 +968,31 @@ class LayerState:
         self.sampling = False
         # utils.stream_loss.StreamLayout when [model.stream_loss] has an active term, else None.
         self.stream = None
+        # While sample() runs with reference images: {block: their keys and values}, computed at the first step (the
+        # references see neither the noise level nor the prompt). None in training.
+        self.reference_cache = None
         self._rope = OrderedDict()
+        self._rope_tables = ROPE_TABLES
 
-    def rope(self, height, width, text_length, device):
-        key = (height, width, text_length, str(device))
+    def hold_groups(self, groups):
+        """Keep the tables of a batch of `groups` groups (each has one of its own, and one for its references) from
+        layer to layer."""
+        self._rope_tables = max(ROPE_TABLES, 2 * groups)
+
+    def rope(self, height, width, text_length, device, f_offset=0, ref_shapes=()):
+        key = (height, width, text_length, str(device), f_offset, ref_shapes)
         if key not in self._rope:
             with torch.no_grad():
-                table = self.rope_fn(height, width, text_length, device)
+                table = self.rope_fn(height, width, text_length, device, {}, ref_shapes, f_offset)
             self._rope[key] = table
-            while len(self._rope) > 8:
+            while len(self._rope) > self._rope_tables:
                 self._rope.popitem(last=False)
         return self._rope[key]
+
+    def main_rope(self, height, width, text_length, device, has_references):
+        """The positions of the image and text tokens. With references the text sits at f = -n..-1 and the image at
+        f = 0, where the references are (ComfyUI's index_timestep_zero_isolated)."""
+        return self.rope(height, width, text_length, device, -text_length if has_references else 0)
 
 
 def fold_stream(model, c):
@@ -1657,7 +1674,6 @@ class MossImagePipeline(ComfyPipeline):
             size = sum(p.numel() * p.element_size() for p in copy_of_model.parameters()) / 2**30
             print(f'MOSS-Image: [teacher] keeps a frozen copy of {"the starting model" if path is None else path} '
                   f'({size:.1f} GiB) on the GPU of every rank of the first pipeline stage')
-        from utils import fp8_training
         fp8_training.prepare_teacher([copy_of_model], self)
         return TeacherForward(copy_of_model, state, finished=self.distill_finished)
 
@@ -1893,7 +1909,6 @@ class TextEncoderLayer(nn.Module):
             raise RuntimeError('Got token ids but MOSS-Image caches its text embeddings (no text encoder is loaded)')
         (te,) = self.text_encoder
         te.load_model_if_needed()
-        from utils import fp8_training
         fp8_training.prepare_text_encoder(te, 'text_encoder', self.dtype)
         # Fully on the GPU once; a partial (low VRAM) load would stream weights in every step.
         if not fully_loaded(te.patcher):
@@ -1927,7 +1942,7 @@ class TextEncoderLayer(nn.Module):
 
     @torch.compiler.disable
     def forward(self, inputs):
-        x, sigma, ids, lengths = inputs
+        x, sigma, ids, lengths, *references = inputs
         if torch.is_floating_point(ids):
             text, mask = ids, lengths
         else:
@@ -1939,8 +1954,12 @@ class TextEncoderLayer(nn.Module):
                 text[i, :e.shape[0]] = e
                 mask[i, :e.shape[0]] = True
         outputs = make_contiguous(x, sigma, text, mask)
-        if self.teacher and self.training and torch.is_grad_enabled() and not self.state.sampling:
+        # Not for a batch with reference images: the starting model knows nothing of them, so it has nothing to say
+        # about their targets (prepare_inputs leaves the noise level out of such a label for the same reason).
+        if self.teacher and not references and self.training and torch.is_grad_enabled() and not self.state.sampling:
             outputs = make_contiguous(*outputs, self.teacher[0].velocity(x, sigma, text, mask))
+        if references:
+            outputs = make_contiguous(*outputs, *references)
         # Marked here, in a layer that is never checkpointed, as Iris does: a stage that ends with
         # this layer sends them to the next one and runs backward on them, and reentrant
         # checkpointing decides from its inputs whether the next layer's parameters get gradients.
@@ -2009,7 +2028,6 @@ class TeacherForward:
         if self.finished is not None and self.finished():
             self.release()
             return torch.zeros(x.shape, dtype=torch.float32, device=x.device)
-        from utils import fp8_training
 
         inputs = tuple(t.detach() for t in (x, sigma, text, mask))
         # The adapter case runs the student's own blocks, with their fp8 layers and calibration: the teacher's attention
@@ -2028,12 +2046,53 @@ class TeacherForward:
             free_gpu_cache()
 
 
-def _length_groups(lengths):
-    """{text length: [sample indices]} in first-seen order."""
+def _groups(lengths, reference_sizes=None):
+    """{(text length, sizes of the references): [sample indices]} in first-seen order. Each group runs on its own, as
+    ComfyUI runs one sample: no padding token and no attention mask reaches a block."""
     groups = OrderedDict()
-    for i, n in enumerate(lengths):
-        groups.setdefault(n, []).append(i)
+    shapes = [()] * len(lengths) if reference_sizes is None else [
+        tuple((h, w) for h, w in sample if h * w) for sample in reference_sizes.tolist()]
+    for i, key in enumerate(zip(lengths, shapes)):
+        groups.setdefault(key, []).append(i)
     return groups
+
+
+def _tokens(shapes):
+    return sum(h * w for h, w in shapes)
+
+
+def _split_references(tensors, count):
+    """(the other tensors, the last `count` ones) of what follows the fixed start of a layer's tuple when the batch has
+    reference images, else (tensors, None). Their sizes [B, N, 2] close the tuple, the only int64 tensor of three
+    dimensions there is."""
+    if tensors and tensors[-1].ndim == 3 and tensors[-1].dtype == torch.int64:
+        return list(tensors[:-count]), tuple(tensors[-count:])
+    return list(tensors), None
+
+
+def _select(rows, indices, length):
+    """The first `length` tokens of the samples `indices`."""
+    return rows[:, :length] if len(indices) == rows.shape[0] else rows[indices, :length]
+
+
+def pack_references(samples):
+    """(tokens [B, R, C], sizes [B, N, 2]) of each sample's reference latents ([C, h, w] each, None: absent), one after
+    the other, zero-padded to the longest sample; None when no sample has any. An absent picture leaves no gap: the
+    ones that are there are numbered 1, 2, 3 ... in the prompt and in the positions alike."""
+    samples = [[latent for latent in sample if latent is not None] for sample in samples]
+    if not any(samples):
+        return None
+    first = next(latent for sample in samples for latent in sample)
+    sizes = torch.zeros((len(samples), max(len(s) for s in samples), 2), dtype=torch.int64, device=first.device)
+    rows = []
+    for i, sample in enumerate(samples):
+        for n, latent in enumerate(sample):
+            sizes[i, n] = torch.tensor(latent.shape[-2:])
+        rows.append(torch.cat([latent.flatten(1).T for latent in sample]) if sample else first.new_zeros(0, first.shape[0]))
+    tokens = first.new_zeros(len(rows), max(r.shape[0] for r in rows), first.shape[0])
+    for i, row in enumerate(rows):
+        tokens[i, :row.shape[0]] = row
+    return tokens, sizes
 
 
 def _assemble(pieces, batch, total):
@@ -2077,6 +2136,8 @@ class InitialLayer(nn.Module):
             if torch.is_floating_point(item):
                 item.requires_grad_(True)
         x, sigma, text, text_mask, *teacher = inputs
+        # The references' packed latent tokens and their sizes (prepare_inputs).
+        teacher, references = _split_references(teacher, 2)
         batch, channels, height, width = x.shape
         if channels != self.latent_channels:
             raise ValueError(f'Expected {self.latent_channels} latent channels, got {channels}')
@@ -2103,9 +2164,21 @@ class InitialLayer(nn.Module):
         fold = self.state.fold
         if fold is not None:
             video = video * fold
+        ref_out = []
+        if references is not None:
+            ref_tokens, ref_sizes = references
+            refs = self.video_embedder(ref_tokens.to(dtype))
+            if fold is not None:
+                refs = refs * fold
+            # References are clean images: t = 0, one modulation for the whole batch.
+            ref_vec = self.time_embedding(timestep_embedding(torch.zeros(1, device=device), FREQ_DIM).to(dtype))
+            ref_mod = self.shared_block_modulation(ref_vec).unflatten(-1, (6, -1))
+            ref_out = [refs, ref_mod, ref_sizes]
+        groups = _groups(lengths_list, None if references is None else ref_sizes)
+        self.state.hold_groups(len(groups))
         pieces = []
-        for n, indices in _length_groups(lengths_list).items():
-            pe = self.state.rope(height, width, n, device)
+        for (n, shapes), indices in groups.items():
+            pe = self.state.main_rope(height, width, n, device, bool(shapes))
             refined = self.text_embedder(text[indices, :n], pe[:, hw:])
             if fold is not None:
                 refined = refined * fold
@@ -2119,7 +2192,7 @@ class InitialLayer(nn.Module):
         # The teacher velocity (training batches with [teacher] only) goes on to the loss, tied to
         # the stream like the stream vector: a floating tensor this stage outputs needs a graph.
         teacher = [_tie(t, hidden) for t in teacher]
-        return make_contiguous(hidden, mod, head, lengths, sizes, *stream, *teacher)
+        return make_contiguous(hidden, mod, head, lengths, sizes, *stream, *teacher, *ref_out)
 
 
 class TransformerLayer(nn.Module):
@@ -2148,35 +2221,76 @@ class TransformerLayer(nn.Module):
             self._writes[part] = self._writes[part] + energy if part in self._writes else energy
         return tap
 
+    def _gates_of(self, mod):
+        """MOSSImage._forward's mod: six (batch, 1, dim) tensors, the two write gates folded as the stream is."""
+        gates = mod.unsqueeze(2).unbind(1)
+        if self.state.fold is not None:
+            # The stream is carried at `fold` times its size: so is what the writes add to it.
+            gates = (*gates[:2], gates[2] * self.state.fold, *gates[3:5], gates[5] * self.state.fold)
+        return gates
+
+    def _run_references(self, references, groups):
+        """(the reference stream after this block, {group: keys and values for the main stream}). The references attend
+        only to the others of their sample, as in ComfyUI's preprocess_refs. The write taps are off here
+        (self._writes is None): the stream penalties read the main stream."""
+        refs, ref_mod, _ = references
+        cache = self.state.reference_cache
+        if cache is not None and self.block_idx in cache:
+            return refs, cache[self.block_idx]
+        gates = self._gates_of(ref_mod)
+        pieces, kvs = [], {}
+        for key, indices in groups.items():
+            shapes = key[1]
+            rows = _select(refs, indices, _tokens(shapes))
+            if shapes:
+                pe = self.state.rope(0, 0, 0, refs.device, ref_shapes=shapes)
+                # A new tensor in every call: the block fills it in place and autograd follows that.
+                kvs[key] = rows.new_empty(rows.shape[0], 2, *rows.shape[1:])
+                with fp8_training.attention_pass('references'):
+                    rows = self.block(rows, gates, pe, self.transformer_options, kv_out=kvs[key])
+            pieces.append((indices, rows))
+        if len(pieces) == 1 and pieces[0][1].shape[1] == refs.shape[1]:
+            refs = pieces[0][1]
+        else:
+            refs = _assemble(pieces, refs.shape[0], refs.shape[1])
+        if cache is not None:
+            cache[self.block_idx] = kvs
+        return refs, kvs
+
     def forward(self, inputs):
         hidden, mod, head, lengths, sizes, *extra = inputs
+        extra, references = _split_references(extra, 3)
         layout = self.state.stream
         # What follows the stream vector (when there is one) is the teacher velocity, passed on untouched.
         if layout is not None and not extra:
             raise RuntimeError('stream_loss is on but the stream vector did not reach this layer')
         self.offloader.wait_for_block(self.block_idx)
-        if self.block_idx not in self.state.skip_layers:
-            # Training batches only: eval and sampling leave the vector as it is.
-            penalized = layout is not None and self.training and not self.state.sampling
+        skipped = self.block_idx in self.state.skip_layers
+        kvs = {}
+        if not skipped or references is not None:
             height, width = sizes.tolist()
             hw = height * width
             lengths_list = lengths.tolist()
+            groups = _groups(lengths_list, None if references is None else references[-1])
+            self.state.hold_groups(len(groups))
+        if references is not None:
+            # A skipped block too: ComfyUI computes the references once, through every block.
+            refs, kvs = self._run_references(references, groups)
+            references = (refs, *references[1:])
+        if not skipped:
+            # Training batches only: eval and sampling leave the vector as it is.
+            penalized = layout is not None and self.training and not self.state.sampling
             batch, total = hidden.shape[:2]
-            groups = _length_groups(lengths_list)
             pieces = []
             self._writes = {} if penalized else None
             try:
-                for n, indices in groups.items():
-                    pe = self.state.rope(height, width, n, hidden.device)
-                    rows = hidden[:, :hw + n] if len(indices) == batch else hidden[indices, :hw + n]
-                    rows_mod = mod if len(indices) == batch else mod[indices]
-                    # MOSSImage._forward's mod: six (batch, 1, dim) tensors.
-                    gates = rows_mod.unsqueeze(2).unbind(1)
-                    if self.state.fold is not None:
-                        # The stream is carried at `fold` times its size: so is what the writes add to it.
-                        gates = (*gates[:2], gates[2] * self.state.fold, *gates[3:5], gates[5] * self.state.fold)
-                    self._gates = gates
-                    out = self.block(rows, self._gates, pe, self.transformer_options)
+                for key, indices in groups.items():
+                    n, shapes = key
+                    pe = self.state.main_rope(height, width, n, hidden.device, bool(shapes))
+                    self._gates = self._gates_of(mod if len(indices) == batch else mod[indices])
+                    with fp8_training.attention_pass('with references') if shapes else nullcontext():
+                        out = self.block(_select(hidden, indices, hw + n), self._gates, pe, self.transformer_options,
+                                         ref_kv=kvs.get(key))
                     pieces.append((indices, out))
                 writes = self._writes
             finally:
@@ -2192,7 +2306,7 @@ class TransformerLayer(nn.Module):
         kept = 0 if layout is None else 1
         # Tied to this layer's output so the tensor has a graph through it, as the stream vector has.
         extra = [*extra[:kept], *[_tie(t, hidden) for t in extra[kept:]]]
-        return make_contiguous(hidden, mod, head, lengths, sizes, *extra)
+        return make_contiguous(hidden, mod, head, lengths, sizes, *extra, *(references or ()))
 
 
 class FinalLayer(nn.Module):
@@ -2204,12 +2318,13 @@ class FinalLayer(nn.Module):
 
     def forward(self, inputs):
         hidden, mod, head, lengths, sizes, *extra = inputs
+        extra, references = _split_references(extra, 3)
         height, width = sizes.tolist()
         shift, scale = head.unsqueeze(2).unbind(1)
         x = modulated_rms_norm(hidden[:, :height * width], self.final_norm_video, scale, shift)
         x = self.final_linear_video(x)
         out = x.transpose(1, 2).reshape(x.shape[0], -1, height, width)
-        out = _tie(out, mod)
+        out = _tie(out, mod, *(references or ()))
         if extra and self.training and not self.state.sampling:
             # The training loss function adds the penalty formed from the stream vector and the term
             # formed from the teacher velocity; eval and sampling return the plain prediction.

@@ -158,6 +158,8 @@ _attention_disabled = 0
 # while that teacher runs, and every Linear call inside is counted on the teacher's line.
 _teacher_fp8 = False
 _teacher_depth = 0
+# What the running attention call works on (attention_pass); None for a model with one kind.
+_attention_pass = None
 # The active step_scope(): None outside one, else True for a training step, False for eval.
 _scope = None
 _linear_counts = collections.Counter()
@@ -582,6 +584,19 @@ def disabled():
         yield
     finally:
         _disabled -= 1
+
+
+@contextlib.contextmanager
+def attention_pass(kind):
+    """Names what the block runs on inside (MOSS-Image: its reference images, or the image with their keys and values
+    appended). Each kind has attention scales of its own: they are kept per call of a block, and the first call of a
+    block is the image in one batch and the references in the next."""
+    global _attention_pass
+    before, _attention_pass = _attention_pass, kind
+    try:
+        yield
+    finally:
+        _attention_pass = before
 
 
 @contextlib.contextmanager
@@ -1118,7 +1133,8 @@ class _Block:
     __slots__ = ('name', 'calls')
 
     def __init__(self, name):
-        self.name, self.calls = name, 0
+        # calls: {kind of pass (attention_pass): attention calls so far}
+        self.name, self.calls = name, {}
 
 
 class _Site:
@@ -1260,8 +1276,10 @@ class AttentionSites:
             self._skip('calls outside the transformer blocks', q)
             return fallback()
         block = self.stack[-1]
-        index = block.calls
-        block.calls += 1
+        index = block.calls.get(_attention_pass, 0)
+        block.calls[_attention_pass] = index + 1
+        if _attention_pass is not None:
+            index = (_attention_pass, index)
         reason = self._reason(layout, q, k, v)
         if not reason and _settings.attention_min_tokens:
             if layout == 'thd':
@@ -1488,7 +1506,8 @@ def text_encoder_counts():
 def reset(backend=None):
     """Back to the state of a fresh process (fp8 off), with `backend` as the TE wrapper."""
     global _settings, _backend, _disabled, _attention_disabled, _scope, _attention, _teacher_fp8, _teacher_depth
-    _settings, _backend, _disabled, _scope = None, backend, 0, None
+    global _attention_pass
+    _settings, _backend, _disabled, _scope, _attention_pass = None, backend, 0, None, None
     _attention_disabled = 0
     _teacher_fp8, _teacher_depth = False, 0
     _attention = AttentionSites()
