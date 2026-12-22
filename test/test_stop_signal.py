@@ -169,6 +169,27 @@ def test_a_dataloader_worker_that_is_told_first_still_delivers():
     assert '[1, 2, 3, 4, 5, 6]' in result.stdout and 'left with 0' in result.stdout, result.stdout + result.stderr
 
 
+def test_a_run_that_ends_by_itself_does_not_wait_for_its_workers():
+    """At max_steps the loader is still there, and multiprocessing's SIGTERM at the exit is the first its worker gets."""
+    code = textwrap.dedent('''
+        import torch
+        from utils import stop_signal
+
+        class Data(torch.utils.data.Dataset):
+            def __len__(self):
+                return 8
+            def __getitem__(self, i):
+                return i
+
+        loader = iter(torch.utils.data.DataLoader(Data(), batch_size=None, num_workers=2, persistent_workers=True,
+                                                  worker_init_fn=stop_signal.let_worker_finish))
+        next(loader)
+        print('done')
+    ''')
+    result = subprocess.run([sys.executable, '-c', code], cwd=REPO, capture_output=True, text=True, timeout=45)
+    assert result.returncode == 0 and result.stdout == 'done\n', result.stderr
+
+
 def test_the_turbo_lora_loop_saves_and_leaves(installed, monkeypatch):
     from tools import iris_turbo_lora as lora
     trainer = lora.TurboLoRATrainer.__new__(lora.TurboLoRATrainer) if hasattr(lora, 'TurboLoRATrainer') else None

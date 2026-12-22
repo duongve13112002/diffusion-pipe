@@ -10,6 +10,9 @@ The launchers pass the signal on and kill what is left after 30 seconds (DeepSpe
 A save that takes longer is cut off, which leaves the checkpoint before it as the one to resume from. For those there is
 the `save_quit` and `save_restart` files (utils/saver.py), which no launcher knows about."""
 
+import atexit
+import multiprocessing
+import multiprocessing.util
 import os
 import signal
 import threading
@@ -73,6 +76,11 @@ def uninstall():
     _received, _pid = False, None
 
 
+def received():
+    """Whether this very process got the signal. Not a collective."""
+    return _received
+
+
 def requested():
     """Whether any rank got the signal. A collective when it was installed; False without one when it was not."""
     if _pid is None:
@@ -87,16 +95,28 @@ def requested():
 
 def let_worker_finish(worker_id=None):
     """worker_init_fn of the training DataLoader. The launcher sends SIGTERM to the workers as well, and before the
-    training process; a worker that left at once would fail the step the training process is about to finish. The next one
-    comes from the training process as it exits, which then waits for its workers: that one is obeyed at once."""
+    training process; a worker that left at once would fail the step the training process is about to finish. It leaves at
+    the second one, and at SIGALRM: _dismiss_workers."""
     def leave(signum, frame):
         os._exit(0)
 
     def later(signum, frame):
         signal.signal(signal.SIGTERM, leave)
-        signal.signal(signal.SIGALRM, leave)
         signal.alarm(WORKER_GRACE_SECONDS)
 
     if hasattr(signal, 'SIGALRM'):
         _protect_shared_memory()
+        signal.signal(signal.SIGALRM, leave)
         signal.signal(signal.SIGTERM, later)
+
+
+def _dismiss_workers():
+    """As this process exits, multiprocessing sends its workers SIGTERM and waits for them. Those of let_worker_finish would
+    take it for the launcher's and stay for WORKER_GRACE_SECONDS."""
+    for child in multiprocessing.active_children():
+        if child.daemon and hasattr(signal, 'SIGALRM'):
+            os.kill(child.pid, signal.SIGALRM)
+
+
+# Runs before multiprocessing's own exit function, which was registered first.
+atexit.register(_dismiss_workers)
