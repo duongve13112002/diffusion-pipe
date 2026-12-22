@@ -93,9 +93,9 @@ def test_the_models_say_how_much_text_encoder_the_first_stage_holds():
     assert IrisPipeline.first_stage_extra_bytes(types.SimpleNamespace(cache_text_embeddings=True, text_encoder=None)) == 0
     comfy = types.SimpleNamespace(_model=types.SimpleNamespace(patcher=types.SimpleNamespace(model_size=lambda: 99)))
     assert MossImagePipeline.first_stage_extra_bytes(
-        types.SimpleNamespace(cache_text_embeddings=False, text_encoders=[comfy])) == 99
+        types.SimpleNamespace(layer_encodes_text=lambda: True, text_encoders=[comfy])) == 99
     assert MossImagePipeline.first_stage_extra_bytes(
-        types.SimpleNamespace(cache_text_embeddings=True, text_encoders=[comfy])) == 0
+        types.SimpleNamespace(layer_encodes_text=lambda: False, text_encoders=[comfy])) == 0
 
 
 def test_a_quantized_tensor_weighs_its_real_storage_not_its_logical_size():

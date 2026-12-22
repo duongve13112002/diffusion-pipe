@@ -84,13 +84,30 @@ def test_the_text_encoder_sees_the_pictures_as_comfyuis_node_shows_them(encoders
     pipe = text_pipeline(ours)
     got = pipe.encode_prompt(ours, caption, [mi.load_vision_picture(path) for path in paths])
     if sizes:
-        images = {f'image_{i}': mi.to_pixels(Image.open(path))[None] for i, path in enumerate(paths)}
+        # The small one is given to the node already enlarged, as the docs say to (next test).
+        images = {f'image_{i}': mi.to_pixels(Image.open(path))[None] if math.prod(size) >= mi.VISION_PIXELS
+                  else mi.load_vision_picture(path) for i, (path, size) in enumerate(zip(paths, sizes))}
         expected = nodes_moss_image.TextEncodeMOSSImageEdit.execute(theirs, caption, 'ai-toolkit', images)[0][0][0]
     else:
         expected = theirs.encode_from_tokens(theirs.tokenize(caption))
     torch.testing.assert_close(got.float(), expected[0].float(), rtol=1e-5, atol=1e-5)
     # The count the cut works with is the embedding's length.
     assert ours.tokenizer.last_untruncated_length == got.shape[0]
+
+
+@pytest.mark.parametrize('size', [(256, 192), (60, 200)])
+def test_a_small_picture_looks_as_it_does_scaled_to_the_image_first(tmp_path, size):
+    """The docs have ComfyUI users scale every reference to the area of the image to make; the node shrinks that."""
+    x, y = np.meshgrid(np.linspace(0, 6, size[0]), np.linspace(0, 6, size[1]))
+    image = Image.fromarray(np.stack([127 + 120 * np.sin(x), 127 + 120 * np.cos(y), 40 * x], -1).astype(np.uint8))
+    image.save(tmp_path / 'small.png')
+    scaled = mi.scale_to_area(image, 1024 * 1024)
+    scaled.save(tmp_path / 'scaled.png')
+    small, expected = (mi.load_vision_picture(tmp_path / name) for name in ('small.png', 'scaled.png'))
+    assert abs(small.shape[1] - expected.shape[1]) <= 6 and abs(small.shape[2] - expected.shape[2]) <= 6
+    assert abs(small.shape[1] * small.shape[2] / mi.VISION_PIXELS - 1) < 0.01
+    small = torch.nn.functional.interpolate(small.movedim(-1, 1), expected.shape[1:3], mode='bilinear').movedim(1, -1)
+    assert (small - expected).abs().mean() < 0.01 and 0 <= small.min() and small.max() <= 1
 
 
 def test_the_cut_takes_the_caption_and_never_a_picture(encoders):
@@ -280,9 +297,9 @@ def test_only_a_directory_with_references_gets_another_text_cache(encoders, tmp_
     del alone['directory'][1]
     before = cached_keys(alone)[False]
     mixed = cached_keys(mixed_config(tmp_path))
-    assert mixed[False] == before and all(key.endswith('|pictures-v1|147456') for key in mixed[True])
+    assert mixed[False] == before and all(key.endswith('|pictures-v2|147456') for key in mixed[True])
     dropping = cached_keys(mixed_config(tmp_path, caption_dropout_rate=0.1))
-    assert dropping[False] == before and all(key.endswith('|pictures-v1|147456|empty-prompt') for key in dropping[True])
+    assert dropping[False] == before and all(key.endswith('|pictures-v2|147456|empty-prompt') for key in dropping[True])
 
 
 def test_a_run_without_references_keeps_encoding_in_the_layer(tmp_path, encoders, monkeypatch):
@@ -488,12 +505,17 @@ def test_the_mixed_example_turns_on_what_it_says():
     pipe.model_specific_dataset_config_validation(dataset)
 
 
-def test_both_preview_prompts_see_the_pictures(encoders, tmp_path):
+def test_both_preview_prompts_see_the_pictures(encoders, tmp_path, monkeypatch):
     ours, _, _ = encoders
     path = write_image(tmp_path / 'a.png', (200, 100))
     pipe = text_pipeline(ours, sample_reference_images=[path], sample_cfg=3.0)
-    ours.load_model_if_needed = lambda: None
+    # The encoder a run without references holds has no vision tower: the preview reads one that does.
+    loads = []
+    monkeypatch.setattr(mi, 'load_text_encoder', lambda path, vision=False: loads.append(vision) or ours)
+    pipe.text_encoder_path = 'te'
+    pipe.text_encoders = [None]
     pipe.prepare_sample_test('a cat', 'blurry', device='cpu')
+    assert loads == [True]
     pictures = [mi.load_vision_picture(path)]
     for conds, prompt in ((pipe.conds, 'a cat'), (pipe.unconds, 'blurry')):
         torch.testing.assert_close(conds[0][0].float(), pipe.encode_prompt(ours, prompt, pictures).float())
@@ -504,8 +526,139 @@ def test_the_vision_tower_is_loaded_only_for_references(tmp_path, monkeypatch):
     monkeypatch.setattr(mi, 'load_text_encoder', lambda path, vision=False: calls.append(vision) or types.SimpleNamespace())
     root = str(diffusers_dir(tmp_path))
     plain, edit = {'directory': [{'path': 'a'}]}, {'directory': [{'path': 'a', 'control_path': 'b'}]}
+    # sample_reference_images are for --test_sample, which loads its own (test above).
     for model, datasets in (({}, [plain]), ({}, [plain, edit]), ({'sample_reference_images': ['a.png']}, [plain])):
         pipe = make_pipeline({'diffusers_path': root, **model})
         pipe.prepare_for_datasets(datasets)
         pipe.text_encoders[0].load_model_if_needed()
-    assert calls == [False, True, True]
+    assert calls == [False, True, False]
+
+
+def test_keys_without_an_effect_are_named(tmp_path, capsys):
+    plain, edit = {'directory': [{'path': 'a'}]}, {'directory': [{'path': 'a', 'control_path': 'b'}]}
+    pipe = bare_pipeline({'max_reference_images': 4, 'sample_reference_images': [str(tmp_path / 'none.png')]})
+    pipe._check_keys()
+    assert f'no such file: {tmp_path / "none.png"}' in capsys.readouterr().out
+    pipe.prepare_for_datasets([plain])
+    assert 'max_reference_images' not in capsys.readouterr().out
+    pipe = bare_pipeline({'max_reference_images': 4})
+    pipe.prepare_for_datasets([edit])
+    assert 'max_reference_images' not in capsys.readouterr().out
+    pipe.prepare_for_datasets([plain])
+    assert 'max_reference_images is ignored' in capsys.readouterr().out
+
+
+def test_the_teacher_is_left_out_when_every_training_batch_has_references(capsys):
+    plain, edit = {'path': 'a'}, {'path': 'a', 'control_path': 'b'}
+    for training, evaluation, kept in (([edit], [plain], False), ([plain, edit], [edit], True), ([plain], [edit], True)):
+        pipe, _ = distilling_pipeline(distill=cfg(loss_weight=1.0))
+        pipe.prepare_for_datasets([{'directory': training}, {'directory': evaluation}])
+        assert (pipe.distill is not None) == kept
+        assert ('[teacher] is ignored' in capsys.readouterr().out) == (not kept)
+
+
+def test_a_caption_dropout_rate_that_is_no_number_is_named():
+    config = {'caption_dropout_rate': '0.1', 'directory': [{'path': 'a', 'control_path': 'b'}]}
+    with pytest.raises(ValueError, match="caption_dropout_rate must be a finite number between 0 and 1, got '0.1'"):
+        bare_pipeline().prepare_for_datasets([config])
+
+
+def test_the_flow_loss_of_a_reference_batch_is_logged_with_a_teacher():
+    pipe, _ = build_student(1)
+    pipe.stream_metrics = StreamMetrics(['flow_loss', 'distill_loss', 'distill_lambda'])
+    _, (features, label) = mixed_micro_batches()
+    loss = pipe.get_loss_fn()(pipe.pipeline_model(features), label)
+    assert pipe.get_extra_log_scalars() == {'train/flow_loss': pytest.approx(loss.item())}
+    with torch.no_grad():
+        pipe.get_loss_fn()(pipe.pipeline_model(features), label)
+    assert pipe.get_extra_log_scalars() == {}
+
+
+def test_the_memory_plan_counts_the_text_encoder_the_loader_will_read(tmp_path):
+    from utils.memory_partition import loader_encoders_bytes
+    (tmp_path / 'te.safetensors').write_bytes(b'x' * 12345)
+    pipe = bare_pipeline()
+    pipe.text_encoder_path = str(tmp_path / 'te.safetensors')
+    assert loader_encoders_bytes(pipe, [types.SimpleNamespace(_model=None)]) == 12345
+
+
+ZERO_3_BATCHES = [  # each rank's text lengths and reference sizes, per step
+    (([6, 6], None), ([5, 8], None)),
+    (([6, 6], [[(2, 3)], [(2, 3)]]), ([6, 6], [[(2, 3), (2, 2)], [(4, 2)]])),
+]
+
+
+def zero_3_batch(step, rank):
+    from test.test_moss_reference import many_inputs, with_references
+    lengths, sizes = ZERO_3_BATCHES[step][rank]
+    inputs = many_inputs(lengths, seed=2 + rank)
+    target = torch.randn(2, 128, 3, 5, generator=torch.Generator().manual_seed(rank))
+    return (inputs if sizes is None else with_references(inputs, latents_of(sizes))), target
+
+
+def zero_3_loss(output, target):
+    return ((output.float() - target) ** 2).mean()
+
+
+def _zero_3_worker(rank, init_file, out_dir):
+    import os
+
+    import deepspeed
+
+    from test.test_moss_reference import trainable_pipeline
+    from utils.patches import apply_patches
+    from utils.pipeline import ManualPipelineModule
+    from utils.zero_engine import DEFAULTS, create_engine
+    os.environ['LOCAL_RANK'] = str(rank)
+    deepspeed.init_distributed('gloo', auto_mpi_discovery=False, init_method=f'file://{init_file}', rank=rank,
+                               world_size=2, verbose=False)
+    apply_patches()
+    pipe = trainable_pipeline(tiny_reference())
+    pipe.config['zero'] = {'stage': 3}
+    pipe.layer_state = pipe.new_layer_state(pipe.diffusion_model)
+    module = ManualPipelineModule(layers=pipe.to_layers(), num_stages=1, loss_fn=zero_3_loss, partition_method='uniform',
+                                  dynamic_shape=True)
+    for name, p in module.named_parameters():
+        p.original_name = name
+    config = {'train_micro_batch_size_per_gpu': 2, 'gradient_accumulation_steps': 1, 'gradient_clipping': 0.0,
+              'steps_per_print': 10**9, 'zero_allow_untested_optimizer': True, 'zero_optimization': {'stage': 3}}
+    # Threshold 0: every weight is sharded, the tiny ones too.
+    engine = create_engine(None, module, config, lambda params: torch.optim.SGD(list(params), lr=0.05),
+                           list(module.parameters()), {**DEFAULTS, 'stage': 3, 'param_persistence_threshold': 0})
+    losses = [engine.train_batch(iter([zero_3_batch(step, rank)])).item() for step in (0, 1, 0)]
+    losses.append(engine.eval_batch(iter([zero_3_batch(1, rank)])).item())
+    with open(f'{out_dir}/{rank}.json', 'w') as f:
+        json.dump(losses, f)
+
+
+def test_zero_3_takes_ranks_whose_batches_group_differently(tmp_path):
+    """A block's weights are gathered at each call. The first rank's samples are one group and the second's two."""
+    from test.test_moss_reference import trainable_pipeline
+    pipe = trainable_pipeline(tiny_reference())
+    optimizer = torch.optim.SGD(pipe.diffusion_model.parameters(), lr=0.05)
+
+    def loss_of(step, rank):
+        out, target = zero_3_batch(step, rank)
+        for layer in pipe.to_layers():
+            out = layer(out)
+        return zero_3_loss(out, target) / 2
+
+    expected = []
+    for step in (0, 1, 0):
+        optimizer.zero_grad()
+        losses = [loss_of(step, rank) for rank in range(2)]
+        sum(losses).backward()
+        optimizer.step()
+        expected.append(sum(losses).item())
+    with torch.no_grad():
+        expected.append(sum(loss_of(1, rank) for rank in range(2)).item())
+    mp.spawn(_zero_3_worker, args=(str(tmp_path / 'init'), str(tmp_path)), nprocs=2)
+    for rank in range(2):
+        assert json.loads((tmp_path / f'{rank}.json').read_text()) == pytest.approx(expected, rel=1e-4)
+
+
+def test_only_zero_3_runs_the_samples_one_by_one():
+    for stage, expected in ((None, False), (2, False), (3, True)):
+        pipe = sampling_pipeline(tiny_reference(), {})
+        pipe.config = {**pipe.config, **({'zero': {'stage': stage}} if stage else {})}
+        assert pipe.new_layer_state(pipe.diffusion_model).one_call_per_sample == expected

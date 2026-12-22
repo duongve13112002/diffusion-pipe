@@ -57,14 +57,16 @@ from tqdm import tqdm
 from models.base import ComfyPipeline, ModelWrapper, PreprocessMediaFile, convert_to_rgb, make_contiguous
 from utils import fp8_training
 from utils.adapter_merge import parse_merge_adapters, repeated_adapters
+from utils.captions import validate_caption_dropout_rate
 from utils.common import is_main_process, warn_ignored
-from utils.memory_partition import text_encoder_bytes
+from utils.memory_partition import text_encoder_bytes, text_files_bytes
 from utils.distillation import distill_loss, distill_warnings, parse_distill_config
 from utils.model_teacher import LabelHooks
 from utils.offloading import ModelOffloader
 from utils.placement import DEFAULT_PLACEMENT, data_rank_of_rank, stage_of_rank
 from utils.stream_loss import StreamLayout, StreamMetrics, channel_energy, check_width, parse_stream_loss
 from utils.table_source import open_media
+from utils.zero_engine import zero_stage
 import comfy.latent_formats
 import comfy.lora
 import comfy.model_base
@@ -762,12 +764,14 @@ def to_pixels(image):
 
 
 def load_vision_picture(path):
-    """[1, H, W, 3] in 0..1: the picture as the node shows it to the text encoder, shrunk to VISION_PIXELS."""
+    """[1, H, W, 3] in 0..1: the picture as the node shows it to the text encoder, at VISION_PIXELS of area. The node only
+    shrinks, but what it is given was scaled to the area of the image to make first, so a small picture is enlarged."""
     picture = to_pixels(load_rgb(path))[None]
     height, width = picture.shape[1:3]
-    scale = min(1.0, math.sqrt(VISION_PIXELS / (height * width)))
+    scale = math.sqrt(VISION_PIXELS / (height * width))
     size = [max(1, round(side * scale)) for side in (width, height)]
-    return comfy.utils.common_upscale(picture.movedim(-1, 1), *size, 'area', 'disabled').movedim(1, -1)
+    method = 'area' if scale <= 1 else 'bicubic'
+    return comfy.utils.common_upscale(picture.movedim(-1, 1), *size, method, 'disabled').clamp(0, 1).movedim(1, -1)
 
 
 def scale_to_area(image, pixels):
@@ -793,8 +797,12 @@ def control_key(n):
 
 def reference_caption_dropout(dataset_config, uncond_fraction):
     """The largest caption dropout rate of a dataset's directories with reference images."""
-    return max([d.get('caption_dropout_rate', dataset_config.get('caption_dropout_rate', uncond_fraction)) or 0
-                for d in dataset_config.get('directory', []) if 'control_path' in d], default=0)
+    rates = [d.get('caption_dropout_rate', dataset_config.get('caption_dropout_rate', uncond_fraction))
+             for d in dataset_config.get('directory', []) if 'control_path' in d]
+    for rate in rates:
+        # Read before the dataset checks its own settings.
+        validate_caption_dropout_rate(rate)
+    return max(rates, default=0)
 
 
 # model.layout_bbox_space -> the layout caption format (utils/layout_captions.py) it selects.
@@ -1073,8 +1081,11 @@ class LayerState:
     rope is the model's rope method; its fp32 tables stay fp32, as in ComfyUI's forward.
     """
 
-    def __init__(self, rope, compute_dtype, fold=None):
+    def __init__(self, rope, compute_dtype, fold=None, one_call_per_sample=False):
         self.rope_fn = rope
+        # [zero] stage = 3 gathers a block's weights at each call, a collective: the data-parallel ranks must call it
+        # equally often, so samples run one by one there instead of in groups, whose number differs from rank to rank.
+        self.one_call_per_sample = one_call_per_sample
         self.compute_dtype = compute_dtype
         # fp16_fix = 'online': the factor c the residual stream is carried at (see fold_stream), else None.
         self.fold = fold
@@ -1247,9 +1258,8 @@ class MossImagePipeline(ComfyPipeline):
                 print(f'MOSS-Image: {share:.1f}% of training steps below sigma {CLEAN_END_SIGMA}')
 
         self.vae = ModelWrapper(lambda: self.load_vae(self.vae_dtypes.encode))
-        # The vision tower (~0.9 GB) only where a reference image is looked at.
-        self.text_encoders = [ModelWrapper(lambda: load_text_encoder(
-            self.text_encoder_path, vision=self.has_references or bool(self.sample_references())))]
+        # The vision tower (~0.9 GB) only where a reference image is looked at (see prepare_sample_test).
+        self.text_encoders = [ModelWrapper(lambda: load_text_encoder(self.text_encoder_path, vision=self.has_references))]
         self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
         self.diffusion_model = None
         self.layer_state = None
@@ -1264,6 +1274,13 @@ class MossImagePipeline(ComfyPipeline):
         self.drops_reference_captions = any(
             reference_caption_dropout(config, self.config.get('uncond_fraction', 0)) > 0 for config in dataset_configs)
         self.encodes_text_on_the_fly = not self.has_references
+        if 'max_reference_images' in self.model_config and not self.has_references and not self.sample_references():
+            warn_ignored('[model] max_reference_images is ignored: no dataset directory has a control_path.')
+        training = dataset_configs[0].get('directory', [])
+        if self.distill is not None and training and all('control_path' in directory for directory in training):
+            warn_ignored('[teacher] is ignored: every directory of the training dataset has reference images, and the '
+                         'teacher term is only for text-to-image batches (the starting model cannot follow references).')
+            self.distill = None
         if self.has_references and is_main_process():
             print('MOSS-Image: training with reference images; the text encoder is loaded with its vision tower')
 
@@ -1350,6 +1367,9 @@ class MossImagePipeline(ComfyPipeline):
         if not isinstance(references, list) or not all(isinstance(path, str) for path in references) or len(references) > count:
             raise ValueError(f'sample_reference_images must be a list of at most {count} image paths (max_reference_images), '
                              f'got {references!r}')
+        if missing := [path for path in references if not os.path.isfile(path)]:
+            warn_ignored(f'sample_reference_images: no such file: {", ".join(missing)}. Training does not read them, but '
+                         '--test_sample will fail.')
         if mc.get('timestep_sample_method', NOISE_DEFAULTS['timestep_sample_method']) == 'uniform':
             unused = [key for key in ('logit_mean', 'logit_std', 'sigma_cutoff', 'uniform_fraction', 'clean_end_share',
                                       'clean_end_share_refresh_every') if key in mc]
@@ -1435,7 +1455,7 @@ class MossImagePipeline(ComfyPipeline):
 
     def text_encoder_control_cache_key(self, i):
         """What a directory with reference images adds to text_encoder_cache_key; the caches of the others keep theirs."""
-        return f'pictures-v1|{VISION_PIXELS}' + ('|empty-prompt' if self.drops_reference_captions else '')
+        return f'pictures-v2|{VISION_PIXELS}' + ('|empty-prompt' if self.drops_reference_captions else '')
 
     def text_encoder_cache_key(self, i):
         return f'moss_image|{self.text_encoder_path}|qwen35_9b|last|{MAX_TEXT_TOKENS}|trimmed-v1|prompt-strip-v1'
@@ -1482,7 +1502,7 @@ class MossImagePipeline(ComfyPipeline):
         self.learning_rates.check_blocks(len(self.diffusion_model.layers))
         if self.fp16_fold is not None:
             fold_stream(self.diffusion_model, self.fp16_fold)
-        self.layer_state = LayerState(self.diffusion_model.rope, self.compute_dtype, self.fp16_fold)
+        self.layer_state = self.new_layer_state(self.diffusion_model)
         if self.stream_spec is not None:
             check_width(self.stream_spec, self.diffusion_model.layers[0].norm1.weight.shape[0])
             self.layer_state.stream = StreamLayout(self.stream_spec, len(self.diffusion_model.layers))
@@ -1509,6 +1529,9 @@ class MossImagePipeline(ComfyPipeline):
         if self.distill is not None and self.distill.path is None and (
                 not self.teacher_in_pipeline() and 'adapter' not in self.config and self.on_first_stage()):
             self.teacher_snapshot = copy.deepcopy(self.diffusion_model)
+
+    def new_layer_state(self, model):
+        return LayerState(model.rope, self.compute_dtype, self.fp16_fold, one_call_per_sample=zero_stage(self.config) == 3)
 
     def resolve_teacher_adapters(self):
         """A teacher with adapters is a copy of its own, read from the transformer again as a `path` teacher is. Without
@@ -1551,7 +1574,7 @@ class MossImagePipeline(ComfyPipeline):
             model = self.load_teacher_model(path)
         self.teacher_snapshot = None
         model.requires_grad_(False).eval()
-        state = LayerState(model.rope, self.compute_dtype, self.fp16_fold)
+        state = self.new_layer_state(model)
         text_encoder = self.text_encoders[0] if self.layer_encodes_text() else None
         layer = TextEncoderLayer(text_encoder, self.dtype, self.text_dim, state, share=self.caption_share(),
                                  publishes=True)
@@ -1592,6 +1615,9 @@ class MossImagePipeline(ComfyPipeline):
     def first_stage_extra_bytes(self):
         # TextEncoderLayer holds the ComfyUI encoder in a list, and only the first stage's rank loaded it.
         return text_encoder_bytes(self.text_encoders[0]) if self.layer_encodes_text() else 0
+
+    def text_encoder_file_bytes(self):
+        return text_files_bytes(self.text_encoder_path)
 
     def fp8_text_encoders(self):
         # The wrapper: ComfyUI loads the encoder at the first caption (TextEncoderLayer.encode converts it then).
@@ -1768,6 +1794,9 @@ class MossImagePipeline(ComfyPipeline):
                                    'loss; distillation would silently be off. This is a bug in the layer tuple.')
             loss = flow_loss(output, (target, mask))
             if stream is None and teacher is None:
+                if self.stream_metrics is not None and torch.is_grad_enabled():
+                    # A batch with reference images, in a run whose other batches have the teacher term.
+                    self.stream_metrics.record({'flow_loss': loss})
                 return loss
             values = {'flow_loss': loss}
             total = loss
@@ -1860,7 +1889,7 @@ class MossImagePipeline(ComfyPipeline):
             return None
         model = self.diffusion_model
         # Its own state: no stream vector and never sampling, so the layers it builds are the plain forward.
-        state = LayerState(model.rope, self.compute_dtype, self.fp16_fold)
+        state = self.new_layer_state(model)
         path = self.distill.path
         if path is None and 'adapter' in self.config:
             return TeacherForward(model, state, lambda: adapter_switched_off(self.lora_model), self.distill_finished)
@@ -1933,10 +1962,13 @@ class MossImagePipeline(ComfyPipeline):
         if negative_prompt is None:
             negative_prompt = self.sample_setting('sample_negative_prompt')
         self.sample_cfg = float(self.sample_setting('sample_cfg'))
-        te = self.text_encoders[0]
-        te.load_model_if_needed()
         # Both prompts see the pictures, as the node is used for both.
         pictures = [load_vision_picture(path) for path in self.sample_references()]
+        if pictures and not self.has_references:
+            # The training data has no pictures, so the encoder it was given has no vision tower.
+            self.text_encoders = [ModelWrapper(lambda: load_text_encoder(self.text_encoder_path, vision=True))]
+        te = self.text_encoders[0]
+        te.load_model_if_needed()
         embeds = [self.encode_prompt(te, prompt, pictures)]
         self.conds = tuple(t.to(device) for t in self.get_conds({'prompt_embeds': embeds}))
         if self.sample_cfg != 1:
@@ -1975,9 +2007,9 @@ class MossImagePipeline(ComfyPipeline):
 
     @torch.no_grad()
     def sample(self, w=1024, h=1024, steps=None, seed=None, noise=None, decode=True):
-        """One image, w x h whatever the sample_reference_images are, with the reference pipeline's sampler: Euler over MOSSImageScheduler's snapped
-        sigmas, CFG in fp32 whose negative branch skips sample_uncond_skip_layers, and optional
-        skip-layer guidance, active for sample_slg_start <= step/steps < sample_slg_stop."""
+        """One image, w x h whatever the sample_reference_images are, with the released pipeline's sampler: Euler over
+        MOSSImageScheduler's snapped sigmas, CFG in fp32 whose negative branch skips sample_uncond_skip_layers, and
+        optional skip-layer guidance, active for sample_slg_start <= step/steps < sample_slg_stop."""
         steps = int(steps or self.sample_setting('sample_steps'))
         seed = self.sample_setting('sample_seed') if seed is None else seed
         cfg = self.sample_cfg
@@ -2296,15 +2328,18 @@ class TeacherForward:
             free_gpu_cache()
 
 
-def _groups(lengths, reference_sizes=None):
-    """{(text length, sizes of the references): [sample indices]} in first-seen order. Each group runs on its own, as
-    ComfyUI runs one sample: no padding token and no attention mask reaches a block."""
+def _groups(lengths, reference_sizes=None, separate=False):
+    """[((text length, sizes of the references), [sample indices])] in first-seen order. Each group runs on its own, as
+    ComfyUI runs one sample: no padding token and no attention mask reaches a block. separate: a group per sample
+    (LayerState.one_call_per_sample)."""
     groups = OrderedDict()
     shapes = [()] * len(lengths) if reference_sizes is None else [
         tuple((h, w) for h, w in sample if h * w) for sample in reference_sizes.tolist()]
+    if separate:
+        return [(key, [i]) for i, key in enumerate(zip(lengths, shapes))]
     for i, key in enumerate(zip(lengths, shapes)):
         groups.setdefault(key, []).append(i)
-    return groups
+    return list(groups.items())
 
 
 def _tokens(shapes):
@@ -2424,10 +2459,10 @@ class InitialLayer(nn.Module):
             ref_vec = self.time_embedding(timestep_embedding(torch.zeros(1, device=device), FREQ_DIM).to(dtype))
             ref_mod = self.shared_block_modulation(ref_vec).unflatten(-1, (6, -1))
             ref_out = [refs, ref_mod, ref_sizes]
-        groups = _groups(lengths_list, None if references is None else ref_sizes)
+        groups = _groups(lengths_list, None if references is None else ref_sizes, self.state.one_call_per_sample)
         self.state.hold_groups(len(groups))
         pieces = []
-        for (n, shapes), indices in groups.items():
+        for (n, shapes), indices in groups:
             pe = self.state.main_rope(height, width, n, device, bool(shapes))
             refined = self.text_embedder(text[indices, :n], pe[:, hw:])
             if fold is not None:
@@ -2480,16 +2515,16 @@ class TransformerLayer(nn.Module):
         return gates
 
     def _run_references(self, references, groups):
-        """(the reference stream after this block, {samples of a group: their keys and values for the main stream}). The references attend
-        only to the others of their sample, as in ComfyUI's preprocess_refs. The write taps are off here
-        (self._writes is None): the stream penalties read the main stream."""
+        """(the reference stream after this block, {samples of a group: their keys and values for the main stream}).
+        The references attend only to the others of their sample, as in ComfyUI's preprocess_refs. The write taps are
+        off here (self._writes is None): the stream penalties read the main stream."""
         refs, ref_mod, _ = references
         cache = self.state.reference_cache
         if cache is not None and self.block_idx in cache:
             return refs, cache[self.block_idx]
         gates = self._gates_of(ref_mod)
         pieces, kvs = [], {}
-        for (_, shapes), indices in groups.items():
+        for (_, shapes), indices in groups:
             rows = _select(refs, indices, _tokens(shapes))
             if shapes:
                 pe = self.state.rope(0, 0, 0, refs.device, ref_shapes=shapes)
@@ -2520,7 +2555,7 @@ class TransformerLayer(nn.Module):
             height, width = sizes.tolist()
             hw = height * width
             lengths_list = lengths.tolist()
-            groups = _groups(lengths_list, None if references is None else references[-1])
+            groups = _groups(lengths_list, None if references is None else references[-1], self.state.one_call_per_sample)
             self.state.hold_groups(len(groups))
         if references is not None:
             # A skipped block too: ComfyUI computes the references once, through every block.
@@ -2533,7 +2568,7 @@ class TransformerLayer(nn.Module):
             pieces = []
             self._writes = {} if penalized else None
             try:
-                for (n, shapes), indices in groups.items():
+                for (n, shapes), indices in groups:
                     pe = self.state.main_rope(height, width, n, hidden.device, bool(shapes))
                     self._gates = self._gates_of(mod if len(indices) == batch else mod[indices])
                     with fp8_training.attention_pass('with references') if shapes else nullcontext():

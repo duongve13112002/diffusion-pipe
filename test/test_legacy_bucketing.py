@@ -179,6 +179,23 @@ def test_a_train_and_an_eval_dataset_with_other_buckets_on_one_directory_are_ref
         dataset_module.check_shared_legacy_caches([train, SimpleNamespace(directory_datasets=[directory(data, 9)])])
 
 
+def test_one_directory_with_and_without_its_control_or_mask_images_is_refused(tmp_path):
+    from types import SimpleNamespace
+    data = make_data(tmp_path / 'data')
+    for name in 'cdm':
+        (tmp_path / name).mkdir()
+    dataset = lambda **settings: SimpleNamespace(directory_datasets=[directory(data, **settings)])  # noqa: E731
+    plain, edit = dataset(), dataset(control_path=str(tmp_path / 'c'))
+    dataset_module.check_shared_legacy_caches([edit, dataset(control_path=str(tmp_path / 'c')),
+                                               dataset(multiline_captions=True)])
+    for other in (edit, dataset(mask_path=str(tmp_path / 'm'))):
+        with pytest.raises(ValueError, match='other control or mask images.*Set reuse_metadata_cache = true'):
+            dataset_module.check_shared_legacy_caches([plain, other])
+    with pytest.raises(ValueError, match='other control or mask images'):
+        dataset_module.check_shared_legacy_caches([edit, dataset(control_path=str(tmp_path / 'c'),
+                                                                 control_path_2=str(tmp_path / 'd'))])
+
+
 def test_a_regrouping_keeps_the_other_caption_profiles_caches(tmp_path):
     data = make_data(tmp_path / 'data')
     for settings in ({}, {'multiline_captions': True}):

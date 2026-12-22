@@ -516,3 +516,41 @@ def test_fp8_text_encoder_is_asked_about_after_the_model_gave_its_encoders_up(mo
     model.config = {'model': {'cache_text_embeddings': True}}
     fp8_training.prepare_text_encoders(model)
     assert 'text_encoder is ignored' in capsys.readouterr().out
+
+
+def test_an_eval_batch_is_encoded_once_for_every_quantile(monkeypatch):
+    from utils import text_encoding
+    calls = []
+
+    class Model:
+        config = model_config = {'cache_text_embeddings': False}
+
+        def get_text_encoders(self):
+            return [torch.nn.Linear(2, 2)]
+
+        def get_call_text_encoder_fn(self, text_encoder):
+            def fn(captions, is_video, control_file=None):
+                calls.append((list(captions), control_file))
+                return {'embed': torch.stack([torch.full((4,), float(len(c))) for c in captions])}
+            return fn
+
+    encoding = TextEncodingOnTheFly(Model())
+    encoding.loaded = True
+
+    def run(captions, controls=None, **kwargs):
+        calls.clear()
+        batch = encoding({'caption': captions, text_encoding.IS_VIDEO_KEY: [False] * len(captions),
+                          text_encoding.CONTROL_FILE_KEY: controls or [None] * len(captions)}, **kwargs)
+        assert batch['embed'][:, 0].tolist() == [len(c) for c in captions]
+        return len(calls)
+
+    assert run(['a', 'bb'], evaluating=True) == 2 and run(['a', 'bb'], evaluating=True) == 0
+    # The pictures count, not the captions alone.
+    assert run(['a', 'bb'], [['x.png'], ['y.png']], evaluating=True) == 2
+    assert run(['a', 'bb'], [['x.png'], ['z.png']], evaluating=True) == 2
+    # Training neither reads nor fills it, and frees it.
+    assert run(['a', 'bb']) == 2 and not encoding.eval_cache and encoding.eval_cache_bytes == 0
+    assert run(['a', 'bb'], evaluating=True) == 2 and encoding.eval_cache_bytes == 2 * 4 * 4
+    # Past its size batches are encoded every time.
+    monkeypatch.setattr(text_encoding, 'EVAL_CACHE_BYTES', 40)
+    assert run(['ccc'], evaluating=True) == 1 and run(['ccc'], evaluating=True) == 1

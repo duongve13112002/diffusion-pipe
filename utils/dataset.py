@@ -4413,13 +4413,21 @@ def _cache_fn(datasets, queue, preprocess_media_file_fn, num_text_encoders, rege
 def check_shared_legacy_caches(datasets):
     """Directories reading one source (a train and an eval dataset) share its legacy metadata
     cache, grouped datasets included, under one caption profile: other buckets would make each
-    run regroup over the other's grouping."""
-    seen = {}
+    run regroup over the other's grouping, and other control or mask images would overwrite its rows."""
+    seen, seen_files = {}, {}
     for ds in datasets:
         for directory in ds.directory_datasets:
             if directory.reuse_metadata_cache:
                 continue
             key = (os.path.realpath(directory.cache_dir), directory.caption_cache_suffix)
+            files = {name: str(getattr(directory, name)) for name in ('control_path', 'mask_path', 'default_mask_file')}
+            files['control_extra_paths'] = [str(path) for path in directory.control_extra_paths]
+            other_files = seen_files.setdefault(key, files)
+            if other_files != files:
+                raise ValueError(
+                    f'{directory.path} is read by two dataset directories with the same caption settings and other '
+                    f'control or mask images ({other_files} and {files}). With reuse_metadata_cache = false they share '
+                    'one cache. Set reuse_metadata_cache = true, which keeps one for each.')
             bucketing = directory._bucketing()
             other = seen.setdefault(key, bucketing)
             if other != bucketing:
@@ -5667,7 +5675,7 @@ class PipelineDataLoader:
             if self.eval_quantile is None and hasattr(self.model, 'set_training_epoch'):
                 self.model.set_training_epoch(self.epoch)
             if self.text_encoding is not None:
-                batch = self.text_encoding(batch)
+                batch = self.text_encoding(batch, evaluating=self.eval_quantile is not None)
             if self.vae_encoding is not None:
                 batch = self.vae_encoding(batch)
             features, label = self.model.prepare_inputs(batch, timestep_quantile=self.eval_quantile)

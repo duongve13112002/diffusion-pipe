@@ -1324,7 +1324,7 @@ is added, and a model or LoRA trained here is used in ComfyUI with the node Text
 - The references' latents run through the same blocks at noise level 0 and attend only to each other; the text and the
   image attend to them too (`index_timestep_zero_isolated`). They do not depend on the image being made, so a sampler
   computes them once.
-- The text encoder sees them too, each shrunk to 384 x 384 pixels of area at most, in front of the caption as
+- The text encoder sees them too, each scaled to 384 x 384 pixels of area, in front of the caption as
   `Picture 1: ... Picture 2: ...`. Captions can name them that way ("the dress of Picture 2 on the woman of Picture 1"). A
   picture that an image lacks leaves no gap: the ones after it move up a number.
 - Size: every reference is scaled, up or down, to the pixel area of the target's bucket, keeping its own aspect ratio and
@@ -1343,7 +1343,12 @@ is added, and a model or LoRA trained here is used in ComfyUI with the node Text
   directories with references under a cache key of their own; the caches of the others stay as they are.
 - `cache_latents` works either way. `random_flip` is ignored in a directory with references.
 - `[teacher]`: a batch with references has no teacher term, since the starting model cannot follow references. The loss of
-  the text-to-image batches is what holds the model near it; `train/distill_loss` is averaged over those batches.
+  the text-to-image batches is what holds the model near it; `train/distill_loss` is averaged over those batches. With
+  references in every training directory the table is ignored with a warning.
+- `[zero] stage = 3` runs the samples of a micro batch one by one instead of in groups of equal text length and picture
+  sizes: every GPU has to call a block equally often. It is slower only where captions share a length.
+- With `reuse_metadata_cache = false`, one image directory cannot be listed both with and without its references (they
+  would share one cache; the run stops and says so). The default, `true`, allows it.
 - `[fp8_training]`: `text_encoder = true` leaves the vision tower in its dtype. `attention = true` keeps separate scales for
   the pass over the references and for the calls that read them.
 - `--test_sample`: `sample_reference_images = ['a.png', 'b.png']` in `[model]` are Picture 1, 2, ...; the image keeps the

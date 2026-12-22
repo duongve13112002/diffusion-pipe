@@ -23,6 +23,9 @@ from utils.common import all_ok
 # again before it reaches the model.
 IS_VIDEO_KEY = '_text_encoder_is_video'
 CONTROL_FILE_KEY = '_text_encoder_control_file'
+# Rows kept between eval passes (train.py evaluates the same batches once per timestep quantile), on the CPU, up to this
+# many bytes.
+EVAL_CACHE_BYTES = 2 << 30
 # What the first stage sends the last when it could not encode, instead of the rows.
 ERROR_KEY = '_text_encoder_error'
 
@@ -44,6 +47,14 @@ def _row_to_cpu(value):
     if isinstance(value, (list, tuple)):
         return [_row_to_cpu(x) for x in value]
     return value
+
+
+def _nbytes(value):
+    if torch.is_tensor(value):
+        return value.numel() * value.element_size()
+    if isinstance(value, dict):
+        value = value.values()
+    return sum(map(_nbytes, value)) if isinstance(value, (list, tuple, type({}.values()))) else 0
 
 
 def _batched(features):
@@ -74,6 +85,8 @@ class TextEncodingOnTheFly:
         self.caching_batch_size = caching_batch_size
         self.loaded = False
         self.encoders_loaded = False
+        self.eval_cache = {}
+        self.eval_cache_bytes = 0
         # None: this process encodes and nobody else needs the rows. ('send', rank): it encodes and sends
         # each batch's rows to the last stage. ('recv', rank): it takes them from the first stage.
         self.relay = None
@@ -164,8 +177,24 @@ class TextEncodingOnTheFly:
         if self.relay is not None and self.relay[0] == 'send':
             self._send({ERROR_KEY: f'{type(error).__name__}: {error}'})
 
+    def _encode_eval(self, *args):
+        """_encode for an eval batch, which comes back at every timestep quantile. Kept as a whole batch: with
+        caching_batch_size above 1 a row depends on the captions it was padded with."""
+        key = repr(args)
+        rows = self.eval_cache.get(key)
+        if rows is None:
+            rows = self._encode(*args)
+            size = _nbytes(rows)
+            if self.eval_cache_bytes + size <= EVAL_CACHE_BYTES:
+                self.eval_cache[key] = rows
+                self.eval_cache_bytes += size
+        return rows
+
     @torch.no_grad()
-    def __call__(self, batch):
+    def __call__(self, batch, evaluating=False):
+        if not evaluating and self.eval_cache:
+            self.eval_cache.clear()
+            self.eval_cache_bytes = 0
         if not self.loaded:
             self._load()
         captions = list(batch['caption'])
@@ -178,7 +207,7 @@ class TextEncodingOnTheFly:
             batch.update(self._received())
             return batch
         try:
-            rows = self._encode(captions, is_video, control_files)
+            rows = (self._encode_eval if evaluating else self._encode)(captions, is_video, control_files)
         except Exception as e:  # noqa: BLE001
             self._send_error(e)
             raise
