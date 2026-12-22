@@ -760,7 +760,7 @@ def test_a_preview_gets_what_the_same_picture_and_caption_give_in_training(encod
     _, result = run_batches(pipe, config)
     plain, edit = by_kind(result)
     files = tuple(str(tmp_path / name / '0.png') for name in ('ref1', 'ref2'))
-    samples = [preview.Sample('plain number 0', settings={'width': 64, 'height': 64}),
+    samples = [preview.Sample('plain number 0', settings={'width': 64, 'height': 64, 'negative_prompt': 'plain number 1'}),
                preview.Sample('edit number 0', files, {'width': 64, 'height': 64, 'cfg': 1})]
     preprocess = pipe.get_preprocess_media_file_fn()
     preview.complete_samples(pipe, samples, (512, 512), preprocess)
@@ -776,8 +776,7 @@ def test_a_preview_gets_what_the_same_picture_and_caption_give_in_training(encod
             assert (key in got) == (key in batch)
             if key in got:
                 torch.testing.assert_close(got[key][0].float(), rows_by_name(batch, key)['0.png'].float())
-    empty = samples[0].batches['uncond']['prompt_embeds'][0]
-    assert empty.shape != samples[0].batches['cond']['prompt_embeds'][0].shape
+    assert torch.equal(samples[0].batches['uncond']['prompt_embeds'][0].float(), rows_by_name(plain, 'prompt_embeds')['1.png'].float())
     pipe.layer_state, pipe.distill = types.SimpleNamespace(), None
     with torch.no_grad(), preview.sampling_noise_levels(pipe):
         features, _ = pipe.prepare_inputs(samples[1].batches['cond'], timestep_quantile=0.5)

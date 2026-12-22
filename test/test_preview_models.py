@@ -255,7 +255,9 @@ def built(request, monkeypatch, importable):
     pipe, shape, batch = build(monkeypatch) if build in (hunyuan_video, cosmos) else build()
     batch = {'latents': torch.zeros(shape), 'mask': None, 'caption': ['a cat'], **batch}
     settings = {'width': 128, 'height': 96, 'frames': 1, 'seed': 3, **pipe.preview_settings(False), 'steps': 7, 'cfg': 1.0}
-    return pipe, Sample('a cat', settings=settings, batches={'cond': batch, 'uncond': batch})
+    sample = Sample('a cat', settings=settings, batches={'cond': batch, 'uncond': batch})
+    preview._drop_unused(pipe, sample)
+    return pipe, sample
 
 
 every_model = pytest.mark.parametrize('built', FLOW + OTHERS, indirect=True, ids=lambda f: f.__name__)
@@ -348,6 +350,14 @@ def test_the_start_up_probe_accepts_the_model(built):
     pipe, sample = built
     with sampling_noise_levels(pipe), torch.no_grad():
         pipe.preview_probe(sample)
+
+
+def test_what_prepare_inputs_draws_besides_the_noise_is_the_same_each_time():
+    drawn = []
+    for _ in range(2):
+        with preview._noise(0.0, 1.0):
+            drawn.append(torch.rand(3))
+    assert torch.equal(*drawn)
 
 
 def test_flow_sigmas_are_the_shifted_schedule():

@@ -748,7 +748,8 @@ class CommonPipeline:
         """Find out at start-up whether this model can be sampled from (utils.preview.Unsupported if not)."""
         from utils.preview import Denoiser
         denoiser = Denoiser(self, sample.batches)
-        denoiser.features(denoiser.like, 0.5, 'cond')
+        first = self.preview_quantile(self.preview_sigmas(sample)[0])
+        denoiser.features(denoiser.like, first, 'cond')
         denoiser.unpack(denoiser.like.new_zeros(denoiser._prepare(denoiser.like, 0.0, 0.0, 0.5)[1][0].shape))
 
     def preview_sample(self, sample, run):

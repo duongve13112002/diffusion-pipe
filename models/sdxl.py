@@ -372,6 +372,10 @@ class SDXLPipeline(BasePipeline):
     # the whole diffusers pipeline: UNet and both text encoders as loaded.
     teacher_denoiser_attrs = ('diffusers_pipeline',)
 
+    def preview_sigmas(self, sample):
+        from utils.preview import flow_sigmas
+        return flow_sigmas(sample['steps'], 1.0)
+
     def teacher_targets_of(self, output):
         # The layers return (the prediction, the timesteps the min-SNR and debiased weights read).
         return (output[0],)
