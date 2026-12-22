@@ -1321,7 +1321,8 @@ Parquet and Arrow tables with a `control_image` column work as well.
 
 MOSS-Image was not released with a reference mode. The layout is the one ai-toolkit trains and ComfyUI runs: no weight
 is added, and a model or LoRA trained here is used in ComfyUI with the node Text Encode MOSS-Image Edit,
-`edit_format = 'ai-toolkit'`, for the prompt and the negative prompt.
+`edit_format = 'ai-toolkit'`, for the prompt and the negative prompt. The forward pass is tested against ComfyUI's with tiny
+models on the CPU; nothing here has run on a GPU or with the released weights yet, and no result was judged by eye.
 - The references' latents run through the same blocks at noise level 0 and attend only to each other; the text and the
   image attend to them too (`index_timestep_zero_isolated`). They do not depend on the image being made, so a sampler
   computes them once.

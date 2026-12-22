@@ -20,8 +20,8 @@
 # 65,504 needs no fold, but the Base weights do: add `fp16_fix = 'online'`, docs/supported_models.md). The captions
 # are your own: the card's data is ~1M danbooru posts with graph captions in several prompt formats.
 #
-# Memory: a full fine-tune of the 5B model, AdamW states and the frozen teacher copy (about 10 GB, kept on the
-# first stage) fit a 141 GB or larger GPU with one pipeline stage; with 80 GB GPUs use pipeline_stages = 2.
+# Memory: a full fine-tune of the 5B model, AdamW states and the frozen teacher copy (about 10 GB, split over
+# the pipeline stages like the model) fit a 141 GB or larger GPU with one pipeline stage; with 80 GB GPUs use pipeline_stages = 2.
 # Checkpoints and saves are written under a temporary name and renamed into place; resume with
 # --resume_from_checkpoint.
 #

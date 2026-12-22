@@ -123,8 +123,8 @@ timestep_sample_method = 'logit_normal'
 
 # Distillation toward the model the run started from (off by default; not in KohakuMoss's recipe):
 # loss = data loss + lambda * loss(prediction, the base model's prediction), where the base model is this
-# LoRA's blocks with the adapter switched off. One extra forward per micro-batch. LoRA needs
-# pipeline_stages = 1. decay = 'none' holds the model near its start for the whole run.
+# LoRA's blocks with the adapter switched off (with pipeline_stages > 1 a frozen copy split over the
+# stages). One extra forward per micro-batch. decay = 'none' holds the model near its start for the whole run.
 #[teacher]
 #loss_weight = 0.5
 #decay = 'linear'

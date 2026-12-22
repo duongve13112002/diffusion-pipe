@@ -148,8 +148,8 @@ enable_wandb = false
 
 # Distillation toward the model the run started from (off by default; not in KohakuMoss's recipe):
 # loss = data loss + lambda * loss(prediction, the starting model's prediction). The starting model is a
-# frozen copy kept on the GPU of every rank of the first pipeline stage (about the size of the model, 10 GB
-# in bfloat16) and run once per micro-batch. decay = 'none' holds the model near its start for the whole run.
+# frozen copy on every GPU (about the size of the model, 10 GB in bfloat16; with pipeline_stages > 1 each stage
+# holds its share) and run once per micro-batch. decay = 'none' holds the model near its start for the whole run.
 #[teacher]
 #loss_weight = 0.5
 #decay = 'linear'

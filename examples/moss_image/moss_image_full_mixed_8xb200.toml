@@ -119,8 +119,9 @@ cap_start = 64.0
 cap_anneal = 20000
 warmup = 1000
 
-# MXFP8 matrix products; the weights stay bfloat16. B200, GB200 and B300 only. Check the install first:
-#   python tools/check_fp8_training.py --help
+# MXFP8 matrix products; the weights stay bfloat16. B200, GB200 and B300 only. Check the GPU and the install first (no
+# weights needed, 5 to 15 minutes; --quick is shorter):
+#   python tools/check_fp8_training.py
 [fp8_training]
 recipe = 'mxfp8'
 text_encoder = true
