@@ -104,6 +104,9 @@ weight = 5e-5
 loss_weight = 0.5
 decay = 'cosine'
 decay_steps = 40000
+# Only when the teacher was itself trained with reference images (a later run that starts from this one's result, or a
+# path to such a model): the term then acts on the reference batches as well, which get slower and need more memory.
+#references = true
 
 # Pulls outlier weights back, for the whole run. The rate goes with 1 / lr: 6 at 2e-5, 12 at 1e-5.
 [outlier_decay]

@@ -182,6 +182,11 @@ def make_features(batch=4, seed=1):
     return torch.randn(batch, 4, generator=gen), torch.rand(batch, generator=gen)
 
 
+def test_references_is_a_key_of_moss_image_and_ignored_for_the_others(capsys):
+    assert parse(references=False).loss_weight == 0.5
+    assert '[teacher] references is ignored' in capsys.readouterr().out
+
+
 def test_teacher_layers_are_an_independent_frozen_copy():
     pipeline = ToyPipeline()
     layers = pipeline.make_teacher_layers()

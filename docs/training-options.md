@@ -131,6 +131,7 @@ loss_weight = 0.5      # 0 or absent: off
 shape = 'constant'     # 'sigmoid' weights high noise more (t_mid, width)
 decay = 'none'         # 'linear' or 'cosine' fall to 0 over decay_steps
 decay_steps = 0
+references = false     # true: also on batches with reference images (see below)
 ```
 
     loss = L(v, target) + lambda(sigma, step) * L(v, v_teacher)
@@ -152,6 +153,11 @@ before fine-tuning, which limits how far a small dataset can drag it. The step l
 - With one stage the teacher forward runs in `TextEncoderLayer`, which is never activation-checkpointed, so it is
   not recomputed in backward; it sees the same embeddings the student does (cached or encoded on the fly) and
   its velocity travels with the activations to the loss. Training batches only.
+- Batches with reference images (`control_path`) have no teacher term by default: the released MOSS-Image cannot follow
+  references, and its velocity would teach the student to ignore them. `references = true` turns the term on for them
+  too, for a teacher that was itself trained with references: the student continues from such a model, `path` names one,
+  or `merge_adapters` merges a reference LoRA. The teacher then sees the same references and the same text embedding as
+  the student. It costs a second forward over the references, which are most of the tokens of such a batch.
 - Refused: `compile = true`, `blocks_to_swap`, an `[adapter]` with
   `init_from_existing` (the teacher would be the base model, not the model the run starts from), unknown keys.
   `decay = 'none'` is warned about: the term never fades, so the model is held near its start for the whole
@@ -224,6 +230,8 @@ with one GPU, several, several nodes and any `pipeline_stages`.
   form, a stock Anima mixed into the target (`docs/anima_refiner/teacher-guided-training.md`). One that names
   neither is this teacher, toward the refiner's own starting weights; a freshly initialised refiner cannot be
   its own teacher (random weights), and `path` cannot be combined with the Anima keys.
+- The teacher sees the control / reference images of a batch as the student does. `references` is a key of MOSS-Image's
+  table (its released model cannot follow them) and is ignored here with a warning.
 - Refused, naming the key: `shape`, `t_mid` and `width` (a loss weight that follows the noise level needs the
   noise level of each sample, which only MOSS-Image hands to its loss), unknown keys, `blocks_to_swap`, an
   `[adapter]` with `init_from_existing` unless `path` is set, `decay` other than `none` without `decay_steps`, `decay_steps` with `decay = 'none'`,

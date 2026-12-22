@@ -37,7 +37,7 @@ def test_absent_or_zero_weight_is_off():
 def test_defaults():
     config = cfg()
     assert (config.loss_weight, config.shape, config.decay, config.decay_steps) == (0.5, 'constant', 'none', 0)
-    assert config.enabled
+    assert config.enabled and config.references is False
     assert isinstance(config, DistillConfig)
 
 
@@ -55,6 +55,7 @@ def test_defaults():
     ({'decay': 'cosine', 'decay_steps': 0}, 'decay_steps'),
     ({'decay_steps': -3}, 'decay_steps'),
     ({'decay_steps': 2.5}, 'decay_steps'),
+    ({'references': 1}, 'references must be true or false'),
 ])
 def test_bad_tables_are_refused(table, match):
     with pytest.raises(ValueError, match=match):

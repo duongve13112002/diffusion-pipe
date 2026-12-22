@@ -1222,6 +1222,7 @@ rather than loaded with layers' weights in their neighbours.
   loss_weight = 0.5                  # 0 or absent: off. loss = data loss + lambda * loss(v, v_starting_model)
   shape = 'constant'                 # or 'sigmoid' (t_mid, width): weight the noisy end more
   decay = 'none'                     # or 'linear' / 'cosine' with decay_steps
+  references = false                 # true: also on batches with reference images, for a teacher trained with them
   ```
 
   With one stage an adapter's teacher is the same blocks with the adapter switched off (one extra forward
@@ -1342,9 +1343,11 @@ is added, and a model or LoRA trained here is used in ComfyUI with the node Text
   0.9 GB more). `text_encoder_path` must then be a complete Qwen3.5-9B. `cache_text_embeddings = true` caches them, for the
   directories with references under a cache key of their own; the caches of the others stay as they are.
 - `cache_latents` works either way. `random_flip` is ignored in a directory with references.
-- `[teacher]`: a batch with references has no teacher term, since the starting model cannot follow references. The loss of
+- `[teacher]`: a batch with references has no teacher term, since the released model cannot follow references. The loss of
   the text-to-image batches is what holds the model near it; `train/distill_loss` is averaged over those batches. With
-  references in every training directory the table is ignored with a warning.
+  references in every training directory the table is ignored with a warning. If the teacher was itself trained with
+  references (you continue from such a model, `path` names one, or `merge_adapters` merges a reference LoRA), set
+  `references = true` in `[teacher]`: the term is then on every batch, and the teacher sees the pictures too.
 - `[zero] stage = 3` runs the samples of a micro batch one by one instead of in groups of equal text length and picture
   sizes: every GPU has to call a block equally often. It is slower only where captions share a length.
 - With `reuse_metadata_cache = false`, one image directory cannot be listed both with and without its references (they

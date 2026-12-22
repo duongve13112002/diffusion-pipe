@@ -1277,9 +1277,18 @@ class MossImagePipeline(ComfyPipeline):
         if 'max_reference_images' in self.model_config and not self.has_references and not self.sample_references():
             warn_ignored('[model] max_reference_images is ignored: no dataset directory has a control_path.')
         training = dataset_configs[0].get('directory', [])
-        if self.distill is not None and training and all('control_path' in directory for directory in training):
+        with_references = ['control_path' in directory for directory in training]
+        if self.distill is not None and self.distill.references:
+            if not any(with_references):
+                warn_ignored('[teacher] references is ignored: no directory of the training dataset has a control_path.')
+            elif self.distill.path is None and not self.distill.merge_adapters and is_main_process():
+                print('[teacher] references = true, and the teacher is the model this run starts from: it has to be one '
+                      'that was trained with reference images. The released MOSS-Image was not, and would teach the '
+                      'student to ignore them.')
+        elif self.distill is not None and training and all(with_references):
             warn_ignored('[teacher] is ignored: every directory of the training dataset has reference images, and the '
-                         'teacher term is only for text-to-image batches (the starting model cannot follow references).')
+                         'teacher term is only for text-to-image batches (the released model cannot follow references). '
+                         'Set [teacher] references = true if the teacher was trained with them.')
             self.distill = None
         if self.has_references and is_main_process():
             print('MOSS-Image: training with reference images; the text encoder is loaded with its vision tower')
@@ -1559,7 +1568,7 @@ class MossImagePipeline(ComfyPipeline):
         return self.distill if self.teacher_in_pipeline() else None
 
     def teacher_label_hooks(self):
-        return MossLabelHooks()
+        return MossLabelHooks(self.distill is not None and self.distill.references)
 
     def make_teacher_layers(self, path=None, merge_adapters=()):
         """The layers of the teacher pipeline: a text encoder layer (the captions, when they are not cached), then
@@ -1746,9 +1755,11 @@ class MossImagePipeline(ComfyPipeline):
             references = pack_references([[inputs[key][i] for key in keys] for i in range(bs)])
             if references is not None:
                 tokens, sizes = references
-                # No noise level in the label: such a batch has the flow loss alone, no [teacher] term (its model was
-                # not made for references).
-                return (*features, tokens.float(), sizes), (target, mask)
+                features = (*features, tokens.float(), sizes)
+                if self.distill is None or not self.distill.references:
+                    # No noise level in the label: such a batch has the flow loss alone, no [teacher] term (the
+                    # released model was not made for references).
+                    return features, (target, mask)
         if self.distill is not None:
             # The loss weights the teacher term by the noise level. Like the target it comes from the
             # first stage's draw, so it sits among the tensors the dataloader broadcasts (the mask is last).
@@ -1892,7 +1903,8 @@ class MossImagePipeline(ComfyPipeline):
         state = self.new_layer_state(model)
         path = self.distill.path
         if path is None and 'adapter' in self.config:
-            return TeacherForward(model, state, lambda: adapter_switched_off(self.lora_model), self.distill_finished)
+            return TeacherForward(model, state, lambda: adapter_switched_off(self.lora_model), self.distill_finished,
+                                  self.distill.references)
         if path is None and self.teacher_snapshot is None:
             raise RuntimeError('[teacher]: the starting model was not copied by load_diffusion_model (a full fine-tune '
                                'copies it there, before fp8 training changes the student)')
@@ -1905,7 +1917,7 @@ class MossImagePipeline(ComfyPipeline):
             print(f'MOSS-Image: [teacher] keeps a frozen copy of {"the starting model" if path is None else path} '
                   f'({size:.1f} GiB) on the GPU of every rank of the first pipeline stage')
         fp8_training.prepare_teacher([copy_of_model], self)
-        return TeacherForward(copy_of_model, state, finished=self.distill_finished)
+        return TeacherForward(copy_of_model, state, finished=self.distill_finished, references=self.distill.references)
 
     def distill_finished(self):
         """Whether [teacher]'s decay has reached 0 for good (the loss reads no teacher velocity from here on)."""
@@ -2217,10 +2229,11 @@ class TextEncoderLayer(nn.Module):
                 text[i, :e.shape[0]] = e
                 mask[i, :e.shape[0]] = True
         outputs = make_contiguous(x, sigma, text, mask)
-        # Not for a batch with reference images: the starting model knows nothing of them, so it has nothing to say
-        # about their targets (prepare_inputs leaves the noise level out of such a label for the same reason).
-        if self.teacher and not references and self.training and torch.is_grad_enabled() and not self.state.sampling:
-            outputs = make_contiguous(*outputs, self.teacher[0].velocity(x, sigma, text, mask))
+        # A batch with reference images only with [teacher] references: the released model knows nothing of them, so it
+        # has nothing to say about their targets (prepare_inputs leaves the noise level out of such a label as well).
+        if (self.teacher and (self.teacher[0].references or not references) and self.training
+                and torch.is_grad_enabled() and not self.state.sampling):
+            outputs = make_contiguous(*outputs, self.teacher[0].velocity(x, sigma, text, mask, *references))
         if references:
             outputs = make_contiguous(*outputs, *references)
         # Marked here, in a layer that is never checkpointed, as Iris does: a stage that ends with
@@ -2254,15 +2267,16 @@ def adapter_switched_off(lora_model):
 
 class MossLabelHooks(LabelHooks):
     """The labels of the teacher pipeline. (target, sigma, mask) takes the teacher's velocity after the mask, in float32
-    as TeacherForward's. (target, mask) is a batch with reference images, which has no teacher term: every rank still
-    runs the teacher together (the stages in between cannot tell the batches apart), without the references, and its
-    output is dropped."""
+    as TeacherForward's. (target, mask) is a batch with reference images without [teacher] references, which has no
+    teacher term: every rank still runs the teacher together (the stages in between cannot tell the batches apart),
+    without the references, and its output is dropped. references: the teacher is given them."""
 
-    def __init__(self):
+    def __init__(self, references=False):
         super().__init__(label_targets=1, keep_float32=True)
+        self.references = references
 
     def inputs(self, features, label):
-        return tuple(features[:4])
+        return tuple(features if self.references else features[:4])
 
     def with_teacher(self, label, teacher_outputs):
         return tuple(label) if len(label) == 2 else super().with_teacher(label, teacher_outputs)
@@ -2289,10 +2303,12 @@ class TeacherForward:
 
     `adapter_off` is a context manager factory that switches the student's adapter off (PEFT's
     disable_adapter) when the student shares the blocks; it is None for a full fine-tune, whose
-    teacher is a separate frozen copy. Not an nn.Module: nothing in it is the student's.
+    teacher is a separate frozen copy. Not an nn.Module: nothing in it is the student's. `references`: whether it
+    also runs for the batches with reference images ([teacher] references).
     """
 
-    def __init__(self, model, state, adapter_off=None, finished=None):
+    def __init__(self, model, state, adapter_off=None, finished=None, references=False):
+        self.references = references
         self.adapter_off = adapter_off
         self.finished = finished
         self.state = state
@@ -2301,7 +2317,7 @@ class TeacherForward:
         self.layers = teacher_chain(model, state, offloader)
 
     @torch.no_grad()
-    def velocity(self, x, sigma, text, mask):
+    def velocity(self, x, sigma, text, mask, *references):
         """The prediction for the batch, in float32. The inputs are detached first: InitialLayer marks
         its floating inputs as requiring grad, which must not reach the student's tensors.
 
@@ -2311,7 +2327,7 @@ class TeacherForward:
             self.release()
             return torch.zeros(x.shape, dtype=torch.float32, device=x.device)
 
-        inputs = tuple(t.detach() for t in (x, sigma, text, mask))
+        inputs = tuple(t.detach() for t in (x, sigma, text, mask, *references))
         # The adapter case runs the student's own blocks, with their fp8 layers and calibration: the teacher's attention
         # is bf16, and its Linear layers fp8 only with [fp8_training] teacher = true
         with fp8_training.teacher_run(), (self.adapter_off() if self.adapter_off is not None else nullcontext()):

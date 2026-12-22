@@ -81,7 +81,10 @@ def parse_model_teacher_config(config):
         raise ValueError(f'[{KEY}] {", ".join(noise)}: a loss weight that follows the noise level needs the noise '
                          'level of each sample, which only MOSS-Image hands to its loss. Here lambda depends on the '
                          "step alone: remove them (keys: " + ', '.join(_KEYS) + ').')
-    unknown = sorted(set(table) - set(_KEYS))
+    if 'references' in table:
+        warn_ignored(f"[{KEY}] references is ignored: it is a key of MOSS-Image's {KEY}. The teacher of any other model "
+                     'always sees the control / reference images the student sees.')
+    unknown = sorted(set(table) - set(_KEYS) - {'references'})
     if unknown:
         raise ValueError(f'[{KEY}] has unknown keys {unknown}; known keys: {", ".join(_KEYS)}')
     loss_weight = _number(table, 'loss_weight', 0.0)

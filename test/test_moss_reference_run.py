@@ -357,23 +357,26 @@ def test_a_reference_is_scaled_to_the_targets_area_uncropped(tmp_path, size):
 
 # The teacher and the metrics
 
-def mixed_micro_batches():
-    """Two steps' worth: a text-to-image batch with the teacher's label, then one with references."""
+def mixed_micro_batches(teacher_references=False):
+    """Two steps' worth: a text-to-image batch with the teacher's label, then one with references (whose label has the
+    noise level only with [teacher] references)."""
     features = forward_inputs(seed=2)
     target = torch.randn(2, 128, 3, 5, generator=torch.Generator().manual_seed(10))
     references = mi.pack_references(latents_of([[(3, 5)], [(2, 4), (5, 2)]]))
-    return [(features, (target, features[1], torch.empty(0))), ((*features, *references), (target, torch.empty(0)))]
+    plain = (target, features[1], torch.empty(0))
+    return [(features, plain),
+            ((*features, *references), plain if teacher_references else (target, torch.empty(0)))]
 
 
-def build_student(num_stages):
+def build_student(num_stages, references=False, **kwargs):
     from test.test_moss_teacher_pipeline import _perturb
-    distill = cfg(loss_weight=1.0)
-    pipe, _ = distilling_pipeline(distill=distill, stages=num_stages)
+    distill = cfg(loss_weight=1.0, references=references)
+    pipe, _ = distilling_pipeline(distill=distill, stages=num_stages, **kwargs)
     _perturb(pipe)
     return pipe, distill
 
 
-def _worker(rank, init_file, out_dir):
+def _worker(rank, init_file, out_dir, references):
     import os
 
     import deepspeed
@@ -384,7 +387,7 @@ def _worker(rank, init_file, out_dir):
     deepspeed.init_distributed('gloo', auto_mpi_discovery=False, init_method=f'file://{init_file}', rank=rank,
                                world_size=2, verbose=False)
     apply_patches()
-    pipe, distill = build_student(2)
+    pipe, distill = build_student(2, references)
     teacher = model_teacher.build_teacher(pipe, distill, torch.device('cpu'), place=False)
     teacher.set_step(1)
 
@@ -400,7 +403,7 @@ def _worker(rank, init_file, out_dir):
     engine._support_torch_style_backward = True
     teacher_engine, *_ = deepspeed.initialize(model=module(teacher.layers, None), config=dict(config))
     pipeline = model_teacher.TeacherPipeline(teacher, teacher_engine, hooks=model_teacher.label_hooks_for(pipe, True))
-    batches = mixed_micro_batches()
+    batches = mixed_micro_batches(references)
     losses = []
     for i in (0, 1, 0, 1, 1, 0):
         engine.reset_activation_shape()
@@ -410,12 +413,13 @@ def _worker(rank, init_file, out_dir):
         json.dump(losses, f)
 
 
-def test_two_stages_train_mixed_batches_with_a_teacher_as_one_stage_does(tmp_path):
-    pipe, _ = build_student(1)
+@pytest.mark.parametrize('references', [False, True], ids=['text to image only', 'teacher references'])
+def test_two_stages_train_mixed_batches_with_a_teacher_as_one_stage_does(tmp_path, references):
+    pipe, _ = build_student(1, references)
     loss_fn = pipe.get_loss_fn()
-    one = [loss_fn(pipe.pipeline_model(features), label).item() for features, label in mixed_micro_batches()]
+    one = [loss_fn(pipe.pipeline_model(features), label).item() for features, label in mixed_micro_batches(references)]
     assert one[0] != one[1]
-    mp.spawn(_worker, args=(str(tmp_path / 'init'), str(tmp_path)), nprocs=2)
+    mp.spawn(_worker, args=(str(tmp_path / 'init'), str(tmp_path), references), nprocs=2)
     for rank in range(2):
         losses = json.loads((tmp_path / f'{rank}.json').read_text())
         assert losses == pytest.approx([one[i] for i in (0, 1, 0, 1, 1, 0)], rel=1e-4)
@@ -433,6 +437,67 @@ def test_a_reference_batch_has_no_teacher_term():
     assert len(hooks.inputs(features, label)) == 4
     assert len(hooks.with_teacher(label, velocity)) == 2 and len(hooks.without_teacher(label)) == 2
     assert len(hooks.with_teacher(plain, velocity)) == 4 and len(hooks.without_teacher(plain)) == 4
+
+
+@pytest.mark.parametrize('lora', [False, True], ids=['full fine-tune', 'adapter'])
+def test_a_teacher_with_references_sees_them_as_comfyui_does(lora):
+    from utils.stream_loss import parse_stream_loss
+    reference = tiny_reference()
+    stream = parse_stream_loss({'stream_loss': {'rms': {'weight': 0.1}}})
+    distill = cfg(loss_weight=2.0, references=True)
+    pipe, _ = distilling_pipeline(lora=lora, distill=distill, reference=reference, stream=stream)
+    from test.test_moss_teacher_pipeline import _perturb
+    _perturb(pipe)
+    _, (features, label) = mixed_micro_batches(teacher_references=True)
+    output = pipe.pipeline_model(features)
+    prediction, _, velocity = output
+    with torch.no_grad():
+        sizes = [[(3, 5)], [(2, 4), (5, 2)]]
+        expected = comfy_forward(reference, features[:4], latents_of(sizes)).float()
+        blind = comfy_forward(reference, features[:4], [[], []]).float()
+    torch.testing.assert_close(velocity, expected, rtol=1e-4, atol=1e-5)
+    assert not torch.allclose(velocity, blind, rtol=1e-2) and not torch.allclose(velocity, prediction.float(), rtol=1e-2)
+    pipe.get_loss_fn()(output, label)
+    logged = pipe.get_extra_log_scalars()
+    mse = torch.nn.functional.mse_loss
+    assert logged['train/distill_loss'] == pytest.approx(2 * mse(prediction.float(), expected).item(), rel=1e-3)
+    assert logged['train/flow_loss'] == pytest.approx(mse(prediction.float(), label[0]).item(), rel=1e-3)
+    # Evaluation has the plain loss, whatever the label carries.
+    with torch.no_grad():
+        plain = pipe.pipeline_model(features)
+        plain = plain[0] if isinstance(plain, tuple) else plain
+        torch.testing.assert_close(pipe.get_loss_fn()(plain, label).float(), mse(plain.float(), label[0]), rtol=1e-4, atol=1e-6)
+
+
+@pytest.mark.parametrize('kind', ['non-reentrant', 'reentrant'])
+def test_checkpointing_changes_no_gradient_of_a_reference_batch_with_its_teacher(kind):
+    from test.test_moss_reference import run_checkpointed
+    grads = []
+    for how in (kind, 'none'):
+        pipe, _ = build_student(1, True)
+        _, (features, label) = mixed_micro_batches(teacher_references=True)
+        x = tuple(t.clone() for t in features)
+        pipe.get_loss_fn()(run_checkpointed(pipe, x, how), label).backward()
+        grads.append({n: p.grad for n, p in pipe.diffusion_model.named_parameters()})
+    for name, grad in grads[0].items():
+        torch.testing.assert_close(grad, grads[1][name], rtol=1e-3, atol=1e-6)
+
+
+def test_the_label_and_the_hooks_follow_teacher_references(encoders, tmp_path, monkeypatch, on_cpu):
+    make_data(tmp_path)
+    config = mixed_config(tmp_path)
+    pipe = run_pipeline(encoders[0], config, monkeypatch)
+    _, result = run_batches(pipe, config)
+    _, edit = by_kind(result)
+    for references, count in ((False, 2), (True, 3)):
+        pipe.distill = cfg(loss_weight=1.0, references=references)
+        features, label = pipe.prepare_inputs(edit)
+        assert len(features) == 6 and len(label) == count
+        assert not references or torch.equal(label[1], features[1])
+        hooks = pipe.teacher_label_hooks()
+        assert len(hooks.inputs(features, label)) == (6 if references else 4)
+        velocity = [torch.zeros_like(label[0])]
+        assert len(hooks.with_teacher(label, velocity)) == len(hooks.without_teacher(label)) == (4 if references else 2)
 
 
 def test_a_metric_is_averaged_over_the_batches_that_have_it():
@@ -562,6 +627,20 @@ def test_the_teacher_is_left_out_when_every_training_batch_has_references(capsys
         pipe.prepare_for_datasets([{'directory': training}, {'directory': evaluation}])
         assert (pipe.distill is not None) == kept
         assert ('[teacher] is ignored' in capsys.readouterr().out) == (not kept)
+
+
+def test_teacher_references_says_what_it_needs(tmp_path, capsys):
+    plain, edit = {'path': 'a'}, {'path': 'a', 'control_path': 'b'}
+    for training, distill, starting, ignored in (
+            ([edit], cfg(references=True), True, False), ([plain, edit], cfg(references=True), True, False),
+            ([edit], cfg(references=True, path='/teacher'), False, False), ([plain], cfg(references=True), False, True)):
+        pipe, _ = distilling_pipeline()
+        pipe.distill = distill
+        pipe.prepare_for_datasets([{'directory': training}, {'directory': [edit]}])
+        out = capsys.readouterr().out
+        assert pipe.distill is distill and '[teacher] is ignored' not in out
+        assert ('has to be one that was trained with reference images' in out) == starting
+        assert ('[teacher] references is ignored' in out) == ignored
 
 
 def test_a_caption_dropout_rate_that_is_no_number_is_named():

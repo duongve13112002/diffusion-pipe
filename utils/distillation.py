@@ -27,6 +27,10 @@ toward that file's weights, not toward the checkpoint it resumed.
 as the teacher instead: its own frozen copy on the GPU, for an adapter too, and with any number of
 pipeline stages. It has to be the same architecture, or the two velocities do not match.
 
+`references = true` keeps the term on the batches with reference images, which the teacher then sees as the student
+does. Off by default: the released MOSS-Image cannot follow references, so its velocity would teach to ignore them.
+It is for a teacher that was itself trained with references.
+
 Kept free of training-stack imports so the rules and the loss can be unit-tested on CPU.
 """
 
@@ -40,16 +44,18 @@ from utils.adapter_merge import parse_merge_adapters
 from utils.common import warn_ignored
 
 KEY = 'teacher'
-_KEYS = ('loss_weight', 'shape', 't_mid', 'width', 'decay', 'decay_steps', 'path', 'merge_adapters')
+_KEYS = ('loss_weight', 'shape', 't_mid', 'width', 'decay', 'decay_steps', 'path', 'merge_adapters', 'references')
 
 
 class DistillConfig:
     """The validated [teacher] table. Attribute names are the ones models/teacher_guidance.py's
     schedule helpers read."""
 
-    def __init__(self, loss_weight, shape, t_mid, width, decay, decay_steps, path=None, merge_adapters=()):
+    def __init__(self, loss_weight, shape, t_mid, width, decay, decay_steps, path=None, merge_adapters=(),
+                 references=False):
         self.path = path
         self.merge_adapters = list(merge_adapters)
+        self.references = references
         self.loss_weight = loss_weight
         self.shape = shape
         self.t_mid = t_mid
@@ -114,6 +120,10 @@ def parse_distill_config(config):
     if path is not None and (not isinstance(path, str) or not path.strip()):
         raise ValueError(f'[{KEY}] path must be a non-empty string, got {path!r}')
 
+    references = table.get('references', False)
+    if not isinstance(references, bool):
+        raise ValueError(f'[{KEY}] references must be true or false, got {references!r}')
+
     if config.get('compile'):
         raise ValueError(f'[{KEY}] does not work with compile = true: the teacher runs the model\'s layers outside '
                          'the compiled pipeline. Set compile = false, or remove [teacher].')
@@ -126,7 +136,7 @@ def parse_distill_config(config):
                          'starts from, so the term would pull the first steps away from the starting adapter. '
                          'Remove one of them, or set [teacher] path.')
     adapters = parse_merge_adapters(table.get('merge_adapters'), f'[{KEY}] merge_adapters', must_exist=True)
-    return DistillConfig(loss_weight, shape, t_mid, width, decay, int(decay_steps), path, adapters)
+    return DistillConfig(loss_weight, shape, t_mid, width, decay, int(decay_steps), path, adapters, references)
 
 
 def distill_warnings(distill, config):
