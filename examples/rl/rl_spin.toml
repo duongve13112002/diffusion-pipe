@@ -1,0 +1,50 @@
+# RL without any score (docs/rl.md#spin): the pictures of the dataset against the ones the model makes for the same captions.
+# For a dataset clearly better than the model, after ordinary training has stopped helping.
+#   deepspeed --num_gpus=1 train.py --deepspeed --config examples/rl/rl_spin.toml
+output_dir = '/data/diffusion_pipe_training_runs/rl_spin'
+dataset = 'examples/rl/dataset.toml'
+
+epochs = 1000
+max_steps = 1500
+# Each pair of a real and a made picture is two rows.
+micro_batch_size_per_gpu = 4
+pipeline_stages = 1
+gradient_clipping = 1.0
+warmup_steps = 50
+activation_checkpointing = true
+save_dtype = 'bfloat16'
+caching_batch_size = 4
+steps_per_print = 1
+save_every_n_steps = 100
+keep_last_n_models = 6
+checkpoint_every_n_minutes = 60
+
+[model]
+type = 'flux'
+diffusers_path = '/data/models/FLUX.1-dev'
+dtype = 'bfloat16'
+
+[adapter]
+type = 'lora'
+rank = 32
+dtype = 'bfloat16'
+
+# Much lower than for the other methods.
+[optimizer]
+type = 'adamw_optimi'
+lr = 5e-6
+betas = [0.9, 0.99]
+weight_decay = 0.01
+eps = 1e-8
+
+[rl]
+method = 'spin'
+prompts_per_rollout = 64
+# More steps than the other methods: the model learns to avoid what its images show, few-step blur included.
+steps = 20
+rollout_batch_size = 8
+
+[preview]
+every_n_steps = 50
+before_first_step = true
+prompts = ['a photo of two cats and a dog on a red sofa']

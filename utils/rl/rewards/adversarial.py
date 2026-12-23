@@ -430,7 +430,18 @@ class Adversarial(Reward):
             self._learn(batch)
 
     def _learn(self, batch):
-        entry = self._share(*self._pairs(batch))
+        pairs, error = None, None
+        try:
+            pairs = self._pairs(batch)
+        except Exception as e:  # noqa: BLE001
+            error = e
+        # A replica that raised by itself would leave the others waiting for it in the exchange that follows.
+        failed = float(self.context.all_reduce(torch.tensor([float(error is not None)]))[0])
+        if error is not None:
+            raise error
+        if failed:
+            raise RuntimeError(f"{self.name}: another replica could not read its pictures; its log says why")
+        entry = self._share(*pairs)
         self._metrics = {}
         if len(entry['images']):
             self._metrics.update(self._rollout_metrics(entry))

@@ -1964,10 +1964,12 @@ class SizeBucketDataset:
             ret.update(emb_dict)
         ret['caption'] = caption
         if self.for_rl:
-            from utils.rl.source import FILES_KEY, NULL_KEY
-            files = text_encoder_control_files(self.metadata_dataset[int(entry['latents_idx'])])
+            from utils.rl.source import FILES_KEY, NAME_KEY, NULL_KEY
+            row = self.metadata_dataset[int(entry['latents_idx'])]
+            files = text_encoder_control_files(row)
             ret[FILES_KEY] = [str(file) for file in (files if isinstance(files, list) else [files]) if file]
             ret[NULL_KEY] = null or None
+            ret[NAME_KEY] = '/'.join(str(part) for part in row['image_spec'] if part)
         if self.encode_text_in_loader:
             if use_uncond and not keeps_references:
                 # As caching encodes the empty caption: not a video, no control image.

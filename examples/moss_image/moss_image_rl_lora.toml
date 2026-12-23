@@ -1,0 +1,110 @@
+# Reinforcement learning of a MOSS-Image LoRA on text to image and reference images (docs/rl.md), on one GPU or more, with
+# the two rewards that need no scores from outside. The way to find out what the rewards do to your pictures before the full
+# fine-tune of moss_image_rl_full_8xb200.toml. Nobody has run this recipe yet.
+#   python tools/rl_smoke_test.py
+#   python tools/rl_smoke_test.py --config examples/moss_image/moss_image_rl_lora.toml --methods rdm
+#   deepspeed --num_gpus=8 train.py --deepspeed --config examples/moss_image/moss_image_rl_lora.toml
+output_dir = '/pvc/runs/moss_image_rl_lora'
+dataset = 'examples/moss_image/moss_image_rl_dataset.toml'
+
+epochs = 1000
+# Steps of the optimizer, two for each rollout. The best model is often not the last: compare the previews.
+max_steps = 600
+# Rows of one backward pass; the accumulation follows from the rollout.
+micro_batch_size_per_gpu = 4
+pipeline_stages = 1
+gradient_clipping = 1.0
+warmup_steps = 20
+skip_nonfinite_steps = true
+activation_checkpointing = true
+save_dtype = 'bfloat16'
+caching_batch_size = 4
+steps_per_print = 1
+dataloader_workers = 4
+
+save_every_n_steps = 50
+keep_last_n_models = 5
+checkpoint_every_n_minutes = 60
+keep_last_n_checkpoints = 2
+
+[model]
+type = 'moss_image'
+diffusers_path = '/pvc/models/MOSS-Image-SFT'
+# Your own fine-tune instead of the released transformer:
+#transformer_path = '/pvc/runs/moss_image_stage2_1024/RUN_DIR/epoch1/ema'
+dtype = 'bfloat16'
+cache_latents = false
+vae_dtype = 'float16'
+cache_text_embeddings = false
+max_reference_images = 10
+max_reference_tokens = 20480
+
+[adapter]
+type = 'lora'
+rank = 64
+dtype = 'bfloat16'
+# To go on from a LoRA of yours:
+#init_from_existing = '/pvc/runs/my_moss_lora/epoch10'
+
+[optimizer]
+type = 'adamw_optimi'
+lr = 2e-4
+betas = [0.9, 0.99]
+weight_decay = 0.01
+eps = 1e-8
+
+[rl]
+# Each picture moves towards the better ones among the pictures like it.
+method = 'rdm'
+# Nothing to serve and nothing else to load but a small vision network.
+rewards = ['candor', 'adversarial']
+# 32 prompts x 16 pictures, over all GPUs: two optimizer steps of 16 prompts each.
+prompts_per_rollout = 32
+images_per_prompt = 16
+steps = 10
+# Made without guidance, so the model learns to need less of it. Sample the result with cfg 1 to 2 and compare.
+cfg = 1.0
+rollout_batch_size = 8
+# Holds the model near its start. 0.003 or 0.01 when the pictures get worse while the rewards rise.
+kl_beta = 0.001
+# The best and the worst pictures of four prompts, with their scores: <run dir>/rl_samples/.
+save_samples_every = 5
+save_samples_prompts = 4
+
+# Does the caption explain the picture? The same for tags, prose and JSON, and no other model.
+[rl.candor]
+weight = 1.0
+probes = 4
+levels = [0.79, 0.71, 0.60]
+
+# Does it look like the pictures of the dataset?
+[rl.adversarial]
+weight = 0.5
+
+# A judge that reads the captions: add 'vlm' to rewards when pictures ignore parts of the prompt or lose the character of a
+# reference. A server (docs/rl.md#vlm), or path for one copy on each training GPU (about 18 GB).
+#[[rl.vlm]]
+#endpoints = ['http://127.0.0.1:8000/v1']
+#path = '/pvc/models/Qwen3-VL-8B-Instruct'
+#max_questions = 6
+#max_side = 512
+
+# Judge the run by these, not by its rewards.
+[preview]
+every_n_steps = 50
+before_first_step = true
+width = 1024
+height = 1024
+prompts = [
+    '1girl, solo, long silver hair, school uniform, standing on a rooftop at sunset, wind, looking back',
+    '2boys, sword fight, motion blur, night, rain, dynamic angle',
+    'A photograph of an old fisherman mending a net on a wooden pier, early morning fog, soft light.',
+    'A storefront with a hand-painted sign that reads "OPEN LATE", neon reflections on wet asphalt.',
+]
+# Uncomment once the paths are yours: a file that does not exist stops the run at the start.
+#[[preview.sample]]
+#prompt = 'Make it snow and keep everything else as it is.'
+#reference_images = ['/pvc/previews/street.png']
+#[[preview.sample]]
+#prompt = 'The same person reading a book in a library.'
+#reference_images = ['/pvc/previews/person.png']

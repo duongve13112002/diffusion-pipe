@@ -267,7 +267,7 @@ def grpo_loss(y, old, noise, numbers):
     loss = weight * torch.maximum(-advantage * ratio, -advantage * clipped)
     drift = (gain ** 2 * _mean((y - old).detach() ** 2)).sqrt()
     inside = (ratio.detach().abs() <= clip).float()
-    return loss.float(), {'drift': drift, 'ratio': ratio.detach().abs().float(), 'kept': inside}
+    return loss.float(), {'drift': drift, 'ratio_change': ratio.detach().abs().float(), 'kept': inside}
 
 
 def spin_loss(y, old, true, numbers):
@@ -300,7 +300,7 @@ class RLLoss:
     loss function. Runs on the last stage; what it saw is collected there for the log."""
 
     # In the order they are reduced over the GPUs.
-    STATS = ('drift', 'kl', 'kept', 'ratio', 'margin', 'winner_gain', 'loser_gain', 'won', 'reference')
+    STATS = ('drift', 'kl', 'kept', 'ratio_change', 'margin', 'winner_gain', 'loser_gain', 'won', 'reference')
 
     def __init__(self, method, model_loss, model=None):
         self.method = method

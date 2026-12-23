@@ -1,0 +1,38 @@
+# The data of moss_image_rl_full_8xb200.toml and moss_image_rl_lora.toml: prompts for the rollouts, and the look the adversarial
+# reward compares with. Not the 15M pictures of the training: 20k to 100k of the best ones, which 1000 steps cannot use up.
+resolutions = [512]
+enable_ar_bucket = true
+min_ar = 0.5
+max_ar = 2.0
+num_ar_buckets = 9
+
+# As in the training, so that the prompts look like the ones the model knows (see moss_image_mixed_stage1_512_dataset.toml).
+multiline_captions = true
+prefix_tag_caption = 'Special:'
+caption_sampling = 'random_per_epoch'
+tag_dropout_rate = 0.1
+# Dropped captions are not used by [rl].
+
+# Half to two thirds text to image; num_repeats sets the shares.
+[[directory]]
+path = '/pvc/data/rl/t2i_anime'
+num_repeats = 1
+
+[[directory]]
+path = '/pvc/data/rl/t2i_realistic'
+num_repeats = 1
+
+[[directory]]
+path = '/pvc/data/rl/edit/target'
+control_path = '/pvc/data/rl/edit/source'
+num_repeats = 1
+
+[[directory]]
+path = '/pvc/data/rl/subject/target'
+control_path = '/pvc/data/rl/subject/reference'
+num_repeats = 1
+
+[[directory]]
+path = '/pvc/data/rl/style/target'
+control_path = '/pvc/data/rl/style/reference'
+num_repeats = 1

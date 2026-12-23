@@ -1,0 +1,63 @@
+# RL from prompts alone, without a picture (docs/rl.md#datasets), judged by a vision-language model.
+#   python tools/prompts_to_dataset.py prompts.txt /data/rl/pictures --sizes 512x512 448x576 576x448
+#   CUDA_VISIBLE_DEVICES=1 vllm serve Qwen/Qwen3-VL-8B-Instruct --port 8000 --max-model-len 16384      (in its own environment)
+#   CUDA_VISIBLE_DEVICES=0 deepspeed train.py --deepspeed --config examples/rl/rl_prompts_only.toml
+output_dir = '/data/diffusion_pipe_training_runs/rl_prompts_only'
+dataset = 'examples/rl/dataset.toml'
+
+epochs = 1000
+max_steps = 600
+micro_batch_size_per_gpu = 4
+pipeline_stages = 1
+gradient_clipping = 1.0
+warmup_steps = 10
+activation_checkpointing = true
+save_dtype = 'bfloat16'
+caching_batch_size = 4
+steps_per_print = 1
+save_every_n_steps = 50
+keep_last_n_models = 6
+checkpoint_every_n_minutes = 60
+
+[model]
+type = 'flux'
+diffusers_path = '/data/models/FLUX.1-dev'
+dtype = 'bfloat16'
+
+[adapter]
+type = 'lora'
+rank = 32
+dtype = 'bfloat16'
+
+[optimizer]
+type = 'adamw_optimi'
+lr = 2e-4
+betas = [0.9, 0.99]
+weight_decay = 0.01
+eps = 1e-8
+
+[rl]
+method = 'rdm'
+# The pictures of the dataset are blank: only their sizes count.
+real_images = false
+rewards = ['vlm']
+prompts_per_rollout = 32
+images_per_prompt = 16
+rollout_batch_size = 8
+
+[[rl.vlm]]
+model = 'Qwen/Qwen3-VL-8B-Instruct'
+# Several addresses share the work.
+endpoints = ['http://127.0.0.1:8000/v1']
+max_questions = 6
+# Let the judge reason before it answers: far slower. vLLM needs --reasoning-parser qwen3 for it.
+#thinking = true
+#thinking_effort = 'low'
+#temperature = 0.6
+#top_p = 0.95
+#max_tokens = 1024
+
+[preview]
+every_n_steps = 25
+before_first_step = true
+prompts = ['a photo of two cats and a dog on a red sofa']

@@ -667,6 +667,26 @@ def test_two_replicas_make_the_same_head_as_one(folders, keys):
         assert all(torch.equal(left[key], right[key]) for key in left)
 
 
+def test_a_picture_one_replica_cannot_use_stops_all_of_them(folders):
+    prompts = prompts_of('trained', 2)
+    raised = {}
+
+    def replica(context):
+        reward = make(folders, context, warmup_steps=0)
+        batch = rollout(0, prompts)
+        if context.rank == 1:
+            batch.real[0] = picture(1, bright=True, size=(48, 48))
+        reward.score(batch)
+        try:
+            reward.learn(batch)
+        except (ValueError, RuntimeError) as error:
+            raised[context.rank] = error
+
+    World(2).run(replica)
+    assert isinstance(raised[1], ValueError) and 'by their size' in str(raised[1])
+    assert 'another replica' in str(raised[0])
+
+
 def test_a_resumed_run_goes_on_exactly(folders):
     prompts = prompts_of('trained', 4) + prompts_of('held', 1)
     settings = {'warmup_steps': 10, 'head_steps': 2, 'head_batch_size': 5, 'buffer_rollouts': 2}

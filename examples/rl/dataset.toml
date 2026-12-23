@@ -1,0 +1,13 @@
+# The dataset of the examples in this folder: pictures with captions, as for ordinary training. Reference images work too
+# (control_path); see docs/rl.md#datasets.
+# 512 x 512: what the papers train at, and four times cheaper than 1024. What is learned mostly carries over.
+resolutions = [512]
+enable_ar_bucket = true
+min_ar = 0.5
+max_ar = 2.0
+num_ar_buckets = 7
+
+[[directory]]
+# A few thousand of your best pictures are enough: they are the prompts, and with the adversarial reward the look to reach.
+path = '/data/rl/pictures'
+num_repeats = 1

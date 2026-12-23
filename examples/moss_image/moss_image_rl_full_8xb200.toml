@@ -1,0 +1,120 @@
+# Reinforcement learning of MOSS-Image, a full fine-tune on text to image and reference images, on 8 x B200 or B300
+# (docs/rl.md). The stage after moss_image_full_mixed_stage2_1024.toml, or after any training that already gives good
+# pictures: RL sharpens what a model can do and teaches nothing new. It starts from the average (ema/) of that run.
+#
+# Seven GPUs train and one runs the judge, which asks of every picture whether it shows what the caption says and, for
+# prompts with references, whether the character and the style are kept.
+#   1. In an environment of its own (vLLM needs other package versions):
+#        CUDA_VISIBLE_DEVICES=7 vllm serve Qwen/Qwen3-VL-8B-Instruct --port 8000 --max-model-len 32768 --limit-mm-per-prompt '{"image": 11}'
+#   2. Do the methods work here, does this config fit, and how long is a rollout?
+#        CUDA_VISIBLE_DEVICES=0,1 python tools/rl_smoke_test.py
+#        CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6 python tools/rl_smoke_test.py --config examples/moss_image/moss_image_rl_full_8xb200.toml --methods rdm --full_rollout
+#   3. CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6 deepspeed train.py --deepspeed --config examples/moss_image/moss_image_rl_full_8xb200.toml
+#
+# Nobody has run this recipe yet: the numbers come from the papers in docs/rl.md, measured on other models. A LoRA first
+# (moss_image_rl_lora.toml) is the cheap way to see whether the rewards want what you want.
+output_dir = '/pvc/runs/moss_image_rl'
+dataset = 'examples/moss_image/moss_image_rl_dataset.toml'
+
+epochs = 1000
+# Steps of the optimizer, two for each rollout. The best model is often not the last: compare the previews.
+max_steps = 1000
+# Rows of one backward pass; the accumulation follows from the rollout.
+micro_batch_size_per_gpu = 4
+pipeline_stages = 1
+gradient_clipping = 1.0
+warmup_steps = 20
+skip_nonfinite_steps = true
+activation_checkpointing = true
+save_dtype = 'bfloat16'
+caching_batch_size = 4
+steps_per_print = 1
+dataloader_workers = 4
+
+# A short memory: the run is a thousand steps, not a hundred thousand.
+ema_decay = 0.99
+ema_device = 'cpu'
+
+save_every_n_steps = 100
+keep_last_n_models = 5
+checkpoint_every_n_minutes = 60
+keep_last_n_checkpoints = 2
+
+[model]
+type = 'moss_image'
+diffusers_path = '/pvc/models/MOSS-Image-SFT'
+# The average of the training before this one. Put your run dir here.
+transformer_path = '/pvc/runs/moss_image_stage2_1024/RUN_DIR/epoch1/ema'
+dtype = 'bfloat16'
+cache_latents = false
+vae_dtype = 'float16'
+cache_text_embeddings = false
+max_reference_images = 10
+max_reference_tokens = 20480
+
+[fp8_training]
+recipe = 'mxfp8'
+text_encoder = true
+
+[optimizer]
+type = 'adamw8bitkahan'
+lr = 1e-5
+betas = [0.9, 0.99]
+weight_decay = 0.01
+eps = 1e-8
+
+[rl]
+# Each picture moves towards the better ones among the pictures like it.
+method = 'rdm'
+rewards = ['candor', 'adversarial', 'vlm']
+# 56 prompts (8 for each of 7 GPUs) x 16 pictures: two optimizer steps of 28 prompts each.
+prompts_per_rollout = 56
+images_per_prompt = 16
+steps = 10
+# Made without guidance, so the model learns to need less of it. Sample the result with cfg 1 to 2 and compare.
+cfg = 1.0
+rollout_batch_size = 16
+# Holds the model near its start. 0.003 or 0.01 when the pictures get worse while the rewards rise.
+kl_beta = 0.001
+# The best and the worst pictures of four prompts, with their scores: <run dir>/rl_samples/.
+save_samples_every = 5
+save_samples_prompts = 4
+
+# Does the caption explain the picture? The same for tags, prose and JSON, and no other model.
+[rl.candor]
+weight = 1.0
+probes = 4
+levels = [0.79, 0.71, 0.60]
+
+# Does it look like the pictures of the dataset?
+[rl.adversarial]
+weight = 0.5
+
+# Several endpoints in one table share the work; a second [[rl.vlm]] table is a second judge. Without a GPU to spare, give
+# path = '/pvc/models/Qwen3-VL-8B-Instruct' instead of endpoints and train on all eight (about 18 GB more on each).
+[[rl.vlm]]
+model = 'Qwen/Qwen3-VL-8B-Instruct'
+endpoints = ['http://127.0.0.1:8000/v1']
+weight = 1.0
+max_questions = 6
+max_side = 512
+
+# Judge the run by these, not by its rewards.
+[preview]
+every_n_steps = 50
+before_first_step = true
+width = 1024
+height = 1024
+prompts = [
+    '1girl, solo, long silver hair, school uniform, standing on a rooftop at sunset, wind, looking back',
+    '2boys, sword fight, motion blur, night, rain, dynamic angle',
+    'A photograph of an old fisherman mending a net on a wooden pier, early morning fog, soft light.',
+    'A storefront with a hand-painted sign that reads "OPEN LATE", neon reflections on wet asphalt.',
+]
+# Uncomment once the paths are yours: a file that does not exist stops the run at the start.
+#[[preview.sample]]
+#prompt = 'Make it snow and keep everything else as it is.'
+#reference_images = ['/pvc/previews/street.png']
+#[[preview.sample]]
+#prompt = 'The same person reading a book in a library.'
+#reference_images = ['/pvc/previews/person.png']

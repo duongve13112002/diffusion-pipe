@@ -7,10 +7,12 @@ from utils.text_encoding import CONTROL_FILE_KEY, IS_VIDEO_KEY, _batched
 # give for its dropped caption.
 FILES_KEY = '_rl_reference_files'
 NULL_KEY = '_rl_null'
+# The file of its picture: the same whatever caption is drawn for it.
+NAME_KEY = '_rl_name'
 
 
 class PromptLoader(PipelineDataLoader):
-    """Gives one prompt per replica at a time, as {'batch', 'null', 'size', 'references', 'edits'}: the row as the model's
+    """Gives one prompt per replica at a time, as {'batch', 'null', 'size', 'references', 'name', 'edits'}: the row as the model's
     prepare_inputs takes it, the same row without its caption, and the (width, height, frames) of its bucket."""
 
     def __init__(self, dataset, model_engine, model, **kwargs):
@@ -27,6 +29,7 @@ class PromptLoader(PipelineDataLoader):
             size = tuple(int(n) for n in self.dataset.batch_size_bucket(index)[-3:])
             files = batch.pop(FILES_KEY)[0]
             null = batch.pop(NULL_KEY, [None])[0]
+            name = batch.pop(NAME_KEY)[0]
             empty = {'caption': ['']}
             if self.text_encoding is not None:
                 asked = {'caption': [''], IS_VIDEO_KEY: [batch[IS_VIDEO_KEY][0] and keeps_references],
@@ -41,7 +44,7 @@ class PromptLoader(PipelineDataLoader):
                 batch = self.vae_encoding(batch)
             batch['mask'] = None
             self.num_batches_pulled += 1
-            yield {'batch': batch, 'null': {**batch, **empty}, 'size': size, 'references': files,
+            yield {'batch': batch, 'null': {**batch, **empty}, 'size': size, 'references': files, 'name': name,
                    'edits': self.dataset.batch_kind(index) == 'reference'}
 
     def mark(self):

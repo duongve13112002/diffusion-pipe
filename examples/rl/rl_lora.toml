@@ -1,0 +1,77 @@
+# Reinforcement learning of a LoRA (docs/rl.md), for any model: put your model's own [model] table in. First:
+#   python tools/rl_smoke_test.py                                             # does it work on this machine?
+#   python tools/rl_smoke_test.py --config examples/rl/rl_lora.toml --methods rdm    # does it fit, how long is a rollout?
+#   deepspeed --num_gpus=1 train.py --deepspeed --config examples/rl/rl_lora.toml
+output_dir = '/data/diffusion_pipe_training_runs/rl_lora'
+dataset = 'examples/rl/dataset.toml'
+
+epochs = 1000
+# 300 to 1000 steps is a usual run. Look at the pictures rather than at the reward, and stop when they no longer get better.
+max_steps = 600
+# Rows of one backward pass. gradient_accumulation_steps follows from the rollout.
+micro_batch_size_per_gpu = 4
+pipeline_stages = 1
+gradient_clipping = 1.0
+warmup_steps = 10
+activation_checkpointing = true
+save_dtype = 'bfloat16'
+caching_batch_size = 4
+steps_per_print = 1
+
+save_every_n_steps = 50
+keep_last_n_models = 6
+checkpoint_every_n_minutes = 60
+
+[model]
+type = 'flux'
+diffusers_path = '/data/models/FLUX.1-dev'
+dtype = 'bfloat16'
+
+[adapter]
+type = 'lora'
+rank = 32
+dtype = 'bfloat16'
+# To go on from a LoRA of yours, which is usual: RL is the stage after the ordinary training.
+#init_from_existing = '/data/loras/my_lora'
+
+[optimizer]
+type = 'adamw_optimi'
+lr = 2e-4
+betas = [0.9, 0.99]
+weight_decay = 0.01
+eps = 1e-8
+
+[rl]
+method = 'rdm'
+# candor: does the image show what the prompt says? It is weak for models with distilled guidance such as FLUX.1-dev, where
+# adversarial does most of the work; add 'vlm' if the prompt is what you are after.
+# adversarial: does it look like the pictures of the dataset?
+rewards = ['candor', 'adversarial']
+# 32 prompts x 16 images, in two optimizer steps of 16 prompts each.
+prompts_per_rollout = 32
+images_per_prompt = 16
+# Images made at once on a GPU: raise it until the memory is used.
+rollout_batch_size = 8
+
+[rl.candor]
+# 24 forwards per image instead of the paper's 80, which would be most of the run.
+probes = 4
+levels = [0.79, 0.71, 0.60]
+
+[rl.adversarial]
+weight = 0.5
+
+# A judge that is asked whether the image shows what the prompt says. Add 'vlm' to rewards and start a server
+# (docs/rl.md#vlm), or name a model for this process to load.
+#[[rl.vlm]]
+#endpoints = ['http://127.0.0.1:8000/v1']
+#path = '/data/models/Qwen3-VL-8B-Instruct'
+
+# The same prompts with the same noise every time: this is what to judge the run by.
+[preview]
+every_n_steps = 25
+before_first_step = true
+prompts = [
+    'a photo of two cats and a dog on a red sofa',
+    'a storefront with a hand-painted sign that reads "OPEN LATE"',
+]

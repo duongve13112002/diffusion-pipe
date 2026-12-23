@@ -335,6 +335,7 @@ class RLRun(StageForwards, Decoding):
             number = (self.rollout * self.plan.prompts + index) * self.replicas + self.replica
             prompt = PromptImages(self.model, row['batch'], row['null'], row['size'], self.settings[row['edits']], references,
                                   number, self.table)
+            prompt.name = row['name']
             keep = self._kept_steps(prompt)
             prompt.make(self._one, self.plan.images, keep, keep if self.method == 'grpo' else ())
             if self.method in FOLLOWED:
@@ -381,7 +382,8 @@ class RLRun(StageForwards, Decoding):
                 index = torch.arange(len(prompts)).repeat_interleave(self.plan.images)
                 batch = RolloutBatch([_tensor(image) for image in images], [prompts[i].caption for i in index], index,
                                      [[_tensor(picture) for picture in pictures[i]] for i in index],
-                                     [_tensor(picture) for picture in real], self.rollout)
+                                     [_tensor(picture) for picture in real], self.rollout,
+                                     {'prompt_ids': [prompt.name for prompt in prompts]})
             except Exception as e:  # noqa: BLE001
                 error = e
         all_ok(error)
@@ -398,6 +400,7 @@ class RLRun(StageForwards, Decoding):
         if self.rewards:
             total = combine(scores, self.rewards, batch, self.context)
             for reward in self.rewards:
+                # Raises on every replica or on none.
                 reward.learn(batch)
         else:
             total = torch.zeros(len(batch))

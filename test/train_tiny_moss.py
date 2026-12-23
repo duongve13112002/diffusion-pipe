@@ -1,5 +1,5 @@
-"""Not a test: runs train.py's own main program on the CPU, with a MOSS-Image of a few hundred kilobytes.
-test_train_end_to_end.py starts one process of it per rank.
+"""Not a test: runs train.py's own main program with a MOSS-Image of a few hundred kilobytes, on the CPU or, with
+TINY_DEVICE=cuda, on the GPUs. test_train_end_to_end.py and tools/rl_smoke_test.py start one process of it per rank.
 
     python train_tiny_moss.py <folder> '<json: config keys, "data": mixed | plain | edit>' [train.py flags]"""
 
@@ -25,6 +25,7 @@ import torch  # noqa: E402
 
 root, options, flags = Path(sys.argv[1]), json.loads(sys.argv[2]), sys.argv[3:]
 rank = int(os.environ['RANK'])
+ON_GPU = os.environ.get('TINY_DEVICE') == 'cuda'
 
 
 def on_cpu(argument):
@@ -37,15 +38,19 @@ def without_cuda(to):
     return lambda self, *args, **kwargs: to(self, *map(on_cpu, args), **{k: on_cpu(v) for k, v in kwargs.items()})
 
 
-for cls in (torch.Tensor, torch.nn.Module):
-    cls.to = without_cuda(cls.to)
-torch.Tensor.cuda = lambda self, *args, **kwargs: self
-torch.cuda.set_device = lambda *args: None
-torch.cuda.current_device = lambda: 0
-for name in ('memory_allocated', 'max_memory_allocated', 'memory_reserved', 'max_memory_reserved'):
-    setattr(torch.cuda, name, lambda *args, **kwargs: 0)
-torch.cuda.reset_peak_memory_stats = torch.cuda.synchronize = torch.cuda.empty_cache = lambda *args, **kwargs: None
-torch.cuda.stream = lambda *args: contextlib.nullcontext()
+if ON_GPU:
+    # train.py does this before it imports ComfyUI, which is imported below.
+    torch.cuda.set_device(int(os.environ['LOCAL_RANK']))
+else:
+    for cls in (torch.Tensor, torch.nn.Module):
+        cls.to = without_cuda(cls.to)
+    torch.Tensor.cuda = lambda self, *args, **kwargs: self
+    torch.cuda.set_device = lambda *args: None
+    torch.cuda.current_device = lambda: 0
+    for name in ('memory_allocated', 'max_memory_allocated', 'memory_reserved', 'max_memory_reserved'):
+        setattr(torch.cuda, name, lambda *args, **kwargs: 0)
+    torch.cuda.reset_peak_memory_stats = torch.cuda.synchronize = torch.cuda.empty_cache = lambda *args, **kwargs: None
+    torch.cuda.stream = lambda *args: contextlib.nullcontext()
 
 import comfy.sd  # noqa: E402
 import comfy.supported_models_base  # noqa: E402
@@ -113,7 +118,7 @@ def checked(method):
     return call
 
 
-for name in ('prepare', 'start', 'make'):
+for name in () if ON_GPU else ('prepare', 'start', 'make'):
     setattr(preview.Previews, name, checked(getattr(preview.Previews, name)))
 
 
@@ -173,8 +178,9 @@ while not ready.exists():
 
 import deepspeed  # noqa: E402
 
-init_distributed = deepspeed.init_distributed
-deepspeed.init_distributed = lambda *args, **kwargs: init_distributed('gloo', auto_mpi_discovery=False)
+if not ON_GPU:
+    init_distributed = deepspeed.init_distributed
+    deepspeed.init_distributed = lambda *args, **kwargs: init_distributed('gloo', auto_mpi_discovery=False)
 sys.argv = ['train.py', '--deepspeed', '--config', str(root / 'config.toml'), *flags]
 runpy.run_path('train.py', run_name='__main__')
 print('TRAINED TO THE END')

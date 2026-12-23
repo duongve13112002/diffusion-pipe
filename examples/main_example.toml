@@ -444,3 +444,13 @@ wandb_run_name = ''
 #prompt = 'the same person, reading in a library'
 #reference_images = ['/data/person.png']   # models with control / reference images
 #seed = 7
+
+
+# Reinforcement learning on the model's own images, as a stage after ordinary training: docs/rl.md, examples/rl/. The table
+# alone is enough: images are scored by what the model itself says about the prompt (candor) and by how much they look like
+# the dataset (adversarial).
+#[rl]
+#method = 'rdm'                 # or 'art', 'nft', 'grpo', 'spin'
+#rewards = ['candor', 'adversarial']
+#prompts_per_rollout = 32
+#images_per_prompt = 16
