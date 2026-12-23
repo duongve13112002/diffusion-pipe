@@ -427,9 +427,22 @@ def test_the_last_step_of_a_mixture_may_be_shorter(tmp_path):
     run, _ = mixed_run(tmp_path, steps=4, final_step_scale=0.5)
     items = step(run)[0]
     places = [p for p in mixture.positions_of(items[0].rows.schedule)]
-    assert places == pytest.approx([1, 5 / 7, 3 / 7, 1 / 7, 0], abs=1e-6)
-    weights = sorted(round(float(item.label[2][4]), 4) for item in items)
-    assert weights == sorted([round(4 * 2 / 7, 4)] * 6 + [round(4 / 7, 4)] * 2)
+    assert places == pytest.approx([1, 5 / 7, 3 / 7, 1 / 7, 0], abs=1e-5)
+    weights = sorted(float(item.label[2][4]) for item in items)
+    assert weights == pytest.approx([4 / 7] * 2 + [8 / 7] * 6, abs=1e-5)
+
+
+def test_a_mixture_starts_at_the_first_of_the_noise_levels_given(tmp_path):
+    run, _ = mixed_run(tmp_path, sigmas=[0.9, 0.5])
+    items = step(run)[0]
+    for item in items:
+        shares = item.label[3]
+        assert shares.max() <= 0.9 + 1e-6
+        assert float(item.label[2][5]) == 1
+    x = next(item.x for item in items if item.quantile == pytest.approx(0.9))
+    start = items[0].rows.schedule
+    path = start.share(mixture.positions_of(start)[0])
+    assert path == pytest.approx(0.9) and x.isfinite().all()
 
 
 def test_another_order_of_the_channels_is_refused(tmp_path):

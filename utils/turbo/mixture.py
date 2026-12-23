@@ -113,7 +113,7 @@ def walk(rows, run, steps, table, count, fold):
 
 def positions_of(schedule):
     """Where the steps start on the way from 1 to 0, and the end."""
-    return [1.0, *(schedule.position(share) for share in schedule.shares[1:]), 0.0]
+    return [*(schedule.position(share) for share in schedule.shares), 0.0]
 
 
 def label(rows, x, level, states, targets, weight, fold):

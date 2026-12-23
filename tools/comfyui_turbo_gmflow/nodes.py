@@ -92,8 +92,7 @@ def make_sampler(settings, schedule, temperature):
         x = x.float()
         scales = [_scales(sampling, sigma, x) for sigma in sigmas]
         shares = [b / (a + b) for a, b in scales]
-        # The first step starts from pure noise, where the schedule of some models has a little less.
-        positions = [1.0 if i == 0 and share > 0.9 else schedule.position(share) for i, share in enumerate(shares)]
+        positions = [schedule.position(share) for share in shares]
         steps = len(sigmas) - 1
         heat = temperature_for(steps) if temperature < 0 else temperature
         for step in trange(steps, disable=disable):
@@ -110,8 +109,7 @@ def make_sampler(settings, schedule, temperature):
                                 shares[step], fold)
             if step + 1 < steps:
                 policy = policy.cooled(heat)
-            end = positions[step + 1] if step + 1 < steps else schedule.position(shares[-1])
-            z = policy.follow(policy.z, substeps(positions[step], end, schedule.share, settings['policy_substeps']))
+            z = policy.follow(policy.z, substeps(*positions[step:step + 2], schedule.share, settings['policy_substeps']))
             if callback is not None:
                 callback({'x': x, 'i': step, 'sigma': sigma, 'sigma_hat': sigma, 'denoised': denoised})
             x = unfolded(z, fold, back=True) * sum(scales[step + 1])
