@@ -598,7 +598,9 @@ def test_train_py_hands_the_vae_encoding_to_every_loader_and_keeps_the_vae():
     source = (REPO / 'train.py').read_text()
     assert 'vae_encoding = (VaeOnTheFly(model, caching_batch_size=caching_batch_size)' in source
     assert 'model.free_vae_and_te(keep_vae=vae_encoding is not None)' in source
-    assert source.count('vae_encoding=vae_encoding') == 2
+    # The training loader, of an ordinary and of an [rl] run, and those of the eval datasets.
+    assert "'vae_encoding': vae_encoding}" in source and source.count('**dataloader_kwargs') == 2
+    assert source.count('vae_encoding=vae_encoding') == 1
     assert 'augment=False' in source
 
 

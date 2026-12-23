@@ -150,12 +150,14 @@ class TestRunnerProcess:
         """The runs are in process groups of their own, and two of them go at a time."""
         script = tmp_path / 'main.py'
         script.write_text(f"""
-import sys, time
+import signal, sys, time
 from pathlib import Path
+# A test run started with & by a script ignores Ctrl-C, and so would everything it starts.
+signal.signal(signal.SIGINT, signal.default_int_handler)
 sys.path.insert(0, {str(smoke.REPO)!r})
 from tools import rl_smoke_test as smoke
 sleeper = Path({str(tmp_path)!r}) / 'sleeper.py'
-sleeper.write_text('import os, sys, time; open(sys.argv[1] + ".pid", "w").write(str(os.getpid())); time.sleep(1000)')
+sleeper.write_text('import os, sys, time; open(sys.argv[1] + ".pid", "w").write(str(os.getpid())); time.sleep(200)')
 smoke.tiny_run = lambda runner, folder, name, *_: runner.run(name, sleeper, Path({str(tmp_path)!r}) / name)
 sys.argv = ['rl_smoke_test.py', '--cpu', '--methods', 'rdm', '--train', 'full', '--logs', {str(tmp_path / 'logs')!r}]
 smoke.main()

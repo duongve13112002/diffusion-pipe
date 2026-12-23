@@ -395,7 +395,8 @@ function = '/path/my_reward.py:score'      # or 'package.module:name'
 options = {scale = 2.0}
 ```
 
-`function` is the file or module and the name in it, `options` its keyword arguments. A class is made once with `options` and then called with the three lists: load a model in its `__init__`.
+`function` is the file or module and the name in it, `options` its keyword arguments. A class is made once with `options` and then
+called with the three lists: load a model in its `__init__`.
 
 ## All settings
 
@@ -485,8 +486,9 @@ pictures with fixed prompts, and keep one judge out of the training to compare w
 ## Datasets
 
 The ordinary dataset config. Captions, tags dropped at random, buckets, reference images (`control_path`), caching or
-encoding on the fly all work as in training. `caption_dropout_rate` is ignored with a warning. Mixed text-to-image and reference folders train in
-one run; `num_repeats` and the number of files decide how often each comes up. Conversation datasets are refused.
+encoding on the fly all work as in training. `caption_dropout_rate` is ignored with a warning.
+Mixed text-to-image and reference folders train in one run; `num_repeats` and the number of files decide how often each comes
+up. Conversation datasets are refused.
 
 For **prompts without pictures** the trainer still needs a picture per prompt, for its size. A tool writes blank ones:
 
