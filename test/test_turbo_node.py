@@ -13,6 +13,7 @@ import comfy.conds
 import comfy.latent_formats
 import comfy.model_base
 import comfy.model_patcher
+import comfy.model_prefetch
 import comfy.ops
 import comfy.sample
 import comfy.samplers
@@ -237,9 +238,12 @@ def test_one_narrow_component_takes_the_steps_of_euler(case, load, spread):
     euler = sampled(model, comfy.samplers.sampler_object('euler'), sigmas, noise, context)
     distance = (ours - euler).abs().max() / euler.abs().max()
     assert distance > 1e-2 if spread else distance < 2e-3
-    # The model given to the node is as it was.
+    # The model given to the node is as it was, and what ComfyUI keeps of it too.
+    assert network.state_dict().keys() == before.keys()
     assert all(torch.equal(value, before[key]) for key, value in network.state_dict().items())
-    assert not any(isinstance(m, gmflow.MixtureHead) for m in network.modules())
+    assert not any(m._forward_hooks or m._forward_pre_hooks for m in network.modules())
+    assert not patched.object_patches and not patched.object_patches_backup
+    assert torch.equal(sampled(model, comfy.samplers.sampler_object('euler'), sigmas, noise, context), euler)
 
 
 def test_an_ordinary_sampler_gets_the_mean(case, load):
@@ -250,6 +254,71 @@ def test_an_ordinary_sampler_gets_the_mean(case, load):
     euler = comfy.samplers.sampler_object('euler')
     ours, plain = (sampled(m, euler, sigmas, noise, context) for m in (patched, model))
     assert torch.allclose(ours, plain, atol=1e-4 * plain.abs().max())
+
+
+@pytest.fixture
+def small(importable):  # noqa: F811
+    torch.manual_seed(0)
+    network = randomize(flux())
+    cls = importlib.import_module('models.flux').FluxPipeline
+    shape, conditions = NETWORKS['flux'][3:]
+    return network, cls, patcher(network, KIND.FLUX, conditions), torch.randn(shape), torch.randn(1, 7, WIDTH)
+
+
+def test_the_node_again_on_a_model_that_is_loaded(small, load):
+    """With other settings, with another file, and the model without it afterwards."""
+    network, cls, model, noise, context = small
+    settings = settings_of(cls, 3, 2, [1.0, 0.6], 3.0)
+    heads = [new_head(network, settings, noise) for noise in (0.3, 0.6)]
+    alone = []
+    for head, temperature in ((heads[0], 0.1), (heads[0], 1.0), (heads[1], 0.1)):
+        fresh = copy.deepcopy(network)
+        found = [sampled(*load(m, head, settings, temperature=temperature), noise, context)
+                 for m in (patcher(fresh, KIND.FLUX, NETWORKS['flux'][4]), model)]
+        assert torch.equal(*found)
+        alone.append(found[0])
+    assert not torch.equal(alone[0], alone[1]) and not torch.allclose(alone[0], alone[2], atol=1e-3)
+    patched = load(model, heads[0], settings)[0]
+    with pytest.raises(ValueError, match='already'):
+        load(patched, heads[0], settings)
+
+
+@pytest.mark.parametrize('length', [5, 7])
+def test_a_second_forward_of_a_step_is_refused(small, load, length):
+    """cfg: in one batch with the first where the captions are as long, else on its own."""
+    network, cls, model, noise, context = small
+    settings = settings_of(cls, 3, 2, [1.0, 0.6], 3.0)
+    patched, sampler, sigmas = load(model, new_head(network, settings, 0.3), settings)
+
+    def run(cfg, model=patched):
+        return comfy.sample.sample_custom(model, noise, cfg, sampler, sigmas, [[context, {}]], [[torch.randn(1, length, WIDTH), {}]],
+                                          torch.zeros_like(noise), disable_pbar=True, seed=0)
+    assert run(1.0).isfinite().all()
+    with pytest.raises(ValueError, match='one forward for each step'):
+        run(3.0)
+    with pytest.raises(ValueError, match='connect the MODEL output'):
+        run(1.0, model)
+
+
+def test_a_file_of_another_model_is_refused(small, load):
+    network, cls, model, *_ = small
+    settings = settings_of(cls, 3, 2, [1.0, 0.6], 3.0)
+    head = gmflow.MixtureHead(torch.nn.Linear(32, 64), 3, 4)
+    with pytest.raises(ValueError, match='not of this model'):
+        load(model, head, settings)
+
+
+@pytest.mark.parametrize('name', ['flux', 'sdxl', 'cosmos_predict2'])
+def test_the_first_step_from_noise_alone(name, load, importable):  # noqa: F811
+    make, module, kind, shape, conditions = NETWORKS[name]
+    kind = KIND.FLOW_COSMOS if name == 'cosmos_predict2' else kind
+    torch.manual_seed(0)
+    network = randomize(make())
+    cls = getattr(importlib.import_module(f"models.{module.split('.')[0]}"), module.split('.')[1])
+    settings = settings_of(cls, 3, 2, [1.0, 0.5], 3.0)
+    patched, sampler, sigmas = load(patcher(network, kind, conditions), new_head(network, settings, 0.3), settings)
+    assert sigmas.isfinite().all() and sigmas[0] > sigmas[1] > 0
+    assert sampled(patched, sampler, sigmas, torch.randn(shape), torch.randn(1, 7, WIDTH)).isfinite().all()
 
 
 def z_image():
@@ -286,6 +355,12 @@ def moss_image():
 @pytest.mark.parametrize('build, temperature', [(z_image, None), (z_image, 0.7), (flux2, None), (krea2, None), (ernie_image, None), (moss_image, None)])
 def test_the_node_makes_what_the_previews_of_the_training_make(build, temperature, tmp_path, monkeypatch):
     monkeypatch.setattr(mixture, 'is_main_process', lambda: False)
+    # As on an NVIDIA card, where the memory of a forward of MOSS-Image is not the mixture's to keep.
+    monkeypatch.setattr(comfy.model_prefetch, 'malloc_graph_enabled', lambda device: True)
+
+    def begin(device):
+        assert not comfy.model_prefetch.malloc_graph_enabled(device), 'in memory that is used again'
+    monkeypatch.setattr(comfy.model_prefetch, 'malloc_graph_begin', begin)
     pipe, shape, batch, supported, kind, conditions = build()
     context = next(value for key, value in batch.items() if key != 'attention_mask_0')[0][None]
     network = copy.deepcopy(pipe.diffusion_model if hasattr(pipe, 'diffusion_model') else pipe.transformer)

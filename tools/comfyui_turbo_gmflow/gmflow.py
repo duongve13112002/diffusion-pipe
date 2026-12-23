@@ -162,6 +162,23 @@ class MixtureHead(nn.Module):
         if modulation is not None:
             modulation.register_forward_pre_hook(lambda module, args: self.watch(args[0]))
 
+    @classmethod
+    def of_file(cls, state, layer, components, pixels, pixels_first):
+        """With the trained weights of a file, for this output layer of ComfyUI's, whose own weights are left alone: they may be
+        anywhere. A ValueError if they are not of the same size."""
+        rows, *rest = state['means.weight'].shape
+        shape, own = (rows // components, *rest), tuple(layer.weight.shape)
+        if shape != own:
+            raise ValueError(f'it is for an output layer of {shape}, and this model has one of {own}')
+        stand_in = nn.Module()
+        stand_in.weight, stand_in.bias = torch.zeros(1).expand(shape), None
+        for key in ('stride', 'padding', 'dilation', 'groups'):
+            if hasattr(layer, key):
+                setattr(stand_in, key, getattr(layer, key))
+        head = cls(stand_in, components, pixels, None, pixels_first)
+        head.take(state)
+        return head
+
     def spread(self, noise=0.05, generator=None):
         """The start of a training, the same on every GPU. The components are set apart a little: alike, they would all learn the
         same. One offset for a component and a channel of the latents."""
