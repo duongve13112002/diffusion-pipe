@@ -17,7 +17,16 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 os.chdir(REPO)
 
+ON_GPU = os.environ.get('TINY_DEVICE') == 'cuda'
+if not ON_GPU:
+    # Before torch looks: a machine with GPUs is to behave like one without.
+    os.environ['CUDA_VISIBLE_DEVICES'] = ''
+
 import test.conftest  # noqa: E402, F401
+# conftest does this on a machine without a GPU, train.py's imports do it otherwise; both after utils is taken.
+if (comfy_folder := str(REPO / 'submodules/ComfyUI')) not in sys.path:
+    sys.path.insert(0, comfy_folder)
+
 import numpy as np  # noqa: E402
 import safetensors.torch  # noqa: E402
 import toml  # noqa: E402
@@ -25,7 +34,6 @@ import torch  # noqa: E402
 
 root, options, flags = Path(sys.argv[1]), json.loads(sys.argv[2]), sys.argv[3:]
 rank = int(os.environ['RANK'])
-ON_GPU = os.environ.get('TINY_DEVICE') == 'cuda'
 
 
 def on_cpu(argument):
