@@ -214,6 +214,42 @@ def test_a_nan_costs_the_step_of_each_network(runs, keys):
     assert all(line[key] == line[key] for line in lines[-2:] for key in ('loss', 'loss_avg', 'fake_loss', 'dm_rms'))
 
 
+@pytest.mark.parametrize('method, keys', [('dmd', {}), ('dmd', {'zero': {'stage': 2}}), ('gmflow', LORA), ('piflow', {'zero': {'stage': 3}})],
+                         ids=['dmd', 'dmd-zero', 'gmflow-lora', 'piflow-zero'])
+def test_nan_in_the_forwards_of_one_gpu_costs_all_of_them_the_step(runs, method, keys):
+    """skip_nonfinite_steps is on unless a config says otherwise."""
+    text = runs.go(f'one_gpu_{method}_{"zero" in keys}', runs.options(method, 4, nan_forwards=[1, 1], **keys), ranks=2)
+    lines = steps(text)
+    assert re.search('^step 2: skipped', text, re.M) and [line['step'] for line in lines][-2:] == [3, 4]
+    assert all(line[key] == line[key] for line in lines[-2:] for key in ('loss', 'loss_avg', *SCALARS[method]))
+
+
+def broken_off(runs, name, options, ranks):
+    """What each rank of a run that ends in an error wrote."""
+    with runs.named(name):
+        processes, logs = zip(*start(runs.root, options, ranks=ranks))
+        try:
+            for process in processes:
+                assert process.wait(timeout=200) != 0
+        finally:
+            for process in processes:
+                process.kill()
+    return [log.read_text() for log in logs]
+
+
+@pytest.mark.parametrize('keys', [{}, {'zero': {'stage': 2}}], ids=['guard', 'zero'])
+def test_nothing_but_nan_ends_the_run(runs, keys):
+    options = runs.options('dmd', 30, poisoned_from=1, nonfinite_patience=3, **keys)
+    for text in broken_off(runs, f'only_nan_{"zero" in keys}', options, 2):
+        assert 'NonFiniteStepsError' in text and re.search('optimizer steps (of the auxiliary network )?in a row', text)
+        assert not steps(text) or steps(text)[-1]['step'] <= 4
+
+
+def test_an_error_of_the_first_stage_ends_all_of_them(runs):
+    texts = broken_off(runs, 'broken_rows', runs.options('pfm', 3, broken_rows=[1, 0], pipeline_stages=2), 2)
+    assert 'these rows are broken' in texts[0] and all('Error' in text for text in texts)
+
+
 def test_going_on_with_another_method_is_said(runs):
     runs.go('other', runs.options('piflow', 1, checkpoint_every_n_steps=1, **LORA))
     text = runs.go('other', runs.options('dmd', 2, **LORA), '--resume_from_checkpoint')
