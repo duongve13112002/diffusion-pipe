@@ -359,9 +359,21 @@ def test_the_start_up_probe_accepts_the_model(built):
 def test_what_prepare_inputs_draws_besides_the_noise_is_the_same_each_time():
     drawn = []
     for _ in range(2):
-        with preview._noise(0.0, 1.0):
+        with preview._noise(0.0, 1.0, 1):
             drawn.append(torch.rand(3))
     assert torch.equal(*drawn)
+
+
+def test_what_prepare_inputs_draws_besides_the_noise_is_the_same_for_every_row():
+    """The sound of a still image of P-H3-Image. Tensors of another first dimension, and random numbers outside, are left."""
+    def drawn(rows):
+        with preview._noise(0.0, 1.0, rows):
+            return torch.randn((rows, 4, 5), device='cpu'), torch.randn(7, 4)
+    (one, other), (three, unlike) = drawn(1), drawn(3)
+    assert all(torch.equal(row, one[0]) for row in three) and three.shape == (3, 4, 5)
+    assert other.shape == unlike.shape == (7, 4) and not torch.equal(unlike[0], unlike[1])
+    torch.manual_seed(0)
+    assert not torch.equal(*torch.randn(2, 3))
 
 
 @pytest.mark.parametrize('built', [chroma], indirect=True, ids=['chroma'])

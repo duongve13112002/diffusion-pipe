@@ -134,3 +134,37 @@ def test_spin_takes_the_datasets_pictures_and_says_what_it_ignores(tmp_path):
     lines = steps(text)
     assert not smoke.first_step_problems('spin', lines) and lines[0]['loss'] == pytest.approx(math.log(2), abs=1e-3)
     assert '[rl] rewards ignored' in text and 'gradient_accumulation_steps ignored' in text
+
+
+def test_the_penalty_and_the_models_features_go_through_a_whole_run(tmp_path):
+    [text] = launch(tmp_path / 'run', options('rdm', 2, rl={'kl_beta': 0.1, 'features': 'model', 'features_layer': 1}))
+    lines = steps(text)
+    assert "features = 'model' ignored" not in text and all(line['distance_model'] > 0 for line in lines)
+    assert lines[0]['reference'] == pytest.approx(0, abs=1e-3)
+    # The second rollout starts at its own images, not at the launch weights.
+    assert lines[2]['drift'] == pytest.approx(0, abs=1e-3) and lines[2]['reference'] > 0.005
+
+
+def test_a_run_stopped_between_the_updates_of_a_rollout_makes_that_rollout_again(tmp_path):
+    """Its dataset is smaller than a rollout too: every one takes several epochs."""
+    keys = {'rl': {'prompts_per_rollout': 16, 'images_per_prompt': 2}, 'save_every_n_epochs': 1, 'keep_last_n_models': 5}
+    [text] = launch(tmp_path / 'run', {**options('rdm', 2, **keys), 'max_steps': 1})
+    assert [line['step'] for line in steps(text)] == [1]
+    [text] = launch(tmp_path / 'run', {**options('rdm', 2, **keys), 'max_steps': 3}, '--resume_from_checkpoint')
+    lines = steps(text)
+    # Step 1 had half of the first rollout. It is made again, for both of its updates.
+    assert [line['step'] for line in lines] == [2, 3] and lines[0]['rollout'] == lines[1]['rollout']
+    assert not smoke.first_step_problems('rdm', lines)
+    names = {entry.name for entry in saved_run(tmp_path / 'run').iterdir()}
+    # Named by the last epoch of the step that ended it.
+    [epoch] = [int(name[5:]) for name in names if re.fullmatch(r'epoch\d+', name)]
+    assert epoch > 1 and 'step3' in names
+
+
+def test_two_stages_of_two_replicas_train_as_one_process(tmp_path):
+    """Each replica's label goes from its own first stage to its own last."""
+    [one] = [steps(launch(tmp_path / 'one', options('art', 1))[0])]
+    four = steps(launch(tmp_path / 'four', options('art', 1, pipeline_stages=2), ranks=4)[0])
+    for a, b in zip(one, four, strict=True):
+        for key in ('loss', 'mock_mean', 'drift'):
+            assert a[key] == pytest.approx(b[key], rel=2e-2, abs=2e-4), key

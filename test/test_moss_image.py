@@ -2083,3 +2083,11 @@ def test_resuming_optimizer_state_saved_for_other_groups_is_refused(tmp_path):
     assert all(before)
     same.load_state_dict(saved)
     check_resumed_param_groups(before, group_names(same.param_groups))
+
+
+def test_the_guidance_settings_are_read_before_the_first_rollout_of_an_rl_run():
+    pipe = loaded_pipeline(tiny_reference())
+    pipe.model_config['sample_slg_layers'] = [99]
+    pipe.rl_check({'cfg': 1.0})
+    with pytest.raises(ValueError):
+        pipe.rl_check({'cfg': 4.0})

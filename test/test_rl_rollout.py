@@ -700,3 +700,54 @@ def test_what_the_model_is_said_to_be_good_for(tmp_path, monkeypatch, capsys):
     assert 'cfg = 4 puts it back' in capsys.readouterr().out
     made(tmp_path, 'rdm', cfg=4.0)
     assert 'puts it back' not in capsys.readouterr().out
+
+
+def test_the_models_features_count_as_much_as_they_are_told_to(tmp_path, monkeypatch):
+    run = made(tmp_path, 'rdm', features_weight=0.25, bandwidth=0.5)
+    run._roll()
+    [prompt] = run.prompts[:1]
+    prompt.views = {'latent': (prompt.images, None), 'model': (prompt.images, None)}
+    run.distances['model'] = 3.0
+    seen = []
+    monkeypatch.setattr(objectives, 'rdm_direction', lambda images, scores, views: seen.extend(views) or (images, scores))
+    run._point([prompt], [prompt.scores], torch.ones(1))
+    assert [(view.weight, view.bandwidth) for view in seen] == [(1.0, 0.5 * run.distances['latent']), (0.25, 1.5)]
+
+
+def test_the_masks_of_a_dataset_are_named_and_left(capsys):
+    class Masked(TestPromptLoader.Dataset):
+        def __getitem__(self, i):
+            return {**super().__getitem__(i), 'mask': torch.ones(1, 8, 8)}
+    loader = source.PromptLoader(Masked(), None, types.SimpleNamespace(rl_row=lambda row: row), num_dataloader_workers=0)
+    row = next(loader)
+    assert row['batch']['mask'] is None and 'masks of the dataset ignored' in capsys.readouterr().out
+
+
+class TestTextOnTheFly:
+    """Captions encoded in the training process: the empty one of a model that keeps the reference images has them too."""
+
+    def rows(self, keeps):
+        asked = []
+
+        def encoding(batch):
+            asked.append((batch['caption'], batch[source.CONTROL_FILE_KEY]))
+            rest = {key: value for key, value in batch.items() if key not in (source.CONTROL_FILE_KEY, source.IS_VIDEO_KEY)}
+            return {**rest, 'text': torch.full((1, 2), float(len(asked)))}
+
+        class Dataset(TestPromptLoader.Dataset):
+            def __getitem__(self, i):
+                row = super().__getitem__(i)
+                del row['text'], row[source.NULL_KEY]
+                files = [f'r{i}'] if i % 2 else None
+                return {**row, source.FILES_KEY: [files or []], source.IS_VIDEO_KEY: [False], source.CONTROL_FILE_KEY: [files]}
+        model = types.SimpleNamespace(rl_row=lambda row: row, keeps_references_on_caption_dropout=keeps)
+        loader = source.PromptLoader(Dataset(), None, model, text_encoding=encoding, num_dataloader_workers=0)
+        rows = [next(loader) for _ in range(4)]
+        assert all(row['null']['caption'] == [''] and not torch.equal(row['null']['text'], row['batch']['text']) for row in rows)
+        return [files for caption, files in asked if caption == ['']]
+
+    def test_the_empty_caption_is_encoded_once(self):
+        assert self.rows(False) == [[None]]
+
+    def test_the_empty_caption_is_encoded_with_the_pictures_of_each_row(self):
+        assert self.rows(True) == [[None], [['r1']], [['r3']]]

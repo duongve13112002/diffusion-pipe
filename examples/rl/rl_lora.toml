@@ -1,6 +1,6 @@
 # Reinforcement learning of a LoRA (docs/rl.md), for any model: put your model's own [model] table in. First:
 #   python tools/rl_smoke_test.py                                             # does it work on this machine?
-#   python tools/rl_smoke_test.py --config examples/rl/rl_lora.toml --methods rdm    # does it fit, how long is a rollout?
+#   python tools/rl_smoke_test.py --config examples/rl/rl_lora.toml --methods rdm    # does it fit? (--full_rollout: how long is a rollout?)
 #   deepspeed --num_gpus=1 train.py --deepspeed --config examples/rl/rl_lora.toml
 output_dir = '/data/diffusion_pipe_training_runs/rl_lora'
 dataset = 'examples/rl/dataset.toml'

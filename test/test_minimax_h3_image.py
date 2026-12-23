@@ -1340,3 +1340,25 @@ def test_the_vae_gives_none_for_a_reference_an_image_lacks(monkeypatch):
     result = pipe.get_call_vae_fn(vae)(images, [[torch.rand(3, 32, 48), torch.rand(3, 64, 32)], [torch.rand(3, 48, 48), None]])
     assert vae.batch_sizes == [1] * 5
     assert result['control_latents_2'][1] is None and result['control_latents_2'][0].shape == (24, 1, 4, 2)
+
+
+@pytest.mark.parametrize('module, name', [('minimax_h3_image', 'MiniMaxH3ImagePipeline'), ('p_h3_image', 'PH3ImagePipeline')])
+def test_an_rl_run_caches_the_empty_caption_with_the_pictures(module, name):
+    """candor and [rl] cfg compare with what the model makes of the reference images alone."""
+    import importlib
+    cls = getattr(importlib.import_module(f'models.{module}'), name)
+    asked = []
+
+    def encode(captions, is_video, control_file=None):
+        asked.append((captions, control_file))
+        return {'text_embeds_0': [torch.full((1, 2), float(len(caption))) for caption in captions]}
+    for config, model_config, files, both in (({'rl': {}}, {}, ['a', 'b'], True), ({'rl': {}}, {}, None, False), ({}, {}, ['a', 'b'], False),
+                                              ({'rl': {}}, {'cache_text_embeddings': False}, ['a', 'b'], False)):
+        pipe = cls.__new__(cls)
+        pipe.config, pipe.model_config = config, model_config
+        asked.clear()
+        found = pipe.with_empty_captions(encode)(['x', 'yz'], [False, False], files)
+        assert ('empty_text_embeds_0' in found) == both and [int(t[0, 0]) for t in found['text_embeds_0']] == [1, 2]
+        assert asked[1:] == ([(['', ''], files)] if both else [])
+        # The caches of ordinary runs stay as they are.
+        assert bool(pipe.text_encoder_control_cache_key(1)) == ('rl' in config)

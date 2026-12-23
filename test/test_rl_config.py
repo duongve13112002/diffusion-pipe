@@ -338,3 +338,28 @@ class TestConfig:
         assert rl.trained_levels(table, 6) == 5
         model = types.SimpleNamespace(preview_unused=(), preview_settings=lambda edits: {'steps': 30, 'seed': 0})
         assert rl.rollout_settings(model, table, False)['seed'] == 7
+
+    def test_a_micro_batch_larger_than_a_group_does_not_make_more_images(self):
+        plan = cut({'method': 'nft', 'images_per_prompt': 3, 'updates_per_rollout': 2}, levels=4, rows=8)
+        assert (plan.images, plan.rows) == (4, 2)
+
+    @pytest.mark.parametrize('model, top, named', [
+        ({}, {'huber_delta': 0.1}, 'huber_delta'), ({}, {'smooth_l1_beta': 1.0}, 'smooth_l1_beta'),
+        ({}, {'uncond_fraction': 0.1}, 'uncond_fraction'), ({'min_snr_gamma': 5}, {}, 'min_snr_gamma'),
+        ({'debiased_estimation_loss': True}, {}, 'debiased_estimation_loss'), ({'diff_loss_weight': 2.0}, {}, 'diff_loss_weight'),
+        ({'cfg_drop_rate': 0.1}, {}, 'cfg_drop_rate'), ({'repa_weight': 0.5}, {}, 'repa_weight'),
+        ({'first_frame_conditioning_p': 0.5}, {}, 'first_frame_conditioning_p'), ({'shift': 3.0}, {}, 'shift'),
+        ({'type': 'flux', 'min_t': 0.2}, {}, 'min_t')])
+    def test_settings_of_the_ordinary_loss_and_its_noise_are_named(self, capsys, model, top, named):
+        config = applied(CUSTOM, model={'type': 'flux', **model}, **top)
+        said = capsys.readouterr().out
+        assert f'{named} ignored' in said and 'WARNING' in said
+        assert not config['model'].get('repa_weight')
+
+    def test_an_expert_of_wan_keeps_its_range(self, capsys):
+        applied(CUSTOM, model={'type': 'wan', 'min_t': 0.875, 'max_t': 1.0})
+        assert 'min_t' not in capsys.readouterr().out
+
+    def test_the_gradient_of_a_step_is_not_released_early(self, capsys):
+        config = applied(CUSTOM, optimizer={'type': 'adamw', 'lr': 1e-4, 'gradient_release': True})
+        assert config['optimizer']['gradient_release'] is False and 'gradient_release ignored' in capsys.readouterr().out

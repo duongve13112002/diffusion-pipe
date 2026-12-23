@@ -172,19 +172,26 @@ def apply_preview_config_defaults(config):
 
 
 @contextlib.contextmanager
-def _noise(alpha, beta):
-    """prepare_inputs draws its noise as alpha * latents + beta inside. Anything else it draws is the same each time."""
-    real = torch.randn_like
+def _noise(alpha, beta, rows):
+    """prepare_inputs draws its noise as alpha * latents + beta inside. Anything else it draws is the same each time, and the
+    same for every row: an image is made and trained in batches of other sizes and at other places in them."""
+    real, real_randn = torch.randn_like, torch.randn
 
     def randn_like(like, **kwargs):
         return alpha * like + beta
 
+    def randn(*size, **kwargs):
+        size = tuple(size[0]) if size and not isinstance(size[0], int) else size
+        if len(size) > 1 and size[0] == rows > 1:
+            return real_randn((1, *size[1:]), **kwargs).repeat(rows, *[1] * (len(size) - 1))
+        return real_randn(size, **kwargs)
+
     torch.random.default_generator.manual_seed(0)
-    torch.randn_like = randn_like
+    torch.randn_like, torch.randn = randn_like, randn
     try:
         yield
     finally:
-        torch.randn_like = real
+        torch.randn_like, torch.randn = real, real_randn
 
 
 @contextlib.contextmanager
@@ -228,7 +235,7 @@ class Denoiser:
     def _prepare(self, state, alpha, beta, quantile, branch='cond'):
         batch = dict(self.batches[branch])
         batch['latents'] = self.model.preview_latents(state)
-        with _noise(alpha, beta):
+        with _noise(alpha, beta, len(state)):
             return self.model.prepare_inputs(batch, timestep_quantile=quantile)
 
     def level(self, quantile):
@@ -295,7 +302,7 @@ class Denoiser:
         """The batch's own images as clean states."""
         if self._target is None:
             self._open_target()
-        with _noise(self._sign, 0.0):
+        with _noise(self._sign, 0.0, len(self.like)):
             target = self.model.prepare_inputs(dict(self.batches['cond']), timestep_quantile=0.5)[1][0]
         return self.unpack(target.float()) / self._scale
 

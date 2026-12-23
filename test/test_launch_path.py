@@ -47,6 +47,12 @@ def test_set_config_defaults_runs_before_the_process_group_exists(train, config)
             config['model']['type'] in ('moss_image', 'anima_refiner'))
 
 
+def test_a_number_of_examples_smaller_than_a_step_means_every_step(train, capsys):
+    assert train.steps_of_examples('save_every_n_examples', 100, 32) == 3 and 'WARNING' not in capsys.readouterr().out
+    assert train.steps_of_examples('save_every_n_examples', 100, 512) == 1
+    assert 'save_every_n_examples = 100 is less than the 512 examples' in capsys.readouterr().out
+
+
 @pytest.mark.parametrize('model, ignored', [('moss_image', False), ('ideogram46', True), ('flux', True)])
 def test_max_reference_tokens_is_named_for_a_model_that_does_not_have_it(train, capsys, model, ignored):
     config = {'model': {'type': model, 'dtype': 'bfloat16', 'max_reference_tokens': 100}, 'save_every_n_epochs': 1}

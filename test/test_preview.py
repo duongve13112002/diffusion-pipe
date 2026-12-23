@@ -472,6 +472,8 @@ def test_when_previews_are_due(tmp_path):
     previews = one_rank(tmp_path, every_n_epochs=3).previews
     assert [previews.due(step) for step in (1, 2, 3, 4)] == [False, True, False, True]
     assert [previews.due(1, epoch) for epoch in (None, 1, 2, 3)] == [False, False, False, True]
+    # One step may end several epochs.
+    assert [previews.due(1, range(*ends)) for ends in ((1, 3), (2, 5), (4, 4), (4, 7))] == [False, True, False, True]
 
 
 def test_the_vae_stays_where_the_data_loader_uses_it(tmp_path):

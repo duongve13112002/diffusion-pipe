@@ -53,7 +53,12 @@ python tools/rl_smoke_test.py --config my_rl.toml --methods rdm
 ```
 
 It checks the numbers a first step has to give, tells the time of a rollout and the peak GPU memory, and stops before
-anything is saved. `--full_rollout` uses the config's own rollout size, `--mock_reward` leaves its rewards out.
+anything is saved. As many images are made at once as your `rollout_batch_size` says, so the memory is that of the real run,
+but the rollout is a small one: `--full_rollout` uses the config's own size and gives the real time. `--mock_reward` leaves its
+rewards out. The first run caches the dataset as well; raise `--timeout` (60 minutes) if that takes longer.
+
+**Several nodes.** Run the smoke test on one of them, then the real config with a small `max_steps` on all. The addresses of
+judges and reward servers are used from every node: write one that all can reach, never `127.0.0.1`.
 
 ## Which to choose
 
@@ -72,12 +77,16 @@ anything is saved. `--full_rollout` uses the config's own rollout size, `--mock_
 |---|---|---|
 | `rdm` (default) | each image moves towards the better images near it | start here |
 | `art` | all images of a prompt move the same way | `rdm` misbehaves; fewer than 8 images per prompt |
-| `nft` | trains on fresh noise, against a slowly following copy | video, or very long samplers; costs about twice as much |
+| `nft` | trains on fresh noise, against a slowly following copy | video, or very long samplers |
 | `grpo` | makes the good images' own random steps more likely | to compare with Flow-GRPO / DanceGRPO results |
 | `spin` | real pictures against the model's own, no scores | see above |
 
 The published comparisons disagree about `art` and `nft`: the authors of ART measure 0.968 against 0.849 on GenEval with
-FLUX.1-dev, the authors of FlowRDM 0.924 against 0.965 with SD3.5-M over a longer run. `rdm` is ahead of both in the second.
+FLUX.1-dev, the authors of FlowRDM 0.924 against 0.965 with SD3.5-M over a longer run. In that second table `rdm` has 0.918 on
+the latents alone, which is the default here, 0.941 with `features = 'model'`, and 0.967 with a selection of groups that is not
+built here. So no published number puts the default ahead. It is the default because it does what `art` does when an image's
+neighbours say nothing, and keeps the different good answers to a prompt apart when they do; try `art` too if you can afford
+two runs.
 
 ## How a run works
 
@@ -116,9 +125,9 @@ everything towards their average; `rdm` pushes each portrait towards the good on
 | `eta` | 1.0 | size of the step along the direction. Lower it when `drift` grows fast or images break |
 | `kernel` | `'gaussian'` | `'linear'` moves all images of a prompt the same way, as `art` does, but with the 8 x 8 view counted as much as the full latents |
 | `bandwidth` | 0.5 | width of the kernel, as a share of the usual distance between two images of a prompt, which is measured on the first trained rollout and kept |
-| `features` | `'latent'` | `'model'` also compares the images inside the model, in the tokens after a third of its blocks. Better in the paper (GenEval 0.941 instead of 0.918 with SD3.5-M) for 1.2 x the time. Not with `pipeline_stages` above 1, block swap or ZeRO-3: it warns and uses the latents |
+| `features` | `'latent'` | `'model'` also compares the images inside the model, in the tokens after a third of its first kind of block. Better in the paper (GenEval 0.941 instead of 0.918 with SD3.5-M) for 1.2 x the time. Not with `pipeline_stages` above 1, block swap or ZeRO-3: it warns and uses the latents. A prompt whose tokens cannot be placed is compared by the latents only |
 | `features_weight` | 1.0 | how much that view counts next to the two latent ones |
-| `features_layer` | a third | the block to look at, counted from 1 |
+| `features_layer` | a third | the block to look at, counted from 1 over all kinds |
 | `features_sigma` | 0.5 | the noise share at which the model looks at the images |
 
 The latents are always compared twice: as they are, and averaged down to 8 x 8, which sees composition.
@@ -143,6 +152,7 @@ predict it a little better than the copy if the image was good, a little worse i
 - **Use it** when storing the states of the sampler is too much (video), or to compare.
 - **Not** for few-step distilled models: the follow-up of the ART authors reports that it hurts them. Not with a
   single reward that is easily fooled.
+- One optimizer step per rollout instead of the two of `rdm`, so the images cost twice as much per step.
 - It needs a second forward for the copy, and the copy itself in main memory, as float32.
 
 | key | default | meaning |
@@ -189,8 +199,8 @@ It has its own defaults: 64 prompts per rollout with one image each. `rewards` n
 
 | key | default | meaning |
 |---|---|---|
-| `weight` | 1.0 (`adversarial` 0.5) | how much it counts |
-| `applies_to` | `'all'` | `'reference'`: only prompts with reference images; `'no_reference'`: only the others |
+| `weight` | 1.0 (`adversarial` 0.5) | how much it counts. 0: only in the log, a judge to compare with |
+| `applies_to` | `'all'` | `'reference'`: only prompts with reference images; `'no_reference'`: only the others. The reward does no work for the rest |
 | `name` | the table's name | its name in the log. Several tables of one kind get a number |
 | `std_floor` | by reward | differences inside a prompt below this are noise |
 
@@ -256,7 +266,7 @@ With reference images: is it the same character, is it the same style? For those
 the two halves, so that copying the reference while ignoring the request does not pay.
 
 Captions may be tags, prose, `Special:`-style lines or JSON (MOSS, Ideogram), mixed in one dataset. Tags one cannot see
-(quality, year, artist, rating) are not asked about.
+(quality, year, artist, rating), watermarks and signatures, bad hands and the like, and negative prompts are not asked about.
 
 **1. Endpoints**, any OpenAI-compatible server. vLLM wants a Python environment of its own:
 
@@ -282,8 +292,10 @@ weight = 0.5
 ```
 
 `--limit-mm-per-prompt` is the number of pictures in one question: the references plus the image. Every endpoint is asked a
-test question at the start. During the run a dead endpoint's work goes to the others; when all are dead the run waits
-`wait_minutes` and then stops with an error. An image that got no answer is left out.
+test question at the start, and the run waits up to `wait_minutes` for one that is still loading its model. It starts as soon as
+one answers: the others join when they are up, and one that serves another model or refuses the question is left out with a
+warning. During the run a dead endpoint's work goes to the others; when all are dead the run waits `wait_minutes` and then stops
+with an error. An image that got no answer is left out.
 
 **2. On the training GPUs**, one copy per replica (about 18 GB for an 8B model in bfloat16):
 
@@ -315,12 +327,12 @@ Without `thinking`, the settings of the reasoning are ignored with a warning: th
 | `path` | `''` | an id or a folder: the judge runs on the training GPUs |
 | `questions` | `'auto'` | `'caption'`: one question about the whole caption. A list: your own, `{caption}` is filled in |
 | `reference_questions` | true | false: none. A list: your own |
-| `max_questions` | 8 | most questions per image; a longer caption gets another selection every rollout |
+| `max_questions` | 8 | most questions per image. Those about the references are always asked and count; a longer caption gets another selection every rollout |
 | `score` | `'prob'` | `'logit'` spreads out the scores of a judge that is nearly always sure |
 | `max_side`, `frames` | 1024, 4 | size of the pictures shown; frames of a video |
 | `api_key_env` | `''` | the *name* of the environment variable with the key |
-| `timeout`, `max_retries`, `max_concurrent`, `wait_minutes` | 60 (600 with thinking), 4, 32 per replica, 10 | endpoints only. Keep `wait_minutes` below the timeout of the process group; a SIGTERM is not noticed while waiting |
-| `max_failure_ratio` | 0.1 | more unanswered images than this stop the run |
+| `timeout`, `max_retries`, `max_concurrent`, `wait_minutes` | 60 (600 with thinking), 4, 32 per replica, 10 | endpoints only. Keep `wait_minutes` below the timeout of the process group |
+| `max_failure_ratio` | 0.1 | more unanswered images than this, over the last five rollouts, stop the run. A single prompt never does |
 | `batch_size`, `dtype`, `offload` | 4, `'bfloat16'`, false | `path` only |
 
 Before a long run let the judge score twenty of your real pictures with their own captions and with each other's. If the two
@@ -360,10 +372,11 @@ endpoints = ['http://127.0.0.1:9001']
 applies_to = 'reference'
 ```
 
-`endpoints` lists copies of one reward, which share the work. `batch_size` (8), `max_side` (1024), `frames` (4), `timeout` (120), `max_retries` (4), `max_concurrent` (8),
-`max_failure_ratio` (0.1, over the last five rollouts) and `wait_minutes` (10) are as for `vlm`. The protocol is at
-the top of the script; your own server only has to speak it. A preference model alone is easily fooled (saturated colours, one
-face): add a reward that knows the prompt.
+`endpoints` lists copies of one reward, which share the work. `batch_size` (8), `max_side` (1024), `frames` (4), `timeout` (600
+seconds, the wait in the server's queue included), `max_retries` (4), `max_concurrent` (2 per replica: such a server scores one
+batch after the other), `max_failure_ratio` (0.1) and `wait_minutes` (10) are as for `vlm`. The protocol is at the top of the
+script; your own server only has to speak it. `127.0.0.1` is right on one node only. A preference model alone is easily fooled
+(saturated colours, one face): add a reward that knows the prompt.
 
 ### custom
 
@@ -393,7 +406,7 @@ options = {scale = 2.0}
 | `method` | `'rdm'` | |
 | `rewards` | see above | |
 | `real_images` | true | false: the dataset's pictures are only there for their sizes (see [Datasets](#datasets)) |
-| `prompts_per_rollout` | 32 (`spin` 64) | over all GPUs. At least 16 *per optimizer step*: one prompt's direction is mostly noise, which only many prompts average out. `rdm` gives each update its own half of the prompts, the others half of the images |
+| `prompts_per_rollout` | 32 (`spin` 64) | over all GPUs of all nodes. At least 16 *per optimizer step*: one prompt's direction is mostly noise, which only many prompts average out. `rdm` gives each update its own half of the prompts, the others half of the images |
 | `images_per_prompt` | 16 (`spin` 1) | fewer than 8 makes the comparison inside a prompt noisy |
 | `updates_per_rollout` | `rdm`, `art` 2; others 1 | |
 | `train_steps` | `'all'`; `nft`, `spin` 4; `grpo` 2 | noise levels each image is trained at |
@@ -472,7 +485,7 @@ pictures with fixed prompts, and keep one judge out of the training to compare w
 ## Datasets
 
 The ordinary dataset config. Captions, tags dropped at random, buckets, reference images (`control_path`), caching or
-encoding on the fly all work as in training. Dropped captions are not used. Mixed text-to-image and reference folders train in
+encoding on the fly all work as in training. `caption_dropout_rate` is ignored with a warning. Mixed text-to-image and reference folders train in
 one run; `num_repeats` and the number of files decide how often each comes up. Conversation datasets are refused.
 
 For **prompts without pictures** the trainer still needs a picture per prompt, for its size. A tool writes blank ones:
@@ -483,17 +496,34 @@ python tools/prompts_to_dataset.py prompts.txt /data/prompts --sizes 512x512 448
 
 Set `real_images = false`. Video models are scored on `frames` frames of each clip; rollouts of clips are expensive.
 
-With MOSS-Image and cached text, `[rl]` also caches the empty caption together with the reference pictures: the text cache of
-reference folders is made anew once.
+With MOSS-Image, MiniMax-H3-Image and P-H3-Image and cached text, `[rl]` also caches the empty caption together with the
+reference pictures, which `candor` and `cfg` compare with: the text cache of reference folders is made anew once.
+
+The clips of MiniMax-H3 are made and trained without sound; a warning says so.
 
 ## With the other features
 
 Works as in ordinary training: adapters and full fine-tuning, `[fp8_training]`, activation checkpointing, block swap,
 learning rates per component, `[zero]` 2 and 3, `pipeline_stages`, several GPUs and nodes, EMA, `[preview]`, evaluation,
-saving, resuming (also after a SIGTERM in the middle of a rollout: that rollout is made again).
+saving, resuming.
+
+**Resuming.** A checkpoint in the middle of a rollout, after a SIGTERM too, makes that rollout again with the same prompts. A
+SIGTERM is noticed while images are made and judged, except inside one long call of a `custom` function. Settings may change at a
+resume; with another `method` its counts and its older copy start afresh. To put `[rl]` after ordinary training, either start a
+new run from the saved model (`init_from_existing` for an adapter), or add the table and `--resume_from_checkpoint`: `kl_beta`
+then holds on to the weights of that checkpoint. While the `adversarial` head warms up, rollouts use up prompts without a step.
+`save_every_n_examples` and `eval_every_n_examples` count images trained, and one step trains many: smaller values act once per
+step.
+
+**Wan 2.2.** Each of the two experts trains in its own range of noise, `[model] min_t` and `max_t`: only the steps of the sampler
+inside it are trained, and `candor` looks at levels inside it. The images are made by the expert alone, over the whole schedule.
+
+**MiniMax-H3** with `[model] cfg` above 1 trains the prediction that this guidance is put on afterwards, so images made without
+it are weaker than the ones you will see. A warning names the `[rl] cfg` that puts it back, at twice the forwards.
 
 Ignored with a warning: `[teacher]`, `[model.stream_loss]`, `gradient_accumulation_steps`, `image_micro_batch_size_per_gpu`,
-adapter dropout, and `[model]` settings about noise levels (an image is trained at the levels it was made at).
+`[optimizer] gradient_release`, adapter dropout, masks, the settings of the ordinary loss (Huber, weighting by noise level,
+`repa_weight`, ...), and `[model]` settings about noise levels (an image is trained at the levels it was made at).
 
 Iris Turbo (`[turbo]`) distils with a trainer of its own: train Iris-3B with `[rl]` first, then make the Turbo from it.
 

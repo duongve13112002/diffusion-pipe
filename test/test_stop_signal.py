@@ -142,6 +142,34 @@ def test_at_the_end_of_an_epoch_the_checkpoint_goes_first_and_once(installed, mo
     assert s.process_epoch(3, 30, 0) == (None, True, True) and calls == ['epoch3', 'checkpoint 30']
 
 
+def test_a_step_that_ends_several_epochs_does_what_is_due_after_any_of_them(monkeypatch):
+    alone(monkeypatch)
+    calls = []
+    s = make_saver(calls, epochs=10, save_every_n_epochs=2, checkpoint_every_n_epochs=5)
+    s.train_dataloader.epoch = 4
+    assert s.process_epoch(1, 10, 0) == (4, False, True) and calls == ['epoch2']
+    calls.clear()
+    s.train_dataloader.epoch = 8
+    assert s.process_epoch(4, 20, 0) == (8, True, True) and calls == ['epoch6', 'checkpoint 20']
+    calls.clear()
+    s.train_dataloader.epoch = 9
+    del s.config['save_every_n_epochs']
+    assert s.process_epoch(8, 30, 0) == (9, False, False) and not calls
+    s.train_dataloader.epoch = 12
+    assert s.process_epoch(9, 40, 0) == (None, True, False) and calls == ['checkpoint 40']
+
+
+def test_a_resumed_run_stopped_before_its_first_step_does_not_write_its_checkpoint_again(installed, monkeypatch):
+    alone(monkeypatch)
+    calls = []
+    s = make_saver(calls)
+    s.checkpointed_step = 7
+    os.kill(os.getpid(), signal.SIGTERM)
+    with pytest.raises(SystemExit) as stopped:
+        s.quit_if_terminated(7, 0)
+    assert stopped.value.code == stop_signal.EXIT_CODE and calls == ['flushed']
+
+
 @pytest.mark.parametrize('asked', ['SIGTERM', 'save_quit', 'the clock'])
 def test_the_last_step_of_max_steps_is_left_to_the_end_of_the_run(asked, installed, monkeypatch):
     """A checkpoint without the final model would be resumed as a finished run, and the model never saved."""
