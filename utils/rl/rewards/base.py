@@ -38,6 +38,15 @@ class RunContext:
                 tensor.copy_(moved)
         return tensor
 
+    @staticmethod
+    def leave_on_sigterm():
+        """Raises when this process got SIGTERM. To call now and then in anything that takes long: the launcher gives a run
+        thirty seconds, checkpoint included."""
+        from utils import stop_signal
+        from utils.preview import Interrupted
+        if stop_signal.received():
+            raise Interrupted()
+
 
 @dataclasses.dataclass
 class RolloutBatch:

@@ -4,6 +4,7 @@ configs and tools/prompts_to_dataset.py."""
 import json
 import re
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -293,3 +294,47 @@ def test_an_image_without_a_score_leaves_the_others_centred():
     total, differ = combined(scores)
     assert total[0].isnan().tolist() == [i == 3 for i in range(16)] and total[1].isnan().all()
     assert float(total[0].nansum()) == pytest.approx(0, abs=1e-5) and differ.tolist() == [1, 0]
+
+
+class TestConfig:
+    @pytest.mark.parametrize('table,words', [
+        ({'shift': 0}, 'shift'), ({'guidance': -1}, 'guidance'), ({'bandwidth': 0}, 'bandwidth'),
+        ({'features_weight': -1}, 'features_weight'), ({'features_layer': 0}, 'features_layer'), ({'features': 'dino'}, 'features'),
+        ({'method': 'nft', 'beta': 0}, 'beta'), ({'method': 'nft', 'old_decay_step': -1}, 'old_decay_step'),
+        ({'method': 'spin', 'guard': 1.5}, 'guard'), ({'method': 'spin', 'beta': 0}, 'beta')])
+    def test_more_values_that_make_no_sense(self, table, words):
+        with pytest.raises(ValueError, match=rf'\[rl\] {words} '):
+            applied(table)
+
+    def test_the_key_has_to_be_a_table(self):
+        with pytest.raises(ValueError, match=r'write \[rl\]'):
+            rl.apply_rl_config_defaults({'model': {}, 'rl': [{'method': 'rdm'}]})
+
+    def test_the_vae_is_loaded_when_something_looks_at_the_images(self):
+        def needs(**table):
+            return rl.needs_vae(applied(table))
+        assert not needs(rewards=['candor'], save_samples_every=0) and needs(rewards=['candor'])
+        assert needs(**CUSTOM, save_samples_every=0) and not needs(method='spin', save_samples_every=0)
+
+    def test_rewards_of_one_kind_are_numbered_and_one_name_is_a_list(self):
+        two = [{'function': 'math:sqrt'}, {'function': 'math:exp'}]
+        assert [name for _, name, _ in applied({'rewards': 'custom', 'custom': two})['rl']['reward_tables']] == ['custom1', 'custom2']
+        assert applied({'rewards': 'candor'})['rl']['rewards'] == ['candor']
+
+    def test_grpo_too_makes_its_images_without_guidance(self, capsys):
+        assert applied({**CUSTOM, 'method': 'grpo', 'cfg': 4.0})['rl']['cfg'] == 1.0
+        assert "cfg ignored: method = 'grpo'" in capsys.readouterr().out
+        assert applied({**CUSTOM, 'method': 'nft', 'cfg': 4.0})['rl']['cfg'] == 4.0
+
+    def test_what_is_put_aside_is_gone(self, capsys):
+        config = applied(CUSTOM, adapter={'type': 'lora', 'rank_dropout': 0.2, 'dropout': 0.0},
+                         model={'type': 'moss_image', 'train_pdd_head': 'all', 'clean_end_share': 0.3})
+        out = capsys.readouterr().out
+        assert config['adapter'] == {'type': 'lora', 'rank_dropout': 0.0, 'dropout': 0.0} and '[adapter] rank_dropout ignored' in out
+        assert 'train_pdd_head' not in config['model'] and 'clean_end_share ignored' in out
+
+    def test_all_steps_of_grpo_are_those_that_draw_noise_and_the_seed_reaches_the_sampler(self):
+        table = applied({**CUSTOM, 'method': 'grpo', 'train_steps': 'all', 'seed': 7})['rl']
+        assert rl.trained_levels(table, 6) == 5
+        model = types.SimpleNamespace(preview_unused=(), preview_settings=lambda edits: {'steps': 30, 'seed': 0})
+        assert rl.rollout_settings(model, table, False)['seed'] == 7

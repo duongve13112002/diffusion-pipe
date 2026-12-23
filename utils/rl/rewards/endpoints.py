@@ -7,6 +7,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlsplit
 
+from utils.rl.rewards.base import RunContext
+
 # A refused connection shows at once; a machine that is switched off does not answer at all.
 CONNECT_TIMEOUT = 10.0
 LONGEST_WAIT = 30.0
@@ -212,6 +214,7 @@ class EndpointPool:
             return self._once('POST', url, path, content)
         tried, reasons, attempt = [], [], 0
         while attempt <= self.max_retries:
+            RunContext.leave_on_sigterm()
             url = self._take(tried, prefer)
             try:
                 if not self._passes(url):
@@ -253,6 +256,7 @@ class EndpointPool:
 
         def run(item):
             try:
+                RunContext.leave_on_sigterm()
                 return function(item)
             except Exception as e:
                 return e
@@ -261,9 +265,11 @@ class EndpointPool:
             return []
         pool = ThreadPoolExecutor(min(self.max_concurrent, len(items)), thread_name_prefix='rl-endpoints')
         try:
-            return list(pool.map(run, items))
+            results = list(pool.map(run, items))
         finally:
             pool.shutdown(wait=True, cancel_futures=True)
+        RunContext.leave_on_sigterm()
+        return results
 
     def check(self, function, urls=None, seconds=0.0):
         """{url: function(url)} for the servers it works for (all of them, or only `urls`). One that answered and is not
@@ -305,6 +311,7 @@ class EndpointPool:
                 raise EndpointError(self._given_up)
             said = None
             while True:
+                RunContext.leave_on_sigterm()
                 reasons = []
                 for url in self.urls:
                     try:

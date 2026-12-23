@@ -16,7 +16,7 @@ import torch
 from PIL import Image
 
 from utils.common import warn_ignored
-from utils.rl.rewards.base import Failures, Reward, group_statistics
+from utils.rl.rewards.base import Failures, Reward, RunContext, group_statistics
 from utils.rl.rewards.endpoints import EndpointError, EndpointPool, EndpointRefused, EndpointUnusable
 from utils.rl.rewards.questions import caption_questions, finish, own_questions, whole_question
 
@@ -605,6 +605,7 @@ class _Local:
         try:
             size = self.table['batch_size']
             for start in range(0, len(jobs), size):
+                RunContext.leave_on_sigterm()
                 if tally.over:
                     return answers + [None] * (len(jobs) - len(answers))
                 asked = jobs[start:start + size]

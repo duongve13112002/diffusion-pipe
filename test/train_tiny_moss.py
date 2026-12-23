@@ -23,10 +23,6 @@ if not ON_GPU:
     os.environ['CUDA_VISIBLE_DEVICES'] = ''
 
 import test.conftest  # noqa: E402, F401
-# conftest does this on a machine without a GPU, train.py's imports do it otherwise; both after utils is taken.
-if (comfy_folder := str(REPO / 'submodules/ComfyUI')) not in sys.path:
-    sys.path.insert(0, comfy_folder)
-
 import numpy as np  # noqa: E402
 import safetensors.torch  # noqa: E402
 import toml  # noqa: E402
@@ -146,7 +142,8 @@ def write_model():
 def write_configs():
     data = root / 'data'
     if not data.exists():
-        make_data(data, 4)
+        # A batch for every replica.
+        make_data(data, max(4, int(os.environ['WORLD_SIZE'])))
     for name in options.pop('truncate', []):
         content = (data / name).read_bytes()
         (data / name).write_bytes(content[:len(content) // 2])

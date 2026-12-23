@@ -2,6 +2,7 @@
 and the same numbers for every way a model can be parameterised."""
 
 import math
+import types
 
 import pytest
 import torch
@@ -438,8 +439,85 @@ def test_a_direction_is_the_whole_groups_and_short_where_scores_hardly_differ():
     # Each of the two updates trains on one of them.
     assert prompt.active.all()
     torch.testing.assert_close(prompt.direction, 0.25 * rl.art_direction(prompt.images, torch.tensor([0.0, 1.0]))[0])
-    run.method, run.table = 'rdm', {'kernel': 'gaussian', 'features_weight': 1.0}
-    run.bandwidths = {'latent': 1.0}
+    run.method, run.table = 'rdm', {'kernel': 'gaussian', 'bandwidth': 1.0, 'features_weight': 1.0}
+    run.distances = {'latent': 1.0}
     prompt.views = {'latent': (prompt.images, None)}
     run._point([prompt], torch.tensor([[0.0, 1.0]]), torch.tensor([0.25]))
     assert float(prompt.direction.square().mean().sqrt()) == pytest.approx(0.25, abs=1e-5)
+
+
+class TestObjectives:
+    @pytest.mark.parametrize('s, s_next, limit', [(1.0, .964, .100), (.875, .818, .030), (.25, 0, .003)])
+    @pytest.mark.parametrize('share, kept', [(0.8, 1), (1.25, 0)])
+    def test_an_item_stops_at_the_papers_change_of_the_velocity(self, s, s_next, limit, share, kept):
+        level = level_of('v', s, s_next)
+        direction, old = draw(1, *SHAPE), draw(1, *SHAPE, seed=1)
+        unit = direction / direction.square().mean().sqrt()
+        loss, stats = rl.direction_loss(old - unit * share * limit / level.gain, old, unit,
+                                        torch.tensor([rl.direction_numbers(level, True)]))
+        assert stats['kept'].tolist() == [kept] and bool(loss.any()) == bool(kept)
+        assert float(stats['drift']) == pytest.approx(share * limit, rel=1e-3)
+        assert float(stats['kl']) == pytest.approx(1e-5 * share ** 2, rel=0.25)
+
+    @pytest.mark.parametrize('kind', KINDS)
+    def test_the_drift_is_that_of_the_velocity_for_every_method(self, kind):
+        level, old, new, old_v = flow_case(kind, moved=0.1)
+        moved = (new * level.gain - old_v).square().flatten(1).mean(1).sqrt()
+        other = draw(K, *SHAPE, seed=8)
+        for loss, numbers in ((rl.nft_loss, rl.nft_numbers(level, 0.5, True)), (rl.grpo_loss, rl.grpo_numbers(level, 1.0, 1e-3)),
+                              (rl.spin_loss, rl.spin_numbers(level, 1.0, 0.9, True)),
+                              (rl.direction_loss, rl.direction_numbers(level, True))):
+            stats = loss(new, old, other, torch.tensor([numbers] * K))[1]
+            torch.testing.assert_close(stats['drift'], moved, atol=1e-5, rtol=1e-3)
+
+    def test_nft_divides_by_the_error_without_a_gradient_and_leaves_out_what_has_no_score(self):
+        level, old, new, _ = flow_case('flow', moved=0.3)
+        true, new = draw(K, *SHAPE, seed=21), new.requires_grad_()
+        numbers = rows(level, K, lambda l, k: rl.nft_numbers(l, 0.8, k != 2))
+        loss = rl.nft_loss(new, old, true, numbers)[0]
+        assert loss[2] == 0 and (loss[[0, 1, 3, 4, 5]] > 0).all()
+        (found,) = torch.autograd.grad(loss.sum(), new)
+        slope = level.x0_slope()
+        size = math.prod(SHAPE)
+        for k in range(K):
+            error, moved = slope * (old - true)[k], slope * (new - old)[k].detach()
+            expected = sum(share * sign * 2 * side * slope / size / side.abs().mean() for share, sign, side in
+                           ((0.8, 1, error + moved), (1 - 0.8, -1, error - moved)))
+            torch.testing.assert_close(found[k], 5 * expected * (k != 2), atol=1e-5, rtol=1e-3)
+
+    def test_the_ratio_in_the_log_is_the_whole_one(self):
+        """tools/rl_smoke_test.py reads off it that the first training forward repeats the rollout's; a clipped one is
+        always small."""
+        level, old, _, _ = flow_case('flow')
+        noise = draw(K, *SHAPE, seed=21)
+        stats = rl.grpo_loss(old + 0.5 * noise, old, noise, rows(level, K, lambda l, k: rl.grpo_numbers(l, 1.0, 1e-6)))[1]
+        assert (stats['ratio_change'] > 0.05).all()
+
+    def test_what_spin_says_in_the_log(self):
+        """Rows 0 and 2 are real images."""
+        level = level_of('flow', 0.6, 0.5)
+        _, old, true, numbers = spin_case(level)
+        # Better at the first real image, worse at the second; better at the model's own of both.
+        share = torch.tensor([0.5, 0.1, -0.1, 0.1]).view(4, 1, 1, 1)
+        stats = rl.spin_loss(old + share * (true - old), old, true, numbers)[1]
+        assert (stats['winner_gain'] < 0).tolist() == [True, False] and (stats['loser_gain'] < 0).all()
+        assert stats['won'].tolist() == [1, 0]
+
+    def test_every_number_is_logged_under_its_own_name(self):
+        level = level_of('flow', 0.6, 0.5)
+        old, direction, reference = draw(2, *SHAPE), draw(2, *SHAPE, seed=1), draw(2, *SHAPE, seed=2)
+        loss_fn = rl.RLLoss('art', None)
+        for _ in range(2):
+            loss_fn(old + 1e-4, rl.label(old, direction, [rl.direction_numbers(level, True, penalty=0.01)] * 2, reference))
+        found = {name: (total / count) for name, (total, count) in zip(loss_fn.STATS, loss_fn.take().tolist()) if count}
+        away = (old + 1e-4 - reference).square().flatten(1).mean(1).sqrt().mean()
+        assert found == {'drift': pytest.approx(1e-4, rel=1e-2), 'kept': 1, 'reference': pytest.approx(float(away), rel=1e-3),
+                         'kl': pytest.approx(rl.direction_numbers(level, True)[2] * 1e-8, rel=2e-2)}
+
+    def test_the_loss_scaler_and_the_trailing_dimension_of_a_model_are_minded(self):
+        level = level_of('flow', 0.6, 0.5)
+        old, direction = draw(2, *SHAPE), draw(2, *SHAPE, seed=1)
+        label = rl.label(old, direction, [rl.direction_numbers(level, True)] * 2)
+        plain = rl.RLLoss('art', None)(old, label)
+        model = types.SimpleNamespace(loss_scaler=types.SimpleNamespace(scale_loss=lambda loss: 8 * loss))
+        assert rl.RLLoss('art', None, model)(old, label) == 8 * plain

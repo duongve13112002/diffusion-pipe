@@ -245,6 +245,12 @@ def set_config_defaults(config):
     zero_engine.apply_zero_config_defaults(config)
 
 
+def steps_of_examples(key, examples, global_batch_size):
+    if examples < global_batch_size:
+        warn_ignored(f'{key} = {examples} is less than the {global_batch_size} examples of one step: it is done after every step.')
+    return max(examples // global_batch_size, 1)
+
+
 def print_model_info(model):
     if not is_main_process():
         return
@@ -1127,10 +1133,10 @@ if __name__ == '__main__':
         quit()
 
     if save_every_n_examples := config.pop('save_every_n_examples', None):
-        config['save_every_n_steps'] = save_every_n_examples // global_batch_size
+        config['save_every_n_steps'] = steps_of_examples('save_every_n_examples', save_every_n_examples, global_batch_size)
         print(f"Computed save_every_n_steps = {config['save_every_n_steps']}")
     if eval_every_n_examples := config.pop('eval_every_n_examples', None):
-        config['eval_every_n_steps'] = eval_every_n_examples // global_batch_size
+        config['eval_every_n_steps'] = steps_of_examples('eval_every_n_examples', eval_every_n_examples, global_batch_size)
         print(f"Computed eval_every_n_steps = {config['eval_every_n_steps']}")
 
     def lora_plus_groups(param_groups, optimizer_kwargs):
@@ -1208,7 +1214,7 @@ if __name__ == '__main__':
                 if isinstance(pg, dict):
                     # param group
                     for p in pg['params']:
-                        param_kwargs['lr'] = pg['lr']
+                        param_kwargs['lr'] = pg.get('lr', kwargs['lr'])
                         optimizer_dict[p] = klass([p], **param_kwargs)
                 else:
                     # param
@@ -1571,6 +1577,9 @@ if __name__ == '__main__':
     tb_writer = SummaryWriter(log_dir=run_dir) if is_main_process() else None
     saver = utils.saver.Saver(args, config, is_adapter, run_dir, model, train_dataloader, model_engine, pipeline_model,
                               ema=ema, loss_average=loss_average, rl=rl)
+    if resume_from_checkpoint and not (args.reset_optimizer or args.reset_optimizer_params or args.reset_dataloader):
+        # Stopped before its first step, the run has nothing that is not in the checkpoint it came from.
+        saver.checkpointed_step = step - 1
 
     if is_main_process() and (retention := utils.saver.describe_retention(config)):
         print(retention)
@@ -1695,6 +1704,8 @@ if __name__ == '__main__':
         epoch_loss = loss_average.end_epoch() if train_dataloader.epoch != epoch else None
         new_epoch, checkpointed, saved = saver.process_epoch(epoch, step, examples)
         finished_epoch = True if new_epoch != epoch else False
+        # More than one when an [rl] rollout takes more prompts than the dataset has.
+        finished_epochs = range(epoch, train_dataloader.epoch)
 
         x_axis = examples if config['x_axis_examples'] else step
 
@@ -1740,7 +1751,7 @@ if __name__ == '__main__':
                     tb_writer.add_scalar(f'train/automagic_avg_lr', avg_lr, x_axis)
 
         eval_due = ((config['eval_every_n_steps'] and step % config['eval_every_n_steps'] == 0)
-                    or (finished_epoch and config['eval_every_n_epochs'] and epoch % config['eval_every_n_epochs'] == 0))
+                    or utils.saver.last_due(config['eval_every_n_epochs'], finished_epochs) is not None)
         if eval_due and not stop_signal.requested():
             evaluate(model, model_engine, eval_dataloaders, tb_writer, x_axis, config['eval_gradient_accumulation_steps'], disable_block_swap_for_eval)
 
@@ -1750,10 +1761,10 @@ if __name__ == '__main__':
                 if wandb_enable:
                     wandb.log({'train/epoch_loss': epoch_loss, 'epoch': epoch})
             if new_epoch is None:
-                final_model_name = f'epoch{epoch}'
-                preview_due = previews is not None and previews.due(step, epoch)
+                final_model_name = f'epoch{finished_epochs[-1]}'
+                preview_due = previews is not None and previews.due(step, finished_epochs)
                 break
-        preview_due = previews is not None and previews.due(step, epoch if finished_epoch else None)
+        preview_due = previews is not None and previews.due(step, finished_epochs)
         epoch = new_epoch
 
         checkpointed, saved = saver.process_step(step, examples)

@@ -2189,6 +2189,12 @@ class MossImagePipeline(ComfyPipeline):
         finally:
             state.skip_layers, state.sampling = frozenset(), False
 
+    def rl_check(self, sample):
+        if sample['cfg'] != 1:
+            self._guidance_settings()
+            for key in ('sample_uncond_skip_layers', 'sample_slg_layers'):
+                self._skip_set(key)
+
     @contextmanager
     def rl_branch(self, branch, step, fresh):
         if fresh:

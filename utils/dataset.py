@@ -4342,9 +4342,11 @@ class Dataset:
     def set_for_rl(self):
         if self.conversation_sources:
             raise ValueError('[rl] makes images from captions: take the directories with conversations out of the dataset')
-        for bucket in self.buckets:
-            for dataset in bucket.datasets:
-                dataset.for_rl = True
+        datasets = [dataset for bucket in self.buckets for dataset in bucket.datasets]
+        for dataset in datasets:
+            dataset.for_rl = True
+        if any(dataset.caption_dropout_rate for dataset in datasets):
+            warn_ignored('caption_dropout_rate ignored: with [rl] every image is made and trained with its caption.')
 
     def batch_size_bucket(self, idx):
         """The size bucket, (..., width, height, frames), of the batch at idx."""

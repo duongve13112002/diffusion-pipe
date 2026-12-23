@@ -1,6 +1,7 @@
 """utils/rl/sampler.py, candor.py and features.py on every model's own prepare_inputs, without the networks themselves."""
 
 import contextlib
+import dataclasses
 import math
 
 import pytest
@@ -9,6 +10,7 @@ import torch
 from test import beers_fixtures
 from test.test_beers_pipeline import u8
 from test.test_preview_models import FLOW, OTHERS, built, importable  # noqa: F401
+from test.test_rl_objectives import draw
 from utils.preview import Unsupported, sampling_noise_levels
 from utils.rl import objectives
 from utils.rl.features import ModelFeatures, _image_tokens
@@ -384,9 +386,134 @@ class TestFeatures:
         with pytest.raises(Unsupported, match='48 image tokens are no grid'):
             self.tap([Embed(), Block(0), Block(1)]).of(Odd(torch.randn(2, 4, 6, 8)), 0)
 
+    def test_tokens_filled_up_behind_the_image_are_left_out(self):
+        class Padded(Embed):
+            def forward(self, inputs):
+                hidden, x = super().forward(inputs)
+                # As the refiner blocks of Z-Image do, the filling follows the image too.
+                return torch.cat([hidden, hidden[:, -1:].expand(-1, 64 - 48, -1)], 1), x
+        Padded.__name__ = 'Embed'
+        prompt = LatentPrompt(torch.randn(2, 4, 6, 8))
+        tap = self.tap([Padded(), Block(0), Block(1)])
+        features, back = tap.of(prompt, 0)
+        assert features.shape == self.tap([Embed(), Block(0), Block(1)]).of(prompt, 0)[0].shape
+        assert int(tap._places[0][1].sum()) == 48 and back(torch.randn_like(features)).shape == prompt.images.shape
+
+    def test_the_default_layer_is_of_the_first_kind_of_block(self):
+        class Single(Block):
+            pass
+        layers = [Embed(), Block(0), Block(1), *map(Single, range(10))]
+        assert self.tap(layers, names=('Block', 'Single')).block == 2
+        assert self.tap(layers, layer=5, names=('Block', 'Single')).block == 5
+        assert self.tap([Embed(), *map(Block, range(12))]).block == 4
+
     def test_two_tensors_that_follow_the_image_are_not_guessed_between(self):
         a, b = torch.zeros(1, 4, 2), torch.ones(1, 4, 2)
         with pytest.raises(Unsupported, match='^2 of'):
             _image_tokens((a, a), (b, b), (b, b))
         index, _ = _image_tokens((a, a), (b, b), (a, b))
         assert index == 1
+
+
+@pytest.mark.parametrize('built', [FLOW[0]], indirect=True, ids=['flux'])
+class TestSampler:
+    def test_the_layers_get_the_guidance_of_the_table_and_the_empty_prompt(self, built):  # noqa: F811
+        pipe, sample = built
+        seen = []
+        real = pipe.prepare_inputs
+
+        def watched(batch, **keys):
+            seen.append((pipe.model_config.get('guidance'), batch['caption']))
+            return real(batch, **keys)
+        pipe.prepare_inputs = watched
+        with torch.no_grad(), sampling_noise_levels(pipe):
+            prompt = images_of(pipe, sample)
+            prompt.guidance = 2.25
+            oracle = Oracle(prompt, torch.zeros(1, *prompt.shape))
+            x = torch.randn(1, *prompt.shape)
+            prompt.denoiser(1).level(prompt.quantiles[1])
+            before = pipe.model_config.get('guidance')
+            for branch in ('cond', 'uncond'):
+                seen.clear()
+                prompt.predict(oracle, x, prompt.quantiles[1], 1, 'cond', branch)
+                assert seen[0][0] == 2.25 and seen[0][1] == ([''] if branch == 'uncond' else [prompt.caption])
+            assert pipe.model_config.get('guidance') == before
+
+    def test_noise_differs_by_seed_purpose_and_step(self, built):  # noqa: F811
+        pipe, sample = built
+        with sampling_noise_levels(pipe):
+            prompt, other = images_of(pipe, sample), images_of(pipe, sample, seed=4)
+        first = prompt.noise('step', [0], 1)
+        assert torch.equal(first, prompt.noise('step', [0], 1))
+        for different in (prompt.noise('step', [0], 2), prompt.noise('again', [0], 1), prompt.noise('step', [1], 1),
+                          other.noise('step', [0], 1)):
+            assert not torch.allclose(first, different)
+
+    def test_a_point_between_two_steps_is_nearer_to_the_one_it_is_nearer_to(self, built):  # noqa: F811
+        pipe, sample = built
+        with sampling_noise_levels(pipe):
+            prompt = images_of(pipe, sample)
+            sigmas = pipe.preview_sigmas(prompt.sample)
+            quantile, step = prompt.between(2.25)
+        assert step == 2 and quantile == pytest.approx(pipe.preview_quantile(0.75 * sigmas[2] + 0.25 * sigmas[3]))
+
+    def test_the_first_state_has_as_much_noise_as_its_level_says(self, built):  # noqa: F811
+        pipe, sample = built
+        with torch.no_grad(), sampling_noise_levels(pipe):
+            prompt = images_of(pipe, sample)
+            prompt.levels[0] = dataclasses.replace(prompt.levels[0], b=0.5)
+            prompt.make(Oracle(prompt, torch.zeros(1, *prompt.shape)), 2, keep=[0])
+            torch.testing.assert_close(prompt.states[0].x, 0.5 * prompt.noise('start', range(2)))
+
+    def test_every_forward_says_which_step_of_the_sampler_it_belongs_to(self, built):  # noqa: F811
+        """It picks the output head of a model that has one per step."""
+        pipe, sample = built
+        with torch.no_grad(), sampling_noise_levels(pipe):
+            prompt = images_of(pipe, sample)
+            for share, expected in ((prompt.levels[2].s, 2), ((prompt.levels[2].s + prompt.levels[3].s) / 2, 2), (0.0, 5)):
+                assert prompt.at_share(share)[1] == expected
+            # Noisier than the first step (some models start below pure noise).
+            prompt.levels = [dataclasses.replace(level, a=level.a + 0.2) for level in prompt.levels]
+            assert prompt.at_share(0.999)[1] == 0
+            oracle = Oracle(prompt, torch.zeros(1, *prompt.shape))
+            clean = torch.zeros(3, *prompt.shape)
+            prompt.add_noised(oracle, clean, torch.randn_like(clean), *prompt.between(3.5))
+            prompt.add_reference(oracle)
+        assert prompt.states[0].step == 3 and [asked[2] for asked in oracle.asked] == [3] * 4
+
+
+class TestFeaturesOfSeveralPrompts:
+    def test_each_prompts_images_go_back_through_their_own_places(self):
+        """A rollout asks for the features of every prompt first and for the way back of each afterwards."""
+        layers = [Embed(), *map(Block, range(3)), torch.nn.Identity()]
+        prompts = [LatentPrompt(draw(2, 4, 6, 8)), LatentPrompt(draw(2, 4, 8, 8, seed=1))]
+        prompts[1].number = 1
+        tap = TestFeatures().tap(layers)
+        found = [tap.of(prompt, seed=1) for prompt in prompts]
+        for prompt, (features, back) in zip(prompts, found):
+            alone = TestFeatures().tap(layers).of(prompt, seed=1)
+            change = draw(*features.shape, seed=2)
+            torch.testing.assert_close(features, alone[0])
+            torch.testing.assert_close(back(change), alone[1](change))
+            # Every token counts the same, whatever its size.
+            torch.testing.assert_close(features.mean(2), torch.zeros_like(features.mean(2)), atol=1e-5, rtol=0)
+            torch.testing.assert_close(features.var(2, unbiased=False), torch.ones_like(features.mean(2)), atol=1e-2, rtol=0)
+
+    def test_only_the_long_side_is_pooled(self):
+        features, _ = TestFeatures().tap([Embed(), Block(0), Block(1)]).of(LatentPrompt(draw(2, 4, 32, 8)), 0)
+        assert features.shape == (2, 1, 4, 16, 8)
+
+    def test_a_block_that_arranges_the_tokens_anew_is_named(self):
+        class Merge(Block):
+            def forward(self, inputs):
+                hidden, x = super().forward(inputs)
+                return hidden[:, ::2], x
+        Merge.__name__ = 'Block'
+        layers = [Embed(), Block(0), Merge(1), Block(2)]
+        with pytest.raises(Unsupported, match='arranged anew before block 2'):
+            TestFeatures().tap(layers, layer=2).of(LatentPrompt(draw(2, 4, 6, 8)), 0)
+
+    def test_the_frames_of_a_video_are_a_dimension_of_their_own(self):
+        prompt = LatentPrompt(draw(2, 4, 3, 6, 8))
+        features, _ = TestFeatures().tap([Embed(), Block(0), Block(1)]).of(prompt, 0)
+        assert features.shape == (2, 3, 4, 6, 8)

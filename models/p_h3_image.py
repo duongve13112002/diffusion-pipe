@@ -268,7 +268,7 @@ class PH3ImagePipeline(MinimaxH3Pipeline):
                 f'token_tags_{te_idx}': tags,
             }
 
-        return fn
+        return self.with_empty_captions(fn)
 
     def get_conds(self, inputs):
         text_embeds, attention_mask = super().get_conds(inputs)

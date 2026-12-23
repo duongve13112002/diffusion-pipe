@@ -174,9 +174,10 @@ def _stub_comfy_aimdo():
 def _force_comfy_cpu():
     import torch
 
+    # With a GPU too: a test that runs first may import comfy before anything of this repository has added it.
+    sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'submodules', 'ComfyUI')))
     if torch.cuda.is_available():
         return
-    sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'submodules', 'ComfyUI')))
     try:
         import comfy.cli_args
     except ImportError:

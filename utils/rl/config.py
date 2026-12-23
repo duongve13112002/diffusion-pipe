@@ -52,8 +52,12 @@ BY_METHOD = {
     'spin': {'updates_per_rollout': 1, 'train_steps': 4, 'kl_beta': 0.0},
 }
 DEFAULT_STEPS = 10
+# Keys that shape or weigh the ordinary loss, at the top level and in [model].
+LOSS_KEYS = ('huber_delta', 'smooth_l1_beta', 'uncond_fraction')
+MODEL_LOSS_KEYS = ('min_snr_gamma', 'debiased_estimation_loss', 'diff_loss_weight', 'edit_diff_loss_weight', 'cfg_drop_rate',
+                   'editing_cfg_drop_rate', 'repa_weight')
 # [model] keys that choose the noise levels a run trains on: a rollout trains the levels it was made at.
-NOISE_KEYS = ('timestep_sample_method', 'sigmoid_scale', 'min_t', 'max_t', 'flux_shift', 'lumina_shift', 'image_shift',
+NOISE_KEYS = ('shift', 'logit_mean', 'logit_std', 'first_frame_conditioning_p', 'timestep_sample_method', 'sigmoid_scale', 'min_t', 'max_t', 'flux_shift', 'lumina_shift', 'image_shift',
               'clean_end_share', 'multiscale_loss_weight')
 
 
@@ -312,6 +316,11 @@ def _put_aside(config):
     if 'image_micro_batch_size_per_gpu' in config:
         warn_ignored('image_micro_batch_size_per_gpu ignored: with [rl] every micro batch has micro_batch_size_per_gpu rows.')
         del config['image_micro_batch_size_per_gpu']
+    optimizer = config.get('optimizer', {})
+    if optimizer.get('gradient_release'):
+        warn_ignored('[optimizer] gradient_release ignored: with [rl] a step is the mean over a whole rollout, not one micro '
+                     'batch at a time.')
+        optimizer['gradient_release'] = False
     adapter = config.get('adapter', {})
     if unused := [key for key in ('dropout', 'rank_dropout') if adapter.get(key)]:
         warn_ignored(f'[adapter] {", ".join(unused)} ignored: a dropped weight would look like a change the training made since '
@@ -321,8 +330,18 @@ def _put_aside(config):
     if model.get('train_pdd_head', 'sigma') != 'sigma':
         warn_ignored("[model] train_pdd_head ignored: with [rl] a noise level trains the head that made the images there.")
         del model['train_pdd_head']
-    if unused := [key for key in NOISE_KEYS if key in model]:
-        warn_ignored(f"[model] {', '.join(unused)} ignored: with [rl] the noise levels are those of the images' own steps.")
+    # One of the two experts of Wan 2.2 trains in its own range only.
+    own_range = ('min_t', 'max_t') if model.get('type') == 'wan' else ()
+    if unused := [key for key in NOISE_KEYS if key in model and key not in own_range]:
+        warn_ignored(f"[model] {', '.join(unused)} ignored: with [rl] the noise levels are those of the images' own steps "
+                     '([rl] steps and shift).')
+    for where, table, names in (('', config, LOSS_KEYS), ('[model] ', model, MODEL_LOSS_KEYS)):
+        if unused := [name for name in names if table.get(name)]:
+            warn_ignored(f'{where}{", ".join(unused)} ignored: an [rl] run trains with the loss of its method and the whole '
+                         'caption.')
+    if model.get('repa_weight'):
+        # Before the model loads the network it compares with.
+        model['repa_weight'] = 0.0
 
 
 def micro_batch_size(value):

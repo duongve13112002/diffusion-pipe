@@ -762,6 +762,17 @@ class CommonPipeline:
         those of the forward before, so nothing a model keeps between the steps of a sample applies."""
         return self.preview_branch(branch, step)
 
+    def rl_check(self, sample):
+        """Raise ValueError for a setting that would stop the first rollout."""
+
+    def rl_row(self, batch):
+        """A row of the dataset without what images made from its caption cannot know."""
+        return batch
+
+    def rl_trained_levels(self):
+        """The lowest and the highest noise level an [rl] run trains."""
+        return 0, 1
+
     def rl_decode(self, states, vae, sample):
         """preview_decode for a clean state of rl_denoiser."""
         return self.preview_decode(states, vae)

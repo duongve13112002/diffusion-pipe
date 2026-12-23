@@ -79,8 +79,9 @@ def step_lines(text):
     return found
 
 
-def first_step_problems(method, lines):
-    """What is wrong with the numbers of a run that starts from weights nothing has changed yet."""
+def first_step_problems(method, lines, most_drift=0.02):
+    """What is wrong with the numbers of a run that starts from weights nothing has changed yet. most_drift: how far the training
+    forward may be from the rollout's, which rounding alone parts a little (bf16, fp8)."""
     if not lines:
         return ['no step was trained']
     first = lines[0]
@@ -89,16 +90,23 @@ def first_step_problems(method, lines):
     if not first.get('grad_norm', 0) > 0:
         problems.append(f'step 1 has grad_norm {first.get("grad_norm")}: nothing is trained')
     # The first update meets the weights that made the images, so nothing can have moved yet.
-    expected = {'spin': ('loss', math.log(2), 0.02), 'grpo': ('ratio_change', 0.0, 0.02),
-                'rdm': ('drift', 0.0, 0.02), 'art': ('drift', 0.0, 0.02)}.get(method)
-    if expected:
-        key, value, tolerance = expected
-        if key not in first or abs(first[key] - value) > tolerance:
-            problems.append(f'step 1 has {key} = {first.get(key)}, and it has to be {value:.4g}: the training forward does not '
-                            'repeat the prediction the images were made with')
+    key, value, tolerance = ('loss', math.log(2), 0.02) if method == 'spin' else ('drift', 0.0, most_drift)
+    if key not in first or not abs(first[key] - value) <= tolerance:
+        problems.append(f'step 1 has {key} = {first.get(key)}, and it has to be {value:.4g} (up to {tolerance} away): the training '
+                        'forward does not repeat the prediction the images were made with')
     if first.get('unscored', 0) >= 1:
         problems.append('no image got a score')
     return problems
+
+
+def error_lines(text):
+    """The first few different errors of a log, without the rank that printed them."""
+    found = []
+    for line in text.splitlines():
+        line = re.sub(r'^\[?(rank)?\d+\]?:\s*', '', line).strip()
+        if re.match(r'([A-Za-z_][\w.]*(Error|Exception|Interrupt|Unsupported)\b|AssertionError)', line) or 'out of memory' in line:
+            found.append(line)
+    return list(dict.fromkeys(found))[:3]
 
 
 class GpuMemory:
@@ -130,6 +138,9 @@ class Runner:
     def __init__(self, args, gpus):
         self.args, self.gpus = args, gpus
         self.results = []
+        self.running, self.leaving = set(), False
+        # Why a run was stopped, by its name.
+        self.reasons = {}
 
     def run(self, name, script, *arguments, until=None):
         """Start `script` on every GPU and return (finished, its log). `until` steps: stop it once that many are done."""
@@ -149,18 +160,21 @@ class Runner:
         stopped = False
         with open(log, 'w') as out:
             process = subprocess.Popen(command, cwd=REPO, env=env, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+        self.running.add(process)
         try:
             while process.poll() is None:
                 time.sleep(0.5)
+                if self.leaving:
+                    break
                 if until and len(step_lines(log.read_text(errors='replace'))) >= until:
                     stopped = True
                     break
                 if time.monotonic() > deadline:
-                    with open(log, 'a') as out:
-                        out.write(f'\nError: stopped by rl_smoke_test.py after {self.args.timeout:g} minutes (--timeout)\n')
+                    self.reasons[name] = f'stopped after {self.args.timeout:g} minutes (--timeout)'
                     break
         finally:
             self.stop(process)
+            self.running.discard(process)
         return stopped or process.returncode == 0, log.read_text(errors='replace')
 
     @staticmethod
@@ -178,15 +192,22 @@ class Runner:
             except ProcessLookupError:
                 return
 
+    def stop_all(self):
+        self.leaving = True
+        with ThreadPoolExecutor(4) as pool:
+            list(pool.map(self.stop, list(self.running)))
+
+    def unfinished(self, name):
+        return self.reasons.get(name, 'the run did not finish')
+
     def report(self, name, problems, text, note=''):
         self.results.append((name, problems))
         print(f'{"FAILED" if problems else "ok":>7}  {name:<22} {note}', flush=True)
         for problem in problems:
             print(f'           - {problem}')
         if problems:
-            errors = [line for line in text.splitlines() if re.search(r'Error\b|\bCUDA out of memory', line)]
-            for line in list(dict.fromkeys(errors))[:3]:
-                print(f'           | {line.strip()[:400]}')
+            for line in error_lines(text):
+                print(f'           | {line[:400]}')
             print(f'           the whole log: {self.args.logs / f"{name}.log"}')
 
 
@@ -218,11 +239,16 @@ def check_learning(runner, folder, method, trained):
         return tiny_run(runner, folder, f'{method}_{trained}_{aim}',
                         tiny_options(method, LEARNING_ROLLOUTS[method], mock(aim), **TRAINED[trained]))
     with ThreadPoolExecutor(2) as pool:
-        runs = dict(zip(('bright', 'dark'), pool.map(start, ('bright', 'dark'))))
+        try:
+            runs = dict(zip(('bright', 'dark'), pool.map(start, ('bright', 'dark'))))
+        except BaseException:
+            # The pool waits for both before it lets go of a Ctrl-C.
+            runner.stop_all()
+            raise
     for aim, (fine, text) in runs.items():
         name = f'{method}_{trained}_{aim}'
         lines = step_lines(text)
-        problems = ([] if fine else ['the run did not finish']) + first_step_problems(method, lines)
+        problems = ([] if fine else [runner.unfinished(name)]) + first_step_problems(method, lines)
         if problems:
             return runner.report(name, problems, text)
         scores = [line['mock_mean'] for line in lines if 'mock_mean' in line]
@@ -239,7 +265,7 @@ def check_learning(runner, folder, method, trained):
 def check_spin(runner, folder, trained):
     fine, text = tiny_run(runner, folder, f'spin_{trained}', tiny_options('spin', 30, {}, **TRAINED[trained]))
     lines = step_lines(text)
-    problems = ([] if fine else ['the run did not finish']) + first_step_problems('spin', lines)
+    problems = ([] if fine else [runner.unfinished(f'spin_{trained}')]) + first_step_problems('spin', lines)
     note = ''
     if not problems:
         first, last = lines[0]['loss'], statistics.mean(line['loss'] for line in lines[-5:])
@@ -272,7 +298,7 @@ def check_rewards(runner, folder, method):
         for kind, reward in rewards.items():
             fine, text = tiny_run(runner, folder, f'reward_{kind}', tiny_options(method, 3, reward))
             lines = step_lines(text)
-            problems = ([] if fine else ['the run did not finish']) + first_step_problems(method, lines)
+            problems = ([] if fine else [runner.unfinished(f'reward_{kind}')]) + first_step_problems(method, lines)
             # candor compares images with each other: its scores have mean 0, and it logs what they were made from.
             score = lines[-1].get('candor_raw' if kind == 'candor' else f'{kind}_mean', math.nan) if lines else math.nan
             if not problems and not math.isfinite(score):
@@ -283,12 +309,10 @@ def check_rewards(runner, folder, method):
 
 
 def check_resume(runner, folder, method):
-    options = tiny_options(method, 2, mock('bright'), checkpoint_every_n_steps=2)
-    if method in ('rdm', 'art'):
-        options['max_steps'] = 4
+    options = tiny_options(method, 2, mock('bright'))
     fine, text = tiny_run(runner, folder, 'resume', options)
     last = options['max_steps']
-    problems = [] if fine else ['the run did not finish']
+    problems = [] if fine else [runner.unfinished('resume')]
     if fine:
         options['max_steps'] += 2
         fine, text = tiny_run(runner, folder, 'resume', options, '--resume_from_checkpoint')
@@ -320,27 +344,31 @@ def shortened(config, method, args, replicas, output_dir):
     """The user's config for a few steps of `method`."""
     config = json.loads(json.dumps(config))
     table = config.setdefault('rl', {})
-    if table.get('method', 'rdm') != method:
+    before = table.get('method', 'rdm')
+    if before != method:
         for key in PER_METHOD:
             table.pop(key, None)
     table['method'] = method
     if not args.full_rollout:
         table['prompts_per_rollout'] = 2 * replicas
-        table['images_per_prompt'] = 4
+        # As many images at once as in the real run: that is what the memory depends on.
+        table['images_per_prompt'] = max(4, table.get('rollout_batch_size', 4))
         if method == 'spin':
             table.pop('images_per_prompt')
+    elif before != method and 'spin' in (before, method):
+        # spin counts pairs with a real image, the others a group to compare: the number for one says nothing about the other.
+        for key in ('prompts_per_rollout', 'images_per_prompt'):
+            table.pop(key, None)
     if method == 'spin':
         table.pop('rewards', None)
     elif args.mock_reward:
         table.update(mock('bright'))
-    if isinstance(table.get('adversarial'), dict) or not args.mock_reward:
-        adversarial = table.setdefault('adversarial', {}) if 'adversarial' in table or 'rewards' not in table else None
-        if adversarial is not None:
-            # With so few pictures the head would warm up for longer than the test lasts.
-            adversarial['warmup_steps'] = 1
+    if method != 'spin' and 'adversarial' in table.get('rewards', ['adversarial'] if table.get('real_images', True) else []):
+        # With so few pictures the head would warm up for longer than the test lasts.
+        table.setdefault('adversarial', {})['warmup_steps'] = 1
     table['save_samples_every'] = 0
     for key in list(config):
-        if key.startswith(('save_every_', 'checkpoint_every_', 'keep_')) or key in ('sample', 'monitoring'):
+        if key.startswith(('save_every_', 'checkpoint_every_', 'keep_')) or key in ('preview', 'monitoring'):
             del config[key]
     never = 10 ** 9
     config.update({'output_dir': str(output_dir), 'steps_per_print': 1, 'epochs': never, 'save_every_n_steps': never,
@@ -355,14 +383,17 @@ def config_checks(runner, folder):
     config = toml.loads(args.config.read_text())
     replicas = max(1, args.num_gpus // config.get('pipeline_stages', 1))
     for method in args.methods:
+        if method == 'spin' and not config.get('rl', {}).get('real_images', True):
+            print(f'{"skipped":>7}  {method:<22} [rl] real_images = false, and spin learns from the dataset\'s own pictures', flush=True)
+            continue
         short = shortened(config, method, args, replicas, folder / method)
         path = folder / f'{method}.toml'
         path.write_text(toml.dumps(short))
         with GpuMemory(runner.gpus) as memory:
             fine, text = runner.run(method, REPO / 'train.py', '--deepspeed', '--config', path, until=args.steps)
         lines = step_lines(text)
-        problems = ([] if fine else ['the run did not get to the end']) + first_step_problems(method, lines)
-        notes = []
+        problems = ([] if fine else [runner.unfinished(method)]) + first_step_problems(method, lines, 0.05)
+        notes = [f'drift of step 1 {lines[0]["drift"]:.2g}'] if lines and 'drift' in lines[0] else []
         if lines and 'rollout_seconds' in lines[-1]:
             notes.append(f'{lines[-1]["rollout_seconds"]:.1f} s per rollout')
         times = [line['step_time'] for line in lines if 'step_time' in line and line['step'] > 1]
@@ -420,8 +451,13 @@ def main():
     args.logs.mkdir(parents=True, exist_ok=True)
     print(f'{args.num_gpus} {"GPU(s)" if gpus else "CPU process(es)"}; logs in {args.logs}', flush=True)
     runner = Runner(args, gpus)
+    # As Ctrl-C does: leave through what is below, which stops the runs. They are in process groups of their own.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM))
     with tempfile.TemporaryDirectory(prefix='rl_smoke_') as folder:
-        (config_checks if args.config else tiny_checks)(runner, Path(folder))
+        try:
+            (config_checks if args.config else tiny_checks)(runner, Path(folder))
+        finally:
+            runner.stop_all()
     failed = [name for name, problems in runner.results if problems]
     print()
     print(f'FAILED: {", ".join(failed)}' if failed else 'OK: every check passed.')

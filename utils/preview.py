@@ -754,12 +754,13 @@ class Previews(StageForwards, Decoding):
                   'through all of them with this one model, so what it does outside that range is in the pictures too.')
 
     def due(self, step=None, finished_epoch=None):
-        """Whether to make them after this step, or after the epoch that ended with it."""
+        """Whether to make them after this step, or after the epochs (a range, or the only one) that ended with it."""
         if not self.enabled:
             return False
         steps, epochs = self.table['every_n_steps'], self.table['every_n_epochs']
+        finished = finished_epoch if isinstance(finished_epoch, range) else [] if finished_epoch is None else [finished_epoch]
         return bool((step is not None and steps and step % steps == 0)
-                    or (finished_epoch is not None and epochs and finished_epoch % epochs == 0))
+                    or (epochs and any(epoch % epochs == 0 for epoch in finished)))
 
     def _mine(self):
         """The samples this replica makes."""

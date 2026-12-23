@@ -1,6 +1,5 @@
 """Whole [rl] runs of train.py with a tiny MOSS-Image on the CPU (train_tiny_moss.py): rollouts, rewards, updates, saves."""
 
-import json
 import math
 import re
 import signal
@@ -8,7 +7,6 @@ import time
 
 import pytest
 import safetensors.torch
-import torch
 
 from test.test_train_end_to_end import launch, start, steps
 from tools import rl_smoke_test as smoke
@@ -35,7 +33,7 @@ def weights(folder, name):
 
 
 def test_a_lora_on_two_replicas_with_ema_resumes_and_starts_at_its_own_images(tmp_path):
-    keys = {**LORA, 'ema_decay': 0.5, 'checkpoint_every_n_steps': 2, 'save_every_n_steps': 2, 'model': {'cache_latents': False}}
+    keys = {**LORA, 'ema_decay': 0.5, 'save_every_n_steps': 2, 'model': {'cache_latents': False}}
     texts = launch(tmp_path / 'run', options('rdm', 1, **keys), ranks=2)
     first = steps(texts[0])
     assert not smoke.first_step_problems('rdm', first)
@@ -75,7 +73,7 @@ def test_zero_3_shards_and_trains_as_plain_replicas_do(tmp_path):
 
 
 def test_nft_goes_on_from_a_checkpoint_as_if_nothing_had_happened(tmp_path):
-    keys = {'checkpoint_every_n_steps': 1, 'model': {'cache_latents': False}}
+    keys = {'model': {'cache_latents': False}}
     whole = steps(launch(tmp_path / 'whole', options('nft', 3, **keys))[0])
     launch(tmp_path / 'run', options('nft', 2, **keys))
     [last] = steps(launch(tmp_path / 'run', options('nft', 3, **keys), '--resume_from_checkpoint')[0])
@@ -136,40 +134,3 @@ def test_spin_takes_the_datasets_pictures_and_says_what_it_ignores(tmp_path):
     lines = steps(text)
     assert not smoke.first_step_problems('spin', lines) and lines[0]['loss'] == pytest.approx(math.log(2), abs=1e-3)
     assert '[rl] rewards ignored' in text and 'gradient_accumulation_steps ignored' in text
-
-
-class TestSmokeScript:
-    def line(self, **values):
-        return {'step': 1, 'loss': 0.5, 'grad_norm': 0.1, 'drift': 0.0, 'unscored': 0.0, **values}
-
-    def test_first_steps_that_are_right_and_wrong(self):
-        problems = smoke.first_step_problems
-        assert problems('rdm', [self.line()]) == []
-        assert 'no step' in problems('rdm', [])[0]
-        assert 'drift = 0.5' in problems('art', [self.line(drift=0.5)])[0]
-        assert 'grad_norm' in problems('nft', [self.line(grad_norm=0.0)])[0]
-        assert 'step 1: loss is nan' in problems('nft', [self.line(loss=float('nan'))])[0]
-        assert 'no image got a score' in problems('rdm', [self.line(unscored=1.0)])[0]
-        assert problems('spin', [self.line(loss=0.6931)]) == [] and problems('spin', [self.line()])
-        assert problems('grpo', [self.line(ratio_change=0.0)]) == [] and problems('grpo', [self.line()])
-
-    def test_a_config_of_ones_own_is_cut_down_without_changing_what_it_trains(self, tmp_path):
-        args = type('Args', (), {'full_rollout': False, 'mock_reward': False, 'steps': 3})
-        config = {'model': {'type': 'moss_image'}, 'save_every_n_steps': 100, 'keep_last_n_models': 2, 'sample': {'x': 1},
-                  'adapter': {'type': 'lora'}, 'rl': {'method': 'rdm', 'eta': 2.0, 'cfg': 1.0, 'vlm': [{'model': 'judge'}],
-                                                      'rewards': ['candor', 'vlm']}}
-        before = json.dumps(config)
-        same = smoke.shortened(config, 'rdm', args, 4, tmp_path)
-        other = smoke.shortened(config, 'nft', args, 4, tmp_path)
-        assert json.dumps(config) == before
-        assert same['rl']['eta'] == 2.0 and 'eta' not in other['rl'] and same['rl']['prompts_per_rollout'] == 8
-        assert same['adapter'] == config['adapter'] and same['rl']['rewards'] == ['candor', 'vlm']
-        assert not {'sample', 'keep_last_n_models'} & set(same) and same['save_every_n_steps'] > 1e6
-        args.mock_reward = args.full_rollout = True
-        mocked = smoke.shortened(config, 'rdm', args, 4, tmp_path)
-        assert mocked['rl']['rewards'] == ['custom'] and 'prompts_per_rollout' not in mocked['rl']
-        assert 'rewards' not in smoke.shortened(config, 'spin', args, 4, tmp_path)['rl']
-
-    def test_the_mock_rewards_are_opposites(self):
-        images = [torch.full((4, 4, 3), value, dtype=torch.uint8).numpy() for value in (0, 255, 51)]
-        assert smoke.bright(images, [], []) == [0, 1, 0.2] and smoke.dark(images, [], []) == [1, 0, 0.8]

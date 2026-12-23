@@ -8,6 +8,7 @@ import math
 
 import torch
 
+from utils.common import warn_ignored
 from utils.rl.rewards.base import Reward
 
 FLOOR = 1e-6
@@ -37,6 +38,15 @@ class Candor(Reward):
     def forwards(self):
         """How many times one image goes through the model."""
         return 2 * self.table['probes'] * len(self.table['levels'])
+
+    def stay_within(self, low, high):
+        """For a model that knows a part of the noise levels only."""
+        levels = [level for level in self.table['levels'] if low <= level <= high]
+        if levels != self.table['levels']:
+            levels = levels or [low + (high - low) * share for share in (0.75, 0.5, 0.25)]
+            warn_ignored(f'[rl.{self.name}] levels outside {low} to {high}, which this model is not made for, ignored: using '
+                         f'{", ".join(f"{level:.3g}" for level in levels)}.')
+            self.table = {**self.table, 'levels': levels}
 
     def nothing(self, images):
         """What measure() gives for a prompt that applies_to leaves out."""

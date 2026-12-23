@@ -42,8 +42,9 @@ def test_set_config_defaults_runs_before_the_process_group_exists(train, config)
     except (ValueError, NotImplementedError, KeyError, FileNotFoundError):
         pass  # a refusal of this config (a model that cannot use [teacher], a path); not the failure tested here
     else:
-        assert train.model_teacher.parse_model_teacher_config(config) is not None or config['model']['type'] in (
-            'moss_image', 'anima_refiner')
+        # [rl] puts a [teacher] table aside.
+        assert train.model_teacher.parse_model_teacher_config(config) is not None or 'rl' in config or (
+            config['model']['type'] in ('moss_image', 'anima_refiner'))
 
 
 @pytest.mark.parametrize('model, ignored', [('moss_image', False), ('ideogram46', True), ('flux', True)])

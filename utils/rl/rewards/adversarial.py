@@ -251,6 +251,7 @@ class Adversarial(Reward):
             sides = self._sides(*size)
             positions = sides[0] * sides[1] // self.patch**2
             for start in range(0, len(frames), self.feature_batch_size):
+                self.context.leave_on_sigterm()
                 part = frames[start:start + self.feature_batch_size]
                 whole, patches = self._backbone_features(torch.stack([frame for _, _, frame, _, _ in part]), sides)
                 assert patches.shape[1] == positions

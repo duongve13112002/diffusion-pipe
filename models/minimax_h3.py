@@ -9,7 +9,7 @@ import torch.nn.functional as F
 import comfy_kitchen as ck
 
 from models.base import ComfyPipeline, make_contiguous, PreprocessMediaFile, ModelWrapper, checkpoint_transformer_config
-from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, one_at_a_time, round_down_to_multiple
+from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, one_at_a_time, round_down_to_multiple, warn_ignored
 from utils.offloading import ModelOffloader
 import comfy.latent_formats
 import comfy.model_management
@@ -361,6 +361,33 @@ class MinimaxH3Pipeline(ComfyPipeline):
     def preview_settings(self, edits):
         # With cfg in [model] the last layer returns the guided prediction with that guidance taken out again.
         return {**super().preview_settings(edits), **({'cfg': float(self.cfg)} if getattr(self, 'cfg', 1) > 1 else {})}
+
+    def rl_row(self, batch):
+        if all(audio is None for audio in batch.get('audio_latents', ())):
+            return batch
+        warn_ignored(f'[rl] the sound of the clips ignored: {self.name} makes and trains videos without sound.')
+        return {**batch, 'audio_latents': [None] * len(batch['audio_latents'])}
+
+    @property
+    def keeps_references_on_caption_dropout(self):
+        """[rl] compares an image with what the model makes of the reference images alone. In ordinary training their captions
+        are not dropped (model_specific_dataset_config_validation)."""
+        return self.max_control_images > 0 and 'rl' in getattr(self, 'config', {})
+
+    def text_encoder_control_cache_key(self, i):
+        return 'empty-prompt' if self.keeps_references_on_caption_dropout else ''
+
+    def with_empty_captions(self, fn):
+        """To cache: also what the text encoder gives for each row's reference images without its caption
+        (utils/dataset.py picks it)."""
+        def both(captions, is_video, control_file=None):
+            result = fn(captions, is_video, control_file)
+            if (control_file is not None and self.keeps_references_on_caption_dropout
+                    and self.model_config.get('cache_text_embeddings', True)):
+                empty = fn([''] * len(captions), is_video, control_file)
+                result = {**result, **{f'empty_{key}': value for key, value in empty.items()}}
+            return result
+        return both
 
     def preview_decode(self, latents, vae):
         # The video VAE, without the audio one.

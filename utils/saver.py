@@ -247,11 +247,17 @@ def prune_all_checkpoint_kinds(config, save_root, step=None, epoch=None):
 
 
 last_checkpoint_time = None
-def need_to_checkpoint(config, epoch=None):
+def last_due(every, epochs):
+    """The last of these epochs that is a multiple of `every`, or None. epochs: a range of those a step has finished, which are
+    several when it takes more examples than the dataset has."""
+    return next((epoch for epoch in reversed(epochs) if every and epoch % every == 0), None)
+
+
+def need_to_checkpoint(config, epochs=None):
     global last_checkpoint_time
 
-    if epoch is not None:
-        if 'checkpoint_every_n_epochs' in config and epoch % config['checkpoint_every_n_epochs'] == 0:
+    if epochs is not None:
+        if last_due(config.get('checkpoint_every_n_epochs'), epochs) is not None:
             last_checkpoint_time = time.time()
             return True
         else:
@@ -554,10 +560,11 @@ class Saver:
                 self.save_checkpoint(step, examples)
                 checkpointed = True
             # The model before the checkpoint: resuming from that checkpoint never skips a save.
-            if 'save_every_n_epochs' in self.config and epoch % self.config['save_every_n_epochs'] == 0:
-                self.save_model(f'epoch{epoch}')
+            finished = range(epoch, self.train_dataloader.epoch)
+            if (due := last_due(self.config.get('save_every_n_epochs'), finished)) is not None:
+                self.save_model(f'epoch{due}')
                 saved = True
-            if need_to_checkpoint(self.config, epoch) and not checkpointed:
+            if need_to_checkpoint(self.config, finished) and not checkpointed:
                 self.save_checkpoint(step, examples)
                 checkpointed = True
             if checkpointed or saved:

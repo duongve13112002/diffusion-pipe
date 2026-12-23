@@ -1,5 +1,6 @@
 """The prompts of an [rl] run, off the training dataset: every row with its reference images and its dropped caption."""
 
+from utils.common import warn_ignored
 from utils.dataset import PipelineDataLoader
 from utils.text_encoding import CONTROL_FILE_KEY, IS_VIDEO_KEY, _batched
 
@@ -19,7 +20,11 @@ class PromptLoader(PipelineDataLoader):
         # Before the workers get their copy of it.
         dataset.set_for_rl()
         self._null = None
-        self._marked = None
+        self._epoch = 1
+        # The epoch the run is in while a rollout is made and trained on, which the prompts pulled for it may have ended.
+        self._held = None
+        # What a checkpoint holds instead of the place after the last prompt pulled.
+        self._marked = self._loaded = None
         super().__init__(dataset, model_engine, 1, model, **kwargs)
 
     def _pull_batches_from_dataloader(self):
@@ -32,30 +37,50 @@ class PromptLoader(PipelineDataLoader):
             name = batch.pop(NAME_KEY)[0]
             empty = {'caption': ['']}
             if self.text_encoding is not None:
-                asked = {'caption': [''], IS_VIDEO_KEY: [batch[IS_VIDEO_KEY][0] and keeps_references],
-                         CONTROL_FILE_KEY: [batch[CONTROL_FILE_KEY][0] if keeps_references else None]}
+                files_shown = batch[CONTROL_FILE_KEY][0] if keeps_references else None
                 batch = self.text_encoding(batch)
-                if keeps_references or self._null is None:
-                    self._null = self.text_encoding(asked)
-                empty.update(self._null)
+                if files_shown or self._null is None:
+                    asked = self.text_encoding({'caption': [''], IS_VIDEO_KEY: [False], CONTROL_FILE_KEY: [files_shown]})
+                    if not files_shown:
+                        self._null = asked
+                empty.update(asked if files_shown else self._null)
             elif null is not None:
                 empty.update({key: _batched([value]) for key, value in null.items()})
             if self.vae_encoding is not None:
                 batch = self.vae_encoding(batch)
+            batch = self.model.rl_row(batch)
+            if batch.get('mask') is not None:
+                warn_ignored('[rl] the masks of the dataset ignored: the images made have none.')
             batch['mask'] = None
             self.num_batches_pulled += 1
             yield {'batch': batch, 'null': {**batch, **empty}, 'size': size, 'references': files, 'name': name,
                    'edits': self.dataset.batch_kind(index) == 'reference'}
 
+    @property
+    def epoch(self):
+        return self._epoch if self._held is None else self._held
+
+    @epoch.setter
+    def epoch(self, value):
+        if self._held is None:
+            self._epoch = value
+
     def mark(self):
-        """A rollout starts: a checkpoint of a run that is stopped in the middle of it resumes from here."""
-        self._marked = super().state_dict()
+        """A rollout starts. Until release() a checkpoint resumes from here, with the same prompts."""
+        # Nothing is pulled ahead right after a load, which state_dict() would take for granted.
+        self._marked, self._loaded = self._loaded or super().state_dict(), None
 
-    def rewind(self):
-        """The rollout that has begun is given up: the state is the one from before it."""
-        self._rewound = self._marked
+    def hold(self):
+        """Its prompts are pulled. The epoch they may have ended goes on until release()."""
+        self._held = self._marked['epoch']
 
-    _rewound = None
+    def release(self):
+        """The last update of the rollout is about to be made."""
+        self._held = self._marked = None
 
     def state_dict(self):
-        return self._rewound or super().state_dict()
+        return self._marked or self._loaded or super().state_dict()
+
+    def load_state_dict(self, state_dict):
+        super().load_state_dict(state_dict)
+        self._loaded = dict(state_dict)

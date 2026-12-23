@@ -330,6 +330,9 @@ class WanPipeline(BasePipeline):
             settings.update(frames=33, shift=5.0)
         return settings
 
+    def rl_trained_levels(self):
+        return self.preview_trained_levels()
+
     def is_wan22_a14b(self):
         """Its two experts are in directories of their own; text to video tells itself from 2.1 by nothing else."""
         return self.original_model_config_path.parent.name in ('low_noise_model', 'high_noise_model')

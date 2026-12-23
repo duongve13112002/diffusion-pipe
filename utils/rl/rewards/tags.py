@@ -189,6 +189,7 @@ class TagReward(Reward):
         device = self.context.device
         rows = []
         for start in range(0, len(pictures), self.batch_size):
+            self.context.leave_on_sigterm()
             pixels = np.stack([square(picture, self.size) for picture in pictures[start:start + self.batch_size]])
             x = torch.from_numpy(pixels).to(device).permute(0, 3, 1, 2).float() / 255
             x = (x - self.mean.to(device)) / self.std.to(device)

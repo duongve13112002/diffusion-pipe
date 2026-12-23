@@ -7,9 +7,11 @@ steps train on them, through the same engine and with everything around it (EMA,
 The images are made by utils/rl/sampler.py on the first pipeline stage of each data-parallel replica, which has the other
 stages run the forwards with it (utils/preview.py StageForwards). Every replica has prompts of its own."""
 
+import collections
 import contextlib
 import math
 import time
+from concurrent import futures
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -18,7 +20,7 @@ import torch
 import torch.distributed as torch_dist
 from torch.nn import functional as F
 
-from utils import fp8_training
+from utils import fp8_training, stop_signal
 from utils.common import all_ok, empty_cuda_cache, is_main_process, torch_save_atomic, warn_ignored
 from utils.isolate_rng import isolate_rng
 from utils.preview import (Decoding, FailedElsewhere, Interrupted, Sample, StageForwards, Unsupported, _EmaWeights,
@@ -130,13 +132,27 @@ class RLRun(StageForwards, Decoding):
         self.needs_real_pixels = any(r.needs_real_images for r in self.rewards)
         width, height = default_size(dataset_config)
         self.settings = {edits: rollout_settings(model, table, edits) for edits in (False, True)}
-        if self.candor is not None and self.settings[False].get('guidance') is not None:
+        own_cfg = model.preview_settings(False)['cfg']
+        if own_cfg > 1 and getattr(model, 'cfg', 1) > 1 and table['cfg'] == 1:
+            print(f'WARNING: [rl] {model.name} trains the prediction that its [model] cfg = {own_cfg:g} guides, and the images are '
+                  f'made without that guidance: weaker ones than it makes in use. [rl] cfg = {own_cfg:g} puts it back, at twice '
+                  'the forwards.', flush=True)
+        # Released to be used without guidance, with a guidance embedding or not.
+        if self.candor is not None and own_cfg == 1:
             print(f'WARNING: [rl] {model.name} is guidance-distilled: it has hardly learned what an image without its prompt '
                   'looks like, so candor is a weak judge here. A vlm reward says more.', flush=True)
         steps = {}
         for edits, settings in self.settings.items():
             sample = Sample('', (), {**settings, 'width': width, 'height': height})
-            steps[edits] = len(model.preview_sigmas(sample))
+            model.rl_check(sample)
+            steps[edits] = len(self._steps_in_range([model.preview_quantile(sigma) for sigma in model.preview_sigmas(sample)]))
+        low, high = model.rl_trained_levels()
+        if low > 0 or high < 1:
+            print(f'WARNING: [rl] this run trains the noise levels {low} to {high} only ([model] min_t, max_t), {steps[False]} of '
+                  "the steps an image takes. The images go through all of them with this one model, so what it does outside its "
+                  'range is in the pictures and in their scores too.', flush=True)
+            if self.candor is not None:
+                self.candor.stay_within(low, high)
         kinds = [False] + [True] * bool(getattr(model, 'max_control_images', 0))
         self.steps = min(steps[kind] for kind in kinds)
         self.plan = plan(table, trained_levels(table, self.steps), replicas, micro_batch_size(micro_batch))
@@ -144,12 +160,29 @@ class RLRun(StageForwards, Decoding):
         # Rollouts the model was trained on; the warm-up of a reward is not one.
         self.trained = 0
         self.steps_since_refresh = 0
-        self.bandwidths = {}
+        # The usual distance between two images of a prompt in each view, as the first rollout measured it.
+        self.distances = {}
         self.old = self.launch = self.tap = None
+        # Whether the launch weights are not those of the [model] files, so that a checkpoint has to hold them.
+        self.keeps_launch = False
         self.prompts = []
         self.updates_left = 0
         self.scalars = {}
         self.warming_up = False
+
+    def _steps_in_range(self, quantiles):
+        """The steps of a schedule the run trains: all, but for a model that has only a part of the noise levels."""
+        low, high = self.model.rl_trained_levels()
+        if low <= 0 and high >= 1:
+            return list(range(len(quantiles)))
+        steps = [i for i, quantile in enumerate(quantiles) if low - 1e-6 <= quantile <= high + 1e-6]
+        if self.method == 'grpo' and steps and steps[-1] < len(quantiles) - 1:
+            # trained_levels() takes the last one off, which draws no noise. Here that is another.
+            steps.append(steps[-1] + 1)
+        if len(steps) < 1 + (self.method == 'grpo'):
+            raise ValueError(f'[rl] none of the {len(quantiles)} steps of an image lies between [model] min_t = {low} and max_t = '
+                             f'{high}: raise [rl] steps')
+        return steps
 
     def steps_per_epoch(self, prompts):
         """The optimizer steps one pass over a replica's prompts gives."""
@@ -309,22 +342,28 @@ class RLRun(StageForwards, Decoding):
 
     def _kept_steps(self, prompt):
         """The steps whose states are trained. grpo: neighbours in the noisier half, the same for every prompt."""
-        count, wanted = len(prompt.levels), self.plan.levels
         if self.method in FOLLOWED:
             return []
+        steps = self._steps_in_range(prompt.quantiles)
+        count, wanted = len(steps), self.plan.levels
         if self.method == 'grpo':
             places = max(count // 2, wanted) - wanted + 1
             start = int(torch.randint(places, (1,), generator=generator(self.table['seed'], 'window', self.rollout)))
-            return list(range(start, start + wanted))
+            return steps[start:start + wanted]
         if wanted >= count:
-            return list(range(count))
-        return sorted(torch.randperm(count, generator=generator(self.table['seed'], 'steps', prompt.number))[:wanted].tolist())
+            return steps
+        chosen = torch.randperm(count, generator=generator(self.table['seed'], 'steps', prompt.number))[:wanted]
+        return sorted(steps[i] for i in chosen)
 
     def _positions(self, prompt):
         """Where nft and spin add noise to finished images: one random point in each of as many equal parts of the schedule."""
-        end = len(prompt.levels) * (NFT_SHARE if self.method == 'nft' else 1.0)
+        steps = self._steps_in_range(prompt.quantiles)
+        first, last = steps[0], steps[-1]
+        # Beyond the last step of a range that ends early lie levels the run does not train.
+        length = last - first + (last == len(prompt.levels) - 1)
+        end = length * (NFT_SHARE if self.method == 'nft' else 1.0)
         draws = torch.rand(self.plan.levels, generator=generator(self.table['seed'], 'levels', prompt.number)).tolist()
-        return [(i + draw) / self.plan.levels * end for i, draw in enumerate(draws)]
+        return [first + (i + draw) / self.plan.levels * end for i, draw in enumerate(draws)]
 
     def _make(self, raw):
         """The images of every prompt, with all that has to be measured with the weights that made them."""
@@ -363,14 +402,16 @@ class RLRun(StageForwards, Decoding):
         images, real = [], []
         for prompt in prompts:
             wanted = self.needs_pixels or (samples_due and len(images) < self.plan.images * self.table['save_samples_prompts'])
-            images += [self._decode(x[None], prompt.sample) if wanted else None for x in prompt.images]
+            for x in prompt.images:
+                self.context.leave_on_sigterm()
+                images.append(self._decode(x[None], prompt.sample) if wanted else None)
             real.append(self._decode(prompt.real(), prompt.sample) if self.needs_real_pixels else None)
         self._put_vae_away()
         return images, real
 
     def _judge(self, prompts):
         """On the first stage: (one score per image of this replica, float32 [prompts, images], NaN where there is none; how
-        much each prompt's scores differ, from 0 to 1)."""
+        much each prompt's scores differ, from 0 to 1; the batch the rewards have seen)."""
         every = self.table['save_samples_every']
         samples_due = bool(every) and self.rollout % every == 0 and self.replica == 0
         batch, scores, error = None, [], None
@@ -390,7 +431,7 @@ class RLRun(StageForwards, Decoding):
                                      {'prompt_ids': [prompt.name for prompt in prompts]})
             except Exception as e:  # noqa: BLE001
                 error = e
-        all_ok(error)
+        self._agree(error)
         if self.first:
             try:
                 if self.candor is not None:
@@ -398,20 +439,34 @@ class RLRun(StageForwards, Decoding):
                 scores = self._scores(batch)
             except Exception as e:  # noqa: BLE001
                 error = e
-        all_ok(error)
+        self._agree(error)
         if not self.first:
-            return None
+            return None, None, None
         if self.rewards:
             total, differ = combine(scores, self.rewards, batch, self.context)
-            for reward in self.rewards:
-                # Raises on every replica or on none.
-                reward.learn(batch)
         else:
             total, differ = torch.zeros(len(batch)), torch.ones(len(prompts))
         self._note(batch, scores, total)
         if samples_due:
             self._save_samples(prompts, images, scores, total)
-        return total.reshape(len(prompts), -1), differ
+        return total.reshape(len(prompts), -1), differ, batch
+
+    @staticmethod
+    def _agree(error):
+        """Every rank leaves the rollout when one of them has failed or got SIGTERM."""
+        all_ok(None if isinstance(error, Interrupted) else error)
+        if stop_signal.requested():
+            raise Interrupted()
+
+    def _learn(self, batch):
+        """Rewards that are trained learn from the rollout. Last, when nothing can give the rollout up any more: it would be
+        made again and learned from twice."""
+        if not self.first:
+            return
+        for reward in self.rewards:
+            # Raises on every replica or on none.
+            reward.learn(batch)
+            self._found.update({f'rl/{reward.name}_{key}': float(value) for key, value in reward.metrics().items()})
 
     def _scores(self, batch):
         """[scores of every image] for each reward, those that wait for servers at the same time."""
@@ -420,21 +475,30 @@ class RLRun(StageForwards, Decoding):
             return torch.where(reward.chosen(batch), values, torch.full_like(values, float('nan')))
 
         remote = [reward for reward in self.rewards if reward.remote]
-        with ThreadPoolExecutor(max(len(remote), 1)) as threads:
+        threads = ThreadPoolExecutor(max(len(remote), 1))
+        try:
             waiting = {id(reward): threads.submit(score, reward) for reward in remote}
-            return [waiting[id(reward)].result() if reward.remote else score(reward) for reward in self.rewards]
+            scores = []
+            for reward in self.rewards:
+                self.context.leave_on_sigterm()
+                while reward.remote and not futures.wait([waiting[id(reward)]], timeout=1).done:
+                    self.context.leave_on_sigterm()
+                scores.append(waiting[id(reward)].result() if reward.remote else score(reward))
+            return scores
+        finally:
+            # After SIGTERM not even for the requests under way: the checkpoint comes first.
+            threads.shutdown(wait=not stop_signal.received(), cancel_futures=True)
 
     def _note(self, batch, scores, total):
         """What the rewards say about the rollout, for the log."""
         found = {}
         for reward, values in zip(self.rewards, scores):
-            found.update({f'rl/{reward.name}_{key}': float(value) for key, value in reward.metrics().items()})
             known = values[torch.isfinite(values)]
             if reward is not self.candor and len(known):
                 found[f'rl/{reward.name}_mean'] = float(known.mean())
         if self.rewards:
             found['rl/unscored'] = float((~torch.isfinite(total)).float().mean())
-        self._found = found
+        self._found.update(found)
 
     def _share_scalars(self, started):
         """The mean over the replicas of what each noted."""
@@ -450,6 +514,10 @@ class RLRun(StageForwards, Decoding):
     def _save_samples(self, prompts, images, scores, total):
         """The images of the first prompts, from the best score to the worst, to see what the rewards like."""
         folder = self.run_dir / 'rl_samples' / f'rollout{self.rollout:06d}'
+
+        def warn(error):
+            print(f'WARNING: the images of rollout {self.rollout} are not all saved: {type(error).__name__}: {error}', flush=True)
+
         lines, count = [], self.plan.images
         for p, prompt in enumerate(prompts[:self.table['save_samples_prompts']]):
             rows = range(p * count, (p + 1) * count)
@@ -467,10 +535,12 @@ class RLRun(StageForwards, Decoding):
                     for name, i in (('best', order[0]), ('worst', order[-1])):
                         write_frames(folder / f'{p:02d}_{name}', images[i], getattr(self.model, 'framerate', None) or 16)
             except Exception as error:  # noqa: BLE001
-                print(f'WARNING: the images of rollout {self.rollout} are not all saved: {type(error).__name__}: {error}',
-                      flush=True)
-        folder.mkdir(parents=True, exist_ok=True)
-        (folder / 'prompts.txt').write_text('\n'.join(lines) + '\n', encoding='utf-8', errors='surrogateescape')
+                warn(error)
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / 'prompts.txt').write_text('\n'.join(lines) + '\n', encoding='utf-8', errors='surrogateescape')
+        except OSError as error:
+            warn(error)
 
     def _log_picture(self, tag, picture, caption):
         if self.tb_writer is not None:
@@ -484,19 +554,23 @@ class RLRun(StageForwards, Decoding):
             prompt.views = {'latent': (prompt.images, None), 'pooled': pooled_view(prompt.images, prompt.denoiser(1).spatial)}
         self._no_features = None
         if self.tap is not None:
-            try:
-                for prompt in prompts:
+            for prompt in prompts:
+                try:
                     prompt.views['model'] = self.tap.of(prompt, self.table['seed'])
-            except Unsupported as error:
-                self._no_features = str(error)
+                except Unsupported as error:
+                    self._no_features = str(error)
 
     def _agree_on_features(self, prompts):
-        """A model whose image tokens are not found is compared by its latents, on every replica from then on."""
-        reasons = [reason for reason in _from_every_rank(self._no_features) if reason is not None]
-        if reasons:
+        """A prompt whose image tokens are not found (its size may be the reason) is compared by its latents. A model of which
+        the first rollout finds none is so from then on, on every replica."""
+        told = _from_every_rank((self._no_features, any('model' in prompt.views for prompt in prompts or ())))
+        reasons = [reason for reason, _ in told if reason is not None]
+        if not reasons:
+            return
+        if 'model' in self.distances or any(found for _, found in told):
+            warn_ignored(f"[rl] features = 'model' left out for some prompts, whose images are compared as latents: {reasons[0]}.")
+        else:
             self._without_features(reasons[0])
-            for prompt in prompts:
-                prompt.views.pop('model', None)
 
     def _without_features(self, reason):
         warn_ignored(f"[rl] features = 'model' ignored, the images are compared as latents: {reason}.")
@@ -505,13 +579,15 @@ class RLRun(StageForwards, Decoding):
     def _measure_bandwidths(self, prompts):
         """How far apart the images of a prompt are in each view; the first time decides the kernels' widths. A collective
         over the replicas."""
-        for name in prompts[0].views:
-            distances = [objectives.pair_distances(prompt.views[name][0]) for prompt in prompts]
+        for name in ('latent', 'pooled', *(['model'] if self.tap is not None else [])):
+            distances = [objectives.pair_distances(prompt.views[name][0]) for prompt in prompts if name in prompt.views]
             sums = torch.tensor([sum(float(d.median()) for d in distances),
                                  sum(float(d.std(unbiased=False) / d.mean().clamp(min=1e-12)) for d in distances),
                                  len(distances)], dtype=torch.float64)
             typical, spread, count = self.context.all_reduce(sums).tolist()
-            self.bandwidths.setdefault(name, self.table['bandwidth'] * typical / count)
+            if not count:
+                continue
+            self.distances.setdefault(name, typical / count)
             self._found[f'rl/distance_{name}'] = typical / count
             self._found[f'rl/distance_spread_{name}'] = spread / count
 
@@ -525,7 +601,9 @@ class RLRun(StageForwards, Decoding):
                 continue
             views = []
             for name, (features, back) in prompt.views.items():
-                width = max(self.bandwidths[name], 1e-6) if self.table['kernel'] == 'gaussian' else None
+                width = None
+                if self.table['kernel'] == 'gaussian':
+                    width = max(self.table['bandwidth'] * self.distances[name], 1e-6)
                 views.append(View(features, back, width, self.table['features_weight'] if name == 'model' else 1.0))
             direction, prompt.active = objectives.rdm_direction(prompt.images, values, views)
             prompt.direction = direction * size
@@ -542,10 +620,11 @@ class RLRun(StageForwards, Decoding):
         started = time.monotonic()
         self.loader.mark()
         raw = self._pull()
+        self.loader.hold()
         self._found = {}
         with self._sampling(self.old):
             prompts = self._phase(lambda: self._make(raw))
-        scores, differ = self._judge(prompts)
+        scores, differ, batch = self._judge(prompts)
         ready = [value for value in _from_every_rank(
             all(getattr(reward, 'ready', True) for reward in self.rewards) if self.first else None) if value is not None]
         if not all(ready):
@@ -553,8 +632,10 @@ class RLRun(StageForwards, Decoding):
             if is_main_process():
                 print(f'[rl] rollout {self.rollout}: images for a reward to learn from first, the model is not trained on them',
                       flush=True)
+            self._learn(batch)
             self._share_scalars(started)
             self.rollout += 1
+            self.loader.release()
             return
         if self.warming_up and is_main_process():
             print(f'[rl] rollout {self.rollout}: every reward is ready, the training starts', flush=True)
@@ -573,6 +654,7 @@ class RLRun(StageForwards, Decoding):
             for prompt, values in zip(prompts, scores):
                 prompt.scores = values
                 prompt.forget()
+        self._learn(batch)
         self.prompts = prompts if self.first else []
         self.updates_left = self.plan.updates
         self._share_scalars(started)
@@ -591,30 +673,33 @@ class RLRun(StageForwards, Decoding):
         """The micro batches of the next optimizer step, as get_micro_batches_for_step gives them, after a rollout when the
         last one is used up."""
         while not self.updates_left:
-            try:
-                self._roll()
-            except Interrupted:
-                self.loader.rewind()
-                raise
+            self._roll()
         update = self.plan.updates - self.updates_left
         self.updates_left -= 1
         items = self._items(update) if self.first else []
         if not self.updates_left:
             self.prompts = []
+            self.loader.release()
         if self.stages == 1:
             return self._micro_batches(items)
+        # All of them before the step: its own sends and receives go between the same GPUs. One at a time: each passes
+        # through the memory of both.
         grid = self.engine.grid
         if self.first:
-            with self._making_inputs():
-                labels = [self._label(*item) for item in items]
-            torch_dist.send_object_list([labels], dst=grid.stage_to_global(self.stages - 1), device=_object_device())
+            for item in items:
+                with self._making_inputs():
+                    label = self._label(*item)
+                torch_dist.send_object_list([label], dst=grid.stage_to_global(self.stages - 1), device=_object_device())
             return self._micro_batches(items)
         if not self.engine.is_last_stage():
             return None
-        box = [None]
-        torch_dist.recv_object_list(box, src=grid.stage_to_global(0), device=_object_device())
+        labels = collections.deque()
+        for _ in range(self.plan.accumulation):
+            box = [None]
+            torch_dist.recv_object_list(box, src=grid.stage_to_global(0), device=_object_device())
+            labels.append(box[0])
         # The last stage reads the labels only.
-        return [((torch.zeros(1),), label) for label in box[0]]
+        return (((torch.zeros(1),), labels.popleft()) for _ in range(len(labels)))
 
     def _items(self, update):
         """[(prompt, state, rows)] of an update, one per micro batch, in the same order on every replica: with [zero] stage = 3
@@ -642,13 +727,16 @@ class RLRun(StageForwards, Decoding):
 
     def _micro_batches(self, items):
         """One (features, label) after the other, when the engine asks: the features of a whole step hold the text of a
-        prompt hundreds of times."""
-        for prompt, state, rows in items:
+        prompt hundreds of times. What is used up is let go: the next rollout is made before this ends."""
+        items = collections.deque(items)
+        while items:
+            prompt, state, rows = items.popleft()
             with self._making_inputs():
                 with prompt.conditioning():
                     features = prompt.denoiser(len(rows)).features(state.x[rows], state.quantile, 'cond')
                 # The last stage reads the labels it was sent.
                 label = self._label(prompt, state, rows) if self.stages == 1 else (torch.zeros(1),)
+            del prompt, state, rows
             yield features, label
 
     def _label(self, prompt, state, rows):
@@ -702,8 +790,9 @@ class RLRun(StageForwards, Decoding):
         if self.replica == 0:
             stage = self.engine.grid.get_pipe_parallel_rank()
             state = {'rollout': self.rollout, 'trained': self.trained, 'steps_since_refresh': self.steps_since_refresh,
-                     'bandwidths': self.bandwidths, 'method': self.method,
+                     'distances': self.distances, 'method': self.method,
                      'old': self.old.shadow if self.old is not None else {},
+                     'launch': self.launch.shadow if self.keeps_launch else {},
                      'rewards': {reward.name: reward.state_dict() for reward in self.rewards} if self.first else {}}
             try:
                 Path(folder).mkdir(parents=True, exist_ok=True)
@@ -715,21 +804,36 @@ class RLRun(StageForwards, Decoding):
     def _load(self, folder):
         error = None
         try:
-            self._load_files(sorted(folder.glob('rl_stage_*.pt')))
+            files = sorted(folder.glob('rl_stage_*.pt'))
+            self._load_files(files)
         except Exception as e:  # noqa: BLE001
             error = e
         all_ok(error)
+        if not files and self.launch is not None:
+            # The rl run starts here, and what it holds on to is what it starts from.
+            self.launch.follow(0.0)
+            self.keeps_launch = True
 
     def _load_files(self, files):
         """Every rank reads every stage's file, so a run may resume with another split over the stages."""
         if not files:
-            warn_ignored('The checkpoint is not of an [rl] run: the rewards and the copy of the weights start afresh.')
+            warn_ignored('The checkpoint is not of an [rl] run: its weights are what this one starts from.')
             return
         states = [torch.load(path, map_location='cpu', weights_only=True, mmap=True) for path in files]
-        for name in ('rollout', 'trained', 'steps_since_refresh'):
-            setattr(self, name, states[0][name])
-        self.bandwidths = dict(states[0]['bandwidths'])
-        if self.old is not None and self.old.shadow:
+        self.rollout = states[0]['rollout']
+        self.distances = dict(states[0].get('distances', {}))
+        same_method = states[0]['method'] == self.method
+        if same_method:
+            self.trained, self.steps_since_refresh = states[0]['trained'], states[0]['steps_since_refresh']
+        else:
+            warn_ignored(f"The checkpoint is of method = '{states[0]['method']}': '{self.method}' starts from its weights as "
+                         'in a new run. The rollouts are counted on and the rewards keep what they learned.')
+        launch = {key: value for state in states for key, value in state.get('launch', {}).items()}
+        if launch and self.launch is not None:
+            self.keeps_launch = True
+            for key, value in self.launch.shadow.items():
+                value.copy_(launch[key])
+        if same_method and self.old is not None and self.old.shadow:
             shadows = {key: value for state in states for key, value in state['old'].items()}
             missing = [key for key, value in self.old.shadow.items()
                        if key not in shadows or shadows[key].shape != value.shape]

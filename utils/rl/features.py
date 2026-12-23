@@ -13,6 +13,7 @@ from utils import fp8_training
 from utils.preview import Unsupported
 from utils.rl.sampler import generator
 
+PADDED = 32
 # The tokens are averaged down to this many a side.
 GRID = 16
 
@@ -46,7 +47,9 @@ class ModelFeatures:
         blocks = [i for i, name in enumerate(names)
                   if i and names.count(name) > 1 and name in getattr(model, 'checkpointable_layers', [])]
         if layer is None:
-            layer = max(len(blocks) // 3, 1)
+            # Where another kind of block follows, the tokens are often arranged anew (the double and single blocks of FLUX).
+            alike = next((n for n, i in enumerate(blocks) if names[i] != names[blocks[0]]), len(blocks))
+            layer = min(max(len(blocks) // 3, 1), alike)
         if not blocks or layer > len(blocks):
             raise Unsupported(f'features_layer = {layer}, and the model has {len(blocks)} blocks')
         self.blocks = blocks
@@ -77,11 +80,13 @@ class ModelFeatures:
         height, width = shape[-2:]
         frames = shape[2] if len(shape) == 5 else 1
         count = int(positions.sum())
-        for patch in (1, 2, 4, 8, 16):
-            for depth in (1, 2, 4):
-                h, w, f = math.ceil(height / patch), math.ceil(width / patch), math.ceil(frames / depth)
-                if h * w * f == count:
-                    return index, positions, (f, h, w)
+        # Some models fill the image's tokens up to a multiple of PADDED, behind the image.
+        for unit in (1, PADDED):
+            for patch in (1, 2, 4, 8, 16):
+                for depth in (1, 2, 4):
+                    h, w, f = math.ceil(height / patch), math.ceil(width / patch), math.ceil(frames / depth)
+                    if count == math.ceil(h * w * f / unit) * unit:
+                        return index, positions & (positions.cumsum(0) <= h * w * f), (f, h, w)
         raise Unsupported(f'its {count} image tokens are no grid of the {height} x {width} latents')
 
     def _tokens(self, prompt, state, noise, quantile):
