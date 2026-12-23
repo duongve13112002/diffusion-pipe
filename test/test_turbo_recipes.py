@@ -182,10 +182,13 @@ def test_the_guidance_embedding_that_is_bypassed_is_off_in_comfyui_too(tmp_path,
 
 
 @pytest.mark.parametrize('built', [wan], indirect=True, ids=lambda f: f.__name__)
-@pytest.mark.parametrize('levels, own, split, place', [((0.875, 1), [1, 2], 2, 'first'), ((0, 0.875), [3, 4], 2, 'second')])
-def test_the_two_models_of_wan_share_the_steps(tmp_path, built, monkeypatch, levels, own, split, place):  # noqa: F811
+@pytest.mark.parametrize('levels, own, split, place, shift', [
+    ((0.9, 1), [1, 2], 2, 'first', 5.0), ((0, 0.9), [3, 4], 2, 'second', 5.0),
+    # At ComfyUI's own shift, too, no KSampler with all the steps.
+    ((0.9, 1), [1, 2], 2, 'first', 8.0)])
+def test_the_two_models_of_wan_share_the_steps(tmp_path, built, monkeypatch, levels, own, split, place, shift):  # noqa: F811
     monkeypatch.setattr(type(built[0]), 'rl_trained_levels', lambda self: levels)
-    recipe = trained(tmp_path, built, 'dmd', monkeypatch, shift=5.0).recipe_for_samplers()
+    recipe = trained(tmp_path, built, 'dmd', monkeypatch, shift=shift).recipe_for_samplers()
     assert recipe['trained_steps'] == own and len(recipe['sigmas']) == 4
     assert f'takes steps {own[0]} to {own[1]} of the 4: SplitSigmas at step {split}' in recipe['how']
     assert f'this model in the {place}' in recipe['how'] and 'ManualSigmas' in recipe['how']

@@ -703,6 +703,14 @@ def test_nan_from_the_model_says_where(tmp_path):
         run.next_step()
 
 
+def test_the_vae_is_told_whether_steps_with_nan_are_left_out(tmp_path):
+    for guarded in (False, True):
+        run = run_of(tmp_path, 'pfm')
+        run.engine.nonfinite_guard = object() if guarded else None
+        run.start(run.loader, tmp_path)
+        assert run.skips_nan == run.pictures.skips_nan == guarded
+
+
 @pytest.mark.parametrize('method', METHODS)
 def test_a_step_with_nan_is_left_to_the_step_guard(tmp_path, method):
     pipe = Toy()
