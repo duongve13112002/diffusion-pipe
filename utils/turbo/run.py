@@ -94,7 +94,8 @@ class TurboRun(Rollouts):
         model.turbo_check(table)
         self.settings = {edits: turbo_settings(model, table, edits) for edits in (False, True)}
         # The output layer of policy = 'gmflow'.
-        self.head = mixture.install(model, table) if uses_mixture(model, table) else None
+        self.head = mixture.install(model, table, (config.get('adapter') or {}).get('init_from_existing')) \
+            if uses_mixture(model, table) else None
         self.head_checked = False
         self.embedded_guidance = 'guidance' in self.settings[False]
         self.schedules = {}

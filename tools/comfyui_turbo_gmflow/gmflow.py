@@ -293,7 +293,8 @@ class _Layers(nn.Module):
         apply = F.conv2d if how else F.linear
         means, logweights = (apply(x, layer.weight, layer.bias, **how) for layer in (self.means, self.logweights))
         if len(self.logstds) == 1:
-            return means, logweights, self.logstds[0].bias.expand(len(x))
+            # Tokens [N, C] of one picture have no rows.
+            return means, logweights, self.logstds[0].bias.expand(len(x) if x.ndim > 2 else 1)
         inner, outer = self.logstds
         condition = condition.reshape(len(condition), -1, condition.shape[-1]).mean(1).to(inner.weight)
         hidden = F.silu(F.linear(condition, inner.weight, inner.bias))

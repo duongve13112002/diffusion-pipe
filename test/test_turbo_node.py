@@ -337,3 +337,43 @@ def test_comfyui_finds_the_node_in_a_copy_of_the_folder(tmp_path):
     finally:
         for key in [key for key in sys.modules if key.startswith(name)]:
             del sys.modules[key]
+
+
+def video_with_sound(name):
+    if name == 'ltx2':
+        from models.ltx2 import LTX2Pipeline as cls
+        return tiny.tiny_ltx2(), cls, 'LTXAV', KIND.FLUX, {'shift': 3.0}, 48, [(1, 16, 3, 4, 6), (1, 8, 5, 16)]
+    from models.minimax_h3 import MinimaxH3Pipeline as cls
+    settings = {'shift': 12.0, 'audio_shift': 3.0}
+    return tiny.tiny_minimax_pair()[1], cls, 'MiniMaxH3', KIND.FLOW_AV, settings, 40, [(1, 24, 2, 4, 6), (1, 32, 2, 5)]
+
+
+@pytest.mark.parametrize('name', ['ltx2', 'minimax_h3'])
+def test_a_video_with_sound(name, load, importable):  # noqa: F811
+    """The mixture is for the video. Both go the way of Euler where the mixture is one narrow component."""
+    torch.manual_seed(0)
+    network, cls, base, kind, sampling, width, shapes = video_with_sound(name)
+    config = types.SimpleNamespace(
+        unet_config={'disable_unet_model_creation': True}, latent_format=comfy.latent_formats.LatentFormat(), manual_cast_dtype=None,
+        sampling_settings=sampling, memory_usage_factor=1.0, optimizations={}, custom_operations=None)
+    model = getattr(comfy.model_base, base)(config, kind)
+    network.dtype = torch.float32
+    model.diffusion_model = network.eval().requires_grad_(False)
+    model = comfy.model_patcher.ModelPatcher(model, torch.device('cpu'), torch.device('cpu'))
+    settings = settings_of(cls, 3, 4, [0.97, 0.8, 0.5, 0.2], sampling['shift'])
+    head = new_head(network, settings, 0.0)
+    with torch.no_grad():
+        head.layers.logstds[-1].weight.zero_()
+        head.layers.logstds[-1].bias.fill_(-12.0)
+    patched, sampler, sigmas = load(model, head, settings)
+    noise, context = comfy.nested_tensor.NestedTensor([torch.randn(shape) for shape in shapes]), torch.randn(1, 7, width)
+
+    def made(model, sampler):
+        condition = [[context, {}]]
+        latent = comfy.nested_tensor.NestedTensor([torch.zeros(shape) for shape in shapes])
+        return comfy.sample.sample_custom(model, noise, 1.0, sampler, sigmas, condition, condition, latent, disable_pbar=True,
+                                          seed=0).unbind()
+    ours, euler = made(patched, sampler), made(model, comfy.samplers.sampler_object('euler'))
+    assert [tuple(x.shape) for x in ours] == shapes
+    for found, expected in zip(ours, euler):
+        assert (found - expected).abs().max() < 2e-3 * expected.abs().max()

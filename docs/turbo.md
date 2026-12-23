@@ -77,7 +77,8 @@ small `max_steps` on all.
 - Few-step models of 8 steps are clearly easier to get right than of 4. If 4 looks poor, try 8 before anything else.
 
 The three can follow each other: `piflow` or `pfm` first, then a short `dmd` from there for sharpness (`init_from_existing` for an
-adapter, with `[teacher]` naming the model to learn from, see [below](#another-model-as-the-teacher)). [`[rl]`](rl.md) comes before the
+adapter, with `[teacher]` naming the model to learn from, see [below](#another-model-as-the-teacher)). A `gmflow` run that starts from
+the adapter of another one takes its `turbo_head.safetensors` along, from the same folder; no other method can go on from a `gmflow` model. [`[rl]`](rl.md) comes before the
 distillation: its result is what the few-step model learns.
 
 ## The methods

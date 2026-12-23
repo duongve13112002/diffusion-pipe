@@ -12,11 +12,14 @@ Models supported: SDXL, Flux, LTX-Video, HunyuanVideo (t2v), Cosmos, Lumina Imag
 - Efficient multi-process, multi-GPU pre-caching of latents and text embeddings
 - Seemlessly supports both image and video models in a unified way
 - Easily add new models by implementing a single subclass
+- Reinforcement learning on the model's own images ([docs/rl.md](docs/rl.md)) and distillation into few-step models ([docs/turbo.md](docs/turbo.md)), for every model
 - Optional OPLoRA (orthogonal projection LoRA) to reduce catastrophic forgetting when training LoRAs
 
 ## Recent changes
 
 - 2026-12-23
+  - Few-step ("turbo") models for every model that trains through `train.py` (`[turbo] method = 'dmd'`, `'pfm'` or `'piflow'`): 4 steps without cfg by default, as a LoRA (or any other adapter) or a full fine-tune, for text to image, reference images and video, on one or many GPUs and nodes, with `[zero]`, `pipeline_stages`, `[fp8_training]`, previews, EMA and exact resuming. `piflow` with `policy = 'gmflow'` comes with a ComfyUI node (`tools/comfyui_turbo_gmflow`). `tools/turbo_smoke_test.py` tries all of them on your machine in a few minutes. See [Few-step models](docs/turbo.md). The `[turbo]` configs of Iris-3B, which have no `method`, work as before.
+  - Fixed: `[teacher] merge_adapters` of MOSS-Image was left out in a `[turbo]` run; `[zero] stage = 2` with bfloat16 took a step whose gradient had a NaN or inf in it, which spoils all weights (DeepSpeed looked for them only at stage 3); block swap copied the weight of a layer with an adapter twice; HunyuanImage-2.1 did not load with transformers 5; an adapter over several `pipeline_stages` could stop where a stage's inputs need no gradient; the default `shift` of `[preview]` and `[rl]` was wrong for LTX-Video, LTX-2, Chroma and Qwen-Image-2.
   - Reinforcement learning on the model's own images (`[rl]`): methods `rdm` (default), `art`, `nft`, `grpo` and `spin`; rewards `candor` and `adversarial`, which need no scores from outside, `vlm` (yes/no questions to a vision-language model on one or more OpenAI-compatible endpoints or on the training GPUs), `tags`, `hpsv3`, `http` and `custom`. For every model that trains through `train.py`, text to image and reference images, adapters and full fine-tunes. Tested on the CPU with a tiny model; not run on a GPU: `tools/rl_smoke_test.py` checks it on yours in a few minutes. See [docs/rl.md](docs/rl.md) and `examples/rl/`.
 - 2026-12-22
   - `[preview]`: pictures (or videos) from your own prompts and reference images while the model trains, from the EMA when there is one, for every model and every way to train. See [Previews while training](#previews-while-training).
@@ -526,7 +529,7 @@ use for is named in the log and ignored.
 - One sampler serves all models: Euler steps on the model's schedule (DDIM for SDXL). It is made for comparing the steps of a
   run. A model's own pipeline, with its own solver, can give somewhat better pictures from the same save.
 - `cache_latents`, `cache_text_embeddings`, adapters, full fine-tuning, block swap, pipeline stages, `[zero]` and several
-  nodes all work with it. Turbo configs do not use it: a Turbo LoRA has `sample_every` and `sample_prompts` in `[turbo]`.
+  nodes all work with it. Iris Turbo configs do not use it: a Turbo LoRA has `sample_every` and `sample_prompts` in `[turbo]`.
   A wrong path or setting stops the run before the caching starts, not after it.
 
 ### Which saves stay
@@ -840,7 +843,7 @@ caching_report_seconds = 60    # seconds between the per-rank lines; 0 turns the
 `caching_write_queue_mb` is how far the caching process may run ahead of the disk: raise it when a
 network volume writes in bursts (the bar shows long `saving` stretches although the average is
 low), lower it when RAM is short. It changes only when rows are written, never what is cached. A
-`[turbo]` config refuses both keys, as it refuses every key it does not use.
+`[turbo]` config of Iris-3B refuses both keys, as it refuses every key it does not use.
 
 ### Text embeddings: cached or on the fly
 

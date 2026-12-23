@@ -434,6 +434,31 @@ def mixed_run(tmp_path, pipe=None, **settings):
                   **{'components': 3, 'policy_dropout': 0.0, 'policy_substeps': 32, 'final_step_scale': 1.0, **settings}), pipe
 
 
+@pytest.mark.parametrize('named', ['folder', 'file'])
+def test_a_mixture_goes_on_from_the_one_beside_an_adapter(tmp_path, named, capsys):
+    run, _ = mixed_run(tmp_path)
+    step(run)
+    trained = {key: value.detach().clone() for key, value in run.head.tensors().items()}
+    folder = tmp_path / 'step1'
+    folder.mkdir()
+    adapter = folder / 'adapter_model.safetensors'
+    safetensors.torch.save_file({'x': torch.zeros(1)}, adapter)
+    start = {'seed': 0, 'components': 3}
+
+    def installed(**table):
+        return mixture.install(Toy(), {**start, **table}, str(folder if named == 'folder' else adapter)).tensors()
+    fresh = installed()
+    assert any(not torch.equal(fresh[key], trained[key]) for key in trained)
+    safetensors.torch.save_file(trained, folder / mixture.FILE, metadata={'turbo': json.dumps({'components': 3})})
+    found = installed()
+    assert found.keys() == trained.keys()
+    for key, p in found.items():
+        assert torch.equal(p, trained[key]) and p.requires_grad
+    assert 'goes on from' in capsys.readouterr().out
+    with pytest.raises(ValueError, match='it has 3 components for each pixel, this run 4'):
+        installed(components=4)
+
+
 def test_the_mixture_is_trained_toward_the_teacher_along_its_own_way(tmp_path):
     run, pipe = mixed_run(tmp_path, steps=2, states=2)
     net, head = pipe.net, run.head

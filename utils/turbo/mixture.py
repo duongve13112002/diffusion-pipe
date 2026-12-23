@@ -3,6 +3,7 @@ the training and the sampling with it. The policy itself is in tools/comfyui_tur
 
 import contextlib
 import json
+from pathlib import Path
 
 import torch
 
@@ -17,8 +18,9 @@ PREFIX = 'turbo_head.'
 FILE = 'turbo_head.safetensors'
 
 
-def install(model, table):
-    """Replace the model's output layer, before its pipeline layers are made."""
+def install(model, table, existing=None):
+    """Replace the model's output layer, before its pipeline layers are made. existing: [adapter] init_from_existing, whose
+    folder has the layer of the run before if that trained one."""
     root = getattr(model, model.teacher_denoiser_attrs[0])
     path, modulation = model.turbo_head
     original = resolve(root, path)
@@ -27,6 +29,8 @@ def install(model, table):
     head = MixtureHead(original, table['components'], model.turbo_head_pixels, modulation,
                        model.turbo_head_pixels_first)
     head.spread(generator=generator(table['seed'], 'components'))
+    if existing and (file := (Path(existing) if Path(existing).is_dir() else Path(existing).parent) / FILE).is_file():
+        take_existing(head, file)
     head.to(original.weight.device)
     for p in original.parameters():
         p.requires_grad_(False)
@@ -40,6 +44,21 @@ def install(model, table):
         print(f'[turbo] the output layer {path} now gives {table["components"]} components for each pixel of the latents: '
               f'{count / 1e6:.1f} M weights that are trained along')
     return head
+
+
+def take_existing(head, file):
+    import safetensors.torch
+    state, own = safetensors.torch.load_file(file), head.tensors()
+    if {key: value.shape for key, value in state.items()} != {key: p.shape for key, p in own.items()}:
+        with safetensors.safe_open(file, 'pt') as f:
+            count = json.loads((f.metadata() or {}).get('turbo', '{}')).get('components')
+        raise ValueError(f'[turbo] {file} does not fit: it has {count} components for each pixel, this run {head.components} '
+                         '([turbo] components), or it is of another model')
+    with torch.no_grad():
+        for key, value in state.items():
+            own[key].copy_(value)
+    if is_main_process():
+        print(f'[turbo] the output layer goes on from {file}')
 
 
 def wrap(head, layers):

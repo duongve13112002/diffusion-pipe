@@ -4,6 +4,7 @@ import torch
 from tqdm.auto import trange
 
 import comfy.samplers
+import comfy.utils
 import folder_paths
 from safetensors import safe_open
 
@@ -90,6 +91,11 @@ def make_sampler(settings, schedule, temperature):
         if head is None:
             raise ValueError('Turbo GMFlow: connect the MODEL output of the node to the guider, not the model it was given')
         x = x.float()
+        # A model of videos with sound has both in one tensor, the video first. The sound takes the steps of Euler.
+        shapes = getattr(base, 'latent_shapes', None) or []
+
+        def streams(packed):
+            return comfy.utils.unpack_latents(packed, shapes) if len(shapes) > 1 else [packed]
         scales = [_scales(sampling, sigma, x) for sigma in sigmas]
         shares = [b / (a + b) for a, b in scales]
         positions = [schedule.position(share) for share in shares]
@@ -102,19 +108,24 @@ def make_sampler(settings, schedule, temperature):
             head.last = None
             denoised = model(x, sigma * x.new_ones(len(x)), **(extra_args or {}))
             raw, head.last = head.last, None
-            if raw is None or raw.shape[0] != x.shape[0] or raw.shape[2:] != x.shape[1:]:
+            pixels, *others = streams(x)
+            if raw is None or raw.shape[0] != pixels.shape[0] or raw.shape[2:] != pixels.shape[1:]:
                 raise ValueError('Turbo GMFlow needs one forward for each step: cfg 1 and one conditioning, without areas, masks '
                                  'or a second model')
             raw = raw.to(x.device)
             a, b = scales[step]
-            policy = mixture_of(raw, components, lambda y: y, lambda y: sampling.calculate_denoised(sigma, y, x), x / (a + b),
-                                shares[step], fold)
+            policy = mixture_of(raw, components, lambda y: y, lambda y: sampling.calculate_denoised(sigma, y, pixels),
+                                pixels / (a + b), shares[step], fold)
             if step + 1 < steps:
                 policy = policy.cooled(heat)
             z = policy.follow(policy.z, substeps(*positions[step:step + 2], schedule.share, settings['policy_substeps']))
             if callback is not None:
                 callback({'x': x, 'i': step, 'sigma': sigma, 'sigma_hat': sigma, 'denoised': denoised})
-            x = unfolded(z, fold, back=True) * sum(scales[step + 1])
+            following = unfolded(z, fold, back=True) * sum(scales[step + 1])
+            if others:
+                others = [y + (y - clean) / sigma * (sigmas[step + 1] - sigma) for y, clean in zip(others, streams(denoised)[1:])]
+                following, _ = comfy.utils.pack_latents([following, *others])
+            x = following
         return x
     return comfy.samplers.KSAMPLER(sample)
 
