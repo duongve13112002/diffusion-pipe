@@ -4,6 +4,7 @@ Encode MOSS-Image Edit node, the dataset (cached and on the fly), the noisy batc
 import json
 import math
 import types
+import zlib
 
 import numpy as np
 import pytest
@@ -170,7 +171,7 @@ def make_data(root, count=2):
         for name, size in (('plain', (64, 64)), ('edit', (64, 64)), ('ref1', (200, 100)), ('ref2', (50, 90))):
             if name == 'ref2' and i == 1:
                 continue
-            write_image(root / name / f'{i}.png', size, seed=hash((name, i)) % 1000)
+            write_image(root / name / f'{i}.png', size, seed=zlib.crc32(f'{name}{i}'.encode()) % 1000)
         for name in ('plain', 'edit'):
             (root / name / f'{i}.txt').write_text(f'{name} number {i}')
 

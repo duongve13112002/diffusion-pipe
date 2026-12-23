@@ -7,7 +7,6 @@ steps train on them, through the same engine and with everything around it (EMA,
 The images are made by utils/rl/sampler.py on the first pipeline stage of each data-parallel replica, which has the other
 stages run the forwards with it (utils/preview.py StageForwards). Every replica has prompts of its own."""
 
-import collections
 import contextlib
 import math
 import time
@@ -20,16 +19,15 @@ import torch
 import torch.distributed as torch_dist
 from torch.nn import functional as F
 
-from utils import fp8_training, stop_signal
-from utils.common import all_ok, empty_cuda_cache, is_main_process, torch_save_atomic, warn_ignored
-from utils.isolate_rng import isolate_rng
-from utils.preview import (Decoding, FailedElsewhere, Interrupted, Sample, StageForwards, Unsupported, _EmaWeights,
-                           _from_every_rank, _object_device, default_size, sampling_noise_levels, write_frames)
+from utils import stop_signal
+from utils.common import all_ok, is_main_process, torch_save_atomic, warn_ignored
+from utils.preview import Interrupted, Sample, Unsupported, _from_every_rank, _object_device, default_size, write_frames
 from utils.rl import objectives
 from utils.rl.config import micro_batch_size, plan, rollout_settings, trained_levels
 from utils.rl.objectives import View
 from utils.rl.rewards import RolloutBatch, RunContext, combine, reward_class
 from utils.rl.sampler import PromptImages, generator
+from utils.rollout import Rollouts, WeightCopy
 
 # nft adds its noise at levels from the noisier part of the schedule.
 NFT_SHARE = 0.6
@@ -37,52 +35,6 @@ NFT_SHARE = 0.6
 POOLED = 8
 # The methods whose images are made by a copy of the weights that follows them.
 FOLLOWED = ('nft', 'spin')
-
-
-class WeightCopy:
-    """A copy of the trained weights that can take their place for a while. Data-parallel rank 0 of each pipeline stage holds
-    it, on the CPU, and hands it to the others when it is needed."""
-
-    def __init__(self, engine, pipeline_model, is_adapter, dtype=None):
-        self.is_adapter = is_adapter
-        self.dtype = dtype
-        self.shadow = {}
-        self.swap = _EmaWeights(self, pipeline_model, engine)
-        self.follow(0.0)
-
-    def wait(self):
-        """Its updates are done when follow() returns."""
-
-    @torch.no_grad()
-    def follow(self, decay):
-        """copy = decay * copy + (1 - decay) * weights."""
-        from utils.zero_engine import gathered
-        error = None
-        for key, p in self.swap.params.items():
-            with gathered([p]) if self.swap.partitioned else contextlib.nullcontext():
-                if not self.swap.holds or error is not None:
-                    continue
-                try:
-                    value = p.detach().to('cpu', self.dtype or p.dtype, copy=True)
-                    self.shadow[key] = value if decay == 0 else self.shadow[key].lerp_(value, 1 - decay)
-                except Exception as e:  # noqa: BLE001
-                    error = e
-        all_ok(error)
-
-    def num_bytes(self):
-        return sum(t.numel() * t.element_size() for t in self.shadow.values())
-
-    @contextlib.contextmanager
-    def in_place(self):
-        """The copy in the place of the weights inside, and the very same weights as before afterwards."""
-        self.swap.put()
-        try:
-            yield
-        except Interrupted:
-            self.swap.restore()
-            raise
-        # Any other error ends the run, and the other GPUs may not get here: restore() waits for them.
-        self.swap.restore()
 
 
 def pooled_view(images, spatial):
@@ -113,7 +65,7 @@ def _tensor(picture):
     return None if picture is None else torch.from_numpy(np.ascontiguousarray(picture))
 
 
-class RLRun(StageForwards, Decoding):
+class RLRun(Rollouts):
     """Every public method is a collective."""
 
     def __init__(self, config, model, dataset_config, replicas, micro_batch, vae=None):
@@ -264,73 +216,6 @@ class RLRun(StageForwards, Decoding):
               + (', '.join(f'{r.name} (weight {r.weight:g})' for r in self.rewards) or 'none') + '.')
         if table['cfg'] != 1:
             print('[rl] cfg is on for the images; the training moves the prediction with the prompt alone.')
-
-    # A phase: forwards on every rank.
-
-    def _branch(self, branch, step, fresh):
-        return self.model.rl_branch(branch, step, fresh)
-
-    def _forward(self, features, *command):
-        with fp8_training.step_scope(training=False):
-            return super()._forward(features, *command)
-
-    def _one(self, features, branch, step, fresh):
-        """One forward, on the first stage."""
-        self._in_forward = True
-        if self.together:
-            self._last = features, branch, step, fresh
-        prediction = self._run(features, branch, step, fresh)
-        self._in_forward = False
-        return prediction
-
-    def _phase(self, work):
-        """work() on the first stage of every replica, with the other stages running its forwards. Returns when every rank is
-        done; an error on one is raised on all."""
-        self._in_forward, self._last = False, None
-        result, error = None, None
-        try:
-            if self.first:
-                result = work()
-                self._command(None)
-            else:
-                self._follow()
-        except (Interrupted, FailedElsewhere) as stopped:
-            if isinstance(stopped, Interrupted):
-                raise
-        except Exception as e:  # noqa: BLE001
-            if not self.first or (self._in_forward and (self.together or self.stages > 1)):
-                # The other GPUs are in the middle of the same forward: nothing brings them back.
-                raise
-            error = e
-            self._command(None)
-        while True:
-            stop, busy, failed = self._tick(False, failed=error is not None)
-            if stop:
-                raise Interrupted()
-            if not busy:
-                break
-            if self.together and not failed:
-                # The others gather each layer's weights from this GPU too, so it has to run the forward with them.
-                self._forward(*self._last)
-        all_ok(error)
-        return result
-
-    @contextlib.contextmanager
-    def _sampling(self, weights=None):
-        """Forwards outside a training step, with these weights (None: the model's). Nothing in here changes the training."""
-        module = self.engine.module
-        was_training = module.training
-        empty_cuda_cache()
-        self.model.prepare_block_swap_inference(disable_block_swap=self.disable_block_swap)
-        try:
-            with torch.no_grad(), isolate_rng(), sampling_noise_levels(self.model):
-                module.eval()
-                with weights.in_place() if weights is not None else contextlib.nullcontext():
-                    yield
-        finally:
-            module.train(was_training)
-            empty_cuda_cache()
-            self.model.prepare_block_swap_training()
 
     # A rollout.
 
@@ -680,26 +565,7 @@ class RLRun(StageForwards, Decoding):
         if not self.updates_left:
             self.prompts = []
             self.loader.release()
-        if self.stages == 1:
-            return self._micro_batches(items)
-        # All of them before the step: its own sends and receives go between the same GPUs. One at a time: each passes
-        # through the memory of both.
-        grid = self.engine.grid
-        if self.first:
-            for item in items:
-                with self._making_inputs():
-                    label = self._label(*item)
-                torch_dist.send_object_list([label], dst=grid.stage_to_global(self.stages - 1), device=_object_device())
-            return self._micro_batches(items)
-        if not self.engine.is_last_stage():
-            return None
-        labels = collections.deque()
-        for _ in range(self.plan.accumulation):
-            box = [None]
-            torch_dist.recv_object_list(box, src=grid.stage_to_global(0), device=_object_device())
-            labels.append(box[0])
-        # The last stage reads the labels only.
-        return (((torch.zeros(1),), labels.popleft()) for _ in range(len(labels)))
+        return self._hand_out(items, self.plan.accumulation)
 
     def _items(self, update):
         """[(prompt, state, rows)] of an update, one per micro batch, in the same order on every replica: with [zero] stage = 3
@@ -720,24 +586,9 @@ class RLRun(StageForwards, Decoding):
         assert len(items) == self.plan.accumulation, (len(items), self.plan)
         return items
 
-    @contextlib.contextmanager
-    def _making_inputs(self):
-        with torch.no_grad(), isolate_rng(), sampling_noise_levels(self.model):
-            yield
-
-    def _micro_batches(self, items):
-        """One (features, label) after the other, when the engine asks: the features of a whole step hold the text of a
-        prompt hundreds of times. What is used up is let go: the next rollout is made before this ends."""
-        items = collections.deque(items)
-        while items:
-            prompt, state, rows = items.popleft()
-            with self._making_inputs():
-                with prompt.conditioning():
-                    features = prompt.denoiser(len(rows)).features(state.x[rows], state.quantile, 'cond')
-                # The last stage reads the labels it was sent.
-                label = self._label(prompt, state, rows) if self.stages == 1 else (torch.zeros(1),)
-            del prompt, state, rows
-            yield features, label
+    def _features(self, prompt, state, rows):
+        with prompt.conditioning():
+            return prompt.denoiser(len(rows)).features(state.x[rows], state.quantile, 'cond')
 
     def _label(self, prompt, state, rows):
         """What the loss needs for these rows of a state."""

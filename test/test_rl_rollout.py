@@ -86,7 +86,7 @@ class Loader:
 def one_process(monkeypatch):
     monkeypatch.setattr(rl_run, 'is_main_process', lambda: True)
     # Its garbage collection takes most of the time of so small a run.
-    monkeypatch.setattr(rl_run, 'empty_cuda_cache', lambda: None)
+    monkeypatch.setattr('utils.rollout.empty_cuda_cache', lambda: None)
     monkeypatch.setattr('utils.preview.empty_cuda_cache', lambda: None)
 
 
