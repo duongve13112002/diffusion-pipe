@@ -650,7 +650,8 @@ class VLMJudge(Reward):
             why = 'endpoints' if served else 'path'
             warn_ignored(f'{name}: {", ".join(unused)} do not apply here and are ignored (the judge is given by {why}; '
                          "max_questions is for questions = 'auto'; reference_questions is for prompts with references)")
-        self.judge = (_Served if served else _Local)(table, name)
+        self.remote = served
+        self.judge = (_Served if served else _Local)(table, self.name)
         self._metrics = {}
 
     @staticmethod

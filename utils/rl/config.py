@@ -283,9 +283,12 @@ def apply_rl_config_defaults(config):
 
     names = _choose_rewards(table)
     table['reward_tables'] = _reward_tables(table, names)
+    used = []
     # Made once here, so that a value that makes no sense stops the run before the caching.
     for kind, name, settings in table['reward_tables']:
-        reward_class(kind)(settings, name)
+        used.append(reward_class(kind)(settings, name).name)
+    if twice := sorted({name for name in used if used.count(name) > 1}):
+        raise ValueError(f'[rl] two rewards are called {", ".join(twice)}: give each a name of its own')
     table['rewards'] = names
     for name in REWARD_NAMES:
         table.pop(name, None)

@@ -37,9 +37,7 @@ def spread_frames(frames, count):
 
 def wanted(reward, batch):
     """The numbers of the images `applies_to` lets a reward score."""
-    if reward.applies_to == 'all':
-        return list(range(len(batch)))
-    return [i for i, references in enumerate(batch.references) if bool(references) == (reward.applies_to == 'reference')]
+    return reward.chosen(batch).nonzero().flatten().tolist()
 
 
 def whole_number(name, key, value, least):
@@ -71,7 +69,6 @@ class HTTPReward(Reward):
     """Asks one or more copies of a reward server. An image the server could not score is NaN."""
 
     defaults = {
-        'name': '',
         'endpoints': [],
         'batch_size': 8,
         'max_side': 1024,
@@ -84,13 +81,12 @@ class HTTPReward(Reward):
         'std_floor': 0.1,
     }
     std_floor = 0.1
+    remote = True
 
     def __init__(self, table, name):
         table = {**self.defaults, **table}
-        if not isinstance(table['name'], str):
-            raise ValueError(f'{name}: name must be a text, got {table["name"]!r}')
         self.kind = name
-        super().__init__(table, table['name'] or name)
+        super().__init__(table, name)
         name = self.name
         endpoints = table['endpoints']
         endpoints = [endpoints] if isinstance(endpoints, str) else endpoints

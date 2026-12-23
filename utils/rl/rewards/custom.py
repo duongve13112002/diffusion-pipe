@@ -51,13 +51,11 @@ class CustomReward(Reward):
     references: for each image, the list of its uint8 [H, W, 3] reference pictures. A class is made once, before the first
     rollout, with its options, and then called with the three lists: the place to load a model."""
 
-    defaults = {'name': '', 'function': '', 'options': {}, 'std_floor': 1e-4}
+    defaults = {'function': '', 'options': {}, 'std_floor': 1e-4}
 
     def __init__(self, table, name):
         table = {**self.defaults, **table}
-        if not isinstance(table['name'], str):
-            raise ValueError(f'{name}: name must be a text, got {table["name"]!r}')
-        super().__init__(table, table['name'] or name)
+        super().__init__(table, name)
         name = self.name
         split_function(name, table['function'])
         if not isinstance(table['options'], dict):

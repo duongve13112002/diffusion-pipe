@@ -10,7 +10,8 @@ from utils.common import warn_ignored
 
 APPLIES_TO = ('all', 'reference', 'no_reference')
 # Keys every reward's table takes.
-COMMON_DEFAULTS = {'weight': 1.0, 'applies_to': 'all'}
+# name: in the log and in messages; empty for the table's own.
+COMMON_DEFAULTS = {'name': '', 'weight': 1.0, 'applies_to': 'all'}
 
 
 @dataclasses.dataclass
@@ -73,12 +74,17 @@ class Reward:
     std_floor = 1e-4
     # Whether it compares with the dataset's pictures.
     needs_real_images = False
+    # Whether score() mostly waits for other machines: such rewards score at the same time.
+    remote = False
 
     def __init__(self, table, name):
         """table: the reward's settings with every default filled in (config.py has checked the names). Raises ValueError
         for a value that makes no sense. Loads nothing: this runs before the model is loaded, on every rank."""
         self.table = table
-        self.name = name
+        own = table.get('name', '')
+        if not isinstance(own, str):
+            raise ValueError(f'{name}: name must be a string, got {own!r}')
+        self.name = name = own or name
         self.weight = float(table['weight'])
         self.applies_to = table['applies_to']
         self.std_floor = float(table.get('std_floor', self.std_floor))
@@ -86,6 +92,15 @@ class Reward:
             raise ValueError(f'{name}: weight must be a number of at least 0, got {table["weight"]!r}')
         if self.applies_to not in APPLIES_TO:
             raise ValueError(f'{name}: applies_to must be one of {", ".join(APPLIES_TO)}, got {self.applies_to!r}')
+        if not math.isfinite(self.std_floor) or self.std_floor <= 0:
+            raise ValueError(f'{name}: std_floor must be a number above 0, got {self.std_floor!r}')
+
+    def chosen(self, batch):
+        """bool [len(batch)]: the images of the prompts applies_to names."""
+        if self.applies_to == 'all':
+            return torch.ones(len(batch), dtype=torch.bool)
+        return torch.tensor([bool(references) == (self.applies_to == 'reference') for references in batch.references],
+                            dtype=torch.bool)
 
     def prepare(self, context):
         """Load what it needs and test it (contact each server once), before the first rollout. On the first stage of every

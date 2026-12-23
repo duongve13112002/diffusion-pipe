@@ -10,6 +10,7 @@ stages run the forwards with it (utils/preview.py StageForwards). Every replica 
 import contextlib
 import math
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -388,7 +389,7 @@ class RLRun(StageForwards, Decoding):
             try:
                 if self.candor is not None:
                     batch.extra['candor'] = self.candor.finish(torch.cat([p.candor for p in prompts]), self.context)
-                scores = [reward.score(batch).detach().float().cpu() for reward in self.rewards]
+                scores = self._scores(batch)
             except Exception as e:  # noqa: BLE001
                 error = e
         all_ok(error)
@@ -404,6 +405,17 @@ class RLRun(StageForwards, Decoding):
         if samples_due:
             self._save_samples(prompts, images, scores, total)
         return total.reshape(len(prompts), -1)
+
+    def _scores(self, batch):
+        """[scores of every image] for each reward, those that wait for servers at the same time."""
+        def score(reward):
+            values = reward.score(batch).detach().float().cpu()
+            return torch.where(reward.chosen(batch), values, torch.full_like(values, float('nan')))
+
+        remote = [reward for reward in self.rewards if reward.remote]
+        with ThreadPoolExecutor(max(len(remote), 1)) as threads:
+            waiting = {id(reward): threads.submit(score, reward) for reward in remote}
+            return [waiting[id(reward)].result() if reward.remote else score(reward) for reward in self.rewards]
 
     def _note(self, batch, scores, total):
         """What the rewards say about the rollout, for the log."""
@@ -586,8 +598,9 @@ class RLRun(StageForwards, Decoding):
             return self._micro_batches(items)
         grid = self.engine.grid
         if self.first:
-            torch_dist.send_object_list([[self._label(*item) for item in items]], dst=grid.stage_to_global(self.stages - 1),
-                                        device=_object_device())
+            with self._making_inputs():
+                labels = [self._label(*item) for item in items]
+            torch_dist.send_object_list([labels], dst=grid.stage_to_global(self.stages - 1), device=_object_device())
             return self._micro_batches(items)
         if not self.engine.is_last_stage():
             return None
@@ -615,14 +628,21 @@ class RLRun(StageForwards, Decoding):
         assert len(items) == self.plan.accumulation, (len(items), self.plan)
         return items
 
+    @contextlib.contextmanager
+    def _making_inputs(self):
+        with torch.no_grad(), isolate_rng(), sampling_noise_levels(self.model):
+            yield
+
     def _micro_batches(self, items):
         """One (features, label) after the other, when the engine asks: the features of a whole step hold the text of a
         prompt hundreds of times."""
         for prompt, state, rows in items:
-            with torch.no_grad(), isolate_rng(), sampling_noise_levels(self.model), prompt.conditioning():
-                features = prompt.denoiser(len(rows)).features(state.x[rows], state.quantile, 'cond')
-            # The last stage reads the labels it was sent.
-            yield features, self._label(prompt, state, rows) if self.stages == 1 else (torch.zeros(1),)
+            with self._making_inputs():
+                with prompt.conditioning():
+                    features = prompt.denoiser(len(rows)).features(state.x[rows], state.quantile, 'cond')
+                # The last stage reads the labels it was sent.
+                label = self._label(prompt, state, rows) if self.stages == 1 else (torch.zeros(1),)
+            yield features, label
 
     def _label(self, prompt, state, rows):
         """What the loss needs for these rows of a state."""
