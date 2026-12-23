@@ -154,6 +154,8 @@ def bypass_flux_guidance(transformer):
 class FluxPipeline(BasePipeline):
     # Unique name, used to make the cache_dir path.
     name = 'flux'
+    turbo_head = ('proj_out', 'norm_out.linear')
+    turbo_head_comfy = ('final_layer.linear', 'final_layer.adaLN_modulation.1')
     preview_defaults = {'cfg': 1.0, 'guidance': 3.5, 'shift': 3.16}
     preview_unused = ()
 

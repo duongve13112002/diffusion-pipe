@@ -339,8 +339,8 @@ def step_quantiles(model, sample, denoiser):
         return [model.preview_quantile(sigma) for sigma in model.preview_sigmas(sample)]
     if sample.settings.get('sigmas'):
         return [quantile_at_share(denoiser, share) for share in sample['sigmas']]
-    if 'shift' in sample.settings and sample['shift'] is None:
-        sample.settings['shift'] = model.turbo_shift(sample)
+    from utils.turbo.schedule import shift_of
+    shift_of(model, sample)
     return [model.preview_quantile(sigma) for sigma in model.turbo_sigmas(sample)]
 
 
@@ -884,6 +884,7 @@ class Previews(StageForwards, Decoding):
         weights, not the random state."""
         if not self.enabled:
             return True
+        from utils.turbo.mixture import mode as mixture_mode
         started = time.monotonic()
         errors, latents = {}, {}
         kinds = {'ema': ['ema'], 'model': ['model'], 'both': ['model', 'ema']}[self.table['weights']]
@@ -896,7 +897,8 @@ class Previews(StageForwards, Decoding):
         self.model.prepare_block_swap_inference(disable_block_swap=self.disable_block_swap)
         complete = True
         try:
-            with torch.no_grad(), isolate_rng(), fp8_training.disabled(), sampling_noise_levels(self.model):
+            with torch.no_grad(), isolate_rng(), fp8_training.disabled(), sampling_noise_levels(self.model), \
+                    mixture_mode(self.model, 'mixture'):
                 module.eval()
                 for kind in kinds:
                     failed = {}

@@ -18,6 +18,9 @@ KEEP_IN_HIGH_PRECISION = ['register_tokens', 'pos_embed', 'context_embedder', 't
 
 class AuraFlowPipeline(BasePipeline):
     name = 'auraflow'
+    turbo_head = ('proj_out', 'norm_out.linear')
+    turbo_head_comfy = ('final_linear', 'modF.1')
+    turbo_head_pixels_first = True
     preview_defaults = {'cfg': 3.5, 'shift': 1.73}
     vae_config_keys = ('vae_path',)
     checkpointable_layers = ['DoubleTransformerLayer', 'SingleTransformerLayer']

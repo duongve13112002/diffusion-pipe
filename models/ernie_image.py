@@ -50,6 +50,8 @@ def pad_captions_on_the_right(te):
 
 class ErnieImagePipeline(ComfyPipeline):
     name = 'ernie_image'
+    turbo_head = ('final_linear', 'final_norm.linear')
+    turbo_head_unfold = 2
     official_max_text_tokens = 2048
     checkpointable_layers = ['InitialLayer', 'TransformerLayer']
     adapter_target_modules = ['ErnieImageSharedAdaLNBlock']

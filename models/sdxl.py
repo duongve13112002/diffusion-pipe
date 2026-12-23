@@ -366,6 +366,9 @@ class SDXLPipeline(BasePipeline):
     merge_adapter_is_a_file = True
     # Unique name, used to make the cache_dir path.
     name = 'sdxl'
+    turbo_head = ('unet.conv_out', None)
+    turbo_head_comfy = ('out.2', None)
+    turbo_head_pixels = 1
     preview_defaults = {'cfg': 6.0}
     preview_unused = ('guidance', 'shift')
     # The first layer encodes the captions with the pipeline's own (trainable) text encoders, so a teacher copies

@@ -385,7 +385,7 @@ class Saver:
                 self._raise_read_error()
                 if dp_id == 0:
                     if 'save_dtype' in self.config:
-                        convert_state_dict_dtype(partial_state_dict, self.config['save_dtype'], getattr(self.model, 'save_float32_prefixes', ()))
+                        convert_state_dict_dtype(partial_state_dict, self.config['save_dtype'], (*getattr(self.model, 'save_float32_prefixes', ()), *getattr(self.maker, 'save_float32_prefixes', ())))
                     torch_save_atomic(partial_state_dict, tmp_dir / f'state_dict_{stage_id}.bin')
             except Exception as e:
                 error = e
@@ -398,7 +398,10 @@ class Saver:
                 for path in stage_files(tmp_dir, self.model_engine.num_stages):
                     state_dict.update(torch.load(path, weights_only=True, map_location='cpu'))
                 shutil.rmtree(tmp_dir)
+                finish = self.maker.saving(state_dict) if hasattr(self.maker, 'saving') else None
                 write(staging, state_dict)
+                if finish is not None:
+                    finish(staging)
                 shutil.copy(self.args.config, staging)
                 publish_dir(staging, save_dir)
             except Exception as e:

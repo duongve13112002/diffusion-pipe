@@ -23,6 +23,9 @@ PATCH_SIZE = 2
 
 class Ideogram4Pipeline(ComfyPipeline):
     name = 'ideogram4'
+    turbo_head = ('final_layer.linear', 'final_layer.adaln_modulation')
+    turbo_head_pixels_first = True
+    turbo_head_unfold = 2
     official_max_text_tokens = 2048
     checkpointable_layers = ['TransformerLayer']
     adapter_target_modules = ['Ideogram4TransformerBlock']

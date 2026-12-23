@@ -47,6 +47,8 @@ def official_glyph_texts(prompt):
 
 class HunyuanVideo15Pipeline(ComfyPipeline):
     name = 'hunyuan_video_1.5'
+    turbo_head = ('final_layer.linear', 'final_layer.adaLN_modulation.1')
+    turbo_head_pixels = 1
     preview_defaults = {'cfg': 6.0, 'shift': 7.0}
     official_max_text_tokens = 1108
     framerate = 24

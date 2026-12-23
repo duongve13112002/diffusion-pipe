@@ -120,6 +120,8 @@ def load_vision_image(path):
 
 class MiniMaxH3ImagePipeline(MinimaxH3Pipeline):
     name = 'minimax_h3_image'
+    # Its output layer is a bank, one for each step.
+    turbo_head = None
     # 6 with the PDD bank, one per step of its grid.
     output_heads = 1
     is_video_vae = False
@@ -186,6 +188,12 @@ class MiniMaxH3ImagePipeline(MinimaxH3Pipeline):
 
     def turbo_sigmas(self, sample):
         return self.preview_sigmas(sample) if self.output_heads > 1 else super().turbo_sigmas(sample)
+
+    def turbo_check(self, table):
+        if self.output_heads > 1 and (table['steps'] != self.output_heads or table['sigmas']):
+            warn_ignored(f'[turbo] steps and sigmas ignored: the checkpoint has an output layer for each of the '
+                         f'{self.output_heads} steps of its own grid.')
+            table['steps'], table['sigmas'] = self.output_heads, None
 
     @contextlib.contextmanager
     def preview_branch(self, branch, step):

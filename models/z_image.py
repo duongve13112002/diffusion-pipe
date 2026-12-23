@@ -16,6 +16,8 @@ import comfy.ldm.common_dit
 
 class ZImagePipeline(ComfyPipeline):
     name = 'z_image'
+    turbo_head = ('final_layer.linear', 'final_layer.adaLN_modulation.1')
+    turbo_head_pixels_first = True
     official_max_text_tokens = 512
     checkpointable_layers = ['InitialLayer', 'TransformerLayer']
     # This will also train the noise_refiner and context_refiner layers, which aren't part of the main stack of transformer

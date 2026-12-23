@@ -204,6 +204,12 @@ class PH3ImagePipeline(MinimaxH3Pipeline):
     def preview_sigmas(self, sample):
         return SAMPLE_SIGMAS[:-1]
 
+    def turbo_sigmas(self, sample):
+        # Fewer steps (or more) at even distances on the checkpoint's grid.
+        last, steps = len(SAMPLE_SIGMAS) - 1, sample['steps']
+        places = [i * last / steps for i in range(steps)]
+        return [SAMPLE_SIGMAS[int(p)] + (p - int(p)) * (SAMPLE_SIGMAS[int(p) + 1] - SAMPLE_SIGMAS[int(p)]) for p in places]
+
     def vae_encode(self, img, vae=None):
         return self.encode_images(img, vae)
 

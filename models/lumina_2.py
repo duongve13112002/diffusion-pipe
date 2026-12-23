@@ -61,6 +61,8 @@ def time_shift(mu: float, sigma: float, t: torch.Tensor):
 
 class Lumina2Pipeline(BasePipeline):
     name = 'lumina_2'
+    turbo_head = ('final_layer.linear', 'final_layer.adaLN_modulation.1')
+    turbo_head_pixels_first = True
     preview_defaults = {'shift': 6.0}
     vae_config_keys = ('vae_path',)
     checkpointable_layers = ['InitialLayer', 'TransformerLayer']

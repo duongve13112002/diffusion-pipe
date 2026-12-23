@@ -26,6 +26,9 @@ class SD3Pipeline(BasePipeline):
     # [teacher] path: another diffusers directory (its transformer folder).
     teacher_path_key = 'diffusers_path'
     name = 'sd3'
+    turbo_head = ('proj_out', 'norm_out.linear')
+    turbo_head_comfy = ('final_layer.linear', 'final_layer.adaLN_modulation.1')
+    turbo_head_pixels_first = True
     preview_defaults = {'cfg': 4.5}
     vae_config_keys = ('diffusers_path',)
     checkpointable_layers = ['TransformerLayer']

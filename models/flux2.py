@@ -28,6 +28,8 @@ def flux2_scheduler_shift(steps, width, height):
 
 class Flux2Pipeline(ComfyPipeline):
     name = 'flux2'
+    turbo_head = ('final_layer.linear', 'final_layer.adaLN_modulation.1')
+    turbo_head_unfold = 2
     preview_guidance_key = 'preview_guidance'
     official_max_text_tokens = 512
     checkpointable_layers = ['DoubleTransformerLayer', 'SingleTransformerLayer']

@@ -7,6 +7,7 @@ which kind it is:
     linear      the gradient of the loss with respect to y is known already ([turbo] method = 'dmd')
     mse         a target for y (the auxiliary network of dmd, piflow)
     perceptual  what the loss needs to make the picture y stands for and compare it (pfm)
+    gmflow      states on the way of a mixture policy and the teacher's velocity at each (piflow with policy = 'gmflow')
 """
 
 import torch
@@ -59,6 +60,7 @@ class TurboLoss:
         self.on_fake = False
         # utils.turbo.picture_loss.PictureLoss, for pfm.
         self.pictures = None
+        # utils.turbo.mixture.MixtureLoss, for piflow with policy = 'gmflow'.
         self.gmflow = None
         self.collected = {}
 
@@ -84,7 +86,7 @@ class TurboLoss:
             elif kind == PERCEPTUAL:
                 loss = self.pictures(output, rest, self.note)
             else:
-                loss = self.gmflow(output, rest)
+                loss = self.gmflow(output, rest, self.note)
         if self.on_fake:
             self.note('fake_loss', loss.detach(), 1)
         scaler = getattr(self.model, 'loss_scaler', None)

@@ -1,5 +1,6 @@
 """Decoding with a gradient: what the VAEs need for it."""
 
+import contextlib
 import functools
 import types
 
@@ -19,7 +20,20 @@ def differentiable(module):
             part.fused_norm = False
         if isinstance(part, comfy.ldm.minimax.vae.Attention):
             part.rms_rope = types.MethodType(_rms_rope, part)
+        if isinstance(part, comfy.ldm.minimax.vae.MiniMaxH3VideoVAE):
+            part._finalize_pixels = types.MethodType(_unclamped_pixels, part)
     return module
+
+
+def _unclamped_pixels(self, part):
+    like = {'device': part.device, 'dtype': torch.float32}
+    return part * self.pixel_std.to(**like) + self.pixel_mean.to(**like)
+
+
+def _kept():
+    """The non-causal MiniMax decoder writes one block of frames after another into the same memory, which the backward needs as
+    it was."""
+    return torch.autograd.graph.saved_tensors_hooks(lambda t: t.clone(), lambda t: t)
 
 
 def _rms_rope(self, query, key, rotary):
@@ -50,8 +64,10 @@ def comfy_pixels(vae, latents):
     """What comfy.sd.VAE.decode gives, [B, (F,) H, W, 3], without its clamp."""
     module = vae.first_stage_model
     parameter = next(module.parameters())
-    images = module.decode(latents.to(parameter.device, parameter.dtype))
-    images = images[0] if isinstance(images, (tuple, list)) else images
+    with _kept() if getattr(module, 'noncausal', False) else contextlib.nullcontext():
+        images = module.decode(latents.to(parameter.device, parameter.dtype))
+    # The MiniMax decoders gather the frames of a video in main memory.
+    images = (images[0] if isinstance(images, (tuple, list)) else images).to(parameter.device)
     # Whether the network's pixels are in -1..1 or in 0..1.
     if float(vae.process_output(torch.zeros(1))) == 0.5:
         images = images.float() / 2 + 0.5

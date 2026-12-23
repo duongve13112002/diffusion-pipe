@@ -1183,6 +1183,8 @@ def fold_stream(model, c):
 class MossImagePipeline(ComfyPipeline):
     encodes_text_on_the_fly = True
     name = 'moss_image'
+    turbo_head = ('final_linear_video', None)
+    turbo_head_unfold = 2
     checkpointable_layers = ['InitialLayer', 'TransformerLayer']
     # The on-the-fly text encoder is not a pipeline layer's submodule and ComfyUI moves it itself,
     # so block swap's no-op PipelineModule.to does not strand it on the CPU.

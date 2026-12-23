@@ -125,6 +125,7 @@ modulation_distribute_dict = distribute_modulations()
 
 class ChromaPipeline(BasePipeline):
     name = 'chroma'
+    turbo_head = ('final_layer.linear', None)
     preview_defaults = {'shift': 3.16}
     vae_config_keys = ('diffusers_path',)
 

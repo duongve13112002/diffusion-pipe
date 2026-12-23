@@ -211,6 +211,7 @@ def vae_encode(tensor, vae):
 
 class HunyuanVideoPipeline(BasePipeline):
     name = 'hunyuan-video'
+    turbo_head = ('final_layer.linear', 'final_layer.adaLN_modulation.1')
     preview_defaults = {'cfg': 1.0, 'guidance': 6.0, 'shift': 7.0}
     preview_unused = ()
     vae_config_keys = ('vae_path', 'ckpt_path',)

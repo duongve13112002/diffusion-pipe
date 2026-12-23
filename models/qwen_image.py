@@ -177,6 +177,7 @@ class QwenDoubleStreamAttnProcessor2_0:
 
 class QwenImagePipeline(BasePipeline):
     name = 'qwen_image'
+    turbo_head = ('proj_out', 'norm_out.linear')
     preview_defaults = {'shift': 3.16}
     vae_config_keys = ('diffusers_path', 'vae_path',)
     checkpointable_layers = ['TransformerLayer']
@@ -304,6 +305,16 @@ class QwenImagePipeline(BasePipeline):
         latents = latents.to(vae.device, vae.dtype) * vae.latents_std_tensor + vae.latents_mean_tensor
         return (vae.decode(latents).sample.movedim(1, -1).float() + 1) / 2
 
+    def turbo_decode(self, states, vae, sample):
+        # diffusers clamps what the decoder gives, one frame of the latents after another.
+        frames = []
+        hook = vae.decoder.register_forward_hook(lambda module, args, output: frames.append(output))
+        try:
+            latents = states.to(vae.device, vae.dtype)
+            vae.decode(latents * vae.latents_std_tensor + vae.latents_mean_tensor)
+        finally:
+            hook.remove()
+        return (torch.cat(frames, 2).movedim(1, -1).float() + 1) / 2
     def get_call_vae_fn(self, vae):
         def fn(*args):
             image = args[0]

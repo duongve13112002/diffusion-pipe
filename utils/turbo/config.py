@@ -236,6 +236,10 @@ def apply_turbo_config_defaults(config):
                      '8 (2 at the least). It is trained as asked.')
     config[KEY] = table
     _put_aside(config, table)
+    if config.get('blocks_to_swap') and has_frozen_teacher(config):
+        warn_ignored('blocks_to_swap ignored: [teacher] names another model, which has to stay on the GPU beside the trained one. '
+                     'Without [teacher] the weights the run starts from are the teacher, and the blocks can be swapped.')
+        config['blocks_to_swap'] = 0
 
 
 def _put_aside(config, table):
@@ -258,11 +262,24 @@ def cfg_scale(table, model, edits):
     return float(table['cfg'] if table['cfg'] is not None else model.preview_settings(edits)['cfg'])
 
 
+def uses_mixture(model, table):
+    """Whether the few-step model gets the output layer of policy = 'gmflow'."""
+    if table.get('policy') != 'gmflow':
+        return False
+    if model.turbo_head is None:
+        warn_ignored(f"[turbo] policy = 'gmflow' ignored: the output layer of {model.name} cannot be replaced by a mixture. The "
+                     "run uses policy = 'stock'.")
+        return False
+    return True
+
+
 def turbo_settings(model, table, edits):
     """The sampler's settings of the few-step model, for prompts with or without reference images. No cfg, so no negative
     prompt either."""
     settings = {**model.preview_settings(edits), 'steps': table['steps'], 'cfg': 1.0, 'negative_prompt': '',
                 'sampler': table['sampler'], 'sigmas': table['sigmas'], 'seed': table['seed'], 'turbo': True}
+    if uses_mixture(model, table):
+        settings |= {'mixture': True, **{key: table[key] for key in ('components', 'policy_substeps', 'final_step_scale')}}
     if table['guidance'] is not None:
         settings['guidance'] = table['guidance']
     if unused := [key for key in model.preview_unused if table.get(key) is not None and key != 'steps']:

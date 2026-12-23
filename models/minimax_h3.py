@@ -198,7 +198,7 @@ class FinalLayer(nn.Module):
         shift, scale = self.adaln_proj(t_emb)
         if isinstance(video_seg, list):
             def heads(head, segs):
-                return torch.cat([head(self.modulate(x[i:i + 1], shift[i:i + 1], scale[i:i + 1], seg)) for i, seg in enumerate(segs)])
+                return head(torch.cat([self.modulate(x[i:i + 1], shift[i:i + 1], scale[i:i + 1], seg) for i, seg in enumerate(segs)]))
             return heads(self.video_out, video_seg), heads(self.audio_out, audio_seg)
         return (self.video_out(self.modulate(x, shift, scale, video_seg)),
                 self.audio_out(self.modulate(x, shift, scale, audio_seg)))
@@ -229,6 +229,7 @@ class PreprocessMediaFileMinimax(PreprocessMediaFile):
 
 class MinimaxH3Pipeline(ComfyPipeline):
     name = 'minimax_h3'
+    turbo_head = ('final_layer.video_out', None)
     preview_defaults = {'shift': 12.0}
 
     def teacher_targets_of(self, output):
@@ -255,6 +256,9 @@ class MinimaxH3Pipeline(ComfyPipeline):
         self.framerate = FRAMERATE
 
         self.cfg = self.model_config.get('cfg', 1.0)
+        if self.cfg > 1 and self.config.get('turbo'):
+            warn_ignored('[model] cfg ignored: the few-step model of [turbo] is trained and used without guidance.')
+            self.cfg = 1.0
         if self.cfg > 1:
             # Because uncond branch is no_grad() but tensors passed between pipeline parallel layers must require grad.
             assert self.config['pipeline_stages'] == 1, 'CFG training requires pipeline_stages=1'

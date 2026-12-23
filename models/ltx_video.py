@@ -24,6 +24,8 @@ KEEP_IN_HIGH_PRECISION = ['norm', 'bias', 'scale_shift_table', 'patchify_proj', 
 class LTXVideoPipeline(BasePipeline):
     teacher_path_key = 'single_file_path'
     name = 'ltx-video'
+    turbo_head = ('proj_out', None)
+    turbo_head_pixels = 1
     preview_defaults = {'cfg': 3.0, 'shift': 10.7}
     vae_config_keys = ('diffusers_path',)
     framerate = 25

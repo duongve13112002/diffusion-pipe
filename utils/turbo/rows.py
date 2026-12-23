@@ -49,12 +49,16 @@ class Rows:
         with self.conditioning(guidance):
             return self.denoiser.features(x, quantile, conditioning)
 
-    def predict(self, run, x, quantile, step, branch='cond', conditioning='cond', guidance=None):
-        """The layers' prediction for the states x, in the layout of the latents."""
+    def predict_raw(self, run, x, quantile, step, branch='cond', conditioning='cond', guidance=None):
+        """What the layers give for the states x, as they lay it out."""
         prediction = run(self.features(x, quantile, guidance, conditioning), branch, step, branch == 'cond')
         if not torch.isfinite(prediction).all():
             raise FloatingPointError(f'the model gave NaN or inf at noise level {quantile:.3f}')
-        return self.denoiser.unpack(prediction)
+        return prediction
+
+    def predict(self, *args, **kwargs):
+        """The layers' prediction for the states x, in the layout of the latents."""
+        return self.denoiser.unpack(self.predict_raw(*args, **kwargs))
 
     def rollout(self, run, last, first=0):
         """The few-step model's own way from noise to step number `last`: (the state there, the clean images it predicts from

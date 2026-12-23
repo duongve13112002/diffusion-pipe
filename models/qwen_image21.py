@@ -48,6 +48,8 @@ def unpack_segments(endpoints, masks):
 
 class QwenImage21Pipeline(ComfyPipeline):
     name = 'qwen_image21'
+    turbo_head = ('proj_out', 'norm_out.linear')
+    turbo_head_pixels = 1
     preview_defaults = {'shift': 1.99}
     spatial_compression = 16
     channels = 64

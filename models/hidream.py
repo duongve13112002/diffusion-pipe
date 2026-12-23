@@ -71,6 +71,8 @@ def get_lin_function(x1: float = 256, y1: float = 0.5, x2: float = 4096, y2: flo
 
 class HiDreamPipeline(BasePipeline):
     name = 'hidream'
+    turbo_head = ('final_layer.linear', 'final_layer.adaLN_modulation.1')
+    turbo_head_pixels_first = True
     preview_defaults = {'cfg': 5.0}
     vae_config_keys = ('diffusers_path',)
 

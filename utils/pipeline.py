@@ -42,8 +42,17 @@ class ManualPipelineModule(PipelineModule):
             for t in received:
                 if torch.is_tensor(t) and torch.is_floating_point(t) and t.is_leaf and not t.requires_grad:
                     t.requires_grad_(True)
-        out = super().forward(forward_input)
-        return tie_unused(out, *received)
+        out = tie_unused(super().forward(forward_input), *received)
+        if torch.is_grad_enabled() and isinstance(out, tuple) and not self.is_last_stage():
+            # The next stage sends a gradient back for every floating tensor, and this one runs backward from it: a tensor
+            # that nothing trained is in (what a LoRA's frozen embedders make of a constant) would have no graph for that.
+            for t in out:
+                if torch.is_tensor(t) and torch.is_floating_point(t) and not t.requires_grad:
+                    t.requires_grad_(True)
+        return out
+
+    def is_last_stage(self):
+        return self._topo.get_coord(self.global_rank).pipe == self.num_stages - 1
 
     def _partition_layers(self, method='uniform'):
         if method.lower() == 'manual' and self.manual_partition_split is not None:

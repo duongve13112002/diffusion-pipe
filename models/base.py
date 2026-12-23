@@ -803,6 +803,18 @@ class CommonPipeline:
         """rl_decode with a gradient, which has to reach pixels outside 0..1 too: they are not clamped."""
         return self.rl_decode(states, vae, sample)
 
+    # [turbo] policy = 'gmflow' replaces the output layer (utils/turbo/mixture.py): its path in the denoiser, and that of the
+    # Linear whose input conditions the norm before it, or None where there is none. None: the model cannot take it.
+    turbo_head = None
+    # The same two in ComfyUI's class of the model, where they differ.
+    turbo_head_comfy = None
+    # How many pixels of the latents one token of the output layer holds.
+    turbo_head_pixels = 4
+    # Its channels go through all of one pixel before the next (p, p, C), not the other way round (C, p, p).
+    turbo_head_pixels_first = False
+    # Flux.2's VAE packs 2 x 2 smaller pixels into the channels of each.
+    turbo_head_unfold = 1
+
     def turbo_shift(self, sample):
         """The shift a few-step ("turbo") model is sampled with when [turbo] names none: what ComfyUI samples the model with, so
         that its LoRA needs no node of its own there."""
@@ -812,10 +824,15 @@ class CommonPipeline:
         """The noise levels of the few steps, from pure noise down, without the final 0, as preview_quantile() takes them.
         ComfyUI's 'simple' scheduler: many models' own schedules end near 0, a step without use when there are four."""
         from utils.preview import flow_sigmas
-        if sample.settings.get('shift') is None:
+        shift = sample.settings.get('shift')
+        if shift is None:
             # A model with a schedule instead of a shift.
             return self.preview_sigmas(sample)
-        return flow_sigmas(sample['steps'], sample['shift'])
+        if sample.settings.get('mixture'):
+            from tools.comfyui_turbo_gmflow.gmflow import grid
+            from utils.turbo.schedule import shifted
+            return [shifted(p, shift) for p in grid(sample['steps'], sample['final_step_scale'])]
+        return flow_sigmas(sample['steps'], shift)
 
     def preview_probe(self, sample):
         """Find out at start-up whether this model can be sampled from (utils.preview.Unsupported if not)."""
@@ -828,6 +845,9 @@ class CommonPipeline:
     def preview_sample(self, sample, run):
         """The clean latents of a sample. run(features, branch, step) is one forward of the layers."""
         from utils.preview import denoise
+        if sample.settings.get('mixture'):
+            from utils.turbo.mixture import sample_mixture
+            return sample_mixture(self, sample, run)
         return denoise(self, sample, run)
 
     def preview_decode(self, latents, vae):

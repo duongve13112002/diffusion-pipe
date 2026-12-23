@@ -988,6 +988,8 @@ if __name__ == '__main__':
         ds_config['gradient_accumulation_steps'] = maker.plan.accumulation
 
     layers = model.to_layers()
+    if turbo_config.is_on(config):
+        maker.prepare_layers(layers)
     layer_shift = None
     if resume_from_checkpoint and not zero_engine.zero_stage(config):
         # As soon as the layers exist, before DeepSpeed builds the engine and the optimizer. Every

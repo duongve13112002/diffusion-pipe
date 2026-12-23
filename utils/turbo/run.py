@@ -9,22 +9,25 @@ it (utils/rollout.py)."""
 
 import contextlib
 import dataclasses
+import json
 from pathlib import Path
 
 import torch
 import torch.distributed as torch_dist
 
 from utils import fp8_training
-from utils.common import all_ok, is_main_process, torch_save_atomic, warn_ignored
+from utils.common import all_ok, is_main_process, torch_save_atomic, warn_ignored, write_atomic
 from utils.preview import _object_device, noise_share
 from utils.rl.sampler import generator
 from utils.rollout import Rollouts, WeightCopy
 from utils.row_loader import RowLoader
-from utils.turbo.config import FEW_IMAGES, RECIPE_KEYS, cfg_scale, turbo_settings
+from utils.turbo import mixture
+from utils.turbo.config import FEW_IMAGES, RECIPE_KEYS, cfg_scale, turbo_settings, uses_mixture
+from utils.turbo.export import add_metadata
 from utils.turbo.losses import linear_label, mse_label
 from utils.turbo.picture_loss import PictureLoss, picture_label
 from utils.turbo.rows import Rows
-from utils.turbo.schedule import FIRST, LAST, Schedule, sample_for
+from utils.turbo.schedule import FIRST, LAST, Schedule, sample_for, shift_of
 
 # A generator whose images spread this much more than at first is running away.
 ALARM = 1.3
@@ -84,10 +87,15 @@ class TurboRun(Rollouts):
         self.disable_block_swap = config.get('disable_block_swap_for_eval', False)
         self.block_swap = bool(config.get('blocks_to_swap', 0))
         self.teacher, self.teacher_engine = teacher, None
-        self.settings = {edits: turbo_settings(model, table, edits) for edits in (False, True)}
-        self.embedded_guidance = 'guidance' in self.settings[False]
         model.turbo_check(table)
+        self.settings = {edits: turbo_settings(model, table, edits) for edits in (False, True)}
+        # The output layer of policy = 'gmflow'.
+        self.head = mixture.install(model, table) if uses_mixture(model, table) else None
+        self.head_checked = False
+        self.embedded_guidance = 'guidance' in self.settings[False]
         self.schedules = {}
+        # Schedule.numbers() of the first one: what a saved model's recipe needs where the model has no shift.
+        self.measured = None
         accumulation = config.get('gradient_accumulation_steps', 1)
         low, high = model.rl_trained_levels()
         self.partial = low > 0 or high < 1
@@ -115,6 +123,7 @@ class TurboRun(Rollouts):
             return list(range(self.table['steps']))
         low, high = self.model.rl_trained_levels()
         sample = sample_for(self.settings[False], (1024, 1024, 1))
+        shift_of(self.model, sample)
         quantiles = [self.model.preview_quantile(s) for s in (self.table['sigmas'] or self.model.turbo_sigmas(sample))]
         steps = [i for i, quantile in enumerate(quantiles) if low - 1e-6 <= quantile <= high + 1e-6]
         if not steps:
@@ -156,6 +165,11 @@ class TurboRun(Rollouts):
     def loader_class(self):
         return MaskedTurboLoader if self.method == 'pfm' else TurboLoader
 
+    def prepare_layers(self, layers):
+        """Once the pipeline layers exist and before the engine has them."""
+        if self.head is not None:
+            mixture.wrap(self.head, layers)
+
     def steps_per_epoch(self, batches):
         if batches < self.plan.pulled:
             warn_ignored(f'[turbo] the dataset has {batches} micro batches for each replica and an optimizer step takes '
@@ -166,6 +180,8 @@ class TurboRun(Rollouts):
         """Once the optimizer exists and before a checkpoint is loaded: the weights are those the run starts from."""
         self._attach(engine, pipeline_model)
         self.loss_fn = loss_fn
+        if self.head is not None:
+            loss_fn.gmflow = mixture.MixtureLoss(self.table['components'])
         if self.method != 'pfm' and self.teacher is None:
             self.launch = WeightCopy(engine, pipeline_model, self.is_adapter)
         if self.needs_twin:
@@ -241,7 +257,9 @@ class TurboRun(Rollouts):
         if key not in self.schedules:
             batches = {'cond': {**item['batch'], 'mask': None}, 'uncond': {**item['null'], 'mask': None}}
             sample = sample_for(settings, item['size'], item['references'][0] or ())
-            self.schedules[key] = Schedule(self.model, sample, self.model.rl_denoiser(batches), self.table.get('noise_shift'))
+            self.schedules[key] = schedule = Schedule(self.model, sample, self.model.rl_denoiser(batches),
+                                                      self.table.get('noise_shift'))
+            self.measured = self.measured or schedule.numbers()
         return Rows(self.model, item, self.schedules[key], settings, number, self.table['seed'])
 
     def _span(self, rows):
@@ -267,7 +285,7 @@ class TurboRun(Rollouts):
     def _teaching(self):
         """The forwards inside are the teacher's."""
         if self.launch is not None:
-            with self._sampling(self.launch):
+            with self._sampling(self.launch), mixture.mode(self.model, 'original'):
                 yield
             return
         self._on_teacher = True
@@ -313,6 +331,9 @@ class TurboRun(Rollouts):
         self.count += self.plan.pulled
         self.fake_done = False
         self.loader.release()
+        if self.head is not None:
+            # Until after_step().
+            self.head.mode = 'mixture'
         return self._hand_out([(item,) for item in items], self.plan.accumulation)
 
     def _pfm(self, batches):
@@ -332,6 +353,10 @@ class TurboRun(Rollouts):
         nulls = [None] * len(drawn)
         if self._bakes:
             def ask():
+                if self.together and drawn:
+                    # Another GPU may ask while this one has nothing to ask, and needs its forward for the weights.
+                    rows, x, _, quantile, *_ = drawn[0]
+                    self._last = rows.features(x, quantile, conditioning='uncond'), 'uncond', 0, False
                 return [None if scale == 1 else rows.predict(self._one, x, quantile, 0, 'uncond', 'uncond')
                         for rows, x, _, quantile, _, scale, _ in drawn]
             with self._sampling():
@@ -546,7 +571,13 @@ class TurboRun(Rollouts):
 
     # piflow: pi-Flow, with the model's own output as a velocity that holds for the whole step.
 
+    @property
+    def _states(self):
+        return self.table['states'] or (STATES_DISTILLED if self.embedded_guidance else STATES)
+
     def _piflow(self, batches):
+        if self.head is not None:
+            return self._piflow_mixture(batches)
         with self._sampling():
             self._phase(lambda: self._walk(batches))
         with self._teaching():
@@ -562,8 +593,7 @@ class TurboRun(Rollouts):
     def _follow_policy(self, rows):
         """What the velocity of each step should be: the teacher's, averaged over places on the way that step takes."""
         table, schedule = self.table, rows.schedule
-        count = table['states'] or (STATES_DISTILLED if self.embedded_guidance else STATES)
-        scale, repulsion = self.scales[rows.edits], table['repulsion']
+        count = self._states
         rows.items = []
         for step, (x, x0, n) in zip(rows.steps, rows.visited):
             level, share = schedule.levels[step], schedule.shares[step]
@@ -574,25 +604,121 @@ class TurboRun(Rollouts):
                 place = (i + rows.draw('query', step, i)) / count
                 quantile, at = schedule.at(rows.denoiser, max(share + (end - share) * place, 1e-3))
                 state = at.a * x0 + at.b * n
-                _, y = rows.guided(self._one, state, quantile, at.s, scale)
-                if repulsion:
-                    plain = rows.predict(self._one, state, quantile, step, guidance=1.0)
-                    y = y + repulsion / (1 - repulsion) * (y - plain)
-                clean, noise = at.split(state, y)
-                velocity += (noise - clean) / count
+                velocity += self._teacher_velocity(rows, state, quantile, at, step) / count
             target = (level.c + level.d) / (level.a + level.b) * x + velocity / level.gain
             rows.items.append(Item(rows, x, schedule.quantiles[step],
                                    mse_label(rows.denoiser.pack(target), [level.gain ** 2] * len(rows))))
             self._note('teacher_gap', (velocity - (n - x0)).square().mean().sqrt())
 
+    def _teacher_velocity(self, rows, state, quantile, level, step):
+        repulsion = self.table['repulsion']
+        _, y = rows.guided(self._one, state, quantile, level.s, self.scales[rows.edits])
+        if repulsion:
+            plain = rows.predict(self._one, state, quantile, step, guidance=1.0)
+            y = y + repulsion / (1 - repulsion) * (y - plain)
+        clean, noise = level.split(state, y)
+        return noise - clean
+
+    # piflow with policy = 'gmflow': what one forward gives is a mixture that says how the velocity changes on the way.
+
+    def _piflow_mixture(self, batches):
+        fold = self.model.turbo_head_unfold
+        with self._sampling():
+            if not self.head_checked:
+                with mixture.mode(self.model, 'channels'):
+                    self._phase(lambda: mixture.check_groups(batches[0], self._one, self.head, fold))
+                self.head_checked = True
+            with mixture.mode(self.model, 'mixture'):
+                self._phase(lambda: self._walk_mixtures(batches, fold))
+        with self._teaching():
+            self._phase(lambda: [self._follow_mixtures(rows, fold) for rows in batches])
+        return [item for rows in batches for item in rows.items]
+
+    def _walk_mixtures(self, batches, fold):
+        for rows in batches:
+            steps, _, _ = self._span(rows)
+            rows.visited = mixture.walk(rows, self._one, steps, self.table, self._states, fold)
+
+    def _follow_mixtures(self, rows, fold):
+        """The teacher's velocity at the states the policy of each step visits."""
+        rows.items, whole = [], sum(length for *_, length in rows.visited)
+        for x, step, states, length in rows.visited:
+            targets = []
+            for (share, *_), z in states:
+                quantile, level = rows.schedule.at(rows.denoiser, share)
+                state = mixture.unfolded(z, fold, back=True) * (level.a + level.b)
+                targets.append(mixture.unfolded(self._teacher_velocity(rows, state, quantile, level, step), fold))
+            # What a step counts for is how long it is.
+            label = mixture.label(rows, x, rows.schedule.levels[step], states, targets, length * len(rows.visited) / whole, fold)
+            rows.items.append(Item(rows, x, rows.schedule.quantiles[step], label))
+
     def after_step(self):
         """After an optimizer step. Returns its scalars."""
+        if self.head is not None:
+            self.head.mode = 'plain'
         self.updates += 1
         table = self.loss_fn.take()
         if torch_dist.is_available() and torch_dist.is_initialized() and torch_dist.get_world_size() > 1:
             table = table.to(_object_device() or 'cpu')
             torch_dist.all_reduce(table)
         return {f'turbo/{name}': total / count for name, (total, count) in zip(self.loss_fn.STATS, table.tolist()) if count}
+
+    # Saved models.
+
+    # The output layer of policy = 'gmflow' is small, and what it is for is precise.
+    save_float32_prefixes = (mixture.PREFIX,)
+
+    def recipe_for_samplers(self):
+        """How the few-step model is sampled, for a person (turbo.json) and for the ComfyUI node. None: not known yet."""
+        table, model = self.table, self.model
+        sample = sample_for(self.settings[False], (1024, 1024, 1))
+        source = shift_of(model, sample)
+        if source is None and self.measured is None:
+            return None
+        shares = table['sigmas'] or (self.measured['shares'] if source is None else model.turbo_sigmas(sample))
+        recipe = {
+            'method': self.method, 'steps': table['steps'], 'cfg': 1.0, 'sampler': table['sampler'], 'shift': source,
+            'sigmas': [round(float(s), 6) for s in shares], 'model': model.name, 'updates': self.updates}
+        if source is None:
+            recipe['curve'] = self.measured['curve']
+        # The state of a flow model is (1 - s) x0 + s n, of the others in ComfyUI x0 + sigma n.
+        flow = source is not None or self.measured['flow']
+        manual = bool(table['sigmas']) or source is None
+        if manual:
+            recipe['comfyui_sigmas'] = [round(s if flow else s / (1 - s), 6) for s in shares] + [0.0]
+        if self.embedded_guidance:
+            recipe['guidance'] = sample['guidance']
+        if self.method != 'pfm':
+            recipe['teacher_cfg'] = self.scales[False]
+        if self.head is None:
+            recipe['how'] = (
+                f"ComfyUI: load {'the base model with this LoRA at strength 1' if self.is_adapter else 'this model'}; KSampler with "
+                f"steps {table['steps']}, cfg 1, sampler '{table['sampler']}', "
+                + ('and `comfyui_sigmas` in a ManualSigmas node (SamplerCustomAdvanced)' if manual else
+                   f"scheduler 'simple' and shift {source:g} (at 1024x1024)") + '. No negative prompt.')
+        else:
+            recipe['how'] = (
+                "ComfyUI: the nodes of tools/comfyui_turbo_gmflow; load "
+                + ('the base model with this LoRA at strength 1' if self.is_adapter else 'this model')
+                + f', then Turbo GMFlow with {mixture.FILE}, SamplerCustomAdvanced and BasicGuider. No negative prompt.')
+        return recipe
+
+    def saving(self, state_dict):
+        """Take what is not the model's out of a saved model's tensors, on the rank that writes it. Returns what adds the rest to
+        its folder."""
+        head = {key[len(mixture.PREFIX):]: state_dict.pop(key) for key in list(state_dict) if key.startswith(mixture.PREFIX)}
+        recipe = self.recipe_for_samplers()
+
+        def finish(folder):
+            if recipe is None:
+                # Saved before the first step, and this model's noise levels are only known from its inputs.
+                return
+            if head:
+                mixture.write_head(folder / mixture.FILE, head, self.model, self.table, recipe)
+            for path in folder.glob('adapter_model.safetensors'):
+                add_metadata(path, {f'turbo.{key}': str(value) for key, value in recipe.items()})
+            write_atomic(folder / 'turbo.json', (json.dumps(recipe, indent=2) + '\n').encode())
+        return finish
 
     # Checkpoints.
 
@@ -612,7 +738,7 @@ class TurboRun(Rollouts):
         try:
             if self.replica == 0:
                 state = {'recipe': self._recipe(), 'count': self.count, 'updates': self.updates, 'warmed': self.warmed,
-                         'fake_done': self.fake_done, 'spread': self.spread,
+                         'measured': self.measured, 'fake_done': self.fake_done, 'spread': self.spread,
                          'launch': self.launch.shadow if self.keeps_launch else {}}
                 folder.mkdir(parents=True, exist_ok=True)
                 torch_save_atomic(state, folder / f'turbo_stage_{self.engine.grid.get_pipe_parallel_rank():02d}.pt')
@@ -678,7 +804,7 @@ class TurboRun(Rollouts):
             return
         states = [torch.load(path, map_location='cpu', weights_only=True, mmap=True) for path in files]
         state = states[0]
-        self.count = state['count']
+        self.count, self.measured = state['count'], state['measured']
         if state['recipe'] == self._recipe():
             self.updates, self.warmed, self.spread = state['updates'], state['warmed'], list(state['spread'])
             self.fake_done = state['fake_done']

@@ -72,6 +72,8 @@ class VaeAndClip(nn.Module):
 class WanPipeline(BasePipeline):
     encodes_text_on_the_fly = True
     name = 'wan'
+    turbo_head = ('head.head', None)
+    turbo_head_pixels_first = True
     vae_config_keys = ('ckpt_path',)
     framerate = 16
     checkpointable_layers = ['TransformerLayer']

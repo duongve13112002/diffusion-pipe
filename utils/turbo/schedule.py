@@ -19,6 +19,13 @@ def shifted(position, shift):
     return shift * position / (1 + (shift - 1) * position)
 
 
+def shift_of(model, sample):
+    """The shift of the few steps, which the sample's settings have afterwards; None for a model with a schedule instead."""
+    if 'shift' in sample.settings and sample['shift'] is None:
+        sample.settings['shift'] = model.turbo_shift(sample)
+    return sample.settings.get('shift')
+
+
 def _between(x, xs, ys):
     """Linear interpolation; xs rise."""
     i = min(max(bisect.bisect_right(xs, x), 1), len(xs) - 1)
@@ -39,15 +46,18 @@ class Schedule:
             raise Unsupported(f'{model.name}: its noise levels do not fall from step to step')
         self.levels = [Level(*here, *(after[:2] if after else (1.0, 0.0)))
                        for here, after in zip(numbers, [*numbers[1:], None])]
-        self.shift = noise_shift or (sample.settings.get('shift') if not sample.settings.get('sigmas') else None)
-        if self.shift is None and 'shift' in sample.settings:
-            self.shift = model.turbo_shift(sample)
+        self.shift = noise_shift or shift_of(model, sample)
         self._curve = None if self.shift is not None else self._own_curve(sample, denoiser)
         self._table = self._quantile_table(denoiser)
         self._known = dict(denoiser._levels) if hasattr(denoiser, '_levels') else {}
 
     def __len__(self):
         return len(self.levels)
+
+    def numbers(self):
+        """What a sampler elsewhere needs of it."""
+        return {'shares': [float(s) for s in self.shares], 'curve': self._curve,
+                'flow': all(abs(level.a + level.b - 1) < 1e-3 for level in self.levels)}
 
     def _own_curve(self, sample, denoiser):
         model = self.model
@@ -60,7 +70,7 @@ class Schedule:
             sigmas = [model.preview_quantile(s) for s in sigmas]
         shares = [noise_share(denoiser, q) for q in sigmas]
         positions = [i / len(shares) for i in range(len(shares) + 1)]
-        return positions, [0.0, *reversed(shares)]
+        return positions, [0.0, *map(float, reversed(shares))]
 
     def _quantile_table(self, denoiser):
         if all(abs(noise_share(denoiser, q) - q) < 1e-5 for q in (0.125, 0.5, 0.875)):
