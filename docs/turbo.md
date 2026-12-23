@@ -384,6 +384,9 @@ learning rates per component, `[zero]` 2 and 3, `pipeline_stages`, several GPUs 
   number of `pipeline_stages`, another number of GPUs under ZeRO, or after another method, the auxiliary network starts afresh, with its
   warm-up. Changing `method`, `steps`, `shift` and the like at a resume is allowed and said in a warning. Changing `policy` needs
   `--reset_optimizer`, as the output layer is another one, and `components` cannot be changed at all.
+  With `--reset_optimizer_params` the new learning rate and the like go to the auxiliary network too, which keeps its optimizer state.
+- **A NaN or inf** costs the step it happened in and not the run, for each network by itself, with `skip_nonfinite_steps = true` or
+  `[zero]`; without either, the run stops and says so. We advise the setting for `dmd`.
 - **Checkpoints of `dmd`** also hold the auxiliary network and its optimizer: they are about twice as large as in ordinary training.
 - **Block swap** works beside an adapter, without a `[teacher]`. With one, or in a full fine-tune, it is ignored with a warning; there
   `teacher_on = 'cpu'` saves the memory of the teacher.
