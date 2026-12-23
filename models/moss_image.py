@@ -1317,7 +1317,8 @@ class MossImagePipeline(ComfyPipeline):
         loaded (utils/text_encoding.py), as other models do: pictures cannot travel to TextEncoderLayer as token ids can."""
         self.has_references = any('control_path' in directory for config in dataset_configs
                                   for directory in config.get('directory', []))
-        self.drops_reference_captions = any(
+        # [rl] compares an image with what the model makes of the pictures alone.
+        self.drops_reference_captions = 'rl' in self.config or any(
             reference_caption_dropout(config, self.config.get('uncond_fraction', 0)) > 0 for config in dataset_configs)
         self.encodes_text_on_the_fly = not self.has_references
         if not self.has_references and not self.sample_references():
@@ -2187,6 +2188,13 @@ class MossImagePipeline(ComfyPipeline):
             yield
         finally:
             state.skip_layers, state.sampling = frozenset(), False
+
+    @contextmanager
+    def rl_branch(self, branch, step, fresh):
+        if fresh:
+            self.layer_state.reference_cache = {}
+        with self.preview_branch(branch, step):
+            yield
 
     def _sample_steps(self, x, sigmas, cfg, uncond_skip, slg_layers, slg_scale, slg_start, slg_stop):
         num_steps = len(sigmas)

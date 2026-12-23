@@ -258,7 +258,7 @@ class Denoiser:
         """The target's packing as a linear map, whose transpose autograd gives: the way back for a prediction."""
         _, _, c, d = self.level(0.5)
         sign = max((0.0, 1.0, -1.0), key=lambda s: abs(c + s * d))
-        self._scale = c + sign * d
+        self._sign, self._scale = sign, c + sign * d
         with torch.enable_grad():
             generator = torch.Generator().manual_seed(1)
             self._state = torch.randn(self.like.shape, generator=generator).requires_grad_()
@@ -280,6 +280,24 @@ class Denoiser:
                               f'{tuple(self._target.shape)}')
         (back,) = torch.autograd.grad(self._target, self._state, prediction, retain_graph=True)
         return back / self._scale
+
+    def pack(self, values):
+        """`values`, in the layout of the latents, in that of the training target."""
+        if self._target is None:
+            self._open_target()
+        return self._prepare(values / self._scale, self._sign, 0.0, 0.5)[1][0].float()
+
+    def spatial(self, states):
+        """The states with their height and width as the last two dimensions, as a differentiable rearrangement."""
+        return states
+
+    def clean(self):
+        """The batch's own images as clean states."""
+        if self._target is None:
+            self._open_target()
+        with _noise(self._sign, 0.0):
+            target = self.model.prepare_inputs(dict(self.batches['cond']), timestep_quantile=0.5)[1][0]
+        return self.unpack(target.float()) / self._scale
 
 
 def split_state(x, prediction, level):
@@ -504,11 +522,11 @@ class StageForwards:
                                          group=self.engine.grid.get_pipe_parallel_group(), device=_object_device())
         return box[0]
 
-    def _run(self, features, branch, step):
-        """One forward for the first stage's features; its prediction, on the first stage."""
-        self._command((branch, step))
+    def _run(self, features, *command):
+        """One forward for the first stage's features; its prediction, on the first stage. `command` is what _branch takes."""
+        self._command(command)
         self._go_on()
-        return self._forward(features, branch, step)
+        return self._forward(features, *command)
 
     def _follow(self):
         """The other stages: run what the first stage runs."""
@@ -516,13 +534,23 @@ class StageForwards:
             self._go_on()
             self._forward(None, *command)
 
-    def _forward(self, features, branch, step):
-        with self.model.preview_branch(branch, step):
+    def _branch(self, branch, step):
+        return self.model.preview_branch(branch, step)
+
+    def _forward(self, features, *command):
+        with self._branch(*command):
             if self.stages == 1:
                 run = self.engine if self.zero_engine else self.pipeline_model
                 output = run(tuple(f.to(self.engine.device) for f in features))
                 return self._prediction(output)
             return self._pipeline_forward(features)
+
+    def _guidance(self, sample):
+        """The guidance embedding of the guidance-distilled models is a [model] key."""
+        config = getattr(self.model, 'model_config', None)
+        if 'guidance' not in sample.settings or not isinstance(config, dict):
+            return contextlib.nullcontext()
+        return _replaced(config, {self.model.preview_guidance_key: sample['guidance']})
 
     @staticmethod
     def _prediction(output):
@@ -577,6 +605,9 @@ class Decoding:
             # Wan's image encoder has done its part.
             empty_weights([self.vae.clip])
 
+    def _pixels(self, x, sample):
+        return self.model.preview_decode(x, self.vae)
+
     def _decode(self, x, sample):
         """uint8 frames [F, H, W, 3] of the latents."""
         device = self.engine.device
@@ -596,7 +627,7 @@ class Decoding:
             try:
                 if attempt == 'tiled':
                     self.vae.enable_tiling()
-                images = self.model.preview_decode(x, self.vae)
+                images = self._pixels(x, sample)
                 break
             except Exception as error:  # noqa: BLE001
                 # HunyuanImage's tiled decode fails for a reason of its own: after the first, any error means the next.
@@ -781,13 +812,6 @@ class Previews(StageForwards, Decoding):
 
         with self._guidance(sample):
             return self.model.preview_sample(sample, run)
-
-    def _guidance(self, sample):
-        """The guidance embedding of the guidance-distilled models is a [model] key."""
-        config = getattr(self.model, 'model_config', None)
-        if 'guidance' not in sample.settings or not isinstance(config, dict):
-            return contextlib.nullcontext()
-        return _replaced(config, {self.model.preview_guidance_key: sample['guidance']})
 
     @contextlib.contextmanager
     def _weights(self, which):

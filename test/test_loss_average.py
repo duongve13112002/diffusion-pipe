@@ -117,4 +117,4 @@ def test_train_py_times_the_step_from_before_the_teacher_to_after_the_student():
     source = (Path(__file__).resolve().parent.parent / 'train.py').read_text().split("if __name__ == '__main__':", 1)[1]
     assert source.index('step_started = time.monotonic()') < source.index('teacher_pipeline.attach(')
     assert source.index('model_engine.train_batch(iterator)') < source.index('step_seconds = time.monotonic() - step_started')
-    assert 'step_timing(step_seconds, model_engine.train_batch_size())' in source
+    assert 'step_timing(step_seconds, global_batch_size)' in source

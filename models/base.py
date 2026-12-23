@@ -751,6 +751,21 @@ class CommonPipeline:
         """Context around every forward, on every pipeline stage."""
         return contextlib.nullcontext()
 
+    def rl_denoiser(self, batches):
+        """What gives [rl] this model's noise levels, inputs and targets for the rows of {'cond': batch, 'uncond': batch}:
+        utils.preview.Denoiser, or something with its methods."""
+        from utils.preview import Denoiser
+        return Denoiser(self, batches)
+
+    def rl_branch(self, branch, step, fresh):
+        """Context around every forward without gradients of an [rl] run, on every pipeline stage. `fresh`: its images are not
+        those of the forward before, so nothing a model keeps between the steps of a sample applies."""
+        return self.preview_branch(branch, step)
+
+    def rl_decode(self, states, vae, sample):
+        """preview_decode for a clean state of rl_denoiser."""
+        return self.preview_decode(states, vae)
+
     def preview_probe(self, sample):
         """Find out at start-up whether this model can be sampled from (utils.preview.Unsupported if not)."""
         from utils.preview import Denoiser

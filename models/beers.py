@@ -137,6 +137,49 @@ class ImagePreprocess(PreprocessMediaFile):
         return data.view(h, w, 3).permute(2, 0, 1).float() / 255.0
 
 
+class TokenDenoiser:
+    """utils.preview.Denoiser for the pixels of Beers: the states are its raster patch tokens [rows, N, 768], x = (1 - sigma) x0
+    + sigma * scale * n, and the layers predict x0. Its inputs are the sampler's: training packs a second, clean copy of an
+    edit's target next to the noisy one."""
+
+    def __init__(self, pipeline, batch):
+        self.pipeline = pipeline
+        self.images = batch['latents']
+        self.captions = batch['caption']
+        self.references = [[batch[key][i] for key in CONTROL_KEYS if key in batch and batch[key][i] is not None]
+                           for i in range(len(self.captions))]
+        height, width = self.images[0].shape[-2:]
+        self.grid = height // 16, width // 16
+        self.scale = bd.noise_scale(self.grid[0] * self.grid[1], pipeline.build_settings)
+        self.like = torch.zeros(len(self.captions), self.grid[0] * self.grid[1], 768)
+
+    def level(self, quantile):
+        sigma = min(max(float(quantile), 1e-6), 1.0)
+        return 1.0 - sigma, sigma * self.scale, 1.0, 0.0
+
+    def features(self, x, quantile, branch):
+        items = []
+        for i, (caption, references) in enumerate(zip(self.captions, self.references)):
+            instruction = bs.resolve_instruction(self.pipeline.build_settings.instruction, random.Random(caption))
+            # The model's dropped caption keeps the references of an edit.
+            drop = 'none' if branch == 'cond' else 'text' if references else 'all'
+            items.append(bd.sampling_item(self.pipeline.encoder, x[i:i + 1], self.grid, float(quantile), caption, instruction,
+                                          references, drop=drop))
+        return bd.collate(items)[0]
+
+    def pack(self, values):
+        return values.float()
+
+    def unpack(self, prediction):
+        return prediction.float()
+
+    def spatial(self, states):
+        return states.transpose(1, 2).reshape(len(states), 768, *self.grid)
+
+    def clean(self):
+        return torch.cat([bm.pixels_to_tokens(bd.to_unit(image)[None]) for image in self.images])
+
+
 class BeersPipeline(BasePipeline):
     merges_adapters_on_load = True
 
@@ -643,6 +686,16 @@ class BeersPipeline(BasePipeline):
 
     def preview_trained_levels(self):
         return 0, 1
+
+    def preview_sigmas(self, sample):
+        return beers_sampling.cheers_sigmas(
+            sample['steps'], sample['shift'], float(self.model_config.get('sample_kappa', beers_sampling.DEFAULT_KAPPA)))
+
+    def rl_denoiser(self, batches):
+        return TokenDenoiser(self, batches['cond'])
+
+    def rl_decode(self, states, vae, sample):
+        return beers_sampling.tokens_to_image(states, sample['height'] // 16, sample['width'] // 16)
 
     def preview_probe(self, sample):
         """Beers has a sampler of its own (preview_sample)."""

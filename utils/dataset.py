@@ -1837,6 +1837,9 @@ class SizeBucketDataset:
         raise RuntimeError(f'{self.path}: no sample of the size bucket {self.size_bucket} can be decoded'
                            + (f', the last one tried was {list(known.values())[-1]}' if known else ''))
 
+    # An [rl] run (utils/rl/source.py) takes no dropped captions, and every row with its empty caption and references.
+    for_rl = False
+
     @property
     def has_references(self):
         return 'control_file' in self.metadata_dataset.column_names
@@ -1865,6 +1868,8 @@ class SizeBucketDataset:
         # A directory override (including explicit zero) wins over the dataset setting. Only
         # an absent setting falls back to the legacy training-wide probability; never draw twice.
         dropout_rate = UNCOND_FRACTION if self.caption_dropout_rate is None else self.caption_dropout_rate
+        if self.for_rl:
+            dropout_rate = 0
         use_uncond = dropout_rate > 0 and random.random() < dropout_rate
         if use_uncond:
             caption = ''
@@ -1940,6 +1945,7 @@ class SizeBucketDataset:
         # A model whose dropped caption keeps its reference images (MOSS-Image): the row holds its own empty caption's
         # embeddings, empty_<key> next to <key>.
         keeps_references = getattr(self.directory_dataset, 'keeps_references_on_caption_dropout', False)
+        null = {}
         for ds, uncond_ds in zip(self.text_embedding_datasets, self.uncond_text_embeddings):
             if use_uncond and not keeps_references:
                 emb_dict = uncond_ds[0]
@@ -1947,13 +1953,21 @@ class SizeBucketDataset:
                 emb_dict = ds.get_text_embeddings(tuple(entry['image_spec']), caption_number)
             if keeps_references:
                 empty = {key.removeprefix('empty_'): value for key, value in emb_dict.items() if key.startswith('empty_')}
-                if use_uncond and not empty:
+                if (use_uncond or self.for_rl) and not empty:
                     raise RuntimeError(f"{self.path}: a caption is dropped and the cached text embeddings have none for the "
                                        'empty caption with its reference images. Run once with --regenerate_cache.')
                 emb_dict = {key: empty.get(key, value) if use_uncond else value
                             for key, value in emb_dict.items() if not key.startswith('empty_')}
+                null.update(empty)
+            elif self.for_rl:
+                null.update(uncond_ds[0])
             ret.update(emb_dict)
         ret['caption'] = caption
+        if self.for_rl:
+            from utils.rl.source import FILES_KEY, NULL_KEY
+            files = text_encoder_control_files(self.metadata_dataset[int(entry['latents_idx'])])
+            ret[FILES_KEY] = [str(file) for file in (files if isinstance(files, list) else [files]) if file]
+            ret[NULL_KEY] = null or None
         if self.encode_text_in_loader:
             if use_uncond and not keeps_references:
                 # As caching encodes the empty caption: not a video, no control image.
@@ -4322,6 +4336,17 @@ class Dataset:
     def set_pixels_needed(self, needed):
         for bucket in self.buckets:
             bucket.set_pixels_needed(needed)
+
+    def set_for_rl(self):
+        if self.conversation_sources:
+            raise ValueError('[rl] makes images from captions: take the directories with conversations out of the dataset')
+        for bucket in self.buckets:
+            for dataset in bucket.datasets:
+                dataset.for_rl = True
+
+    def batch_size_bucket(self, idx):
+        """The size bucket, (..., width, height, frames), of the batch at idx."""
+        return self.buckets[self.iteration_order[idx][0]].datasets[0].size_bucket
 
     def is_batch_fill_static(self):
         """True when set_epoch can never change anything, so nothing has to be rebuilt for it."""

@@ -318,8 +318,10 @@ def manual_save_signal(save_root):
 
 class Saver:
     def __init__(self, args, config, is_adapter, save_root, model, train_dataloader, model_engine, pipeline_model,
-                 ema=None, loss_average=None):
+                 ema=None, loss_average=None, rl=None):
         self.args = args
+        # utils.rl.run.RLRun, or None: what an [rl] run keeps besides the weights goes into every checkpoint.
+        self.rl = rl
         # utils.step_stats.LossAverage, or None. When set, every checkpoint carries its state.
         self.loss_average = loss_average
         # utils.ema.ParameterEMA, or None. When set, every save also writes its average to
@@ -483,6 +485,8 @@ class Saver:
                 except Exception as e:
                     error = e
             all_ok(error)
+        if self.rl is not None:
+            self.rl.save(save_root / tag)
 
         writes = _CheckpointWrites(self.model_engine.checkpoint_engine)
         self.model_engine.checkpoint_engine = writes

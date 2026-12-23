@@ -50,6 +50,10 @@ from utils.weight_decay_target import (WeightDecayTarget, apply_weight_decay_tar
 from utils.lr_schedule import create_lr_scheduler, validate_min_ratio
 from utils.stream_loss import refuse_stream_loss_off_moss
 from utils import model_teacher
+from utils.rl import config as rl_config
+from utils.rl.objectives import RLLoss
+from utils.rl.run import RLRun
+from utils.rl.source import PromptLoader
 from utils.adapter_merge import parse_merge_adapters
 from utils import zero_engine
 from utils.checkpoint_layout import (check_checkpoint_files, check_checkpoint_layers, check_zero_checkpoint_files,
@@ -181,6 +185,10 @@ def set_config_defaults(config):
     # Float16 compute (MOSS-Image compute_dtype = 'float16'): the loss scale, which needs the non-finite step
     # guard to drop the steps whose gradient overflows (utils/loss_scale.py).
     apply_loss_scale_config_defaults(config)
+
+    # Reinforcement learning on the model's own images (utils/rl/run.py). Before the settings below, some of which it puts
+    # aside.
+    rl_config.apply_rl_config_defaults(config)
 
     # Distillation toward a frozen teacher for every model but MOSS-Image and anima_refiner, which read their own
     # [teacher] (utils/model_teacher.py).
@@ -800,11 +808,20 @@ if __name__ == '__main__':
         dist.barrier()
         quit()
 
-    if previews is None:
+    rl_vae = None
+    if previews is None and not rl_config.needs_vae(config):
         dataset_manager.cache()
     else:
+        def keep_for_sampling():
+            global rl_vae
+            if previews is not None:
+                previews.prepare()
+            if rl_config.needs_vae(config):
+                with isolate_rng():
+                    rl_vae = model.get_vae()
+
         # The prompts are encoded while the text encoders are still there, and the VAE stays to decode.
-        dataset_manager.cache(before_unload=previews.prepare, keep_vae=True)
+        dataset_manager.cache(before_unload=keep_for_sampling, keep_vae=True)
     if args.cache_only:
         quit()
     # After caching, so the VAE and text encoders cache with PyTorch's own attention.
@@ -940,6 +957,14 @@ if __name__ == '__main__':
         deepspeed.pipe.PipelineModule.to = to
         model.enable_block_swap(blocks_to_swap)
 
+    rl = None
+    if rl_config.is_on(config):
+        # Before the engine is built: a rollout decides how many micro batches an optimizer step has.
+        rl = RLRun(config, model, dataset_config, dist.get_world_size() // config.get('pipeline_stages', 1),
+                   micro_batch_size_per_gpu, rl_vae)
+        ds_config['train_micro_batch_size_per_gpu'] = rl.plan.rows
+        ds_config['gradient_accumulation_steps'] = rl.plan.accumulation
+
     layers = model.to_layers()
     layer_shift = None
     if resume_from_checkpoint and not zero_engine.zero_stage(config):
@@ -993,13 +1018,16 @@ if __name__ == '__main__':
             print(partition_report)
     elif str(partition_method).lower() == 'memory':
         student_method = 'uniform'
+    loss_fn = model_teacher.wrap_loss_fn(model.get_loss_fn(), teacher) if teacher_config is not None else model.get_loss_fn()
+    if rl is not None:
+        loss_fn = RLLoss(rl.method, loss_fn, model)
     pipeline_model = ManualPipelineModule(
         layers=layers,
         num_stages=num_stages,
         placement=placement,
         partition_method=student_method,
         manual_partition_split=student_split,
-        loss_fn=model_teacher.wrap_loss_fn(model.get_loss_fn(), teacher) if teacher_config is not None else model.get_loss_fn(),
+        loss_fn=loss_fn,
         dynamic_shape=True,
         **additional_pipeline_module_kwargs
     )
@@ -1084,6 +1112,9 @@ if __name__ == '__main__':
     startup_timing.mark('pipeline layers and DeepSpeed engine')
     global_batch_size = (ds_config['train_micro_batch_size_per_gpu'] * ds_config['gradient_accumulation_steps']
                          * pipeline_model.mpu().get_data_parallel_world_size())
+    if rl is not None:
+        # An image is trained at several noise levels.
+        global_batch_size = rl.plan.images_per_step
     print(f'Global batch size = {global_batch_size}')
 
     if args.test_sample:
@@ -1282,12 +1313,17 @@ if __name__ == '__main__':
 
     model.model_engine = model_engine
     startup_timing.mark('optimizer')
+    if rl is not None:
+        # The weights are still those the run starts from, also in a resumed one.
+        rl.attach(model_engine, pipeline_model, loss_fn)
+        # One prompt per replica at a time.
+        micro_batch_size_per_gpu = image_micro_batch_size_per_gpu = {None: 1}
 
     train_data.post_init(
         model_engine.grid.get_data_parallel_rank(),
         model_engine.grid.get_data_parallel_world_size(),
         micro_batch_size_per_gpu,
-        model_engine.gradient_accumulation_steps(),
+        1 if rl is not None else model_engine.gradient_accumulation_steps(),
         image_micro_batch_size_per_gpu,
     )
     for eval_data in eval_data_map.values():
@@ -1307,16 +1343,19 @@ if __name__ == '__main__':
         model_engine.communication_data_type = communication_data_type
     model.free_unused_text_encoder(model_engine)
 
-    train_dataloader = dataset_util.PipelineDataLoader(
-        train_data, model_engine, model_engine.gradient_accumulation_steps(), model,
-        # More than one worker pays off when the dataset decodes media at __getitem__ time
-        # (models with load_media_on_the_fly, e.g. iris, or cache_latents = false); cached latents need only the default.
-        num_dataloader_workers=config.get('dataloader_workers', 1),
-        text_encoding=text_encoding,
-        vae_encoding=vae_encoding,
-        teacher=teacher if teacher_pipeline is None and teacher_config is not None else None,
-    )
-    steps_per_epoch = len(train_dataloader) // model_engine.gradient_accumulation_steps()
+    # More than one worker pays off when the dataset decodes media at __getitem__ time
+    # (models with load_media_on_the_fly, e.g. iris, or cache_latents = false); cached latents need only the default.
+    dataloader_kwargs = {'num_dataloader_workers': config.get('dataloader_workers', 1), 'text_encoding': text_encoding,
+                         'vae_encoding': vae_encoding}
+    if rl is not None:
+        train_dataloader = PromptLoader(train_data, model_engine, model, **dataloader_kwargs)
+        steps_per_epoch = rl.steps_per_epoch(len(train_dataloader))
+    else:
+        train_dataloader = dataset_util.PipelineDataLoader(
+            train_data, model_engine, model_engine.gradient_accumulation_steps(), model, **dataloader_kwargs,
+            teacher=teacher if teacher_pipeline is None and teacher_config is not None else None,
+        )
+        steps_per_epoch = len(train_dataloader) // model_engine.gradient_accumulation_steps()
     startup_timing.mark('batching (post_init) and dataloader')
 
     scheduler_type = config.get('lr_scheduler', 'constant')
@@ -1531,7 +1570,7 @@ if __name__ == '__main__':
     epoch = train_dataloader.epoch
     tb_writer = SummaryWriter(log_dir=run_dir) if is_main_process() else None
     saver = utils.saver.Saver(args, config, is_adapter, run_dir, model, train_dataloader, model_engine, pipeline_model,
-                              ema=ema, loss_average=loss_average)
+                              ema=ema, loss_average=loss_average, rl=rl)
 
     if is_main_process() and (retention := utils.saver.describe_retention(config)):
         print(retention)
@@ -1554,6 +1593,11 @@ if __name__ == '__main__':
         if config[preview.KEY]['before_first_step'] and not resume_from_checkpoint:
             previews.make(0)
             saver.quit_if_terminated(0, 0)
+
+    if rl is not None:
+        rl.start(train_dataloader, run_dir, tb_writer, wandb if wandb_enable and is_main_process() else None,
+                 vae_in_loader=vae_encoding is not None,
+                 resumed_from=Path(run_dir) / resume_tag if resume_from_checkpoint else None)
 
     startup_timing.mark('EMA, saver and the rest')
     startup_timing.report()
@@ -1578,6 +1622,13 @@ if __name__ == '__main__':
             # labels carry its output (model_teacher.TeacherPipeline); lambda's step is set before.
             teacher.set_step(step)
             items = teacher_pipeline.attach(get_micro_batches_for_step(train_dataloader, model_engine))
+            iterator = None if items is None else iter(items)
+        elif rl is not None:
+            try:
+                items = rl.next_step()
+            except preview.Interrupted:
+                # In the middle of making images: the last finished step is what there is to save.
+                saver.quit_if_terminated(step - 1, examples - global_batch_size)
             iterator = None if items is None else iter(items)
         else:
             iterator = get_data_iterator_for_step(train_dataloader, model_engine)
@@ -1635,6 +1686,7 @@ if __name__ == '__main__':
                      **(loss_average.averages_by_kind() if train_dataloader.kind else {}), **stats}
         if ema is not None and not step_skipped:
             ema.update(step)
+        rl_scalars = rl.after_step() if rl is not None else {}
         train_dataloader.sync_epoch()
         step_seconds = time.monotonic() - step_started
 
@@ -1648,7 +1700,7 @@ if __name__ == '__main__':
 
         # Models may expose extra per-step scalars. Reached through getattr so a model that
         # defines nothing logs nothing and is untouched by this.
-        extra_scalars = getattr(model, 'get_extra_log_scalars', lambda: {})()
+        extra_scalars = {**getattr(model, 'get_extra_log_scalars', lambda: {})(), **rl_scalars}
         if nonfinite_guard is not None:
             extra_scalars = {**extra_scalars, **nonfinite_guard.log_scalars()}
         if loss_scaler is not None:
@@ -1659,7 +1711,7 @@ if __name__ == '__main__':
         # .get, because steps_per_print is read straight into the DeepSpeed config dict and is
         # never setdefault-ed onto config itself.
         if is_main_process():
-            extra_scalars = {**extra_scalars, **step_timing(step_seconds, model_engine.train_batch_size())}
+            extra_scalars = {**extra_scalars, **step_timing(step_seconds, global_batch_size)}
         if is_main_process() and (extra_scalars or stats) and step % steps_per_print == 0:
             # Echoed to the console as well as Tensorboard. A run on a cluster usually has no
             # Tensorboard to hand, and a number nobody can see is not much better than no number:
