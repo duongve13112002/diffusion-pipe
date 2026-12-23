@@ -2,13 +2,20 @@
 
 import contextlib
 import functools
+import threading
 import types
 
 import torch
 from torch.utils.checkpoint import checkpoint
 
-# Blocks that keep nothing between calls. Those of the Wan-like VAEs hand a cache of the frames before them along.
-CHECKPOINTED = ('ResnetBlock', 'AttnBlock', 'Upsample', 'ResnetBlock2D', 'Upsample2D', 'Block', 'ViTBlock', 'TransformerBlock')
+CHECKPOINTED = (
+    'ResnetBlock', 'AttnBlock', 'Upsample', 'ResnetBlock2D', 'Upsample2D', 'Block', 'ViTBlock', 'TransformerBlock',
+    # LTX-Video and LTX-2, HunyuanVideo, Cosmos.
+    'ResnetBlock3D', 'DepthToSpaceUpsample', 'ResnetBlockCausal3D', 'UpsampleCausal3D', 'CausalResnetBlockFactorized3d',
+    'CausalHybridUpsample3d',
+    # Wan and Qwen-Image, which hand a cache of the frames before them along.
+    'ResidualBlock', 'Resample', 'QwenImageResidualBlock', 'QwenImageResample',
+)
 
 
 def differentiable(module):
@@ -47,17 +54,75 @@ def checkpoint_blocks(module):
     the memory of a decode."""
     for part in module.modules():
         if type(part).__name__ in CHECKPOINTED:
-            part.forward = functools.partial(_checkpointed, part.forward)
+            layers = sum(isinstance(layer, torch.nn.Conv3d) for layer in part.modules()) + 1
+            stateful = [layer for layer in part.modules() if hasattr(layer, 'temporal_cache_state')]
+            part.forward = functools.partial(_checkpointed, part.forward, layers, stateful)
     return module
 
 
-def _checkpointed(forward, *args, **kwargs):
+def _checkpointed(forward, layers, stateful, *args, **kwargs):
+    """layers: at most as many places of a cache of frames are the block's. stateful: its layers that keep frames by themselves."""
+    if len(args) == 3 and isinstance(args[2], list) and torch.is_grad_enabled():
+        if args[1] is None:
+            # One picture: nothing is kept for a next frame.
+            args = args[:1]
+        elif isinstance(args[1], list):
+            return _checkpointed_with_frames(forward, layers, *args, **kwargs)
     values = [*args, *kwargs.values()]
     # A list or a dictionary is something the block hands on by changing it.
     if not torch.is_grad_enabled() or any(isinstance(value, (list, dict)) and value for value in values) or not any(
             torch.is_tensor(value) and value.requires_grad for value in values):
         return forward(*args, **kwargs)
-    return checkpoint(forward, *args, use_reentrant=False, preserve_rng_state=False, **kwargs)
+    # Those of LTX-Video may add noise.
+    return checkpoint(_as_now(forward, stateful) if stateful else forward, *args, use_reentrant=False, **kwargs)
+
+
+def _checkpointed_with_frames(forward, layers, x, cache, place, **kwargs):
+    """A block of the Wan-like VAEs changes the list `cache` from place[0] on, and place. The second time it has to find both as they
+    were."""
+    start = place[0]
+    before = cache[start:start + layers]
+
+    def run(x, *before):
+        mine, at = [None] * start + list(before), [start]
+        x = forward(x, mine, at, **kwargs)
+        return x, at[0], mine[start:]
+
+    x, place[0], after = checkpoint(run, x, *before, use_reentrant=False)
+    cache[start:start + layers] = after
+    return x
+
+
+def _states(parts):
+    me = threading.get_ident()
+    return [part.temporal_cache_state.get(me) for part in parts]
+
+
+def _set_states(parts, states):
+    me = threading.get_ident()
+    for part, state in zip(parts, states):
+        if state is None:
+            part.temporal_cache_state.pop(me, None)
+        else:
+            part.temporal_cache_state[me] = state
+
+
+def _as_now(forward, parts):
+    """The layers of LTX-2's VAE keep the frames before them for the thread that runs them. The second time, in the backward, which
+    may have a thread of its own, they find what they do now."""
+    now, first = _states(parts), [True]
+
+    def run(*args, **kwargs):
+        if first:
+            first.clear()
+            return forward(*args, **kwargs)
+        held = _states(parts)
+        _set_states(parts, now)
+        try:
+            return forward(*args, **kwargs)
+        finally:
+            _set_states(parts, held)
+    return run
 
 
 def comfy_pixels(vae, latents):

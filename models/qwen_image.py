@@ -307,6 +307,11 @@ class QwenImagePipeline(BasePipeline):
 
     def turbo_decode(self, states, vae, sample):
         # diffusers clamps what the decoder gives, one frame of the latents after another.
+        if states.shape[2] == 1:
+            # Without the features it would keep for the next frame.
+            latents = states.to(vae.device, vae.dtype)
+            pixels = vae.decoder(vae.post_quant_conv(latents * vae.latents_std_tensor + vae.latents_mean_tensor))
+            return (pixels.movedim(1, -1).float() + 1) / 2
         frames = []
         hook = vae.decoder.register_forward_hook(lambda module, args, output: frames.append(output))
         try:

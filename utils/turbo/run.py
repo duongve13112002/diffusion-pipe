@@ -23,7 +23,7 @@ from utils.rl.sampler import generator
 from utils.rollout import Rollouts, WeightCopy
 from utils.row_loader import RowLoader
 from utils.turbo import mixture
-from utils.turbo.config import FEW_IMAGES, RECIPE_KEYS, cfg_scale, turbo_settings, uses_mixture
+from utils.turbo.config import FEW_IMAGES, METHOD_DEFAULTS, RECIPE_KEYS, cfg_scale, turbo_settings, uses_mixture
 from utils.turbo.export import add_metadata
 from utils.turbo.losses import linear_label, mse_label
 from utils.turbo.picture_loss import PictureLoss, picture_label
@@ -161,6 +161,8 @@ class TurboRun(Rollouts):
         if self.method == 'dmd' and not self.embedded_guidance and all(scale == 1 for scale in self.scales.values()):
             warn_ignored(f'[turbo] cfg = 1: {model.name} has no guidance to build into the few-step model, so only the matching '
                          'of the distributions is left, which alone tends to give grey pictures. Set cfg if it can be guided.')
+        if self.method == 'pfm' and not self._bakes and table['caption_dropout'] != METHOD_DEFAULTS['pfm']['caption_dropout']:
+            warn_ignored('[turbo] caption_dropout ignored: without cfg_baking no prediction without a caption is asked for.')
         if self.method == 'piflow' and table['repulsion'] and not self.embedded_guidance:
             warn_ignored(f'[turbo] repulsion ignored: {model.name} is guided by cfg, and a higher cfg is the same thing.')
             table['repulsion'] = 0.0

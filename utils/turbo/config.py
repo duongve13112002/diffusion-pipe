@@ -141,6 +141,9 @@ def _check_pfm(table, given):
     if 'decode_crops' in given and not table['decode_crop']:
         warn_ignored('[turbo] decode_crops ignored: decode_crop = 0 decodes the whole picture.')
         table['decode_crops'] = 1
+    for name, keys in (('lpips_weight', ('lpips_size', 'lpips_crop', 'lpips_model')), ('dino_weight', ('dino_size', 'dino_model'))):
+        if not table[name] and (unused := [key for key in keys if key in given]):
+            warn_ignored(f'[turbo] {", ".join(unused)} ignored: {name} = 0 leaves that network out.')
 
 
 def _check_piflow(table, given):

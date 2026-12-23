@@ -1,6 +1,7 @@
 """What [turbo] method = 'pfm' compares: decoding with a gradient for every kind of VAE, the networks that compare, the loss."""
 
 import ast
+import concurrent.futures
 import copy
 import sys
 import types
@@ -71,6 +72,50 @@ def wan21():
 def wan22():
     import comfy.ldm.wan.vae2_2
     return comfy_case(comfy.ldm.wan.vae2_2.WanVAE(dim=16, **WAN), 3)
+
+
+def qwen21():
+    import comfy.ldm.wan.vae2_2
+    module, decode, stock = comfy_case(comfy.ldm.wan.vae2_2.WanVAE(
+        dim=8, dec_dim=16, z_dim=4, dim_mult=[1, 2, 2, 2, 2], num_res_blocks=1, attn_scales=[],
+        temperal_downsample=[False, True, True, True], dropout=0.0, image_channels=4, patch_size=1, temporal_kernel=1))
+    return module, decode, lambda latents: stock(latents)[..., :3]
+
+
+def flux2():
+    from comfy.ldm.models.autoencoder import AutoencoderKL
+    module, decode, _ = comfy_case(AutoencoderKL(embed_dim=4, ddconfig=dict(
+        double_z=True, z_channels=4, resolution=32, in_channels=3, out_ch=3, ch=32, ch_mult=[1, 2], num_res_blocks=1,
+        attn_resolutions=[], dropout=0.0, batch_norm_latent=True, fused_norm=True)))
+    module.bn.running_var.abs_()
+    return module, decode, None
+
+
+def hunyuan_video_15():
+    from comfy.ldm.models.autoencoder import AutoencodingEngine
+    settings = dict(block_out_channels=[32, 64, 64], in_channels=3, out_channels=3, num_res_blocks=1, ffactor_spatial=4,
+                    ffactor_temporal=4, downsample_match_channel=True, upsample_match_channel=True, z_channels=32)
+    return comfy_case(AutoencodingEngine(
+        regularizer_config={'target': 'comfy.ldm.models.autoencoder.EmptyRegularizer'},
+        encoder_config={'target': 'comfy.ldm.hunyuan_video.vae_refiner.Encoder', 'params': settings},
+        decoder_config={'target': 'comfy.ldm.hunyuan_video.vae_refiner.Decoder', 'params': settings}), 3)
+
+
+def ltx2(timestep=False, noise=False):
+    from comfy.ldm.lightricks.vae.causal_video_autoencoder import VideoVAE
+    module, decode, stock = comfy_case(VideoVAE(config=dict(
+        dims=3, in_channels=3, out_channels=3, latent_channels=128, decoder_base_channels=16, encoder_base_channels=16,
+        decoder_blocks=[['res_x', {'num_layers': 1, 'inject_noise': noise}],
+                        ['compress_all', {'residual': True, 'multiplier': 2}], ['res_x', {'num_layers': 1}]],
+        encoder_blocks=[['res_x', {'num_layers': 1}], ['compress_all', {}]], norm_layer='pixel_norm', patch_size=4,
+        latent_log_var='uniform', causal_decoder=False, timestep_conditioning=timestep)), 3)
+
+    def seeded(decode):
+        def run(latents):
+            torch.manual_seed(5)
+            return decode(latents)
+        return run
+    return module, seeded(decode), seeded(stock)
 
 
 def minimax(name, **settings):
@@ -171,6 +216,12 @@ VAES = {
     'sdxl': (diffusers_kl, (1, 4, 6, 6)),
     'qwen-image': (qwen, (1, 4, 1, 4, 4)),
     'qwen-frames': (qwen, (1, 4, 3, 4, 4)),
+    'qwen-image-2.1': (qwen21, (1, 4, 4, 4)),
+    'flux2': (flux2, (1, 16, 4, 4)),
+    'hunyuan-video-1.5-image': (hunyuan_video_15, (1, 32, 1, 4, 4)),
+    'hunyuan-video-1.5': (hunyuan_video_15, (1, 32, 5, 4, 4)),
+    'ltx2': (ltx2, (1, 128, 3, 3, 3)),
+    'ltx2-timestep-noise': (lambda: ltx2(True, True), (1, 128, 3, 3, 3)),
     'ltx': (lambda: ltx(False), (1, 128, 2, 2, 2)),
     'ltx-timestep': (lambda: ltx(True), (1, 128, 2, 2, 2)),
     'hunyuan-video-tiled': (hunyuan_video, (1, 4, 5, 6, 6)),
@@ -210,11 +261,14 @@ def test_a_vae_decodes_with_the_right_gradient(name):
     # The same with the blocks computed again.
     kinds = {type(part).__name__ for part in module.modules()} & set(CHECKPOINTED)
     checkpoint_blocks(module)
-    again, _, repeated = gradient()
+    # The backward of a GPU has a thread of its own.
+    with torch.enable_grad(), concurrent.futures.ThreadPoolExecutor(1) as other:
+        leaf = latents.clone().requires_grad_()
+        again = decode(leaf)
+        repeated = other.submit(torch.autograd.grad, (again * weights).sum(), leaf).result()[0]
     torch.testing.assert_close(again, pixels)
     torch.testing.assert_close(repeated, found, atol=1e-4 * float(found.abs().max()), rtol=1e-4)
-    assert kinds or name in ('wan21-image', 'wan21-video', 'wan22-video', 'qwen-image', 'qwen-frames', 'ltx', 'ltx-timestep',
-                             'cosmos', 'hunyuan-video-tiled'), 'nothing is computed again'
+    assert kinds, 'nothing is computed again'
 
 
 @pytest.fixture(scope='module')
@@ -330,6 +384,58 @@ def test_only_what_the_mask_shows_is_compared(networks):
     other = y.clone()
     other[..., 6:] += 1
     assert float(run_loss(loss, other, rest_of(x, clean, mask=mask))[0]) == float(value)
+
+
+@pytest.mark.parametrize('counts', [0.0, 1.5, 4.0])
+def test_a_mask_says_how_much_a_sample_counts(networks, counts):
+    """batch_fill_strategy = 'fill' puts it there."""
+    torch.manual_seed(0)
+    x, clean, y = (torch.randn(1, 4, 8, 8) for _ in range(3))
+    half = torch.zeros(1, 64, 64)
+    half[..., :32] = 1
+    loss, seen = PictureLoss(table_of(networks, latent_mse_weight=0.5), Model(), 'cpu'), []
+    for mask in (half, counts * half):
+        leaf = y.clone().requires_grad_()
+        value = run_loss(loss, leaf, rest_of(x, clean, mask=mask))[0]
+        seen.append((float(value), torch.autograd.grad(value, leaf)[0]))
+    assert seen[1][0] == pytest.approx(counts * seen[0][0], rel=1e-5) and seen[0][0] > 0
+    torch.testing.assert_close(seen[1][1], counts * seen[0][1])
+
+
+def test_the_distance_of_the_latents_ends_at_the_mask_too(networks):
+    torch.manual_seed(0)
+    x, clean, y, way = (torch.randn(1, 4, 8, 8) for _ in range(4))
+    mask = torch.zeros(1, 64, 64)
+    mask[..., :32] = 1
+    loss = PictureLoss(table_of(networks, latent_mse_weight=3.0, clamp_gradient=False), Model(), 'cpu')
+    leaf, rest = y.clone().requires_grad_(), rest_of(x, clean, mask=mask)
+    found = torch.autograd.grad(run_loss(loss, leaf, rest)[0], leaf)[0]
+    assert not found[..., 6:].any()
+    there, back = (float(run_loss(loss, y + sign * 1e-2 * way, rest)[0]) for sign in (1, -1))
+    assert (there - back) / 2e-2 == pytest.approx(float((found * way).sum()), abs=0.03 * float(found.norm()))
+    # Beers' latents are tokens.
+    sample = {'width': 128, 'height': 64}
+    tokens = PictureLoss._latent_mask(torch.arange(2.).repeat_interleave(64).expand(1, 64, 128), torch.zeros(1, 32, 5), sample)
+    assert tokens.flatten().tolist() == [0, 0, 0, 0, 1, 1, 1, 1] * 4
+
+
+def test_nan_of_the_model_is_a_step_like_any_other(networks):
+    x = torch.randn(1, 4, 4, 4)
+    y = x.clone()
+    y[0, 0, 0, 0] = float('nan')
+    y.requires_grad_()
+    value, _ = run_loss(PictureLoss(table_of(networks), Model(), 'cpu'), y, rest_of(x, x))
+    assert value.isnan() and torch.autograd.grad(value, y)[0].isnan().all()
+
+
+def test_a_decoder_that_adds_noise_adds_the_same_to_both(networks):
+    model = Model()
+    quiet = model.turbo_decode
+    model.turbo_decode = lambda *args: (pixels := quiet(*args)) + 0.3 * torch.randn_like(pixels)
+    clean, noise = torch.randn(1, 4, 6, 6) * 0.2, torch.randn(1, 4, 6, 6)
+    loss, state = PictureLoss(table_of(networks), model, 'cpu'), torch.get_rng_state()
+    value, _ = run_loss(loss, noise - clean, rest_of(0.4 * clean + 0.6 * noise, clean))
+    assert float(value) == pytest.approx(0, abs=1e-5) and torch.equal(torch.get_rng_state(), state)
 
 
 def test_a_piece_of_a_video_is_decoded(networks):

@@ -6,6 +6,7 @@ and from there to the prediction in one multiplication: y is linear in the laten
 
 import torch
 
+from utils.common import warn_ignored
 from utils.rl.sampler import generator
 from utils.turbo.losses import PERCEPTUAL, _marked, with_gradient
 from utils.turbo.schedule import sample_for
@@ -51,6 +52,9 @@ class PictureLoss:
         y = y.flatten()[order.flatten()].reshape(x.shape)
         mixed = y.detach() if not null.numel() else bake * y.detach() + (1 - bake) * null
         predicted = (d * x - b * mixed) / determinant
+        if not torch.isfinite(predicted).all():
+            # The model's own, as in any training: skip_nonfinite_steps says what happens to the step.
+            return with_gradient(torch.tensor(float('nan')), y, torch.full_like(y, float('nan')))
         # Latents may drift where the decoder is blind to it, for the most part in their size, with a loss that looks fine.
         note('x0_spread', sum(float(p.std() / t.std().clamp(min=1e-6)) for p, t in zip(predicted, x0)), len(x))
         weight = 1 / max(share, LEAST_SHARE) if self.table['sigma_weight'] == 'inverse' else 1.0
@@ -69,6 +73,8 @@ class PictureLoss:
         table = self.table
         # [1, C, H, W] or [1, C, F, H, W]; the states of a model of its own kind are decoded whole.
         spatial = latents.ndim >= 4
+        if table['decode_crop'] and not spatial:
+            warn_ignored(f"[turbo] decode_crop ignored: {self.model.name}'s pictures are decoded whole.")
         pieces = []
         for _ in range(table['decode_crops']):
             region, settings = [slice(None)] * latents.ndim, dict(sample.settings)
@@ -88,23 +94,32 @@ class PictureLoss:
             pieces.append((tuple(region), type(sample)('', (), settings)))
         return pieces
 
-    def _pixels(self, latents, sample):
-        """[frames, 3, H, W] in -1..1, not clamped."""
-        pixels = self.model.turbo_decode(latents, self.vae, sample)
+    def _pixels(self, latents, sample, seed):
+        """[frames, 3, H, W] in -1..1, not clamped. Some decoders of LTX-Video add noise, which has to be the same for the two
+        pictures."""
+        with torch.random.fork_rng([latents.device] if latents.device.type == 'cuda' else []):
+            torch.manual_seed(seed)
+            pixels = self.model.turbo_decode(latents, self.vae, sample)
         return pixels.reshape(-1, *pixels.shape[-3:]).movedim(-1, 1).float() * 2 - 1
 
     def _row(self, predicted, clean, mask, sample, draws, note):
         """(the loss of one picture, its gradient with respect to the predicted latents)."""
         table = self.table
+        # The mask also carries how much a sample counts for: 0 for one that only fills a batch, above 1 for the others of it.
+        counts = 1.0 if mask is None else float(mask.max())
+        if not counts:
+            return torch.zeros((), device=predicted.device), torch.zeros_like(predicted)
+        mask = None if mask is None else mask / counts
         leaf = predicted.detach().requires_grad_()
         pieces, value = self._pieces(predicted, sample, draws), 0.0
         for region, part in pieces:
+            seed = int(torch.randint(2 ** 31, (1,), generator=draws))
             with torch.no_grad():
-                target = self._pixels(clean[region], part).clamp(-1, 1)
+                target = self._pixels(clean[region], part, seed).clamp(-1, 1)
             views = self.perceptual.views(*target.shape[-2:], draws)
             seen = self.perceptual.look(target, views)
             with torch.enable_grad():
-                pixels = self._pixels(leaf[region], part)
+                pixels = self._pixels(leaf[region], part, seed)
                 if not torch.isfinite(pixels).all():
                     raise FloatingPointError("the VAE gave NaN or inf: [model] vae_dtype = 'float32' may help")
                 pixels = straight_clamp(pixels) if table['clamp_gradient'] else pixels.clamp(-1, 1)
@@ -118,11 +133,24 @@ class PictureLoss:
                 note(name, distance, 1)
             value += float(total.detach()) / len(pieces)
         gradient, difference = leaf.grad, predicted - clean
-        note('latent_mse', difference.square().mean(), 1)
+        inside = 1.0 if mask is None else self._latent_mask(mask, predicted, sample)
+        error = (inside * difference.square()).mean()
+        note('latent_mse', error, 1)
         if table['latent_mse_weight']:
-            value += table['latent_mse_weight'] * float(difference.square().mean())
-            gradient = gradient + table['latent_mse_weight'] * 2 * difference / difference.numel()
-        return torch.tensor(value, device=gradient.device), gradient
+            value += table['latent_mse_weight'] * float(error)
+            gradient = gradient + table['latent_mse_weight'] * 2 * inside * difference / difference.numel()
+        return torch.tensor(counts * value, device=gradient.device), counts * gradient
+
+    @staticmethod
+    def _latent_mask(mask, latents, sample):
+        from torch.nn import functional as F
+        mask = mask.reshape(1, 1, *mask.shape[-2:])
+        if latents.ndim >= 4:
+            mask = F.interpolate(mask, latents.shape[-2:], mode='area')
+            return mask if latents.ndim == 4 else mask.unsqueeze(2)
+        # [1, tokens, C]: row after row of the picture.
+        side = (sample['width'] * sample['height'] / latents.shape[1]) ** 0.5
+        return F.interpolate(mask, (round(sample['height'] / side), round(sample['width'] / side)), mode='area').reshape(1, -1, 1)
 
     @staticmethod
     def _mask(mask, region, latents, size):
