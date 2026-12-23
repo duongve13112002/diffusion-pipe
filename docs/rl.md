@@ -44,7 +44,8 @@ with the smoke test below. Numbers in this file that come from a paper say so.
 python tools/rl_smoke_test.py
 ```
 
-A tiny model with random weights goes through the real `train.py` on your GPUs. No download, no dataset, a few minutes. Every
+A tiny model with random weights goes through the real `train.py` on your GPUs. No download, no dataset, a few minutes; it needs
+`pip install pytest`. Every
 method has to learn: it is trained once to make bright pictures and once to make dark ones, and the two must end up apart. The
 rewards, a mock VLM endpoint and a resume are checked too. Then your own model and data, a few steps of each method:
 
@@ -413,7 +414,7 @@ called with the three lists: load a model in its `__init__`.
 | `train_steps` | `'all'`; `nft`, `spin` 4; `grpo` 2 | noise levels each image is trained at |
 | `steps` | 10, or fewer if the model's own setting is | sampler steps. Too few and the rewards judge blur |
 | `cfg` | 1.0 | guidance while making the images; above 1 doubles their price. 1 teaches the model to do without; the prediction with the caption is what is trained |
-| `guidance` | the model's own | the guidance number a distilled model takes as an input |
+| `guidance` | the model's own | the guidance number a distilled model takes as an input. `[model] guidance` is not used |
 | `shift` | the model's own | shift of the sampler's schedule |
 | `rollout_batch_size` | 4 | images made at once on a GPU. Raise it until the memory is used: it changes nothing but the speed |
 | `kl_beta` | `rdm`, `art` 0.001; others 0 | holds the model near where it started. 0 saves a forward per trained state and a copy of the weights; raise it when quality falls while the reward climbs |
@@ -525,7 +526,7 @@ it are weaker than the ones you will see. A warning names the `[rl] cfg` that pu
 
 Ignored with a warning: `[teacher]`, `[model.stream_loss]`, `gradient_accumulation_steps`, `image_micro_batch_size_per_gpu`,
 `[optimizer] gradient_release`, adapter dropout, masks, the settings of the ordinary loss (Huber, weighting by noise level,
-`repa_weight`, ...), and `[model]` settings about noise levels (an image is trained at the levels it was made at).
+`repa_weight`, ...), `[model] guidance`, and `[model]` settings about noise levels (an image is trained at the levels it was made at).
 
 For a few-step model train with `[rl]` first and distil what comes out with `[turbo]` ([turbo.md](turbo.md)), for any model. An Iris-3B
 config whose `[turbo]` has no `method` uses the Iris Turbo trainer ([iris_turbo.md](iris_turbo.md)).

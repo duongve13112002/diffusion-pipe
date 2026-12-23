@@ -55,10 +55,11 @@ DEFAULT_STEPS = 10
 # Keys that shape or weigh the ordinary loss, at the top level and in [model].
 LOSS_KEYS = ('huber_delta', 'smooth_l1_beta', 'uncond_fraction')
 MODEL_LOSS_KEYS = ('min_snr_gamma', 'debiased_estimation_loss', 'diff_loss_weight', 'edit_diff_loss_weight', 'cfg_drop_rate',
-                   'editing_cfg_drop_rate', 'repa_weight')
+                   'editing_cfg_drop_rate', 'repa_weight', 'text_loss_weight')
 # [model] keys that choose the noise levels a run trains on: a rollout trains the levels it was made at.
 NOISE_KEYS = ('shift', 'logit_mean', 'logit_std', 'first_frame_conditioning_p', 'timestep_sample_method', 'sigmoid_scale', 'min_t', 'max_t', 'flux_shift', 'lumina_shift', 'image_shift',
-              'clean_end_share', 'multiscale_loss_weight')
+              'clean_end_share', 'clean_end_share_refresh_every', 'multiscale_loss_weight', 'sigma_mean', 'sigma_std', 'sigma_cutoff',
+              'uniform_fraction')
 
 
 @dataclasses.dataclass(frozen=True)
@@ -328,6 +329,8 @@ def put_aside_loss_keys(config, name, levels, dropout=None, and_caption=''):
     if model.get('train_pdd_head', 'sigma') != 'sigma':
         warn_ignored(f'[model] train_pdd_head ignored: with [{name}] a noise level trains the head that makes the images there.')
         del model['train_pdd_head']
+    if model.get('guidance', 1.0) != 1.0:
+        warn_ignored(f'[model] guidance ignored: with [{name}] the guidance the model is run with is [{name}] guidance.')
     optimizer = config.get('optimizer', {})
     if optimizer.get('gradient_release'):
         warn_ignored(f'[optimizer] gradient_release ignored: with [{name}] a step is the mean over all of its micro batches, not '

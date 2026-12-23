@@ -452,7 +452,8 @@ def test_a_piece_starts_at_whole_patches_of_the_decoder(networks):
     loss = PictureLoss(table_of(networks, decode_crop=32, decode_crops=40), Model(), 'cpu')
     pieces = loss._pieces(torch.zeros(1, 4, 11, 9), sample_for({}, (72, 88, 1)), torch.Generator().manual_seed(0))
     starts = {(region[-2].start, region[-1].start) for region, _ in pieces}
-    assert {a for a, _ in starts} == {0, 2, 4, 6} and {b for _, b in starts} == {0, 2, 4}
+    # The last row of an odd height is seen as often as the others.
+    assert {a for a, _ in starts} == {0, 2, 4, 6, 7} and {b for _, b in starts} == {0, 2, 4, 5}
     assert all(region[-2].stop - region[-2].start == region[-1].stop - region[-1].start == 4 for region, _ in pieces)
 
 
@@ -497,13 +498,17 @@ def test_a_pixel_out_of_range_finds_its_way_back():
     assert torch.autograd.grad(kept.sum(), pixels)[0].tolist() == [1, 1, 1]
 
 
-def test_nan_of_the_vae_is_named(networks):
+def test_nan_of_the_vae_is_named(networks, capsys):
     model = Model()
     loss = PictureLoss(table_of(networks), model, 'cpu')
     x = torch.randn(1, 4, 4, 4)
     model.vae.mix.weight.data.fill_(float('nan'))
     with pytest.raises(FloatingPointError, match='vae_dtype'):
         run_loss(loss, x.clone().requires_grad_(), rest_of(x, x))
+    # Where steps with NaN are left out it is one of those, and said.
+    loss.skips_nan, y = True, x.clone().requires_grad_()
+    value, _ = run_loss(loss, y, rest_of(x, x))
+    assert value.isnan() and torch.autograd.grad(value, y)[0].isnan().all() and 'vae_dtype' in capsys.readouterr().out
 
 
 def test_a_flat_picture_has_a_finite_gradient(networks):

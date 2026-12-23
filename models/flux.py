@@ -170,6 +170,11 @@ class FluxPipeline(BasePipeline):
     def preview_unused(self):
         return () if self._reads_guidance else ('guidance',)
 
+    @property
+    def turbo_comfyui_nodes(self):
+        # ComfyUI gives a model with this embedding a guidance of 3.5 where no node says otherwise.
+        return '' if self._reads_guidance or self._is_schnell else ' FluxDisableGuidance on the prompt.'
+
     def preview_settings(self, edits):
         # A model that is trained without its guidance embedding is guided as other models are.
         return {**super().preview_settings(edits), **({} if self._reads_guidance or self._is_schnell else {'cfg': 3.5})}

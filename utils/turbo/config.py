@@ -136,6 +136,9 @@ def _check_pfm(table, given):
         _whole(table, key, least)
     if 0 < table['lpips_crop'] < 32:
         raise ValueError(f'[turbo] lpips_crop must be 0 (off) or at least 32, got {table["lpips_crop"]}')
+    for key in ('lpips_model', 'dino_model'):
+        if not isinstance(table[key], str) or not table[key].strip():
+            raise ValueError(f'[turbo] {key} must be a path or the name of a model, got {table[key]!r}')
     for key in ('resize_antialias', 'clamp_gradient', 'decode_checkpoint'):
         _truth(table, key)
     if 'decode_crops' in given and not table['decode_crop']:
@@ -252,10 +255,16 @@ def apply_turbo_config_defaults(config):
         warn_ignored(f"[turbo] steps = 1 with method = '{method}': one step gives blurred pictures, and the papers advise 4 to "
                      '8 (2 at the least). It is trained as asked.')
     config[KEY] = table
+    if 'zero' not in config:
+        # The auxiliary network and the teacher run on what the few-step model makes: one NaN would reach all of them. With
+        # [zero] DeepSpeed leaves such steps out by itself.
+        config.setdefault('skip_nonfinite_steps', True)
     _put_aside(config, table)
     if config.get('blocks_to_swap') and 'adapter' not in config:
+        advice = '' if not needs_teacher(table) or table['teacher_path'] or table['teacher_adapters'] else \
+            " [turbo] teacher_on = 'cpu' saves the memory of the teacher."
         warn_ignored('blocks_to_swap ignored: blocks can only be swapped beside an [adapter], which this full fine-tune does not '
-                     "have. [turbo] teacher_on = 'cpu' saves the memory of the teacher.")
+                     f'have.{advice}')
         config['blocks_to_swap'] = 0
     elif config.get('blocks_to_swap') and has_frozen_teacher(config):
         warn_ignored('blocks_to_swap ignored: [teacher] names another model, which has to stay on the GPU beside the trained one. '

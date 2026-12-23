@@ -57,8 +57,10 @@ class NonFiniteGuard:
     `skipped` the total since the process started (a resumed run starts again from 0).
     """
 
-    def __init__(self, patience=DEFAULT_PATIENCE):
+    def __init__(self, patience=DEFAULT_PATIENCE, whose=''):
         self.patience = patience
+        # Of which network, for the message, where a run has more than one.
+        self.whose = whose
         self.consecutive = 0
         self.skipped = 0
         self.step_skipped = False
@@ -105,23 +107,25 @@ class NonFiniteGuard:
             with self._no_step(optimizer):
                 return take_step()
         self.scale_overflow = False
-        if self.is_finite(norm):
-            self.step_skipped = False
-            self.consecutive = 0
+        self.count(not self.is_finite(norm))
+        if not self.step_skipped:
             return take_step()
-        self.step_skipped = True
-        self.consecutive += 1
-        self.skipped += 1
         with self._no_step(optimizer):
             return take_step()
+
+    def count(self, skipped):
+        """A step was skipped, or not: by run_step(), or by DeepSpeed itself with ZeRO."""
+        self.step_skipped = skipped
+        self.consecutive = self.consecutive + 1 if skipped else 0
+        self.skipped += skipped
 
     def check_patience(self):
         """Raise after `patience` skipped steps in a row; call it after the step, on every rank."""
         if self.patience and self.consecutive >= self.patience:
             raise NonFiniteStepsError(
-                f'{self.consecutive} optimizer steps in a row had a non-finite gradient and were skipped '
+                f'{self.consecutive} optimizer steps{self.whose} in a row had a non-finite gradient and were skipped '
                 f'({self.skipped} in all). Something in the model, the data or the learning rate produces '
-                'NaN or inf every step; skipping cannot help. Run once with --nan_check to find the layer '
+                'NaN or inf every step; skipping cannot help. Run once with --nan_check (and without [zero]) to find the layer '
                 f'and the images, or raise {PATIENCE} (0 never stops).')
 
     def log_scalars(self):

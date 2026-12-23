@@ -702,7 +702,7 @@ class BeersPipeline(BasePipeline):
         given = '--model <the model it was trained from> --adapter <this folder>' if 'adapter' in self.config else '--model <this folder>'
         edits = (self.config.get('turbo') or {}).get('shift') or self.preview_settings(True)['shift']
         return (f"Beers is not in ComfyUI: python -m tools.beers_inference t2i {given} --steps {recipe['steps']} --shift "
-                f"{recipe['shift']:g} --kappa {kappa:g} --cfg 1. With reference images: edit instead of t2i, --image-cfg 1 and "
+                f"{recipe['shift']:g} --kappa {kappa:g} --sampler {recipe['sampler']} --cfg 1. With reference images: edit instead of t2i, --image-cfg 1 and "
                 f"--shift {edits:g}.")
 
     def rl_denoiser(self, batches):

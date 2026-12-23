@@ -14,7 +14,8 @@ import safetensors.torch
 import torch
 from torch import nn
 
-from test.test_preview_models import built, cosmos, every_model, flux, importable, sdxl, sdxl_v  # noqa: F401
+from test.test_preview_models import (built, cosmos, cosmos_predict2, every_model, flux, h3_image, ideogram46,  # noqa: F401
+                                      importable, sdxl, sdxl_v, wan)
 from test.turbo_fixtures import made, step, without_networks
 from utils.preview import sampling_noise_levels
 from utils.rl.objectives import Level
@@ -90,6 +91,19 @@ def test_what_a_step_of_piflow_counts_for_is_its_error_in_the_velocity(tmp_path,
         assert loss == pytest.approx(float((velocity(y) - velocity(target)).square().mean()), rel=2e-2)
 
 
+@every_model
+def test_the_state_has_the_noise_the_model_is_told_of(tmp_path, built, monkeypatch):  # noqa: F811
+    """Whatever noise levels ordinary training would draw."""
+    built[0].model_config.update(timestep_sample_method='logit_normal', sigmoid_scale=2.0, shift=5.0, first_frame_conditioning_p=1.0)
+    run = trained(tmp_path, built, 'pfm', monkeypatch)
+    step(run)
+    for item in run.given_items:
+        item.rows.denoiser._levels.clear()
+        with sampling_noise_levels(run.model):
+            a, b = item.rows.denoiser.level(item.quantile)[:2]
+        torch.testing.assert_close(item.x, a * item.rows.clean() + b * item.rows.noise('state'), atol=1e-4, rtol=1e-3)
+
+
 def sampling_of(name):
     supported = getattr(comfy.supported_models, COMFY[name])
     source = inspect.getsource(supported.get_model)
@@ -117,9 +131,7 @@ def check(run, name):
     shares, sigmas = recipe['sigmas'], recipe['comfyui_sigmas']
     assert len(shares) == recipe['steps'] == len(sigmas) - 1 and sigmas[-1] == 0
     assert all(b < a for a, b in zip(sigmas, sigmas[1:]))
-    assert [share_of_noise(sampling, s) for s in sigmas[:-1]] == pytest.approx(
-        [min(s, run.model.turbo_comfyui_most / (1 + run.model.turbo_comfyui_most)) for s in shares]
-        if run.model.turbo_comfyui_most < 1e9 else shares, abs=2e-3)
+    assert [share_of_noise(sampling, s) for s in sigmas[:-1]] == pytest.approx(shares, abs=2e-3)
     simple = comfy.samplers.simple_scheduler(sampling, recipe['steps'])
     return recipe, [float(s) for s in simple] == pytest.approx(sigmas, abs=2e-3)
 
@@ -145,6 +157,50 @@ def test_comfyui_makes_the_noise_levels_of_the_training(tmp_path, built, method,
     run.saving({})(folder)
     with safetensors.safe_open(folder / 'pytorch_lora_weights.safetensors', 'pt') as f:
         assert f.metadata()['turbo.how'] == recipe['how'] and 'turbo.curve' not in f.metadata()
+
+
+@pytest.mark.parametrize('built', [cosmos_predict2], indirect=True, ids=lambda f: f.__name__)
+def test_no_two_steps_are_the_same_in_comfyui(tmp_path, built, monkeypatch):  # noqa: F811
+    run = trained(tmp_path, built, 'piflow', monkeypatch, steps=8, shift=12.0)
+    check(run, 'cosmos_predict2')
+
+
+@pytest.mark.parametrize('built', [h3_image('p_h3_image', 'PH3ImagePipeline')], indirect=True, ids=['p_h3_image'])
+def test_the_node_a_model_needs_is_named(tmp_path, built, monkeypatch):  # noqa: F811
+    how = trained(tmp_path, built, 'piflow', monkeypatch).recipe_for_samplers()['how']
+    assert 'ManualSigmas' in how and 'ModelSamplingMiniMaxH3 with shift_video 1 and shift_audio 1' in how
+
+
+@pytest.mark.parametrize('built', [flux], indirect=True, ids=lambda f: f.__name__)
+def test_the_guidance_embedding_that_is_bypassed_is_off_in_comfyui_too(tmp_path, built, monkeypatch):  # noqa: F811
+    pipe, _ = built
+    monkeypatch.setattr(type(pipe), '_is_schnell', False)
+    assert pipe.turbo_comfyui_nodes == ''
+    pipe.model_config['bypass_guidance_embedding'] = True
+    how = trained(tmp_path, built, 'piflow', monkeypatch).recipe_for_samplers()['how']
+    assert 'FluxDisableGuidance' in how and 'FluxGuidance' not in how
+
+
+@pytest.mark.parametrize('built', [wan], indirect=True, ids=lambda f: f.__name__)
+@pytest.mark.parametrize('levels, own, split, place', [((0.875, 1), [1, 2], 2, 'first'), ((0, 0.875), [3, 4], 2, 'second')])
+def test_the_two_models_of_wan_share_the_steps(tmp_path, built, monkeypatch, levels, own, split, place):  # noqa: F811
+    monkeypatch.setattr(type(built[0]), 'rl_trained_levels', lambda self: levels)
+    recipe = trained(tmp_path, built, 'dmd', monkeypatch, shift=5.0).recipe_for_samplers()
+    assert recipe['trained_steps'] == own and len(recipe['sigmas']) == 4
+    assert f'takes steps {own[0]} to {own[1]} of the 4: SplitSigmas at step {split}' in recipe['how']
+    assert f'this model in the {place}' in recipe['how'] and 'ManualSigmas' in recipe['how']
+
+
+@pytest.mark.parametrize('built', [ideogram46], indirect=True, ids=lambda f: f.__name__)
+def test_a_shift_without_use_does_not_hide_the_node_for_other_sizes(tmp_path, built, monkeypatch):  # noqa: F811
+    assert 'Ideogram4Scheduler' in trained(tmp_path, built, 'piflow', monkeypatch, shift=3.0).recipe_for_samplers()['how']
+
+
+@pytest.mark.parametrize('built', [flux], indirect=True, ids=lambda f: f.__name__)
+def test_adapters_that_were_merged_are_part_of_the_base_model(tmp_path, built, monkeypatch):  # noqa: F811
+    built[0].model_config['merge_adapters'] = ['/a/style.safetensors', {'path': '/b', 'weight': 0.5}]
+    how = trained(tmp_path, built, 'piflow', monkeypatch).recipe_for_samplers()['how']
+    assert 'the base model, /a/style.safetensors at strength 1, /b at strength 0.5 with this LoRA at strength 1' in how
 
 
 @every_model

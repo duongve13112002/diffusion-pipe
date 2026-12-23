@@ -204,6 +204,10 @@ class PH3ImagePipeline(MinimaxH3Pipeline):
     def preview_sigmas(self, sample):
         return SAMPLE_SIGMAS[:-1]
 
+    @property
+    def turbo_comfyui_nodes(self):
+        return ' ModelSamplingMiniMaxH3 with shift_video 1 and shift_audio 1 on the model.'
+
     def turbo_sigmas(self, sample):
         # Fewer steps (or more) at even distances on the checkpoint's grid.
         last, steps = len(SAMPLE_SIGMAS) - 1, sample['steps']

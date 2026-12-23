@@ -1,4 +1,5 @@
-"""Turn a list of prompts into a dataset folder for an [rl] run without pictures (docs/rl.md, real_images = false).
+"""Turn a list of prompts into a dataset folder for a run without pictures: [rl] (docs/rl.md, real_images = false), or [turbo]
+with method = 'dmd' or 'piflow' (docs/turbo.md).
 
     python tools/prompts_to_dataset.py prompts.txt /data/prompts
     python tools/prompts_to_dataset.py prompts.jsonl /data/prompts --sizes 512x512 448x576 576x448

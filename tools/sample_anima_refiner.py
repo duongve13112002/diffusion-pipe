@@ -84,6 +84,8 @@ def parse_args():
     parser.add_argument('--cfg', type=float, default=1.0, help='1.0 disables classifier-free guidance.')
     parser.add_argument('--shift', type=float, default=None,
                         help='Timestep shift. Defaults to the config, then 1.0 (no shift).')
+    parser.add_argument('--sampler', choices=['euler', 'lcm'], default='euler',
+                        help='lcm: fresh noise at every step, for a few-step model that was trained with it (its turbo.json says so).')
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--batch-size', type=int, default=1)
     parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
@@ -326,6 +328,10 @@ def sample(pipeline, layers, text, uncond_text, args, device, dtype, in_channels
         if args.cfg > 1.0:
             v_uncond = velocity(x, t_now, uncond_text)
             v = v_uncond + args.cfg * (v - v_uncond)
+        if args.sampler == 'lcm':
+            noise = torch.randn(x.shape, generator=generator).to(x)
+            x = (1 - t_next) * (x - t_now * v) + t_next * noise
+            continue
         # x moves from noise towards clean, so step along -v by the size of the t decrement.
         x = x + (t_next - t_now) * v
 

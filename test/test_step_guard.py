@@ -72,6 +72,17 @@ def test_a_non_finite_norm_suppresses_the_step_and_puts_everything_back():
     assert guard.log_scalars() == {'train/nonfinite_skipped': 3.0}
 
 
+def test_steps_that_something_else_skipped_are_counted_the_same_way():
+    guard = NonFiniteGuard(patience=2, whose=' of the second network')
+    for skipped in (True, False, True):
+        guard.count(skipped)
+        guard.check_patience()
+    assert (guard.consecutive, guard.skipped) == (1, 2)
+    guard.count(True)
+    with pytest.raises(NonFiniteStepsError, match='2 optimizer steps of the second network in a row.*--nan_check'):
+        guard.check_patience()
+
+
 def test_overflow_flag_the_optimizer_already_had_is_restored():
     optimizer = torch.optim.SGD([torch.nn.Parameter(torch.ones(1))], lr=0.1)
     optimizer.overflow = False

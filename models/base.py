@@ -826,12 +826,16 @@ class CommonPipeline:
         return self.turbo_shift(sample)
 
     # Whether the noise levels ComfyUI takes for it are shares of noise. Of the other models they are the noise beside a whole
-    # picture, and the greatest there is.
+    # picture.
     turbo_comfyui_share = True
-    turbo_comfyui_most = float('inf')
 
     # ComfyUI's node for a model whose noise levels go by the picture's size. They are shares of noise.
     turbo_comfyui_scheduler = None
+
+    @property
+    def turbo_comfyui_nodes(self):
+        """What else a few-step model needs in ComfyUI to run as it was trained: sentences, each after a space."""
+        return ''
 
     def turbo_how(self, recipe):
         """How a few-step model of a kind ComfyUI does not have is sampled, or None."""

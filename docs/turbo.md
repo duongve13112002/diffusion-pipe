@@ -48,7 +48,7 @@ python tools/turbo_smoke_test.py
 ```
 
 A tiny model with random weights goes through the real `train.py` on your GPUs, with every method, as an adapter and in full,
-and a resume. No download, no dataset, a few minutes. Then your own model and data, a few steps of one method:
+and a resume. No download, no dataset, a few minutes; it needs `pip install pytest`. Then your own model and data, a few steps of one method:
 
 ```bash
 python tools/turbo_smoke_test.py --config my_turbo.toml --methods dmd
@@ -163,7 +163,7 @@ It needs a ComfyUI node, which is in this repo: copy or link the folder `tools/c
 is saved beside the model as `turbo_head.safetensors`. It is not the format of the official pi-Flow node, and neither reads the
 other's files. Previews during the training use the same sampler as the node.
 
-Models whose output cannot be replaced so (Cosmos, Beers, Iris, MiniMax-H3-Image) use `'stock'` and say so.
+Models whose output cannot be replaced so (Cosmos, Beers, Iris, MiniMax-H3-Image), and Anima with the refiner, which ComfyUI does not have, use `'stock'` and say so.
 
 ## Using the result
 
@@ -180,9 +180,13 @@ Next to every saved model is a `turbo.json` with everything a sampler needs. The
 - **`policy = 'gmflow'`**: the node *Turbo GMFlow (pi-Flow)*, whose three outputs go to BasicGuider and SamplerCustomAdvanced. Put
   `turbo_head.safetensors` into `ComfyUI/models/loras`, under a name or in a folder that says which model it belongs to: every save
   calls it the same.
-- **Beers and Iris** are not in ComfyUI. For Beers it is the command of `tools/beers_inference.py` with the right numbers; for Iris its own
+- **Beers, Iris and Anima with the refiner** are not in ComfyUI. For Beers and the refiner it is the command of `tools/beers_inference.py` or
+  `tools/sample_anima_refiner.py` with the right numbers; for Iris its own
   few-step sampler, which reads the noise levels from the `distill.yaml` that is saved along (a LoRA is merged first with
   `tools/iris_merge_adapter.py`). That sampler knows `sampler = 'euler'` only.
+
+The line also names what else a model needs, such as the ModelSamplingMiniMaxH3 of P-H3-Image, and how the two models of Wan 2.2 share the
+steps (which this one was trained for is in `trained_steps`).
 
 The base model and the LoRA are loaded at strength 1. A negative prompt does nothing at cfg 1. A model with embedded guidance
 (FLUX.1-dev) also gets the FluxGuidance the line names.
@@ -205,7 +209,7 @@ the strength only and keep the steps.
 | `shift` | the model's own | shift of its schedule: the noise levels at which the steps start. For four steps at shift 3: 1, 0.9, 0.75, 0.5. Many base models have a higher shift than few steps like: 3 is a good try |
 | `sigmas` | none | the noise levels themselves, from at most 1 down, without the final 0; in the place of `steps` and `shift`. The usual ones are those of ComfyUI's `simple`, so that no extra node is needed. For `piflow` a last step half as long as the others was closer to the teacher in a small test, as in the paper's own releases: `[1.0, 0.882, 0.692, 0.333]` for 4 steps at shift 3 |
 | `sampler` | `'euler'`; `pfm` `'lcm'` | `'lcm'` adds fresh noise at each step. `dmd` can use either; in our toy `'lcm'` drifted more slowly |
-| `guidance` | the model's own | the guidance number a model like FLUX.1-dev takes as an input. The few-step model is made for this one value |
+| `guidance` | the model's own | the guidance number a model like FLUX.1-dev takes as an input. The few-step model is made for this one value. `[model] guidance` is not used |
 | `seed` | 0 | of all noise that is drawn. Two runs with the same seed and data are the same |
 
 `dmd`:
@@ -238,7 +242,7 @@ the strength only and keep the steps.
 | `resize_antialias` | true | smooth the picture before it is made smaller for the two networks, so that fine texture does not turn into false patterns |
 | `clamp_gradient` | true | a pixel brighter than white or darker than black is still pulled back into range |
 | `decode_crop`, `decode_crops` | 0, 1 | decode so many random crops of so many pixels instead of the whole picture |
-| `decode_frames` | 2 | frames of a clip that are compared |
+| `decode_frames` | 2 | latent frames of a clip that are decoded and compared: 2 are 5 frames of a Wan clip |
 | `decode_checkpoint` | true | the VAE's blocks are computed a second time instead of being kept: much less memory, slower |
 
 `piflow`:
@@ -254,7 +258,7 @@ the strength only and keep the steps.
 | `policy_dropout` | 0.1 | share of the mixture's parts left out while training |
 | `policy_substeps` | 128 | how finely a step's curve is followed |
 | `final_step_scale` | 0.5 | the last step is this much of the others. Not used with `sigmas` |
-| `policy_temperature` | by the number of steps: 0.1, 0.2, 0.3 for 2, 3, 4 | only for sampling: how far every step but the last goes toward the likeliest component. Lower is sharper, 1 is the mixture as trained. The previews and the ComfyUI node use it; the node can change it afterwards |
+| `policy_temperature` | 0.1 x (steps - 1), at most 1: 0.3 for 4 steps, 0.7 for 8 | only for sampling: how far every step but the last goes toward the likeliest component. Lower is sharper, 1 is the mixture as trained. The previews and the ComfyUI node use it; the node can change it afterwards |
 
 ## The rest of the config
 
@@ -299,7 +303,7 @@ Forwards of the model for each picture of an optimizer step, with 4 steps:
 |---|---|---|
 | `dmd`, `fake_updates = 5` | about 19 (12.5 for the auxiliary network's pictures, 2.5 for the model's, 3 of the teacher, 1 of the auxiliary network) | 6 |
 | `pfm` | 1 with `cfg_baking`, else 0 | 1, and the VAE's decoder and two small networks |
-| `piflow` | 4, and 16 of the teacher (8 without cfg) | 4 |
+| `piflow` | 4, and 16 of the teacher (8 for a model without any guidance; with `repulsion` more) | 4 |
 | ordinary training | 0 | 1 |
 
 Memory, beside that of ordinary training with the same micro batch:
@@ -384,18 +388,25 @@ learning rates per component, `[zero]` 2 and 3, `pipeline_stages`, several GPUs 
   number of `pipeline_stages`, another number of GPUs under ZeRO, or after another method, the auxiliary network starts afresh, with its
   warm-up. Changing `method`, `steps`, `shift` and the like at a resume is allowed and said in a warning. Changing `policy` needs
   `--reset_optimizer`, as the output layer is another one, and `components` cannot be changed at all.
+  After a change of the steps or the noise levels the auxiliary network is kept and takes its warm-up once more. The teacher stays what it was at
+  the start of the first `dmd` or `piflow` run; after a `pfm` run that went on from other weights, name it in `[teacher]`.
   With `--reset_optimizer_params` the new learning rate and the like go to the auxiliary network too, which keeps its optimizer state.
-- **A NaN or inf** costs the step it happened in and not the run, for each network by itself, with `skip_nonfinite_steps = true` or
-  `[zero]`; without either, the run stops and says so. We advise the setting for `dmd`.
+- **A NaN or inf** costs the step it happened in and not the run, for each network by itself: `skip_nonfinite_steps` is on by default in
+  a `[turbo]` run, and `[zero]` does it anyway. After `nonfinite_patience` (8) such steps in a row the run stops. With
+  `skip_nonfinite_steps = false` it stops at the first NaN in a forward that prepares a step, and one in the training itself does what it
+  does in any run.
 - **Checkpoints of `dmd`** also hold the auxiliary network and its optimizer: they are about twice as large as in ordinary training.
-- **Block swap** works beside an adapter, without a `[teacher]`. With one, or in a full fine-tune, it is ignored with a warning; there
-  `teacher_on = 'cpu'` saves the memory of the teacher.
+- **Block swap** works beside an adapter, without a `[teacher]`. With one, or in a full fine-tune, it is ignored with a warning. In
+  a full fine-tune without a `[teacher]`, `teacher_on = 'cpu'` saves the memory of the teacher.
+- **`[fp8_training] teacher = true`** is for a teacher that is a second model (`[teacher]`, or a full fine-tune with `teacher_on = 'gpu'`). Any
+  other teacher is the trained model with other weights, and runs in the same number formats.
 - `save_every_n_examples` and the epochs count the pictures of the dataset; the first only those the few-step model itself is trained on,
   while one step of `dmd` also takes `fake_updates` batches for the auxiliary network from it.
 - `weight_decay_target`, `[outlier_decay]` and OPLoRA act on the few-step model. The auxiliary network is trained without them.
 
 Ignored with a warning: `[rl]`, `[reward]`, `[teacher]` keys other than `path` and `merge_adapters`, `[model.stream_loss]`, adapter dropout (`dmd`,
-`piflow`), masks (`dmd`, `piflow`), and the settings of the ordinary loss and of its noise levels (Huber, weighting, `min_snr_gamma`, ...).
+`piflow`), masks (`dmd`, `piflow`), and the settings of the ordinary loss and of its noise levels (Huber, weighting, `min_snr_gamma`, ...), `[model] guidance`,
+`[optimizer] gradient_release`, `[model] train_pdd_head`.
 
 ## Notes on some models
 
@@ -404,10 +415,10 @@ Ignored with a warning: `[rl]`, `[reward]`, `[teacher]` keys other than `path` a
 - **FLUX.1-dev, HunyuanVideo and others with embedded guidance**: no second forward for cfg. `guidance` is what they are asked with, and the
   few-step model is asked with the same. `dmd` in this form is our own reading of the method; nobody has published it.
 - **Wan 2.2**: each of the two experts is distilled by a run of its own with the same `[turbo]` table. A run says which of the steps it
-  trains. The low-noise expert starts from noised pictures of the dataset, so for it the pictures matter.
+  trains, and `turbo.json` how the two are used together. The low-noise expert starts from noised pictures of the dataset, so for it the pictures matter.
 - **SDXL** and other models that predict noise: the first step is hard for them, as the prediction says little about the picture there,
   and with `piflow` it is by far the largest part of the loss and of the gradient: keep `gradient_clipping`.
-- **Video**: `piflow` or `dmd`. `pfm` compares `decode_frames` frames and is short of memory soon.
+- **Video**: `piflow` or `dmd`. `pfm` compares `decode_frames` latent frames and is short of memory soon.
 - **MiniMax-H3** and LTX-2: trained without sound.
 - **MiniMax-H3-Image** has an output layer for each of its steps, so `steps` is their number.
 

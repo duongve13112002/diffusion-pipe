@@ -729,10 +729,13 @@ def test_a_step_with_nan_is_left_to_the_step_guard(tmp_path, method):
 def test_steps_of_the_auxiliary_network_that_are_left_out_are_counted(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr('utils.turbo.run.is_main_process', lambda: True)
     run = run_of(tmp_path, 'dmd', fake_warmup=0, fake_updates=2)
-    guard = types.SimpleNamespace(step_skipped=True, check_patience=lambda: None)
+    guard = types.SimpleNamespace(step_skipped=True, scale_overflow=False, consecutive=1, check_patience=lambda: None)
     run.twin.other['nonfinite_guard'] = guard
     assert step(run)[3]['turbo/fake_skipped'] == 2
     guard.step_skipped = False
+    assert step(run)[3]['turbo/fake_skipped'] == 2
+    # A loss scale that was too great.
+    guard.step_skipped = guard.scale_overflow = True
     assert step(run)[3]['turbo/fake_skipped'] == 2
     assert capsys.readouterr().out.count('a step of the auxiliary network was skipped') == 2
 
@@ -848,6 +851,94 @@ def test_the_teacher_of_a_run_that_goes_on_from_other_weights_is_kept(tmp_path):
     assert torch.load(tmp_path / 'other/turbo_stage_00.pt', weights_only=True)['launch'] == {}
 
 
+def test_the_teacher_is_kept_through_a_run_that_has_none(tmp_path, capsys):
+    pipe = Toy(Net(seed=5))
+    (tmp_path / 'plain').mkdir()
+    run_of(tmp_path, 'piflow', pipe, resumed_from=tmp_path / 'plain').save(tmp_path / 'first')
+    start = copy_of(pipe.net)
+    between = run_of(tmp_path, 'pfm', resumed_from=tmp_path / 'first')
+    between.save(tmp_path / 'second')
+    # With another output layer, too, which the teacher does not have.
+    after, _ = mixed_run(tmp_path)
+    original = {key: value.clone() for key, value in after.launch.shadow.items() if key.startswith('turbo_head.')}
+    after._load(tmp_path / 'second', True)
+    assert original and all(torch.equal(value, {**start, **original}[key]) for key, value in after.launch.shadow.items())
+    assert "the teacher is the model of [model]'s files" not in capsys.readouterr().out
+    # Where nothing was kept it is said, now and at every resume.
+    run_of(tmp_path, 'pfm', Toy(Net(seed=5)), resumed_from=tmp_path / 'plain').save(tmp_path / 'third')
+    last = run_of(tmp_path, 'dmd', resumed_from=tmp_path / 'third')
+    assert "the teacher is the model of [model]'s files" in capsys.readouterr().out
+    last.save(tmp_path / 'fourth')
+    assert run_of(tmp_path, 'dmd', resumed_from=tmp_path / 'fourth').launch_lost
+
+
+def test_other_noise_levels_at_a_resume_are_the_ones_that_are_told(tmp_path):
+    class WithoutShift(Toy):
+        preview_defaults = {'cfg': 3.0}
+        preview_unused = ('guidance', 'shift')
+
+        def turbo_sigmas(self, sample):
+            return [1 - i / sample['steps'] for i in range(sample['steps'])]
+
+        preview_sigmas = turbo_sigmas
+    for number, (pipe, before, now) in enumerate(((Toy, {'sigmas': [1.0, 0.75]}, {'sigmas': [1.0, 0.4]}),
+                                                  (WithoutShift, {'steps': 2}, {'steps': 4}))):
+        run = run_of(tmp_path, 'piflow', pipe(), **before)
+        step(run)
+        folder = tmp_path / str(number)
+        run.save(folder)
+        same = run_of(tmp_path, 'piflow', pipe(), resumed_from=folder, **before)
+        assert same.recipe_for_samplers()['sigmas'] == run.recipe_for_samplers()['sigmas']
+        other = run_of(tmp_path, 'piflow', pipe(), resumed_from=folder, **now)
+        schedule = step(other)[0][0].rows.schedule
+        recipe = other.recipe_for_samplers()
+        assert recipe['sigmas'] == pytest.approx(schedule.shares, abs=1e-5) and len(recipe['sigmas']) == recipe['steps']
+        assert schedule.shares[1] == pytest.approx(0.4 if number == 0 else 0.75, abs=1e-5)
+
+
+def test_a_setting_the_checkpoint_does_not_know_is_no_change(tmp_path, capsys):
+    run = method_run(tmp_path, 'dmd')
+    step(run)
+    run.save(tmp_path / 'checkpoint')
+    path = tmp_path / 'checkpoint/turbo_stage_00.pt'
+    state = torch.load(path, weights_only=True)
+    for key in ('policy', 'components', 'final_step_scale'):
+        del state['recipe'][key]
+    torch.save(state, path)
+    other = method_run(tmp_path, 'dmd')
+    other._load(tmp_path / 'checkpoint', False)
+    assert other.warmed == run.warmed == 2 and other.updates == 1 and other.spread
+    assert 'other settings' not in capsys.readouterr().out
+
+
+def test_an_auxiliary_network_that_one_gpu_lacks_starts_again_on_all(tmp_path):
+    run = method_run(tmp_path, 'dmd')
+    step(run)
+    run.save(tmp_path / 'checkpoint')
+    other = method_run(tmp_path, 'dmd')
+    other._everywhere = lambda fits: False
+    other._load(tmp_path / 'checkpoint', False)
+    assert other.twin.other['global_steps'] == 0 and not other.twin.optimizer.state and other.warmed == 0
+
+
+def test_a_longer_warm_up_at_a_resume_says_where_it_is(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr('utils.turbo.run.is_main_process', lambda: True)
+    step(run := run_of(tmp_path, 'dmd', fake_warmup=1))
+    assert "takes 1 steps before the model's first" in capsys.readouterr().out
+    run.table['fake_warmup'] = 3
+    step(run)
+    assert "takes 2 steps before the model's next" in capsys.readouterr().out
+
+
+def test_images_that_are_all_one_value_are_an_alarm_and_no_error(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr('utils.turbo.run.is_main_process', lambda: True)
+    run = run_of(tmp_path, 'dmd')
+    for spread in (1.0, 0.0):
+        for _ in range(ALARM_AFTER):
+            run._watch_spread(0, spread)
+    assert 'standard deviation of 0.000' in capsys.readouterr().out
+
+
 def test_a_checkpoint_with_another_output_layer_is_refused_before_it_is_loaded(tmp_path):
     mixed, _ = mixed_run(tmp_path)
     mixed.save(tmp_path / 'mixed')
@@ -859,11 +950,20 @@ def test_a_checkpoint_with_another_output_layer_is_refused_before_it_is_loaded(t
         with pytest.raises(ValueError, match='another output layer.*--reset_optimizer'):
             run.check_checkpoint(tmp_path / folder, False)
         run.check_checkpoint(tmp_path / folder, True)
-        # Of an ordinary run.
-        run.check_checkpoint(tmp_path / 'none', False)
+    # Of an ordinary run.
+    stock.check_checkpoint(tmp_path / 'none', False)
+    mixed.check_checkpoint(tmp_path / 'none', True)
+    with pytest.raises(ValueError, match='is not of a .turbo. run.*--reset_optimizer'):
+        mixed.check_checkpoint(tmp_path / 'none', False)
     more, _ = mixed_run(tmp_path, components=4)
     with pytest.raises(ValueError, match='3 components for each pixel and this run 4'):
         more.check_checkpoint(tmp_path / 'mixed', True)
+    # Of before the key was written.
+    path = tmp_path / 'mixed/turbo_stage_00.pt'
+    state = torch.load(path, weights_only=True)
+    del state['recipe']['policy']
+    torch.save(state, path)
+    mixed.check_checkpoint(tmp_path / 'mixed', False)
 
 
 def test_a_mixture_a_model_cannot_have_is_no_reason_to_refuse_its_own_checkpoint(tmp_path):

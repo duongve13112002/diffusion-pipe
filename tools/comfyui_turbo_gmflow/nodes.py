@@ -120,7 +120,8 @@ def put_head(model, state, settings):
     return patched, forwards
 
 
-def make_sampler(settings, schedule, temperature, forwards):
+def make_sampler(settings, schedule, temperature, forwards, total):
+    """total: the steps from noise to picture, of which the sampler may be given a part."""
     fold, components = settings['fold'], settings['components']
 
     @torch.no_grad()
@@ -139,7 +140,7 @@ def make_sampler(settings, schedule, temperature, forwards):
         steps = len(sigmas) - 1
         heat = settings.get('policy_temperature') if temperature < 0 else temperature
         if heat is None:
-            heat = temperature_for(steps)
+            heat = temperature_for(total)
         for step in trange(steps, disable=disable):
             sigma = sigmas[step]
             forwards.mixtures.clear()
@@ -155,7 +156,8 @@ def make_sampler(settings, schedule, temperature, forwards):
             a, b = scales[step]
             policy = mixture_of(raw, components, lambda y: y, lambda y: sampling.calculate_denoised(sigma, y, pixels),
                                 pixels / (a + b), shares[step], fold)
-            if step + 1 < steps:
+            # Not the last one, which may be another model's (SplitSigmas).
+            if sigmas[step + 1] > 0:
                 policy = policy.cooled(heat)
             z = policy.follow(policy.z, substeps(*positions[step:step + 2], schedule.share, settings['policy_substeps']))
             if callback is not None:
@@ -200,7 +202,8 @@ class TurboGMFlow:
             shares = settings['shares']
         else:
             shares = [schedule.share(p) for p in grid(steps or settings['steps'], settings['final_step_scale'])]
-        return patched, make_sampler(settings, schedule, temperature, forwards), sigmas_of(patched.get_model_object('model_sampling'), shares)
+        return patched, make_sampler(settings, schedule, temperature, forwards, len(shares)), sigmas_of(
+            patched.get_model_object('model_sampling'), shares)
 
 
 def sigmas_of(sampling, shares):

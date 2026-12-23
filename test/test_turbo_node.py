@@ -197,11 +197,18 @@ def sampled(model, sampler, sigmas, noise, context):
                                       disable_pbar=True, seed=0)
 
 
+def of_class(cls):
+    """What a model says about its output layer, without its weights."""
+    pipe = cls.__new__(cls)
+    pipe.model_config = {}
+    return pipe
+
+
 @pytest.fixture(params=NETWORKS)
 def case(request, importable):  # noqa: F811
     make, path, kind, shape, conditions = NETWORKS[request.param]
     module, name = path.rsplit('.', 1)
-    cls = getattr(importlib.import_module(f'models.{module}'), name)
+    cls = of_class(getattr(importlib.import_module(f'models.{module}'), name))
     torch.manual_seed(0)
     network = randomize(make())
     return network, cls, patcher(network, kind, conditions), shape, conditions
@@ -244,6 +251,23 @@ def test_one_narrow_component_takes_the_steps_of_euler(case, load, spread):
     assert not any(m._forward_hooks or m._forward_pre_hooks for m in network.modules())
     assert not patched.object_patches and not patched.object_patches_backup
     assert torch.equal(sampled(model, comfy.samplers.sampler_object('euler'), sigmas, noise, context), euler)
+
+
+def test_a_part_of_the_steps_is_cooled_like_the_whole(small, load, monkeypatch):
+    """Two samplers in a row, as with SplitSigmas for the two models of Wan 2.2."""
+    network, cls, model, noise, context = small
+    settings = settings_of(cls, 3, 4, [0.97, 0.8, 0.5, 0.2], 3.0)
+    head = new_head(network, settings, 0.3)
+    patched, sampler, sigmas = load(model, head, settings)
+    condition, heats, cooled = [[context, {}]], [], gmflow.Mixture.cooled
+    monkeypatch.setattr(gmflow.Mixture, 'cooled', lambda self, heat: heats.append(heat) or cooled(self, heat))
+
+    def part(state, sigmas, noise):
+        return comfy.sample.sample_custom(patched, noise, 1.0, sampler, sigmas, condition, condition, state, disable_pbar=True, seed=0)
+    whole = part(torch.zeros_like(noise), sigmas, noise)
+    half = part(torch.zeros_like(noise), sigmas[:3], noise)
+    assert torch.allclose(part(half, sigmas[2:], torch.zeros_like(noise)), whole, atol=1e-4)
+    assert heats == pytest.approx([0.3] * 6)
 
 
 def test_an_ordinary_sampler_gets_the_mean(case, load):
@@ -314,7 +338,7 @@ def test_the_first_step_from_noise_alone(name, load, importable):  # noqa: F811
     kind = KIND.FLOW_COSMOS if name == 'cosmos_predict2' else kind
     torch.manual_seed(0)
     network = randomize(make())
-    cls = getattr(importlib.import_module(f"models.{module.split('.')[0]}"), module.split('.')[1])
+    cls = of_class(getattr(importlib.import_module(f"models.{module.split('.')[0]}"), module.split('.')[1]))
     settings = settings_of(cls, 3, 2, [1.0, 0.5], 3.0)
     patched, sampler, sigmas = load(patcher(network, kind, conditions), new_head(network, settings, 0.3), settings)
     assert sigmas.isfinite().all() and sigmas[0] > sigmas[1] > 0

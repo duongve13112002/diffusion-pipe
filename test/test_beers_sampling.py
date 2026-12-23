@@ -37,6 +37,22 @@ def test_each_step_moves_toward_the_prediction_by_the_sigma_ratio():
     torch.testing.assert_close(x1, x0 * sigmas[1] / sigmas[0], rtol=1e-4, atol=1e-6)
 
 
+def test_lcm_takes_fresh_noise_to_the_next_level():
+    seen = []
+
+    def cond(x, t):
+        seen.append(x.clone())
+        return torch.full_like(x, 0.25)
+
+    out = run(3, cond=cond, cfg_scale=1.0, sampler='lcm')
+    sigmas = sampling.cheers_sigmas(3, sampling.DEFAULT_SHIFT, sampling.DEFAULT_KAPPA)
+    draws = torch.Generator().manual_seed(0)
+    noises = [sampling.initial_noise(2, 2, draws, 'cpu') for _ in range(3)]
+    for x, sigma, noise in zip(seen, sigmas, noises):
+        torch.testing.assert_close(x, (1 - sigma) * 0.25 + sigma * noise if sigma < 1 else noise)
+    torch.testing.assert_close(out, torch.full_like(out, 0.25))
+
+
 def test_initial_noise_is_scaled_by_the_token_count():
     g = torch.Generator().manual_seed(0)
     small = sampling.initial_noise(8, 8, g, 'cpu')

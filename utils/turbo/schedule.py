@@ -55,7 +55,8 @@ class Schedule:
         numbers = [denoiser.level(q) for q in self.quantiles]
         self.shares = [noise_share(denoiser, q) for q in self.quantiles]
         if any(later >= earlier for earlier, later in zip(self.shares, self.shares[1:])):
-            raise Unsupported(f'{model.name}: its noise levels do not fall from step to step')
+            raise Unsupported(f'{model.name}: its noise levels do not fall from step to step '
+                              f'({", ".join(f"{s:.4g}" for s in self.shares)}): change [turbo] sigmas, steps or shift')
         self.levels = [Level(*here, *(after[:2] if after else (1.0, 0.0)))
                        for here, after in zip(numbers, [*numbers[1:], None])]
         self._sampler_shift = shift_of(model, sample)

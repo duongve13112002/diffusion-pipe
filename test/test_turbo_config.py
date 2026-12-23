@@ -51,7 +51,8 @@ def test_a_table_of_the_iris_trainers_is_left_to_them(config, on):
     ({'method': 'pfm', 'caption_dropout': 1.5}, 'caption_dropout'), ({'method': 'pfm', 'lpips_weight': 0, 'dino_weight': 0}, 'both 0'),
     ({'method': 'pfm', 'sigma_weight': 'v'}, 'sigma_weight'), ({'method': 'pfm', 'lpips_crop': 8}, 'lpips_crop'),
     ({'method': 'pfm', 'dino_size': 3}, 'dino_size'), ({'method': 'pfm', 'decode_crop': -1}, 'decode_crop'),
-    ({'method': 'pfm', 'decode_checkpoint': 1}, 'true or false'), ({'method': 'pfm', 'decode_frames': 0}, 'decode_frames'),
+    ({'method': 'pfm', 'decode_checkpoint': 1}, 'true or false'),
+    ({'method': 'pfm', 'lpips_model': ''}, 'lpips_model must be a path'), ({'method': 'pfm', 'dino_model': 3}, 'dino_model must be a path'), ({'method': 'pfm', 'decode_frames': 0}, 'decode_frames'),
     ({'method': 'piflow', 'policy': 'dx'}, 'policy'), ({'method': 'piflow', 'states': 0}, 'states'),
     ({'method': 'piflow', 'policy': 'gmflow', 'policy_temperature': 2}, 'policy_temperature'), ({'method': 'piflow', 'repulsion': 1}, 'repulsion'), ({'method': 'piflow', 'policy': 'gmflow', 'components': 1}, 'components'),
     ({'method': 'piflow', 'policy': 'gmflow', 'policy_dropout': 1}, 'policy_dropout'),
@@ -82,6 +83,12 @@ def test_a_key_that_does_not_apply_is_named_and_ignored(table, words, then, caps
 
 def test_the_sampler_is_that_of_the_method():
     assert applied({'method': 'pfm'})['turbo']['sampler'] == 'lcm' and applied({'sampler': 'lcm'})['turbo']['sampler'] == 'lcm'
+
+
+def test_a_step_with_nan_is_skipped_unless_told_otherwise():
+    assert applied()['skip_nonfinite_steps'] is True and applied(skip_nonfinite_steps=False)['skip_nonfinite_steps'] is False
+    # DeepSpeed does it, and the key would only be warned about.
+    assert 'skip_nonfinite_steps' not in applied(zero={'stage': 2})
 
 
 def test_other_trainings_and_the_ordinary_loss_are_put_aside(capsys):
@@ -122,6 +129,12 @@ class TestTeacher:
         # train.py swaps blocks beside an adapter only.
         assert applied({'teacher_on': 'cpu'}, blocks_to_swap=4)['blocks_to_swap'] == 0
         assert 'can only be swapped beside an [adapter]' in capsys.readouterr().out
+        # The advice is for a teacher which is a copy of the trained model.
+        for table, other, advised in (({}, {}, True), ({'method': 'pfm'}, {}, False), ({}, {'teacher': {'path': 'x'}}, False)):
+            common._warned.clear()
+            applied(table, blocks_to_swap=4, **other)
+            said = capsys.readouterr().out
+            assert 'can only be swapped' in said and ("teacher_on = 'cpu' saves" in said) == advised
 
     def test_settings_without_an_effect_are_named(self, capsys):
         assert applied({'teacher_on': 'cpu'}, adapter={})['turbo']['teacher_on'] == 'gpu'

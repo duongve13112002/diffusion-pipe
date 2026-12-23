@@ -43,10 +43,11 @@ def swap_pixels(tokens, h_patches, w_patches, generator, ratio=0.1):
 
 def sample(cond_fn, h_patches, w_patches, generator, device, steps=DEFAULT_STEPS, shift=DEFAULT_SHIFT,
            kappa=DEFAULT_KAPPA, cfg_scale=DEFAULT_CFG, uncond_fn=None, image_only_fn=None, image_cfg_scale=1.0,
-           ssg_scale=1.0, callback=None):
+           ssg_scale=1.0, callback=None, sampler='euler'):
     """Denoise one image. cond_fn(x, t) -> x0 prediction [1, N, 768], where t is sigma * 1000 (float, shape [1]).
     uncond_fn is the prediction without the text (and without the references); image_only_fn, for editing, keeps the
-    references and drops the text. Returns the final tokens [1, N, 768] in [-1, 1] (clamped)."""
+    references and drops the text. sampler 'lcm' takes fresh noise at every step. Returns
+    the final tokens [1, N, 768] in [-1, 1] (clamped)."""
     x = initial_noise(h_patches, w_patches, generator, device)
     sigmas = cheers_sigmas(steps, shift, kappa)
     # Guidance is on when either scale is not 1 (image guidance alone, with cfg_scale 1, still needs its two branches).
@@ -75,8 +76,11 @@ def sample(cond_fn, h_patches, w_patches, generator, device, steps=DEFAULT_STEPS
             perturbed = cond_fn(swap_pixels(x, h_patches, w_patches, generator), t)
             pred = pred + (ssg_scale - 1.0) * (cond - perturbed)
         next_sigma = sigmas[index + 1] if index + 1 < len(sigmas) else 0.0
-        velocity = (x - pred.float()) / sigma
-        x = x + velocity * (next_sigma - sigma)
+        if sampler == 'lcm':
+            x = (1 - next_sigma) * pred.float() + next_sigma * initial_noise(h_patches, w_patches, generator, device)
+        else:
+            velocity = (x - pred.float()) / sigma
+            x = x + velocity * (next_sigma - sigma)
         if callback is not None:
             callback(index, x)
     return x.clamp(-1.0, 1.0)

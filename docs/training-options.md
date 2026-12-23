@@ -24,7 +24,7 @@ setting say what it needs from a multi-process run, and `tools/test_nonfinite_gu
 ## Skipping steps with a non-finite gradient
 
 ```toml
-skip_nonfinite_steps = true   # default false
+skip_nonfinite_steps = true   # default false; true in a [turbo] run
 nonfinite_patience = 8        # stop after this many skipped steps in a row; 0 never stops
 ```
 
@@ -356,7 +356,7 @@ What it needs, and what it does with what cannot work:
 | `[optimizer] type` | `adamw`, `adamw_optimi`, `sgd`, `adamw8bit`, `adamw8bitkahan` or `Lion` (any spelling of the name): ZeRO hands the optimizer slices of the flattened gradients, so a step that needs a parameter's shape or norm (Muon / `genericoptim`, `automagic`, `stableadamw`, Adafactor-like statistics, Prodigy) is refused with the list. The options of the accepted ones that act on a whole tensor (`percentile_clipping`, `max_unorm`, `use_gc`, `adanorm`) are ignored with a warning. `gradient_release` is ignored with a warning (ZeRO steps after the reduction). |
 | `blocks_to_swap` | ignored with a warning (ZeRO shards the weights across the GPUs instead). |
 | `log_update_norm`, `[outlier_decay]`, `weight_decay_target` / `weight_decay_to_one`, `[adapter] oplora` | ignored with a warning: they read or edit the weights, which ZeRO keeps as shards of a float32 copy. |
-| `skip_nonfinite_steps` | ignored with a warning: ZeRO leaves out a step whose gradient has a NaN or inf in it by itself, without a limit on how many. The loss of such a step is not in the logged averages. |
+| `skip_nonfinite_steps` | ignored with a warning: ZeRO leaves out a step whose gradient has a NaN or inf in it by itself. `nonfinite_patience` (8) of them in a row stop the run, as without ZeRO. The loss of such a step is not in the logged averages. |
 | `--nan_check` | ignored with a warning. |
 | `[fp8_training]` | kept: the fp8 GEMMs and attention quantize from the weights in place at each call, in both stages. Stage 3 ignores `weights = 'direct'` and `cache_frozen_weights` with a warning (the weights are gathered layer by layer). |
 | `[teacher]` | works. Every GPU holds the whole frozen teacher (it is not sharded). With stage 3 a teacher that shares parameters with the student (a text encoder both run) is refused with the reason; use stage 2. |

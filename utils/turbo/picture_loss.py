@@ -38,6 +38,8 @@ class PictureLoss:
         from utils.turbo.decoding import checkpoint_blocks
         from utils.turbo.perceptual import Perceptual
         self.table, self.model, self.device = table, model, device
+        # Whether an optimizer step with a NaN is left out, or the run ends here.
+        self.skips_nan = False
         self.vae = model.turbo_vae(device)
         if self.vae is not None and table['decode_checkpoint']:
             checkpoint_blocks(model.turbo_vae_module(self.vae))
@@ -89,7 +91,8 @@ class PictureLoss:
                     scale = settings[name] / size
                     # Whole patches of the decoders that work on 2 x 2 latents.
                     side = min(max(round(table['decode_crop'] / scale / 2) * 2, 2), size)
-                    start = int(torch.randint((size - side) // 2 + 1, (1,), generator=draws)) * 2
+                    # An odd size ends in half a patch, which the last start reaches.
+                    start = min(int(torch.randint((size - side + 1) // 2 + 1, (1,), generator=draws)) * 2, size - side)
                     region[axis] = slice(start, start + side)
                     settings[name] = round(side * scale)
             if latents.ndim == 5 and latents.shape[2] > table['decode_frames']:
@@ -126,7 +129,12 @@ class PictureLoss:
             with torch.enable_grad():
                 pixels = self._pixels(leaf[region], part, seed)
                 if not torch.isfinite(pixels).all():
-                    raise FloatingPointError("the VAE gave NaN or inf: [model] vae_dtype = 'float32' may help")
+                    advice = "the VAE gave NaN or inf: [model] vae_dtype = 'float32' may help"
+                    if not self.skips_nan:
+                        raise FloatingPointError(advice)
+                    # The other GPUs are in the middle of the same step. Said by any of them.
+                    print(f'WARNING: [turbo] {advice}. The step is skipped.', flush=True)
+                    return torch.tensor(float('nan'), device=predicted.device), torch.full_like(predicted, float('nan'))
                 pixels = straight_clamp(pixels) if table['clamp_gradient'] else pixels.clamp(-1, 1)
                 if mask is not None:
                     inside = self._mask(mask, region, predicted, pixels.shape[-2:])

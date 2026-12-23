@@ -1130,6 +1130,8 @@ if __name__ == '__main__':
         if is_main_process():
             print(f'Non-finite step guard on: a step with a NaN or inf gradient is skipped; the run stops after '
                   f'{config["nonfinite_patience"] or "no limit of"} in a row')
+    # With [zero] DeepSpeed itself leaves out a step whose gradient is not finite; how many in a row is counted here.
+    zero_skips = NonFiniteGuard(config['nonfinite_patience']) if config.get('zero') is not None else None
     loss_scaler = None
     if config.get('loss_scale') is not None:
         loss_scaler = LossScaler.from_spec(config['loss_scale'])
@@ -1701,11 +1703,12 @@ if __name__ == '__main__':
             outlier_decay.before_step()
         if weight_decay_target is not None:
             weight_decay_target.before_step()
-        # With [zero] DeepSpeed itself leaves out a step whose gradient is not finite.
-        left_out = model_engine.skipped_steps
+        skipped_before = model_engine.skipped_steps
         with fp8_training.step_scope(training=True):
             loss = model_engine.train_batch(iterator).item()
-        left_out = config.get('zero') is not None and model_engine.skipped_steps > left_out
+        left_out = zero_skips is not None and model_engine.skipped_steps > skipped_before
+        if zero_skips is not None:
+            zero_skips.count(left_out)
         if not attention_reported:
             attention_util.report()
             fp8_training.report()
@@ -1719,7 +1722,7 @@ if __name__ == '__main__':
             if is_main_process():
                 if left_out:
                     print(f'step {step}: skipped by DeepSpeed, the gradient is not finite (loss {loss:.4g}); '
-                          f'{model_engine.skipped_steps} in all')
+                          f'{zero_skips.consecutive} in a row, {model_engine.skipped_steps} in all')
                 elif nonfinite_guard.scale_overflow:
                     print(f'step {step}: skipped, the gradient overflowed at loss scale {loss_scaler.last_overflow_scale:g}; '
                           f'the scale is now {loss_scaler.scale:g} ({loss_scaler.overflows} overflows in all)')
@@ -1728,8 +1731,7 @@ if __name__ == '__main__':
                           f'{nonfinite_guard.consecutive} in a row, {nonfinite_guard.skipped} in all')
             if outlier_decay is not None:
                 outlier_decay.reset_metrics()
-            if not left_out:
-                nonfinite_guard.check_patience()
+            (zero_skips if left_out else nonfinite_guard).check_patience()
         else:
             loss_average.add(loss, train_dataloader.kind)
         if oplora_projector is not None and not step_skipped:

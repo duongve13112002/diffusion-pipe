@@ -349,12 +349,18 @@ class TestConfig:
         ({'debiased_estimation_loss': True}, {}, 'debiased_estimation_loss'), ({'diff_loss_weight': 2.0}, {}, 'diff_loss_weight'),
         ({'cfg_drop_rate': 0.1}, {}, 'cfg_drop_rate'), ({'repa_weight': 0.5}, {}, 'repa_weight'),
         ({'first_frame_conditioning_p': 0.5}, {}, 'first_frame_conditioning_p'), ({'shift': 3.0}, {}, 'shift'),
-        ({'type': 'flux', 'min_t': 0.2}, {}, 'min_t')])
+        ({'type': 'flux', 'min_t': 0.2}, {}, 'min_t'), ({'sigma_mean': 0.1}, {}, 'sigma_mean'),
+        ({'clean_end_share_refresh_every': 5}, {}, 'clean_end_share_refresh_every'), ({'uniform_fraction': 0.1}, {}, 'uniform_fraction'),
+        ({'text_loss_weight': 0.5}, {}, 'text_loss_weight'), ({'guidance': 3.5}, {}, '[model] guidance')])
     def test_settings_of_the_ordinary_loss_and_its_noise_are_named(self, capsys, model, top, named):
         config = applied(CUSTOM, model={'type': 'flux', **model}, **top)
         said = capsys.readouterr().out
         assert f'{named} ignored' in said and 'WARNING' in said
         assert not config['model'].get('repa_weight')
+
+    def test_a_guidance_of_1_is_what_a_run_has(self, capsys):
+        applied(CUSTOM, model={'type': 'flux', 'guidance': 1.0})
+        assert 'guidance ignored' not in capsys.readouterr().out
 
     def test_an_expert_of_wan_keeps_its_range(self, capsys):
         applied(CUSTOM, model={'type': 'wan', 'min_t': 0.875, 'max_t': 1.0})

@@ -18,6 +18,7 @@ from test.test_iris import make_pipeline as iris_pipeline
 from test.test_rl_models import copied_norms, loaded, tags, text  # noqa: F401
 from test.turbo_fixtures import made, step, without_networks
 from utils.offloading import ModelOffloader
+from utils.preview import sampling_noise_levels
 from utils.rl.objectives import Level
 from utils.turbo import mixture
 from utils.turbo.config import turbo_settings
@@ -85,7 +86,10 @@ def a_preview_is_made(run, item, batch, size, references):
 def the_gradient_is_that_of_the_picture(run, item, method):
     """The gradient at a prediction, against the loss written with the clean latents it stands for."""
     rows, x, quantile = item.rows, item.x, item.quantile
-    level = Level(*rows.denoiser.level(quantile)[:4])
+    # What the model is told, not the distribution of ordinary training.
+    getattr(rows.denoiser, '_levels', {}).clear()
+    with sampling_noise_levels(run.model):
+        level = Level(*rows.denoiser.level(quantile)[:4])
     y = rows.denoiser.pack(torch.randn(rows.shape)).float().requires_grad_()
     order, _ = rows.order()
 
@@ -264,18 +268,27 @@ def test_iris(tmp_path, ckpt, fake_hub, method):  # noqa: F811
         assert torch.allclose(mine, picture, atol=1e-3)
 
 
-def test_anima_refiner(tmp_path, method):
+def test_anima_refiner(tmp_path, monkeypatch, method):
     from models.cosmos_predict2 import CosmosPredict2Pipeline
     from test.test_anima_refiner_training import build_dit, build_layers
     from test.test_preview_models import bare
     dit = build_dit()
-    pipe = bare(CosmosPredict2Pipeline, {'min_t': 0.2}, cache_text_embeddings=True, use_context_refiner=True, teacher=None,
+    pipe = bare(CosmosPredict2Pipeline, {'type': 'anima_refiner', 'min_t': 0.2}, cache_text_embeddings=True, use_context_refiner=True, teacher=None,
                 name='anima', transformer=dit, offloader=ModelOffloader('dummy', [], 0, 0, True, torch.device('cpu'), False, debug=False))
     pipe.to_layers = lambda: build_layers(dit)
 
     def words(n):
         return {'prompt_embeds': torch.randn(1, 12, 96), 'attn_mask': (torch.arange(12) < n)[None].long()}
-    check(tmp_path, method, pipe, {'latents': torch.randn(1, 16, 1, 8, 12), **words(9)}, words(1), (96, 64, 1))
+    pipe.config = {'model': pipe.model_config, 'adapter': {}}
+    run = check(tmp_path, method, pipe, {'latents': torch.randn(1, 16, 1, 8, 12), **words(9)}, words(1), (96, 64, 1))
+    from tools import sample_anima_refiner
+    recipe = saved_by(run, tmp_path / 'saved')
+    command = re.search(r'sample_anima_refiner (.*)$', recipe['how'])[1]
+    monkeypatch.setattr('sys.argv', ['x', *command.replace('<the config of the run>', 'a').replace('<this folder>', 'b').split(),
+                                     '--prompt', 'a cat'])
+    args = sample_anima_refiner.parse_args()
+    assert (args.cfg, args.sampler) == (1, recipe['sampler'])
+    assert sample_anima_refiner.shifted_timesteps(args.steps, args.shift)[:-1].tolist() == pytest.approx(recipe['sigmas'], abs=1e-5)
 
 
 @pytest.mark.parametrize('references', [0, 1])
@@ -295,7 +308,7 @@ def test_beers(tmp_path, monkeypatch, references, method):
     command, edit = re.search(r'beers_inference (.*?)\. With reference images: edit instead of t2i, --image-cfg 1 and --shift (\S+)\.$',
                               recipe['how']).groups()
     args = beers_inference.build_parser().parse_args([*command.replace('<this folder>', 'folder').split(), '--prompt', 'a cat'])
-    assert args.cfg == 1 and args.model == 'folder'
+    assert args.cfg == 1 and args.model == 'folder' and args.sampler == recipe['sampler']
     assert cheers_sigmas(args.steps, args.shift, args.kappa) == pytest.approx(recipe['sigmas'], abs=1e-5)
     shift = float(edit) if references else args.shift
     assert next(iter(run.schedules.values())).shares == pytest.approx(cheers_sigmas(args.steps, shift, args.kappa), abs=1e-4)

@@ -362,7 +362,10 @@ def resolve_learning_rates(config, model_config, use_context_refiner):
 class CosmosPredict2Pipeline(BasePipeline):
     encodes_text_on_the_fly = True
     name = 'cosmos_predict2'
-    turbo_head = ('final_layer.linear', 'final_layer.adaln_modulation.1')
+    @property
+    def turbo_head(self):
+        # Nothing outside of this repo samples the refiner, and what does here knows the ordinary output layer only.
+        return None if self.model_config.get('type') == 'anima_refiner' else ('final_layer.linear', 'final_layer.adaln_modulation.1')
     turbo_head_pixels_first = True
     vae_config_keys = ('vae_path',)
     framerate = 16
@@ -380,10 +383,18 @@ class CosmosPredict2Pipeline(BasePipeline):
     def turbo_comfyui_share(self):
         return self.model_config.get('type') != 'cosmos_predict2'
 
-    turbo_comfyui_most = 80.0
-
     def turbo_comfyui_shift(self, sample):
         return self.turbo_shift(sample) if self.turbo_comfyui_share else None
+
+    def turbo_how(self, recipe):
+        if self.model_config.get('type') != 'anima_refiner':
+            return None
+        if recipe['shift'] is None:
+            return ('ComfyUI does not have this architecture, and tools/sample_anima_refiner.py takes no list of noise levels: give '
+                    '[turbo] steps and shift instead of sigmas, or use a sampler of your own with `sigmas`.')
+        given = '--lora <this folder>' if 'adapter' in self.config else 'whose [model] names this model'
+        return ('ComfyUI does not have this architecture: python -m tools.sample_anima_refiner --config <the config of the run> '
+                f"{given} --steps {recipe['steps']} --shift {recipe['shift']:g} --cfg 1 --sampler {recipe['sampler']}")
 
     def __init__(self, config):
         self.config = config

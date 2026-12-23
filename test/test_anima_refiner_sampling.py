@@ -26,6 +26,7 @@ class _Args:
         self.shift = 1.0
         self.seed = 0
         self.batch_size = 1
+        self.sampler = 'euler'
         self.__dict__.update(kwargs)
 
 
@@ -95,6 +96,20 @@ class TestSamplingMath:
 
         result = self.run(clean, noise, args)
         torch.testing.assert_close(result, clean, atol=1e-4, rtol=1e-4)
+
+    def test_lcm_takes_fresh_noise_to_the_next_level(self):
+        args, seen = _Args(steps=2, shift=3.0, sampler='lcm'), []
+
+        class Zero(nn.Module):
+            def forward(self, inputs):
+                seen.append(inputs[0].clone())
+                return torch.zeros_like(inputs[0])
+        text = torch.zeros(1, 4, 8), torch.ones(1, 4, dtype=torch.long)
+        out = sample(None, [Zero()], text, text, args, torch.device('cpu'), torch.float32, 16)
+        generator = torch.Generator(device='cpu').manual_seed(args.seed)
+        first, second, _ = (torch.randn(seen[0].shape, generator=generator) for _ in range(3))
+        torch.testing.assert_close(seen[1], 0.25 * first + 0.75 * second)
+        torch.testing.assert_close(out, seen[1])
 
     def test_exact_for_any_step_count(self):
         """A constant field integrates exactly, so step count must not change the answer."""

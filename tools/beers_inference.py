@@ -109,7 +109,8 @@ class Runner:
         return torch.frombuffer(bytearray(image.tobytes()), dtype=torch.uint8).view(h, w, 3).permute(2, 0, 1).contiguous()
 
     def generate_image(self, prompt, references=(), width=None, height=None, seed=0, steps=beers_sampling.DEFAULT_STEPS,
-                       shift=None, kappa=beers_sampling.DEFAULT_KAPPA, cfg=None, image_cfg=None, ssg=1.0, callback=None):
+                       shift=None, kappa=beers_sampling.DEFAULT_KAPPA, cfg=None, image_cfg=None, ssg=1.0, callback=None,
+                       sampler='euler'):
         """One image: text to image without references, editing with them. Returns a PIL image.
 
         cfg guides toward the prompt; for an edit it is applied against the prediction that keeps only the references,
@@ -141,7 +142,7 @@ class Runner:
         tokens = beers_sampling.sample(
             branch('none'), hp, wp, generator, 'cpu', steps=steps, shift=shift, kappa=kappa, cfg_scale=cfg,
             uncond_fn=branch('all'), image_only_fn=branch('text') if edit else None, image_cfg_scale=image_cfg,
-            ssg_scale=ssg, callback=callback)
+            ssg_scale=ssg, callback=callback, sampler=sampler)
         image = beers_sampling.tokens_to_image(tokens, hp, wp)[0]
         return Image.fromarray((image * 255).round().clamp(0, 255).to(torch.uint8).numpy())
 
@@ -208,6 +209,8 @@ def build_parser():
     parser.add_argument('--height', type=int)
     parser.add_argument('--steps', type=int, default=beers_sampling.DEFAULT_STEPS)
     parser.add_argument('--shift', type=float, help='default: 3 for t2i, 6 for edit')
+    parser.add_argument('--sampler', choices=['euler', 'lcm'], default='euler',
+                        help='lcm: fresh noise at every step, for a few-step model that was trained with it (its turbo.json says so)')
     parser.add_argument('--kappa', type=float, default=beers_sampling.DEFAULT_KAPPA)
     parser.add_argument('--cfg', type=float, help='guidance toward the prompt. default: 4 for t2i, 6 for edit')
     parser.add_argument('--image-cfg', type=float, help='edit: guidance toward the reference images (default 1.25)')
@@ -250,7 +253,7 @@ def main(argv=None):
             seed = args.seed + n
             image = runner.generate_image(
                 prompt, args.image if args.task == 'edit' else (), args.width, args.height, seed, args.steps,
-                args.shift, args.kappa, args.cfg, args.image_cfg, args.ssg)
+                args.shift, args.kappa, args.cfg, args.image_cfg, args.ssg, sampler=args.sampler)
             path = out_dir / f'{index:04d}_s{seed}.png'
             image.save(path)
             print(f'[{index}] {path}', flush=True)
