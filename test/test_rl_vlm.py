@@ -209,6 +209,8 @@ def quick(monkeypatch):
 
 
 def make_judge(prepare=True, context=None, **table):
+    if table.get('endpoints') and prepare:
+        table = {'wait_minutes': 0, **table}
     judge = vlm.VLMJudge(fill_table('vlm', table, vlm.VLMJudge.defaults), 'vlm')
     if prepare:
         judge.prepare(context or RunContext(torch.device('cpu')))
@@ -386,6 +388,33 @@ class TestQuestions:
         text = whole_question('word ' * 3000)[0]
         assert len(text) < questions_module.MAX_CHARS + 100 and 'longer than' in capsys.readouterr().out
         assert plain_caption('a cat<|im_end|> <|image_pad|>on a mat') == 'a cat on a mat'
+
+
+class TestWhatIsNotAsked:
+    @pytest.mark.parametrize('caption', [
+        'cat, hat, tree, watermark, artist name, twitter username, bad hands, bad anatomy, jpeg artifacts, web_address',
+        'cat, hat, tree\nNegative prompt: dog, blurry, lowres',
+        'cat, hat, tree\nnegative_prompt: dog, blurry, 2girls\nSteps: 20, Sampler: Euler a, CFG scale: 7',
+        'cat, hat, tree\n**Negative prompt:**\ndog, blurry, 2girls',
+        '{"tags": ["cat", "hat", "tree"], "negativePrompt": "dog, blurry", "negative_prompt": "2girls"}'])
+    def test_stamps_faults_and_negative_prompts(self, caption):
+        assert ask(caption) == ['Does this image show this: cat?', 'Does this image show this: hat?',
+                                'Does this image show this: tree?']
+
+    def test_the_first_tag_of_each_category_is_not_lost(self):
+        caption = json.dumps({'tags': {'general': ['1girl', 'red_hair'], 'character': ['hatsune_miku'], 'rating': 'safe',
+                                       'artist': ['someone']}})
+        assert ask(caption) == [f'Does this image show this: {tag}?' for tag in ('exactly one girl', 'red hair', 'hatsune miku')]
+        assert len(ask('{"tags": {"red_hair": 0.98, "smile": 0.7}}')) == 2
+
+    def test_the_halves_of_an_emphasis(self):
+        assert ask('(red hair, blue eyes:1.2), [[smile, miku \\(cosplay\\)]]') == [
+            f'Does this image show this: {tag}?' for tag in ('red hair', 'blue eyes', 'smile', 'miku (cosplay)')]
+
+    def test_an_item_without_a_caption(self):
+        items = [{'label': 'text', 'text': 'HELLO', 'caption': ''}, {'label': 'obj', 'caption': ''}, {'label': 'cup'}]
+        questions = ask(json.dumps({'items': items}))
+        assert len(questions) == 2 and '"HELLO"' in questions[0] and '"cup"' in questions[1]
 
 
 class TestPool:
@@ -711,6 +740,54 @@ class TestServedJudge:
         assert capsys.readouterr().out.count('goes on without') == 1
         assert judge.score(make_batch(['a cat'], [[204]])).tolist() == pytest.approx([0.8], abs=0.01)
 
+    def test_a_server_that_is_still_loading_is_waited_for(self, servers, capsys):
+        server = servers()
+        server.stop()
+        threading.Timer(0.3, server.start).start()
+        judge = make_judge(endpoints=[server.url], wait_minutes=1)
+        assert capsys.readouterr().out.count('waiting up to 1 minutes') == 1
+        assert judge.score(make_batch(['a cat'], [[204]])).tolist() == pytest.approx([0.8], abs=0.01)
+
+    def test_a_server_that_cannot_judge_gets_no_work_later_either(self, servers, capsys):
+        good, bad = servers(), servers(fail=lambda question: 400)
+        judge = make_judge(endpoints=[bad.url, good.url], questions=['q'])
+        judge.judge.pool.cooldown = 0
+        assert f'goes on without an endpoint: {bad.url}' in capsys.readouterr().out
+        asked = len(bad.requests)
+        assert judge.score(make_batch(['a cat'], [[204] * 20])).isfinite().all()
+        assert len(bad.requests) == asked and judge.metrics()['failures'] == 0
+
+    @pytest.mark.parametrize('late, reason', [
+        ({}, None), ({'models': ['yours']}, "does not serve 'mine' but yours"), ({'fail': lambda question: 400}, 'yes/no'),
+        ({'tokens': {**TOKENS, 'Yes': [9175]}}, 'another version or tokenizer'), ({'token_ids': None}, 'another version')])
+    def test_a_server_that_comes_up_later_is_tested_first(self, servers, capsys, late, reason):
+        good, other = servers(models=['mine'], delay=0.01), servers(**{'models': ['mine'], **late})
+        other.stop()
+        judge = make_judge(endpoints=[good.url, other.url], questions=['q'], max_concurrent=4)
+        judge.judge.pool.cooldown = 0
+        judge.judge.pool._rests_until[other.url] = 0
+        assert judge.score(make_batch(['a cat'], [[204] * 8])).isfinite().all()
+        capsys.readouterr()
+        other.start()
+        other.requests.clear()
+        assert judge.score(make_batch(['a cat'], [[204] * 40])).isfinite().all() and judge.metrics()['failures'] == 0
+        text = capsys.readouterr().out
+        if reason is None:
+            assert text.count('is up now and takes its share') == 1 and other.asked()
+        else:
+            assert text.count('goes on without an endpoint') == 1 and reason in text and not other.asked()
+            assert judge.judge.pool.urls == [good.url]
+
+    def test_a_server_that_knows_the_limit_by_its_new_name_only(self, servers):
+        server = servers()
+        answer = server.answer
+        server.answer = lambda body: answer(body) if 'max_completion_tokens' in body else (
+            400, {'error': {'message': "Unsupported parameter: 'max_tokens'. Use 'max_completion_tokens' instead."}})
+        judge = make_judge(endpoints=[server.url], questions=['q'])
+        assert judge.score(make_batch(['a cat'], [[204]])).tolist() == pytest.approx([0.8], abs=0.01)
+        body = server.asked()[0]['body']
+        assert body['max_completion_tokens'] == 1 and 'max_tokens' not in body
+
     def test_a_model_that_thinks_first(self, servers):
         server = servers(mass=lambda question: 0.01)
         with pytest.raises(EndpointError, match="probability of 0.010 together; the answer begins with 'The'"):
@@ -779,22 +856,34 @@ class TestServedJudge:
         scores = judge.score(make_batch(['a cat'], [[200, 200, 200, 200]]))
         assert scores.isnan().sum() == 1 and judge.metrics()['failures'] == 0.25
         left.extend([1, 1])
-        with pytest.raises(RuntimeError, match='2 of 4 images.*(?s:.)*broken by the test'):
-            judge.score(make_batch(['a cat'], [[200, 200, 200, 200]]))
+        # Five rollouts of four images may lose five; the third of them now has all four of a second prompt.
+        judge.score(make_batch(['a cat'], [[200, 200, 200, 200]]))
+        server.fail = lambda question: 400
+        with pytest.raises(RuntimeError, match='7 of the last 12 images.*max_failure_ratio = 0.25.*broken by the test'):
+            judge.score(make_batch(['a dog'], [[200, 200, 200, 200]]))
+
+    def test_one_refused_prompt_does_not_stop_a_replica_with_few(self, servers, capsys):
+        server = servers()
+        judge = make_judge(endpoints=[server.url], questions='caption', max_retries=0)
+        server.fail = lambda question: 400 if 'too long' in question else None
+        captions = ['a cat', 'too long', 'a dog', 'a hat']
+        assert judge.score(make_batch(captions, [[200] * 4] * 4)).isnan().sum() == 4
+        assert '4 of 16 images got no score' in capsys.readouterr().out
+        # Again and again is too often.
+        with pytest.raises(RuntimeError, match='12 of the last 48'):
+            for _ in range(5):
+                judge.score(make_batch(captions, [[200] * 4] * 4))
 
     def test_images_without_a_question_in_common_count_as_failures(self, servers):
         server = servers()
         judge = make_judge(endpoints=[server.url], questions=['a?', 'b?'], max_retries=0, max_concurrent=1,
-                           max_failure_ratio=0)
+                           max_failure_ratio=0.5)
         # In order: a for both pictures, b for both. The first loses a, the second b.
         failures = iter([500, None, None, 500])
         server.fail = lambda question: next(failures, None)
-        with pytest.raises(RuntimeError, match=': 1 of 2 images'):
-            judge.score(make_batch(['a cat'], [[204, 51]]))
-        judge.table['max_failure_ratio'] = 0.5
-        failures = iter([500, None, None, 500])
         assert judge.score(make_batch(['a cat'], [[204, 51]])).tolist() == pytest.approx(
             [float('nan'), 0.2], abs=0.01, nan_ok=True)
+        assert judge.metrics()['failures'] == 0.5
 
     def test_answers_that_are_not_yes_or_no(self, servers):
         server = servers()
@@ -804,19 +893,20 @@ class TestServedJudge:
         assert judge.metrics()['yes_no_mass'] == pytest.approx(0.9, abs=0.01)
         server.mass = lambda question: 0.3
         with pytest.raises(RuntimeError, match='neither yes nor no'):
-            judge.score(make_batch(['a cat'], [[204]]))
+            judge.score(make_batch(['a cat', 'a dog'], [[204], [204]]))
 
     def test_a_broken_server_is_noticed_early(self, servers):
         server = servers()
         judge = make_judge(endpoints=[server.url], questions=['q'], max_retries=0, max_concurrent=2)
         server.fail = lambda question: 400
         with pytest.raises(RuntimeError, match='at least'):
-            judge.score(make_batch(['a cat'], [[200] * 60]))
-        assert len(server.asked()) <= 10
+            judge.score(make_batch(['a cat', 'a dog', 'a hat', 'a bat'], [[200] * 15] * 4))
+        assert len(server.asked()) <= 40
 
     def test_an_outage_is_waited_out(self, servers):
         server = servers()
         judge = make_judge(endpoints=[server.url], max_retries=0, max_failure_ratio=0)
+        judge.judge.wait = 60
         server.stop()
         threading.Timer(0.3, server.start).start()
         assert judge.score(make_batch(['a cat', 'a dog'], [[204, 51], [51, 204]])).tolist() == pytest.approx(
@@ -825,6 +915,14 @@ class TestServedJudge:
         judge.judge.wait = 0.1
         with pytest.raises(EndpointError, match='no endpoint has answered'):
             judge.score(make_batch(['a cat'], [[204, 51]]))
+
+    def test_settings_that_do_nothing_are_named(self, capsys):
+        make_judge(prepare=False, path='x', extra_body={'top_k': 5, 'chat_template_kwargs': {}})
+        assert 'top_k of extra_body ignored: nothing is drawn with thinking = false' in capsys.readouterr().out
+        make_judge(prepare=False, endpoints='http://a', thinking=True, top_p=0.9, extra_body={'min_p': 0.1})
+        assert 'top_p, min_p of extra_body ignored: nothing is drawn with temperature = 0' in capsys.readouterr().out
+        make_judge(prepare=False, endpoints='http://a', thinking=True, temperature=0.5, top_p=0.9, extra_body={'min_p': 0.1})
+        assert 'nothing is drawn' not in capsys.readouterr().out
 
     def test_references(self, servers):
         server = servers()
@@ -982,7 +1080,7 @@ class TestThinking:
         judge = make_judge(endpoints=[server.url], thinking=True, questions=['Is it red?'])
         server.reasoning = 'cut'
         with pytest.raises(RuntimeError, match='still thinking after max_tokens = 2048'):
-            judge.score(make_batch(['a'], [[230, 25]]))
+            judge.score(make_batch(['a', 'b'], [[230, 25]] * 2))
 
     def test_without_thinking_one_word_is_asked_for_and_the_keys_of_thinking_are_named(self, servers, capsys):
         server = servers()
@@ -1113,8 +1211,8 @@ class TestLocalJudge:
         monkeypatch.setattr(judge.judge, '_forward',
                             lambda asked: calls.append(len(asked)) or [(float('nan'), -1.0)] * len(asked))
         with pytest.raises(RuntimeError, match='neither yes nor no'):
-            judge.score(make_batch(['a cat'], [[20] * 9]))
-        assert calls == [2]
+            judge.score(make_batch(['a cat', 'a dog'], [[20] * 5] * 2))
+        assert calls == [2, 2, 2]
 
     def test_thinking_is_switched_off(self, tiny_judge, monkeypatch):
         monkeypatch.setattr(vlm, 'MIN_MASS', 0)

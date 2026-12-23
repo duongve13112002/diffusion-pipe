@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 import toml
+import torch
 from PIL import Image
 
 from tools import prompts_to_dataset
@@ -136,9 +137,10 @@ def test_few_prompts_in_a_step_are_worth_a_warning(capsys):
     assert 'different prompts' not in capsys.readouterr().out
 
 
-def test_the_sampler_takes_the_models_settings_and_then_those_of_the_table():
+def test_the_sampler_takes_the_models_settings_and_then_those_of_the_table(capsys):
     class Model:
         preview_unused = ('guidance',)
+        name = 'some-model'
 
         def __init__(self, **settings):
             self.settings = settings
@@ -150,8 +152,10 @@ def test_the_sampler_takes_the_models_settings_and_then_those_of_the_table():
         return rl.rollout_settings(model, applied({**CUSTOM, **table})['rl'], False)
     assert settings(Model(steps=28, cfg=4.0, shift=3.0))['steps'] == 10
     assert settings(Model(steps=4))['steps'] == 4
+    assert 'ignored' not in capsys.readouterr().out
     made = settings(Model(steps=28, cfg=4.0, shift=3.0), steps=20, shift=1.5, guidance=2.0, cfg=2.0)
     assert (made['steps'], made['shift'], made['cfg'], 'guidance' in made) == (20, 1.5, 2.0, False)
+    assert '[rl] guidance ignored: some-model has no use for it' in capsys.readouterr().out
 
 
 def test_the_levels_there_are_to_train(capsys):
@@ -226,3 +230,66 @@ class TestPromptsToDataset:
         with pytest.raises(SystemExit, match='line 2'):
             self.run(monkeypatch, tmp_path / 'p.jsonl', tmp_path / 'out')
         assert not (tmp_path / 'out').exists()
+
+
+def test_weights_that_are_all_0_are_refused():
+    with pytest.raises(ValueError, match='every reward .*candor.* has weight 0'):
+        applied({'rewards': ['candor'], 'candor': {'weight': 0}})
+    applied({'rewards': ['candor', 'custom'], 'candor': {'weight': 0}, 'custom': {'function': 'a:b'}})
+
+
+class OneReplica:
+    def all_reduce(self, tensor):
+        return tensor
+
+
+def combined(*scores, weights=(1.0, 1.0), floors=(0.1, 0.1), images=16):
+    from types import SimpleNamespace
+
+    from utils.rl.rewards import combine
+    values = [torch.as_tensor(score, dtype=torch.float32).flatten() for score in scores]
+    rewards = [SimpleNamespace(weight=weight, std_floor=floor) for weight, floor in zip(weights, floors)]
+
+    class Batch(list):
+        groups = torch.arange(len(values[0]) // images).repeat_interleave(images)
+    total, differ = combine(values, rewards, Batch(values[0]), OneReplica())
+    return total.reshape(-1, images), differ
+
+
+def test_a_rare_good_image_does_not_shift_its_prompts_mean():
+    # One prompt of ten has one good image among 100, the others say nothing.
+    scores = torch.zeros(10, 100)
+    scores[3, 7] = 1
+    total, differ = combined(scores, images=100, floors=(0.05,))
+    assert total[3, 7] == 5 and float(total[3].mean()) == pytest.approx(0, abs=1e-5)
+    assert (total[3, :7] == total[3, 0]).all() and not total[[0, 9]].any()
+    assert differ.tolist() == [0, 0, 0, 1, 0, 0, 0, 0, 0, 0]
+    from utils.rl.objectives import nft_share
+    assert float(nft_share(total[3]).mean()) == pytest.approx(0.5, abs=1e-6)
+
+
+def test_differences_below_the_floor_stay_small_even_when_no_prompt_has_others():
+    noise = torch.randn(4, 16, generator=torch.Generator().manual_seed(0))
+    noise = (noise - noise.mean(1, keepdim=True)) / noise.std(1, unbiased=False, keepdim=True)
+    total, differ = combined(0.9 + 0.001 * noise)
+    torch.testing.assert_close(differ, torch.full((4,), 0.01), atol=1e-4, rtol=0)
+    torch.testing.assert_close(total, 0.01 * noise, atol=1e-4, rtol=0)
+    # Above it the unit of the reward does not matter, nor how many rewards say the same, nor their weights.
+    for scores, weights in (([3 * noise], (1.0,)), ([noise, 700 * noise], (1.0, 1.0)), ([noise, noise], (0.2, 5.0))):
+        total, differ = combined(*scores, weights=weights)
+        torch.testing.assert_close(total, noise, atol=1e-3, rtol=0)
+        assert (differ == 1).all()
+    # A reward that sees no difference leaves the word to the other; one without a weight does not count.
+    total, differ = combined(noise, 0.5 + 0 * noise)
+    torch.testing.assert_close(total, noise, atol=1e-3, rtol=0)
+    assert (differ == 1).all()
+    assert not combined(0 * noise, noise, weights=(1.0, 0.0))[1].any()
+
+
+def test_an_image_without_a_score_leaves_the_others_centred():
+    scores = torch.randn(2, 16, generator=torch.Generator().manual_seed(1))
+    scores[0, 3] = float('nan')
+    scores[1] = float('nan')
+    total, differ = combined(scores)
+    assert total[0].isnan().tolist() == [i == 3 for i in range(16)] and total[1].isnan().all()
+    assert float(total[0].nansum()) == pytest.approx(0, abs=1e-5) and differ.tolist() == [1, 0]

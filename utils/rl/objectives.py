@@ -38,6 +38,8 @@ NFT_FLOOR = 1e-5
 RMS_FLOOR = 1e-12
 # First in every label of a rollout: the loss function tells it from the label of an ordinary (evaluation) batch by it.
 MARK = 0x524C
+# A state with a larger share of noise than this counts as pure noise.
+FIRST_STEP = 0.999
 
 
 @dataclasses.dataclass(frozen=True)
@@ -78,7 +80,9 @@ class Level:
         """(c, var): a change of the velocity with mean square E moves the reference step's mean by kl = c^2 E / (2 var) of
         that step's own noise."""
         dt = abs(self.s_next - self.s)
-        if self.s > 1 - 1e-6:
+        # At s = 1 the noise of a step is this fraction itself. Samplers start a little below 1, some at 0.9999, where the
+        # other formula is far too wide.
+        if self.s > FIRST_STEP:
             return dt, TRUST_NOISE ** 2
         return dt * (1 + TRUST_NOISE ** 2 / 2), TRUST_NOISE ** 2 * self.s / (1 - self.s) * dt
 
@@ -175,8 +179,7 @@ def rdm_direction(latents, rewards, views):
     for view in views:
         change = kernel_direction(view.features, weights, view.bandwidth)
         change = change if view.pull_back is None else view.pull_back(change)
-        change = change.reshape(latents.shape).double()
-        change[~active] = 0
+        change = change.reshape(latents.shape).double() * active.view(-1, *[1] * (latents.dim() - 1))
         total += view.weight * _unit_rms(change, active)
     return _unit_rms(total, active).float(), active
 

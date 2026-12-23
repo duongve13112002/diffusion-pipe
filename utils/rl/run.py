@@ -349,7 +349,8 @@ class RLRun(StageForwards, Decoding):
                     quantile, step = prompt.between(position)
                     prompt.add_noised(self._one, clean, noise, quantile, step)
             if self.candor is not None:
-                prompt.candor = self.candor.measure(prompt, self._one)
+                prompt.candor = self.candor.measure(prompt, self._one) if self.candor.applies(references) else \
+                    self.candor.nothing(len(prompt.images))
             prompt.forget()
             prompts.append(prompt)
         return prompts
@@ -368,7 +369,8 @@ class RLRun(StageForwards, Decoding):
         return images, real
 
     def _judge(self, prompts):
-        """One score per image of this replica, on the first stage: float32 [prompts, images], NaN where there is none."""
+        """On the first stage: (one score per image of this replica, float32 [prompts, images], NaN where there is none; how
+        much each prompt's scores differ, from 0 to 1)."""
         every = self.table['save_samples_every']
         samples_due = bool(every) and self.rollout % every == 0 and self.replica == 0
         batch, scores, error = None, [], None
@@ -379,9 +381,11 @@ class RLRun(StageForwards, Decoding):
                     images, real = self._pictures(prompts, samples_due)
                 pictures = [[load_reference(path) for path in prompt.references] if self.needs_pixels else []
                             for prompt in prompts]
+                # One tensor per picture, however many images were made with it: that is how the rewards know it again.
+                pictures = [[_tensor(picture) for picture in row] for row in pictures]
                 index = torch.arange(len(prompts)).repeat_interleave(self.plan.images)
                 batch = RolloutBatch([_tensor(image) for image in images], [prompts[i].caption for i in index], index,
-                                     [[_tensor(picture) for picture in pictures[i]] for i in index],
+                                     [pictures[i] for i in index],
                                      [_tensor(picture) for picture in real], self.rollout,
                                      {'prompt_ids': [prompt.name for prompt in prompts]})
             except Exception as e:  # noqa: BLE001
@@ -398,16 +402,16 @@ class RLRun(StageForwards, Decoding):
         if not self.first:
             return None
         if self.rewards:
-            total = combine(scores, self.rewards, batch, self.context)
+            total, differ = combine(scores, self.rewards, batch, self.context)
             for reward in self.rewards:
                 # Raises on every replica or on none.
                 reward.learn(batch)
         else:
-            total = torch.zeros(len(batch))
+            total, differ = torch.zeros(len(batch)), torch.ones(len(prompts))
         self._note(batch, scores, total)
         if samples_due:
             self._save_samples(prompts, images, scores, total)
-        return total.reshape(len(prompts), -1)
+        return total.reshape(len(prompts), -1), differ
 
     def _scores(self, batch):
         """[scores of every image] for each reward, those that wait for servers at the same time."""
@@ -511,20 +515,20 @@ class RLRun(StageForwards, Decoding):
             self._found[f'rl/distance_{name}'] = typical / count
             self._found[f'rl/distance_spread_{name}'] = spread / count
 
-    def _point(self, prompts, scores):
-        """art and rdm: the way each image should go, by the images of its own group."""
-        for prompt, values in zip(prompts, scores):
+    def _point(self, prompts, scores, differ):
+        """art and rdm: the way each image should go, by the images of its own group. A direction has the same size whatever
+        the scores, so it is made smaller where the scores hardly differ."""
+        for prompt, values, size in zip(prompts, scores, differ.tolist()):
             if self.method == 'art':
-                prompt.direction = torch.zeros_like(prompt.images)
-                prompt.active = torch.zeros(len(prompt.images), dtype=torch.bool)
-                for part in self._image_parts(prompt):
-                    prompt.direction[part], prompt.active[part] = objectives.art_direction(prompt.images[part], values[part])
+                direction, prompt.active = objectives.art_direction(prompt.images, values)
+                prompt.direction = direction * size
                 continue
             views = []
             for name, (features, back) in prompt.views.items():
                 width = max(self.bandwidths[name], 1e-6) if self.table['kernel'] == 'gaussian' else None
                 views.append(View(features, back, width, self.table['features_weight'] if name == 'model' else 1.0))
-            prompt.direction, prompt.active = objectives.rdm_direction(prompt.images, values, views)
+            direction, prompt.active = objectives.rdm_direction(prompt.images, values, views)
+            prompt.direction = direction * size
             prompt.views = {}
 
     def _image_parts(self, prompt):
@@ -541,7 +545,7 @@ class RLRun(StageForwards, Decoding):
         self._found = {}
         with self._sampling(self.old):
             prompts = self._phase(lambda: self._make(raw))
-        scores = self._judge(prompts)
+        scores, differ = self._judge(prompts)
         ready = [value for value in _from_every_rank(
             all(getattr(reward, 'ready', True) for reward in self.rewards) if self.first else None) if value is not None]
         if not all(ready):
@@ -564,7 +568,7 @@ class RLRun(StageForwards, Decoding):
                 if self.method == 'rdm' and self.first:
                     self._measure_bandwidths(prompts)
                 if self.method in objectives.DIRECTION_METHODS:
-                    self._phase(lambda: self._point(prompts, scores))
+                    self._phase(lambda: self._point(prompts, scores, differ))
         if self.first:
             for prompt, values in zip(prompts, scores):
                 prompt.scores = values

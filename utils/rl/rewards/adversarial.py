@@ -10,6 +10,7 @@ the dataset's picture for the same prompt, which keeps subject matter and shape 
 prompts it never trained on."""
 
 import copy
+import dataclasses
 import hashlib
 import math
 
@@ -292,14 +293,23 @@ class Adversarial(Reward):
             names[group] = ','.join(sorted(tag.strip().lower() for tag in caption.split(',')))
         return names
 
+    def _own(self, batch):
+        """The part of a batch applies_to names: the head sees and learns nothing else."""
+        rows = self.chosen(batch).nonzero().flatten().tolist()
+        images, captions, references = ([column[i] for i in rows] for column in (batch.images, batch.captions, batch.references))
+        return dataclasses.replace(batch, images=images, captions=captions, references=references, groups=batch.groups[rows])
+
     def score(self, batch):
         self.ready = self.warm
+        everything, chosen = torch.full((len(batch),), float('nan')), self.chosen(batch)
+        batch = self._own(batch)
         names = self._prompt_names(batch)
         with torch.autocast(self.device.type, enabled=False):
             tokens = self._tokens(batch.images, [names[group] for group in batch.groups.tolist()], batch.rollout)
             # Kept for learn(), with the pictures they belong to.
             self._scored = (batch.rollout, batch.images, tokens)
-            return self._scores(tokens)
+            everything[chosen] = self._scores(tokens)
+        return everything
 
     def _image_tokens(self, batch, names):
         """The tokens of the batch's images: the ones score() has worked out, or anew if it was given others."""
@@ -313,6 +323,7 @@ class Adversarial(Reward):
     def _pairs(self, batch):
         """This replica's images that have a picture of the dataset to be compared with: the tokens of the images, those
         of the pictures, the number of each image's picture, and each picture's prompt."""
+        batch = self._own(batch)
         names = self._prompt_names(batch)
         groups = batch.groups.tolist()
         for image, group in zip(batch.images, groups):

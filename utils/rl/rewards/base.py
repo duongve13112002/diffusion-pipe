@@ -1,5 +1,6 @@
 """What a reward gets and gives, and how several of them become one score per image."""
 
+import collections
 import dataclasses
 import math
 
@@ -8,6 +9,8 @@ import torch.distributed as torch_dist
 
 from utils.common import warn_ignored
 
+# The most one image counts, in standard deviations of a prompt's scores.
+LARGEST_SCORE = 5.0
 APPLIES_TO = ('all', 'reference', 'no_reference')
 # Keys every reward's table takes.
 # name: in the log and in messages; empty for the table's own.
@@ -85,9 +88,15 @@ class Reward:
         if not isinstance(own, str):
             raise ValueError(f'{name}: name must be a string, got {own!r}')
         self.name = name = own or name
-        self.weight = float(table['weight'])
+
+        def number(key, value):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(f'{name}: {key} must be a number, got {value!r}')
+            return float(value)
+
+        self.weight = number('weight', table['weight'])
         self.applies_to = table['applies_to']
-        self.std_floor = float(table.get('std_floor', self.std_floor))
+        self.std_floor = number('std_floor', table.get('std_floor', self.std_floor))
         if not math.isfinite(self.weight) or self.weight < 0:
             raise ValueError(f'{name}: weight must be a number of at least 0, got {table["weight"]!r}')
         if self.applies_to not in APPLIES_TO:
@@ -95,12 +104,13 @@ class Reward:
         if not math.isfinite(self.std_floor) or self.std_floor <= 0:
             raise ValueError(f'{name}: std_floor must be a number above 0, got {self.std_floor!r}')
 
+    def applies(self, references):
+        """Whether applies_to names a prompt with these reference pictures."""
+        return self.applies_to == 'all' or bool(references) == (self.applies_to == 'reference')
+
     def chosen(self, batch):
         """bool [len(batch)]: the images of the prompts applies_to names."""
-        if self.applies_to == 'all':
-            return torch.ones(len(batch), dtype=torch.bool)
-        return torch.tensor([bool(references) == (self.applies_to == 'reference') for references in batch.references],
-                            dtype=torch.bool)
+        return torch.tensor([self.applies(references) for references in batch.references], dtype=torch.bool)
 
     def prepare(self, context):
         """Load what it needs and test it (contact each server once), before the first rollout. On the first stage of every
@@ -127,6 +137,39 @@ class Reward:
         pass
 
 
+class Failures:
+    """Decides when a judge fails so often that the run has to stop: over several rollouts, so that one caption a server
+    refuses does not end a run whose replicas have a few prompts each."""
+
+    WINDOW = 5
+
+    def __init__(self, name, ratio):
+        self.name = name
+        self.ratio = float(ratio)
+        self.recent = collections.deque(maxlen=self.WINDOW)
+
+    def share_at_once(self):
+        """The share of the images of a single rollout that is too many."""
+        return max(self.ratio, min(0.5, self.WINDOW * self.ratio))
+
+    def judge(self, lost, asked, reasons):
+        """lost: the prompt number of each image without a score; asked: how many images there were; reasons: why, the most
+        frequent first. Raises RuntimeError, or prints a warning."""
+        self.recent.append((len(lost), asked, len(set(lost))))
+        if not lost:
+            return
+        why = '; '.join(list(dict.fromkeys(reasons))[:3])
+        all_lost, all_asked, prompts = (sum(column) for column in zip(*self.recent))
+        # The first rollouts are judged as if the rest of the window had gone well.
+        too_many = all_lost > self.ratio * max(all_asked, self.WINDOW * asked) or len(lost) > self.share_at_once() * asked
+        # A single prompt never stops a run, however small its rollouts.
+        if too_many and prompts > 1:
+            raise RuntimeError(f'{self.name}: {all_lost} of the last {all_asked} images got no score, more than '
+                               f'max_failure_ratio = {self.ratio:g} allows, although a server is up: {why}')
+        print(f'WARNING: {self.name}: {len(lost)} of {asked} images got no score and are left out for this reward: {why}',
+              flush=True)
+
+
 def group_statistics(scores, groups, count):
     """The mean and standard deviation (over n, not n - 1) of each group's finite scores, and how many there are. A group
     without any gets NaN."""
@@ -139,32 +182,43 @@ def group_statistics(scores, groups, count):
 
 
 def combine(scores, rewards, batch, context):
-    """One score per image, float32 [n], NaN for an image no reward could score.
+    """(one score per image, float32 [n], NaN for an image no reward could score; how much each prompt's scores differ,
+    float32 [prompts] from 0 to 1: 1 when at least one reward's scores differ by its std_floor).
 
     Rewards have units of their own (a probability, a loss ratio, HPSv3's points), and some prompts score higher than others
     whatever the image. So each reward's scores are centred on their prompt's mean and divided by its standard deviation,
     which std_floor keeps from blowing up differences that mean nothing. The weighted sum of these is the score.
-    A collective: the last step divides by the standard deviation over all replicas."""
+    A collective: the last step brings the scores of all replicas to the size the scores of one reward would have, whatever
+    the number and weights of the rewards."""
     groups = batch.groups
     count = int(groups.max()) + 1 if len(groups) else 0
     total = torch.zeros(len(batch), dtype=torch.float64)
     scored = torch.zeros(len(batch), dtype=torch.bool)
+    differ = torch.zeros(count, dtype=torch.float64)
     for reward, values in zip(rewards, scores):
         mean, std, _ = group_statistics(values, groups, count)
         z = (values.double() - mean[groups]) / std.clamp(min=reward.std_floor)[groups]
+        # With weight 0 a reward is only looked at in the log.
+        if reward.weight > 0:
+            scored |= torch.isfinite(z)
+            differ = torch.maximum(differ, (std.nan_to_num(nan=0.0) / reward.std_floor).clamp(max=1))
         known = torch.isfinite(z)
         total += reward.weight * torch.where(known, z, torch.zeros_like(z))
-        scored |= known
     total = torch.where(scored, total, torch.full_like(total, float('nan')))
     # Images one of the rewards missed have shifted their prompt's mean.
     mean, _, _ = group_statistics(total, groups, count)
     total = total - mean[groups]
-    finite = total[torch.isfinite(total)]
-    sums = context.all_reduce(torch.tensor([float((finite ** 2).sum()), float(len(finite))], dtype=torch.float64))
-    spread = math.sqrt(sums[0] / sums[1]) if sums[1] > 0 else 0.0
-    if spread > 0:
-        total = (total / spread).clamp(-5, 5)
-    return total.float()
+    known = torch.isfinite(total)
+    sums = context.all_reduce(torch.stack([total[known].square().sum(), differ[groups][known].square().sum()]))
+    if sums[0] > 0:
+        total = total * (sums[1] / sums[0]).sqrt()
+    # A whole prompt shrinks where one image stands out too far: cutting that image alone would move the prompt's mean.
+    for group in range(count):
+        rows = groups == group
+        largest = float(total[rows & known].abs().max()) if (rows & known).any() else 0.0
+        if largest > LARGEST_SCORE:
+            total[rows] *= LARGEST_SCORE / largest
+    return total.float(), differ.float()
 
 
 def fill_table(name, table, defaults):

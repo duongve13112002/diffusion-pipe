@@ -15,17 +15,12 @@ from PIL import Image
 from utils.common import DTYPE_MAP
 from utils.rl.rewards.base import Reward
 from utils.rl.rewards.http import number_between, spread_frames, wanted, whole_number
+from utils.rl.rewards.questions import STAMPS, json_texts, wanted_lines
 
 TAGGER_FILES = ('config.json', 'model.safetensors', 'selected_tags.csv')
 INSTALL = 'the tags reward needs the timm package, version 1.0.16 or later: pip install -U timm'
 # selected_tags.csv: 0 general, 4 character, 9 rating.
 RATING = '9'
-# Tags for what is stamped on a picture rather than drawn in it. A caption that carries one tells where the training picture
-# came from; asking for more of it would teach the model watermarks.
-STAMPS = re.compile(r'(artist|character|copyright|company|group|circle|song)_name|(\w+_)?(signature|watermark|username)'
-                    r'|artist_logo|(twitter|patreon|weibo|pixiv|instagram|tumblr|fanbox|deviantart)_logo|web_address|dated'
-                    r'|copyright_notice|content_rating|page_number|meta|tag|bad_(anatomy|hands|feet|proportions|perspective)'
-                    r'|artistic_error')
 # Where the evidence for a tag ends, as a log-odds: 4 is a probability of 0.982, -4 of 0.018.
 SURE = 4.0
 # An unnamed tag counts as extra from this probability on.
@@ -70,30 +65,19 @@ def _spellings(text, line_start):
             yield plain(piece).rstrip(' .;')
 
 
-def _json_texts(value):
-    if isinstance(value, str):
-        yield value
-    elif isinstance(value, dict):
-        for item in value.values():
-            yield from _json_texts(item)
-    elif isinstance(value, list):
-        for item in value:
-            yield from _json_texts(item)
-
-
 def caption_tags(caption, vocabulary):
     """The numbers of the tags in `vocabulary` ({tag_key: number}) that a caption names, in order, each once. A tag is a
     whole piece between commas or lines, or in the texts of a JSON caption: words of a sentence are never taken for tags."""
     texts = [caption]
     if caption.lstrip()[:1] in ('{', '['):
         try:
-            texts = list(_json_texts(json.loads(caption)))
+            texts = list(json_texts(json.loads(caption)))
         except ValueError:
             # Emphasis such as "[tag], other" begins like JSON too.
             pass
     found = {}
     for text in texts:
-        for line in re.split(r'[\r\n]+', text):
+        for line in wanted_lines(text):
             for position, piece in enumerate(re.split(r'[,\uff0c\u3001]|\bBREAK\b', line)):
                 if not (piece := piece.strip()):
                     continue

@@ -287,6 +287,8 @@ def apply_rl_config_defaults(config):
     # Made once here, so that a value that makes no sense stops the run before the caching.
     for kind, name, settings in table['reward_tables']:
         used.append(reward_class(kind)(settings, name).name)
+    if names and not any(settings['weight'] for _, _, settings in table['reward_tables']):
+        raise ValueError(f'[rl] every reward ({", ".join(used)}) has weight 0: there would be nothing to learn from')
     if twice := sorted({name for name in used if used.count(name) > 1}):
         raise ValueError(f'[rl] two rewards are called {", ".join(twice)}: give each a name of its own')
     table['rewards'] = names
@@ -345,6 +347,8 @@ def rollout_settings(model, table, edits):
         if table[key] is not None:
             settings[key] = table[key]
     settings['seed'] = table['seed']
+    if unused := [key for key in model.preview_unused if table.get(key) is not None]:
+        warn_ignored(f'[rl] {", ".join(unused)} ignored: {model.name} has no use for it.')
     for key in model.preview_unused:
         settings.pop(key, None)
     return settings

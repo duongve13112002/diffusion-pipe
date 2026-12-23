@@ -83,14 +83,14 @@ def test_art_direction_is_the_covariance_with_the_reward():
     torch.testing.assert_close(rl.art_direction(latents, 100 * rewards - 7)[0], direction, atol=1e-4, rtol=1e-4)
 
 
-@pytest.mark.parametrize('method', ['art', 'rdm'])
+@pytest.mark.parametrize('method', ['art', 'rdm', 'linear'])
 def test_groups_that_say_nothing_give_no_direction(method):
     latents = draw(K, *SHAPE)
 
     def run(rewards):
         if method == 'art':
             return rl.art_direction(latents, rewards)
-        return rl.rdm_direction(latents, rewards, [rl.View(latents, bandwidth=0.7)])
+        return rl.rdm_direction(latents, rewards, [rl.View(latents, bandwidth=0.7 if method == 'rdm' else None)])
 
     nan = float('nan')
     for rewards in (torch.full((K,), 0.1), torch.full((K,), nan), torch.tensor([0.3] + [nan] * (K - 1))):
@@ -186,7 +186,7 @@ def test_direction_loss_is_the_papers_for_every_parameterisation(kind):
     torch.testing.assert_close(stats['drift'], (new_v - old_v).square().flatten(1).mean(1).sqrt(), atol=1e-6, rtol=1e-2)
 
 
-@pytest.mark.parametrize('s, s_next, limit', [(1.0, .964, .100), (.875, .818, .030), (.25, 0, .003)])
+@pytest.mark.parametrize('s, s_next, limit', [(1.0, .964, .100), (.999999, .964, .100), (.9999, .964, .100), (.875, .818, .030), (.25, 0, .003)])
 def test_the_trust_region_is_as_wide_as_the_papers(s, s_next, limit):
     # The velocity change at which kl reaches 1e-5, for 10 steps with shift 3.
     level = level_of('flow', s, s_next)
@@ -424,3 +424,22 @@ def test_the_penalty_holds_the_model_near_the_launch_weights():
     # An image without a direction is still held.
     held = [rl.direction_numbers(level, False, penalty=0.01)] * 2
     assert loss_fn(old, rl.label(old, direction, held, reference)) > 0
+
+
+def test_a_direction_is_the_whole_groups_and_short_where_scores_hardly_differ():
+    from types import SimpleNamespace
+
+    from utils.rl.run import RLRun
+    run = object.__new__(RLRun)
+    run.method, run.table = 'art', {'seed': 0}
+    run.plan = SimpleNamespace(updates=2, images=2)
+    prompt = SimpleNamespace(images=draw(2, *SHAPE), number=0)
+    run._point([prompt], torch.tensor([[0.0, 1.0]]), torch.tensor([0.25]))
+    # Each of the two updates trains on one of them.
+    assert prompt.active.all()
+    torch.testing.assert_close(prompt.direction, 0.25 * rl.art_direction(prompt.images, torch.tensor([0.0, 1.0]))[0])
+    run.method, run.table = 'rdm', {'kernel': 'gaussian', 'features_weight': 1.0}
+    run.bandwidths = {'latent': 1.0}
+    prompt.views = {'latent': (prompt.images, None)}
+    run._point([prompt], torch.tensor([[0.0, 1.0]]), torch.tensor([0.25]))
+    assert float(prompt.direction.square().mean().sqrt()) == pytest.approx(0.25, abs=1e-5)

@@ -24,6 +24,8 @@ import io
 import json
 import math
 import os
+import select
+import socket
 import statistics
 import sys
 import threading
@@ -199,13 +201,16 @@ class Scorer:
         self.batch_size = batch_size
         self.lock = threading.Lock()
 
-    def __call__(self, items):
+    def __call__(self, items, gone=lambda: False):
+        """The results, or None when gone() says that nobody waits for them any more."""
         decoded = [decode_item(item) for item in items]
         results = [{'score': None, 'error': str(item)} if isinstance(item, NoScore) else None for item in decoded]
         todo = [i for i, item in enumerate(decoded) if not isinstance(item, NoScore)]
         for start in range(0, len(todo), self.batch_size):
             batch = todo[start:start + self.batch_size]
             with self.lock:
+                if gone():
+                    return None
                 for i, result in zip(batch, self._batch([decoded[i] for i in batch])):
                     results[i] = result
         return results
@@ -262,7 +267,18 @@ class Handler(BaseHTTPRequestHandler):
                 raise TypeError('items is not a list')
         except (ValueError, KeyError, TypeError) as e:
             return self.answer(400, {'error': f'expected {{"items": [...]}}: {type(e).__name__}: {e}'})
-        self.answer(200, {'name': self.server.name, 'scores': self.server.scorer(items)})
+        scores = self.server.scorer(items, self.gone)
+        if scores is None:
+            self.close_connection = True
+            return
+        self.answer(200, {'name': self.server.name, 'scores': scores})
+
+    def gone(self):
+        """Whether the client has closed the connection: a trainer that waited too long and has asked again."""
+        try:
+            return bool(select.select([self.connection], [], [], 0)[0]) and not self.connection.recv(1, socket.MSG_PEEK)
+        except OSError:
+            return True
 
     def log_message(self, *args):
         pass

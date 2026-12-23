@@ -1,6 +1,7 @@
 """utils/rl/sampler.py, candor.py and features.py on every model's own prepare_inputs, without the networks themselves."""
 
 import contextlib
+import math
 
 import pytest
 import torch
@@ -82,6 +83,18 @@ def test_a_right_network_makes_the_clean_images_and_states_that_say_so(built):  
         torch.testing.assert_close(state.y, target, atol=3e-3, rtol=3e-3)
         # The noise level the state is trained at is the one it was made at.
         assert numbers == pytest.approx((level.a, level.b, level.c, level.d))
+
+
+@every_model
+def test_the_first_step_is_held_as_tightly_as_the_papers(built):  # noqa: F811
+    pipe, sample = built
+    with sampling_noise_levels(pipe):
+        level = images_of(pipe, sample).levels[0]
+    if level.s <= 0.999:
+        pytest.skip(f'starts at a noise share of {level.s:.4f}')
+    c, var = level.trust()
+    limit = math.sqrt(2 * var * objectives.TRUST_LIMIT) / c
+    assert limit == pytest.approx(math.sqrt(2 * 0.64 * 1e-5) / (level.s - level.s_next), rel=1e-6)
 
 
 @every_model

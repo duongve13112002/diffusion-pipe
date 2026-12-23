@@ -90,9 +90,10 @@ class CustomReward(Reward):
         if not indices:
             self.last = {}
             return scores
-        images = [batch.images[i].cpu().numpy() for i in indices]
+        # Copies: a function that writes into its pictures is not to change them for the other rewards.
+        images = [batch.images[i].cpu().numpy().copy() for i in indices]
         images = [image[0] if len(image) == 1 else image for image in images]
-        references = [[np.asarray(picture) for picture in batch.references[i]] for i in indices]
+        references = [[np.asarray(picture).copy() for picture in batch.references[i]] for i in indices]
         with torch.no_grad():
             values = self.function(images, [batch.captions[i] for i in indices], references, **self.options)
         if isinstance(values, (torch.Tensor, np.ndarray)):

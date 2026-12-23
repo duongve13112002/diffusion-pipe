@@ -10,22 +10,16 @@ Python environment; tools/reward_server.py serves the known ones and your own fu
 One score per item, in the order of the items. "frames" is only there for a video, whose "image" is its middle frame."""
 
 import base64
-import collections
 import io
 import math
-import threading
 import time
 
 import numpy as np
 import torch
 from PIL import Image
 
-from utils.rl.rewards.base import Reward
-from utils.rl.rewards.endpoints import EndpointError, EndpointPool, EndpointRefused
-
-# The share of failed images is judged over this many rollouts, so that one hiccup in a small rollout does not stop a run.
-FAILURE_WINDOW = 5
-WAIT_BETWEEN_CHECKS = 5.0
+from utils.rl.rewards.base import Failures, Reward
+from utils.rl.rewards.endpoints import EndpointError, EndpointPool, EndpointRefused, EndpointUnusable
 
 
 def spread_frames(frames, count):
@@ -73,9 +67,10 @@ class HTTPReward(Reward):
         'batch_size': 8,
         'max_side': 1024,
         'frames': 4,
-        'timeout': 120,
+        # A server scores one request at a time: the wait behind those of the other replicas counts too.
+        'timeout': 600,
         'max_retries': 4,
-        'max_concurrent': 8,
+        'max_concurrent': 2,
         'max_failure_ratio': 0.1,
         'wait_minutes': 10,
         'std_floor': 0.1,
@@ -100,34 +95,22 @@ class HTTPReward(Reward):
         whole_number(name, 'max_concurrent', table['max_concurrent'], 1)
         if number_between(name, 'timeout', table['timeout'], 0) == 0:
             raise ValueError(f'{name}: timeout must be more than 0 seconds')
-        self.max_failure_ratio = number_between(name, 'max_failure_ratio', table['max_failure_ratio'], 0, 1)
+        self.failures = Failures(name, number_between(name, 'max_failure_ratio', table['max_failure_ratio'], 0, 1))
         self.wait_seconds = 60 * number_between(name, 'wait_minutes', table['wait_minutes'], 0)
         # Checks the addresses and opens no connection yet.
         self.pool = EndpointPool(endpoints, name, timeout=table['timeout'], max_retries=table['max_retries'],
                                  max_concurrent=table['max_concurrent'])
-        self.recent = collections.deque(maxlen=FAILURE_WINDOW)
         self.last = {}
 
     def prepare(self, context):
         super().prepare(context)
-        deadline = time.monotonic() + self.wait_seconds
-        said = self.refused = False
-        while True:
-            try:
-                served = self.pool.check(self._health)
-                break
-            except EndpointError as e:
-                # An address that answers but knows no /health does not get better by waiting.
-                if self.refused or time.monotonic() >= deadline:
-                    raise EndpointError(
-                        f'{e}\nStart the reward server first (in its own Python environment: python tools/reward_server.py '
-                        '--backend hpsv3|editreward|editscore|custom --port 9000), check that this machine reaches it '
-                        '(curl <endpoint>/health), or raise wait_minutes if it is still loading.') from None
-                if not said:
-                    said = True
-                    print(f'{self.name}: waiting up to {self.wait_seconds / 60:g} minutes for a reward server: {e}',
-                          flush=True)
-                time.sleep(min(WAIT_BETWEEN_CHECKS, max(0.05, deadline - time.monotonic())))
+        try:
+            served = self.pool.check(self._health, seconds=self.wait_seconds)
+        except EndpointError as e:
+            raise EndpointError(
+                f'{e}\nStart the reward server first (in its own Python environment: python tools/reward_server.py '
+                '--backend hpsv3|editreward|editscore|custom --port 9000), check that this machine reaches it '
+                '(curl <endpoint>/health), or raise wait_minutes if it is still loading.') from None
         names = sorted(set(served.values()))
         if len(names) > 1:
             raise ValueError(f'{self.name}: endpoints share the images of a prompt among them, so all of them have to '
@@ -137,13 +120,15 @@ class HTTPReward(Reward):
             raise ValueError(f'[rl.hpsv3]: the server at {", ".join(served)} says it is {names[0]!r}, not hpsv3. Start it '
                              'with --backend hpsv3, or use an [[rl.http]] table for another reward.')
         self.served = names[0]
+        self.pool.test = self._late
+
+    def _late(self, url):
+        """The test of a server that was not up yet at the start."""
+        if (name := self._health(url)) != self.served:
+            raise EndpointUnusable(f'it serves {name!r}, the others {self.served!r}')
 
     def _health(self, url):
-        try:
-            answer = self.pool.get(url, '/health')
-        except EndpointRefused:
-            self.refused = True
-            raise
+        answer = self.pool.get(url, '/health')
         if not isinstance(answer, dict) or answer.get('ready') is False:
             raise EndpointError(f'{self.name}: {url} is not ready yet: {str(answer)[:200]}')
         return str(answer.get('name', ''))
@@ -174,43 +159,43 @@ class HTTPReward(Reward):
         started = time.monotonic()
         indices = wanted(self, batch)
         chunks = [indices[start:start + self.batch_size] for start in range(0, len(indices), self.batch_size)]
-        encoded, lock = {}, threading.Lock()
-
-        def reference(picture):
-            # The images of a prompt share its references: each is encoded once.
-            with lock:
-                if id(picture) not in encoded:
-                    encoded[id(picture)] = encode_image(picture, self.max_side)
-                return encoded[id(picture)]
+        # The images of a prompt share its references: each is encoded once.
+        shown = {id(picture): picture for i in indices for picture in batch.references[i]}
+        encoded = dict(zip(shown, self.pool.map(lambda picture: encode_image(picture, self.max_side), shown.values())))
+        for picture in encoded.values():
+            if isinstance(picture, Exception):
+                raise picture
 
         def ask(chunk):
-            answer = self._post({'items': [self._item(batch, i, reference) for i in chunk]})
+            answer = self._post({'items': [self._item(batch, i, lambda picture: encoded[id(picture)]) for i in chunk]})
             entries = answer.get('scores') if isinstance(answer, dict) else None
             if not isinstance(entries, list) or len(entries) != len(chunk):
                 raise ValueError(f'{self.name}: the server has to answer {{"scores": [...]}} with one entry per item '
                                  f'({len(chunk)}), got {str(answer)[:200]}')
-            # A server that was still loading when the run started has not been asked who it is.
+            # A server may have been started anew as another one.
             if answer.get('name', self.served) != self.served:
                 raise ValueError(f'{self.name}: one endpoint serves {answer["name"]!r}, the others {self.served!r}')
             return [self._read(entry) for entry in entries]
 
         scores = torch.full((len(batch),), float('nan'))
-        reasons = []
+        reasons, lost = [], []
         for chunk, result in zip(chunks, self.pool.map(ask, chunks)):
             failed = isinstance(result, Exception)
             if failed and (isinstance(result, EndpointRefused) or not isinstance(result, EndpointError)):
                 raise result
             if failed:
-                reasons += [str(result)] * len(chunk)
+                reasons.append(str(result))
+                lost += chunk
                 continue
             for i, (value, reason) in zip(chunk, result):
                 scores[i] = value
                 if not math.isfinite(value):
                     reasons.append(reason)
+                    lost.append(i)
         self.last = {'seconds': time.monotonic() - started}
         if indices:
-            self.last['failed'] = len(reasons) / len(indices)
-            self._judge_failures(len(reasons), len(indices), reasons)
+            self.last['failed'] = len(lost) / len(indices)
+            self.failures.judge([int(batch.groups[i]) for i in lost], len(indices), reasons)
         return scores
 
     def _read(self, entry):
@@ -222,19 +207,6 @@ class HTTPReward(Reward):
             raise ValueError(f'{self.name}: a score has to be a number or null, got {str(value)[:100]!r}')
         value = float(value)
         return (value, '') if math.isfinite(value) else (float('nan'), f'the server gave the score {value}')
-
-    def _judge_failures(self, failed, asked, reasons):
-        self.recent.append((failed, asked))
-        if not failed:
-            return
-        why = '; '.join(list(dict.fromkeys(reasons))[:3])
-        all_failed, all_asked = (sum(column) for column in zip(*self.recent))
-        # A single failure never stops a run, however small its rollouts.
-        if all_failed > 1 and all_failed > self.max_failure_ratio * all_asked:
-            raise RuntimeError(f'{self.name}: {all_failed} of the last {all_asked} images got no score, more than '
-                               f'max_failure_ratio = {self.max_failure_ratio:g} allows: {why}')
-        print(f'WARNING: {self.name}: {failed} of {asked} images got no score and are left out for this reward: {why}',
-              flush=True)
 
     def metrics(self):
         return dict(self.last)

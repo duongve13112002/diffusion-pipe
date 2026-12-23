@@ -29,6 +29,12 @@ _QUALITY = {
     'copyright request', 'commission', 'bad id', 'bad pixiv id', 'bad twitter id', 'md5 mismatch', 'revision',
     'duplicate', 'nsfw', 'sfw', 'resized', 'upscaled', 'third-party edit',
 }
+# Tags for what is stamped on a picture rather than drawn in it, and for its faults. A caption that carries one tells where
+# the training picture came from; asking for more of it would teach the model watermarks and bad hands.
+STAMPS = re.compile(r'(artist|character|copyright|company|group|circle|song)_name|(\w+_)?(signature|watermark|username)'
+                    r'|artist_logo|(twitter|patreon|weibo|pixiv|instagram|tumblr|fanbox|deviantart)_logo|web_address|dated'
+                    r'|copyright_notice|content_rating|page_number|meta|tag|bad_(anatomy|hands|feet|proportions|perspective)'
+                    r'|artistic_error|(jpeg|compression|scan|video|upscaling)_artifacts|artifacts|moire')
 # Words that are such tags between commas, but may well be part of a sentence.
 _ONLY_AS_TAG = {'newest', 'recent', 'mid', 'early', 'late', 'old', 'oldest', 'new', 'safe', 'sensitive', 'questionable',
                 'explicit', 'general', 'suggestive'}
@@ -36,7 +42,11 @@ _INVISIBLE = re.compile(r'score \d+( up| down)?|(year )?(19|20)\d\d|(19|20)\d\ds
                         r'(artist|rating|source|year|meta|quality|copyright|series|character|lora|date|model|user) ?:.*|'
                         r'<.*>')
 _INVISIBLE_LABELS = {'artist', 'artists', 'rating', 'source', 'year', 'meta', 'metadata', 'quality', 'copyright', 'score',
-                     'negative', 'negative prompt', 'resolution', 'aspect ratio', 'aspect_ratio', 'date', 'url'}
+                     'resolution', 'aspect ratio', 'aspect_ratio', 'date', 'url'}
+# What a picture is not to show, up to the end of the line.
+_NEGATIVE_LINE = re.compile(r'\s*(?:[-*•#]+\s+)?\**negatives?([ _]?(prompts?|tags?))?\**\s*[:：]\**\s*(.*)', re.IGNORECASE)
+# The last line of the text image generators write into their files.
+_GENERATOR_LINE = re.compile(r'\s*Steps: \d+, .*')
 # In front of a line, these only say what kind of text follows.
 _LABELS = {'special', 'tag', 'tags', 'keywords', 'danbooru', 'danbooru tags', 'general', 'general tags', 'booru', 'caption',
            'description', 'prompt', 'image description', 'natural language', 'nl', 'content'}
@@ -84,6 +94,13 @@ def _tag(piece):
     """A tag as words: 'red_hair' -> 'red hair', '(sword:1.2)' -> 'sword', 'miku \\(cosplay\\)' -> 'miku (cosplay)'."""
     weighted = re.fullmatch(r'[(\[]+([^()]*?)(?::\s*[\d.]+)?[)\]]+', piece)
     piece = weighted[1] if weighted else piece
+    # '(red hair, blue eyes:1.2)' was cut at the comma.
+    bare = re.sub(r'\\[()\[\]]', '', piece)
+    opened, closed = (sum(map(bare.count, pair)) for pair in ('([', ')]'))
+    if opened > closed:
+        piece = piece.lstrip('([')
+    elif closed > opened and re.search(r'[^\W\d_]', piece):
+        piece = re.sub(r'(:\s*[\d.]+)?\s*(?<!\\)[)\]]+$', '', piece)
     piece = piece.replace('\\(', '(').replace('\\)', ')').strip(' .;')
     # '^_^' has no letters and stays as it is.
     return piece.replace('_', ' ') if re.search(r'[^\W\d_]', piece) else piece
@@ -92,7 +109,7 @@ def _tag(piece):
 def is_visible(tag):
     """Whether a picture can show it."""
     tag = tag.lower().strip()
-    if tag in _QUALITY or tag in _ONLY_AS_TAG or _INVISIBLE.fullmatch(tag):
+    if tag in _QUALITY or tag in _ONLY_AS_TAG or _INVISIBLE.fullmatch(tag) or STAMPS.fullmatch(re.sub(r'[\s_]+', '_', tag)):
         return False
     # Emoticons (':d', '^_^') and other tags without a word in them mean nothing to a judge.
     return bool(re.search(r'[^\W\d_]{2}', tag) or _CJK.search(tag) or _COUNT.fullmatch(tag))
@@ -158,10 +175,25 @@ def _without_quality(sentence):
     return ''.join(pieces).strip()
 
 
+def wanted_lines(caption):
+    """The lines of a caption that say what the picture is to show: not its negative prompt or a generator's settings."""
+    skip = False
+    for line in caption.splitlines():
+        if negative := _NEGATIVE_LINE.fullmatch(line):
+            # Alone on its line, it speaks of the next one.
+            skip = not negative[3].strip()
+        elif _GENERATOR_LINE.fullmatch(line):
+            pass
+        elif line.strip():
+            if not skip:
+                yield line
+            skip = False
+
+
 def split_caption(caption):
     """(tags, sentences) of a caption that is not JSON. Tags keep their order, without repeats and invisible ones."""
     tags, sentences = [], []
-    for line in caption.splitlines():
+    for line in wanted_lines(caption):
         line = _clean(re.sub(r'^\s*(?:[-*•#]+|\d+[.)])\s+', '', line)).replace('**', '')
         labelled = False
         while label := _LABEL.match(line):
@@ -303,9 +335,31 @@ _JSON_DESCRIPTION = ('desc', 'description', 'caption')
 _JSON_NAME = ('name', 'label', 'object', 'subject')
 
 
+# Names of an element that say nothing about it.
+_JSON_NO_NAME = {'obj', 'object', 'text', 'item', 'element', 'other'}
+
+
 def _skipped(key):
-    name = re.sub(r'[\s-]+', '_', str(key).strip().lower())
+    # negativePrompt -> negative_prompt
+    key = re.sub(r'(?<=[a-z])(?=[A-Z])', '_', str(key).strip())
+    name = re.sub(r'[\s-]+', '_', key.lower())
     return name in _JSON_SKIP_NAMES or not _JSON_SKIP_WORDS.isdisjoint(name.split('_'))
+
+
+def json_texts(value):
+    """The strings of a JSON value without their keys, but for the fields that say nothing a picture shows. The keys of a
+    table of numbers are texts themselves: {'1girl': 0.98}."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            if type(item) in (int, float) and all(type(v) in (int, float) for v in value.values()):
+                yield str(key)
+            elif not _skipped(key):
+                yield from json_texts(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from json_texts(item)
 
 
 def _where(box, space):
@@ -366,7 +420,7 @@ class _JSONCaption:
         elif isinstance(value, str):
             self.string(name, value)
         elif 'tag' in name.split('_') or 'tags' in name.split('_'):
-            self.string('tags', _scalars(value).replace(';', ','))
+            self.string('tags', ', '.join(json_texts(value)))
         elif 'style' in name and (text := _cut(_scalars(value))):
             self.fact(self.wording.style(text), text)
         elif isinstance(value, dict):
@@ -404,7 +458,8 @@ class _JSONCaption:
         entry = {str(key).lower(): value for key, value in entry.items()}
         box = entry.get('bbox') if self.boxes else None
         where = _where(box, self.space)
-        filled = [key for key in _JSON_DESCRIPTION + _JSON_NAME if isinstance(entry.get(key), str) and entry[key].strip()]
+        filled = [key for key in _JSON_DESCRIPTION + _JSON_NAME if isinstance(entry.get(key), str) and entry[key].strip()
+                  and not (key in _JSON_NAME and entry[key].strip().lower() in _JSON_NO_NAME)]
         text = next((_cut(entry[key]) for key in filled if key in _JSON_DESCRIPTION), '')
         written = entry.get('text')
         if isinstance(written, str) and (written := _cut(written)) and written.lower() not in _NOTHING:
@@ -412,7 +467,8 @@ class _JSONCaption:
         if not text:
             # A name with attributes: 'cup (color: red)'.
             name = next(iter(filled), None)
-            rest = _scalars({key: value for key, value in entry.items() if key not in ('text', name)})
+            rest = _scalars({key: value for key, value in entry.items() if key not in ('text', name)
+                             and str(value).strip().lower() not in _JSON_NO_NAME})
             text = _cut(f'{entry[name]} ({rest})' if name and rest else entry[name] if name else rest)
         if text:
             self.fact(self.wording.element(text, where), text)

@@ -10,6 +10,7 @@ import os
 import socket
 import sys
 import threading
+import time
 import types
 from pathlib import Path
 
@@ -222,7 +223,7 @@ def test_an_outage_is_waited_out(serve, monkeypatch):
 
 
 def test_prepare_waits_for_a_loading_server(serve, monkeypatch, capsys):
-    monkeypatch.setattr(http_module, 'WAIT_BETWEEN_CHECKS', 0.05)
+    monkeypatch.setattr('utils.rl.rewards.endpoints.PROBE_EVERY', 0.05)
     server = serve()
     scorer, server.scorer = server.scorer, None
     with pytest.raises(EndpointError, match='reward_server.py'):
@@ -605,6 +606,9 @@ def tag_file(tmp_path):
     ('{"tags": ["1girl", "long hair"], "elements": [{"desc": "a hat", "box": [0, 1]}, {"tags": "smile, solo"}]}',
      ['1girl', 'long_hair', 'smile', 'solo']),
     ('["1girl", "hat"]', ['1girl', 'hat']),
+    ('{"prompt": "1girl, solo", "negative_prompt": "hat, smile", "negativePrompt": "long hair"}', ['1girl', 'solo']),
+    ('1girl, solo\nNegative prompt: hat, smile\nSteps: 20, hat', ['1girl', 'solo']),
+    ('{"tags": {"1girl": 0.99, "hat": 0.4}}', ['1girl', 'hat']),
     ('', []),
 ])
 def test_caption_tags(tag_file, caption, expected):
@@ -815,3 +819,68 @@ def test_decode_refuses_garbage():
     buffer = io.BytesIO()
     Image.new('RGBA', (4, 4), (1, 2, 3, 255)).save(buffer, 'PNG')
     assert reward_server.decode_picture(base64.b64encode(buffer.getvalue()).decode()).mode == 'RGB'
+
+
+def test_references_are_encoded_once_per_prompt(serve, monkeypatch):
+    server = serve()
+    reward = http_reward([server.url], batch_size=2)
+    reward.prepare(CONTEXT)
+    encoded, encode = [], http_module.encode_image
+    monkeypatch.setattr(http_module, 'encode_image', lambda pixels, side: encoded.append(1) or encode(pixels, side))
+    shared = [torch.full((8, 8, 3), 9, dtype=torch.uint8), torch.full((8, 8, 3), 5, dtype=torch.uint8)]
+    assert reward.score(make_batch([picture(i) for i in range(6)], references=[shared] * 6)).isfinite().all()
+    assert len(encoded) == 6 + 2
+
+
+def test_a_late_server_of_another_reward_gets_no_work(serve, capsys):
+    good, late = serve(), serve(name='other')
+    scorer, late.scorer = late.scorer, None
+    reward = http_reward([good.url, late.url], batch_size=1)
+    reward.prepare(CONTEXT)
+    late.scorer = scorer
+    reward.pool.cooldown = 0
+    reward.pool._rests_until[late.url] = 0
+    assert reward.score(make_batch([picture(10)] * 12)).tolist() == [1.0] * 12
+    assert "it serves 'other', the others 'hpsv3'" in capsys.readouterr().out and not late.reward.seen
+
+
+def test_a_server_drops_the_request_of_a_client_that_has_gone(serve):
+    class Slow(FakeReward):
+        def score(self, items):
+            time.sleep(0.3)
+            return super().score(items)
+
+    server = serve(Slow())
+    impatient = http_reward([server.url], timeout=0.1, batch_size=1, max_concurrent=4, max_failure_ratio=1)
+    impatient.pool.wait_until_alive = lambda *a: None
+    impatient.prepare(CONTEXT)
+    impatient.score(make_batch([picture(1)] * 4))
+    impatient.pool.close()
+    patient = http_reward([server.url], timeout=30)
+    patient.prepare(CONTEXT)
+    started = time.monotonic()
+    assert patient.score(make_batch([picture(20)])).tolist() == [2.0]
+    # The one under way, then ours: not the three behind it.
+    assert time.monotonic() - started < 1.1 and len(server.reward.seen) <= 2
+
+
+def test_a_custom_function_cannot_change_the_pictures_of_the_others(tmp_path):
+    (tmp_path / 'mine.py').write_text('def f(images, captions, references):\n    for i, r in zip(images, references):\n'
+                                      '        i[...] = 0\n        r[0][...] = 0\n    return [1.0] * len(images)\n')
+    reward = custom(f'{tmp_path}/mine.py:f')
+    reward.prepare(CONTEXT)
+    batch = make_batch([picture(9)], references=[[torch.full((8, 8, 3), 9, dtype=torch.uint8)]])
+    assert reward.score(batch).tolist() == [1.0]
+    assert (batch.images[0] == 9).all() and (batch.references[0][0] == 9).all()
+
+
+@pytest.mark.parametrize('kind', ['candor', 'adversarial', 'vlm', 'tags', 'http', 'custom'])
+@pytest.mark.parametrize('values, message', [
+    ({'weight': '2'}, "weight must be a number, got '2'"), ({'weight': True}, 'weight must be a number'),
+    ({'weight': [2]}, 'weight must be a number'), ({'std_floor': 'x'}, 'std_floor must be')])
+def test_every_reward_checks_what_all_of_them_have(kind, values, message):
+    cls = reward_class(kind)
+    needed = {'vlm': {'path': 'x'}, 'http': {'endpoints': ['http://a']}, 'custom': {'function': 'a:b'}}.get(kind, {})
+    assert cls(fill_table(kind, {**needed, 'std_floor': 0.5}, cls.defaults), kind).std_floor == 0.5
+    with pytest.raises(ValueError, match=f'{kind}.*{message}'):
+        cls(fill_table(kind, {**needed, **values}, cls.defaults), kind)

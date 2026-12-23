@@ -16,8 +16,8 @@ import torch
 from PIL import Image
 
 from utils.common import warn_ignored
-from utils.rl.rewards.base import Reward, group_statistics
-from utils.rl.rewards.endpoints import EndpointError, EndpointPool, EndpointRefused
+from utils.rl.rewards.base import Failures, Reward, group_statistics
+from utils.rl.rewards.endpoints import EndpointError, EndpointPool, EndpointRefused, EndpointUnusable
 from utils.rl.rewards.questions import caption_questions, finish, own_questions, whole_question
 
 # An answer that puts less than this on yes and no together was about to say something else and is not used.
@@ -144,6 +144,7 @@ class _Served:
         self.model = table['model']
         self.thinking = table['thinking']
         self.wait = table['wait_minutes'] * 60
+        self.length_key = 'max_tokens'
 
     def prepare(self, context):
         table = self.table
@@ -158,7 +159,7 @@ class _Served:
         self.pool = EndpointPool(table['endpoints'], self.name, timeout=table['timeout'], max_retries=table['max_retries'],
                                  max_concurrent=table['max_concurrent'], headers=headers)
         try:
-            served = self.pool.check(self._models)
+            served = self.pool.check(self._models, seconds=self.wait)
         except EndpointError as e:
             raise EndpointError(
                 f'{e}\nIs the server running? For example, in an environment of its own:\n  '
@@ -173,7 +174,17 @@ class _Served:
             probes = self.pool.check(lambda url: self._probe(url, max(routes)), probes)
         self.probe = next(iter(probes.values()))
         self.start = context.rank
+        self.pool.test = self._late
         return [probe['answers'] for probe in probes.values()]
+
+    def _late(self, url):
+        """The test of a server that was not up yet at the start: it has to take the same requests as the others."""
+        models = self._models(url)
+        if models is not None and self.model not in models:
+            raise EndpointUnusable(f'it does not serve {self.model!r} but {", ".join(models) or "nothing"}')
+        probe = self._probe(url, self.probe['route'])
+        if any(probe[key] != self.probe[key] for key in ('route', 'yes', 'no')):
+            raise EndpointUnusable('it needs other requests than the servers the run began with (another version or tokenizer)')
 
     def _models(self, url):
         try:
@@ -236,9 +247,10 @@ class _Served:
 
     def _payload(self, content, extras):
         table = self.table
-        payload = {'model': self.model, 'messages': [{'role': 'user', 'content': content}], 'temperature': 0.0, 'max_tokens': 1}
+        payload = {'model': self.model, 'messages': [{'role': 'user', 'content': content}], 'temperature': 0.0,
+                   self.length_key: 1}
         if self.thinking:
-            payload.update(temperature=table['temperature'], max_tokens=table['max_tokens'])
+            payload.update({'temperature': table['temperature'], self.length_key: table['max_tokens']})
             payload.update({field: table[key] for field, key in (('top_p', 'top_p'), ('seed', 'seed'),
                                                                  ('reasoning_effort', 'thinking_effort'))
                             if table[key] not in (None, '')})
@@ -257,7 +269,15 @@ class _Served:
                 answers = []
                 for question in PROBE_QUESTIONS:
                     payload = self._payload(self._content(_red_picture(), question, {}), extras)
-                    answer = self.pool.post('/chat/completions', payload, url=url)
+                    try:
+                        answer = self.pool.post('/chat/completions', payload, url=url)
+                    except EndpointRefused as e:
+                        if 'max_completion_tokens' not in str(e) or self.length_key not in payload:
+                            raise
+                        # Newer public models know the limit by this name only.
+                        payload['max_completion_tokens'] = payload.pop(self.length_key)
+                        answer = self.pool.post('/chat/completions', payload, url=url)
+                        self.length_key = 'max_completion_tokens'
                     read = self._read_after_thinking(answer) if self.thinking else self._read(answer, yes, no)
                     if read is None or not _is_answer(read):
                         choice = (answer.get('choices') or [{}])[0]
@@ -276,8 +296,8 @@ class _Served:
                 refusal = str(e)
         needs = 'end its thinking with yes or no' if self.thinking else \
             'return log-probabilities and answer without thinking first (or set thinking = true)'
-        raise EndpointError(f'{url} does not answer a yes/no question about a picture{"" if self.thinking else " in one word"}'
-                            f': {reason or refusal}. The judge has to read pictures, {needs}')
+        raise EndpointUnusable(f'{url} does not answer a yes/no question about a picture{"" if self.thinking else " in one word"}'
+                               f': {reason or refusal}. The judge has to read pictures, {needs}')
 
     def _unread(self, answer):
         """Why _read found no yes or no."""
@@ -642,6 +662,16 @@ class VLMJudge(Reward):
         if not served and (extras := [key for key in table['extra_body'] if key not in LOCAL_EXTRAS]):
             warn_ignored(f'{name}: {", ".join(extras)} of extra_body are for a server and ignored for a judge in the training '
                          f'process, which knows {", ".join(LOCAL_EXTRAS)}')
+        extra_body = table['extra_body']
+        idle = []
+        if not table['thinking'] and not served:
+            idle = [f'{key} of extra_body' for key in LOCAL_EXTRAS[1:] if key in extra_body]
+        elif table['thinking'] and table['temperature'] == 0:
+            idle = ['top_p'] * (table['top_p'] is not None) + [f'{key} of extra_body' for key in ('top_k', 'min_p')
+                                                               if key in extra_body]
+        if idle:
+            warn_ignored(f'{name}: {", ".join(idle)} ignored: nothing is drawn with '
+                         f'{"temperature = 0" if table["thinking"] else "thinking = false"}')
         if table['questions'] != 'auto' and table['max_questions'] != self.defaults['max_questions']:
             unused.append('max_questions')
         if self.applies_to == 'no_reference' and table['reference_questions'] is not True:
@@ -653,6 +683,7 @@ class VLMJudge(Reward):
         self.remote = served
         self.judge = (_Served if served else _Local)(table, self.name)
         self._metrics = {}
+        self.failures = Failures(self.name, table['max_failure_ratio'])
 
     @staticmethod
     def _base_url(url, name):
@@ -751,7 +782,7 @@ class VLMJudge(Reward):
         for group in batch.groups.unique(sorted=True).tolist():
             rows = (batch.groups == group).nonzero().flatten().tolist()
             references = batch.references[rows[0]]
-            if self.applies_to != 'all' and (self.applies_to == 'reference') != bool(references):
+            if not self.applies(references):
                 continue
             what = 'video' if min(self.table['frames'], len(batch.images[rows[0]])) > 1 else 'image'
             about_caption, about_references = self._questions(batch.captions[rows[0]], batch.rollout, what, bool(references))
@@ -769,7 +800,8 @@ class VLMJudge(Reward):
         # Each picture's first question before any second one, by which time the server has read the picture.
         jobs.sort(key=lambda job: job[0])
         counts = [count for rows, _, _, count in prompts for _ in rows]
-        tally = _Tally(counts, self.table['max_failure_ratio'] * len(parts))
+        most = max(len(rows) for rows, _, _, _ in prompts)
+        tally = _Tally(counts, max(self.failures.share_at_once() * len(parts), most))
         answers = self.judge.answer(parts, [job[1:] for job in jobs], tally)
         table = torch.full((len(parts), max(counts), 2), float('nan'), dtype=torch.float64)
         for (number, image, _), answer in zip(jobs, answers):
@@ -780,7 +812,8 @@ class VLMJudge(Reward):
             kept, common = comparable(~block.isnan().any(-1))
             for i in kept:
                 scores[rows[i]] = self._combine(block[i, common], [number < split for number in common])
-        self._report(batch, scores, table, len(parts), len(jobs), tally, time.monotonic() - started)
+        asked = [row for rows, _, _, _ in prompts for row in rows]
+        self._report(batch, scores, table, asked, len(jobs), tally, time.monotonic() - started)
         return scores
 
     def _combine(self, answers, about_caption):
@@ -795,14 +828,17 @@ class VLMJudge(Reward):
             return float(parts[0])
         return float(min(parts) if logit else (parts[0] * parts[1]).sqrt())
 
-    def _report(self, batch, scores, table, images, asked, tally, seconds):
-        lost = images - int(scores.isfinite().sum())
-        if tally.over or lost > self.table['max_failure_ratio'] * images:
-            reasons = '\n  '.join(f'{count} x {reason}' for reason, count in tally.reasons.most_common(3))
+    def _report(self, batch, scores, table, rows, asked, tally, seconds):
+        """rows: the images the judge was asked about; asked: how many questions."""
+        images = len(rows)
+        lost = [int(batch.groups[row]) for row in rows if not math.isfinite(scores[row])]
+        reasons = [f'{count} x {reason}' for reason, count in tally.reasons.most_common(3)]
+        if tally.over:
             # The rest was not asked any more once there were too many.
-            count = f'at least {tally.lost}' if tally.over else lost
-            raise RuntimeError(f'{self.name}: {count} of {images} images could not be scored, more than max_failure_ratio = '
-                               f'{self.table["max_failure_ratio"]} allows, although the judge is up. Why:\n  {reasons}')
+            raise RuntimeError(f'{self.name}: at least {tally.lost} of {images} images got no score, more than '
+                               f'max_failure_ratio = {self.failures.ratio:g} allows, although a server is up: '
+                               + '; '.join(reasons))
+        self.failures.judge(lost, images, reasons)
         known = table[~table.isnan().any(-1)]
         _, spread, number = group_statistics(scores, batch.groups, int(batch.groups.max()) + 1)
         spread = spread[number > 1]
@@ -810,7 +846,7 @@ class VLMJudge(Reward):
         self._metrics = {
             'p_yes': known.diff(dim=-1).neg().sigmoid().mean().item(),
             'yes_no_mass': known.exp().sum(-1).clamp(max=1).mean().item(),
-            'failures': lost / images,
+            'failures': len(lost) / images,
             'lost_answers': 1 - len(known) / asked,
             'spread': spread.mean().item() if len(spread) else nan,
             'no_difference': (spread < self.std_floor).double().mean().item() if len(spread) else nan,

@@ -93,7 +93,8 @@ teaches nothing, however good they are.
 
 **Several rewards.** Each reward's scores are turned into standard scores inside each prompt (minus the mean, divided by the
 standard deviation) before they are added with their `weight`. A weight therefore says how much a reward counts, whatever
-units it has. Differences below a reward's `std_floor` are treated as noise and stay small. An image one reward could not
+units it has. Differences below a reward's `std_floor` are treated as noise: they count less, and the direction of `rdm` and `art` for
+such a prompt is shorter. An image one reward could not
 score is left to the others; it is never counted as 0.
 
 ## The methods
@@ -108,12 +109,12 @@ predict what it predicted during the rollout, plus a small step in that directio
 everything towards their average; `rdm` pushes each portrait towards the good ones of its own kind.
 
 - **Use it** for any reward and any model. It needs neither random steps in the sampler nor a gradient of the reward.
-- **Not** with very few images per prompt: with 2 to 4 it is `art`.
+- **Not** with very few images per prompt: with 2 to 4 it is close to `art`.
 
 | key | default | meaning |
 |---|---|---|
 | `eta` | 1.0 | size of the step along the direction. Lower it when `drift` grows fast or images break |
-| `kernel` | `'gaussian'` | `'linear'` is `art` with other data for each update |
+| `kernel` | `'gaussian'` | `'linear'` moves all images of a prompt the same way, as `art` does, but with the 8 x 8 view counted as much as the full latents |
 | `bandwidth` | 0.5 | width of the kernel, as a share of the usual distance between two images of a prompt, which is measured on the first trained rollout and kept |
 | `features` | `'latent'` | `'model'` also compares the images inside the model, in the tokens after a third of its blocks. Better in the paper (GenEval 0.941 instead of 0.918 with SD3.5-M) for 1.2 x the time. Not with `pipeline_stages` above 1, block swap or ZeRO-3: it warns and uses the latents |
 | `features_weight` | 1.0 | how much that view counts next to the two latent ones |
@@ -146,7 +147,7 @@ predict it a little better than the copy if the image was good, a little worse i
 
 | key | default | meaning |
 |---|---|---|
-| `beta` | 1.0 | how strongly good and bad pull apart |
+| `beta` | 1.0 | how strongly the model is held near the older copy. Lower (0.1) learns faster and is less stable, higher is slower and safer |
 | `old_decay_step` | 0.001 | after update i the copy keeps min(`old_decay_step` x i, `old_decay_max`) of itself |
 | `old_decay_max` | 0.5 | higher follows more slowly: more stable, slower |
 
@@ -438,13 +439,13 @@ All under `rl/` in TensorBoard and wandb.
 | number | healthy | what it means otherwise |
 |---|---|---|
 | `<reward>_mean`, `candor_raw` | rises over dozens of rollouts; single ones jump, as the prompts differ | flat after 100 updates: see Trouble |
-| `drift` | 0 on the first update of a rollout | how far the prediction has moved from the rollout's. Not 0 on a first update: a bug, tell us |
+| `drift` | `rdm`, `art`, `grpo`: about 0 on the first update of a rollout | how far the prediction has moved from the rollout's. bf16 rounding alone gives up to about 0.02; clearly more than on the same run's other first updates, or more than on second updates, is a bug: tell us. `nft`, `spin`: the distance to the older copy, about 0 only at the very first step (`spin`: also after a refresh) |
 | `kl` | below 1e-4 | the same in units of the sampler's noise |
 | `kept` | above 0.5 | share still trained. Near 0: the learning rate is too high |
 | `unscored` | 0 | share of images without any score |
-| `distance_spread_<view>` | above 0.03 | below, all images are equally far apart and `rdm` is `art` under another name |
+| `distance_spread_<view>` | above 0.03 | below, all images are equally far apart and `rdm` is close to `art` |
 | `ratio_change` | below the clip range | `grpo` only: how much the likelihood moved |
-| `won` | 0.5, rising | `spin`: pairs in which the real picture is favoured |
+| `won` | 0 at the first step and after a refresh, then above 0.5 and rising | `spin`: pairs in which the real picture is favoured |
 | `adversarial_accuracy` (prompts the head never trained on), `adversarial_accuracy_train` | 0.6 to 0.9 | at 1 the head has won and says nothing useful; 0.5: it learned nothing |
 | `<vlm>_p_yes` | rises slowly | above 0.98 it is saturated: harder questions or `score = 'logit'` |
 | `<vlm>_yes_no_mass` | above 0.95 | near 0.5: the judge does not answer yes or no |
@@ -511,6 +512,7 @@ rdm: FlowRDM ([2612.16508](https://arxiv.org/abs/2612.16508)). art: DiffusionART
 and its follow-up ([2612.26994](https://arxiv.org/abs/2612.26994)). nft: DiffusionNFT
 ([2509.16117](https://arxiv.org/abs/2509.16117)). grpo: Flow-GRPO ([2505.05470](https://arxiv.org/abs/2505.05470)), DanceGRPO
 ([2505.07818](https://arxiv.org/abs/2505.07818)), MixGRPO ([2507.21802](https://arxiv.org/abs/2507.21802)), GRPO-Guard
-([2510.22319](https://arxiv.org/abs/2510.22319)). candor: CANDOR ([2611.25457](https://arxiv.org/abs/2611.25457)). adversarial:
+([2510.22319](https://arxiv.org/abs/2510.22319)). candor: CANDOR ([2611.25457](https://arxiv.org/abs/2611.25457)). spin: SPIN-Diffusion
+([2402.10210](https://arxiv.org/abs/2402.10210)), with the guard of SDPO ([2511.03317](https://arxiv.org/abs/2511.03317)). adversarial:
 Adv-GRPO ([2511.20256](https://arxiv.org/abs/2511.20256)). The code here is written anew for models of any noise convention; it
 differs from the papers where this file gives other defaults.

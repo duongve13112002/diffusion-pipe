@@ -26,6 +26,15 @@ class EndpointRefused(EndpointError):
         self.status = status
 
 
+class EndpointUnusable(EndpointError):
+    """A server that is up and cannot do what is asked of it: another model, or one that cannot judge a picture."""
+
+
+def _not_up(error):
+    """Whether trying the server again later may help."""
+    return isinstance(error, EndpointError) and not isinstance(error, (EndpointRefused, EndpointUnusable))
+
+
 class _Transient(Exception):
     pass
 
@@ -83,6 +92,10 @@ class EndpointPool:
         self._rests_until = dict.fromkeys(self.urls, 0.0)
         self._silent_since = None
         self._given_up = None
+        # Servers that were not up when the run started: `test(url)` is called before the first request to one of them.
+        self.test = None
+        self._untested = set()
+        self._testing = set()
         # Its own generator: the run's random state is not to depend on failures. The start differs between ranks, which
         # would otherwise all begin with the first server.
         self._random = random.Random()
@@ -106,9 +119,9 @@ class EndpointPool:
         """The server for the next request, counted as busy with it. Servers that rest are used only when all do."""
         with self._lock:
             now = time.monotonic()
-            live = [url for url in self.urls if self._rests_until[url] <= now]
-            choice = [url for url in live if url not in tried] or live or [url for url in self.urls if url not in tried] \
-                or self.urls
+            ready = [url for url in self.urls if url not in self._testing] or self.urls
+            live = [url for url in ready if self._rests_until[url] <= now]
+            choice = [url for url in live if url not in tried] or live or [url for url in ready if url not in tried] or ready
             fewest = min(self._under_way[url] for url in choice)
             slack = max(1, self.max_concurrent // len(self.urls) // 2)
             if prefer in choice and self._under_way[prefer] <= fewest + slack:
@@ -119,6 +132,37 @@ class EndpointPool:
                 url = next(url for url in order if url in choice and self._under_way[url] == fewest)
             self._under_way[url] += 1
             return url
+
+    def _exclude(self, url, reason):
+        """No work for this server any more. There is always another one, which passed the test."""
+        with self._lock:
+            self.urls = [other for other in self.urls if other != url]
+            self._untested.discard(url)
+        print(f'WARNING: {self.name}: the run goes on without an endpoint: {url}: {reason}', flush=True)
+
+    def _passes(self, url):
+        """Whether requests may go to this server. One that was not up at the start is tested first, by one thread."""
+        with self._lock:
+            if url not in self._untested or self.test is None:
+                return True
+            if url in self._testing:
+                return False
+            self._testing.add(url)
+        try:
+            self.test(url)
+        except Exception as e:  # noqa: BLE001
+            if _not_up(e):
+                self._failed(url, e)
+            else:
+                self._exclude(url, e)
+            return False
+        finally:
+            with self._lock:
+                self._testing.discard(url)
+        with self._lock:
+            self._untested.discard(url)
+        print(f'{self.name}: {url} is up now and takes its share', flush=True)
+        return True
 
     def _failed(self, url, reason):
         with self._lock:
@@ -166,10 +210,16 @@ class EndpointPool:
         content = json.dumps(payload).encode()
         if url is not None:
             return self._once('POST', url, path, content)
-        tried, reasons = [], []
-        for attempt in range(self.max_retries + 1):
+        tried, reasons, attempt = [], [], 0
+        while attempt <= self.max_retries:
             url = self._take(tried, prefer)
             try:
+                if not self._passes(url):
+                    # Costs no try the first time: this request has not been sent.
+                    attempt += url in tried
+                    reasons.append(f'{url}: not ready')
+                    tried.append(url)
+                    continue
                 answer = self._send('POST', url, path, content)
                 self._answered(url)
                 return answer
@@ -180,7 +230,8 @@ class EndpointPool:
             finally:
                 with self._lock:
                     self._under_way[url] -= 1
-            if set(tried) >= set(self.urls) and attempt < self.max_retries:
+            attempt += 1
+            if set(tried) >= set(self.urls) and attempt <= self.max_retries:
                 # Every server has failed this request: give them time, and not every thread at the same moment.
                 time.sleep(min(LONGEST_WAIT, 2.0 ** (len(tried) // len(self.urls) - 1)) * self._random.uniform(0.5, 1.5))
         raise EndpointError(f'{self.name}: no answer after {len(reasons)} tries: {"; ".join(dict.fromkeys(reasons))}')
@@ -214,20 +265,32 @@ class EndpointPool:
         finally:
             pool.shutdown(wait=True, cancel_futures=True)
 
-    def check(self, function, urls=None):
-        """{url: function(url)} for the servers it works for (all of them, or only `urls`). The others are named in a warning
-        and rest; EndpointError when none is left."""
+    def check(self, function, urls=None, seconds=0.0):
+        """{url: function(url)} for the servers it works for (all of them, or only `urls`). One that answered and is not
+        usable is left out for good; one that is not up is tested again (see `test`) when it has rested. While none is up,
+        waits for up to `seconds`; EndpointError when none is usable."""
         urls = list(self.urls if urls is None else urls)
-        results = dict(zip(urls, self.map(function, urls)))
-        failed = {url: result for url, result in results.items() if isinstance(result, Exception)}
-        reasons = [f'{url}: {error}' for url, error in failed.items()]
-        if len(failed) == len(urls):
-            raise EndpointError(f'{self.name}: no endpoint is usable:\n  ' + '\n  '.join(reasons))
-        with self._lock:
-            for url in failed:
+        deadline, said = time.monotonic() + seconds, False
+        while True:
+            results = dict(zip(urls, self.map(function, urls)))
+            failed = {url: result for url, result in results.items() if isinstance(result, Exception)}
+            if len(failed) < len(urls):
+                break
+            reasons = '\n  '.join(f'{url}: {error}' for url, error in failed.items())
+            if not any(map(_not_up, failed.values())) or time.monotonic() >= deadline:
+                raise EndpointError(f'{self.name}: no endpoint is usable:\n  {reasons}')
+            if not said:
+                said = True
+                print(f'{self.name}: waiting up to {seconds / 60:g} minutes for a server:\n  {reasons}', flush=True)
+            time.sleep(min(PROBE_EVERY, max(0.01, deadline - time.monotonic())))
+        for url, error in failed.items():
+            if not _not_up(error):
+                self._exclude(url, error)
+                continue
+            with self._lock:
+                self._untested.add(url)
                 self._rests_until[url] = time.monotonic() + self.cooldown
-        for reason in reasons:
-            print(f'WARNING: {self.name}: the run goes on without an endpoint: {reason}', flush=True)
+            print(f'WARNING: {self.name}: the run goes on without an endpoint until it is up: {url}: {error}', flush=True)
         return {url: result for url, result in results.items() if url not in failed}
 
     def wait_until_alive(self, function, seconds):

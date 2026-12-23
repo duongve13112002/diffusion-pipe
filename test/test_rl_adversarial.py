@@ -766,3 +766,18 @@ def test_an_empty_replica_takes_part(folders):
     empty = RolloutBatch(images=[], captions=[], groups=torch.zeros(0, dtype=torch.int64), references=[], real=[])
     assert turn(reward, empty).shape == (0,)
     assert reward.steps == 0
+
+
+def test_the_head_learns_from_the_prompts_applies_to_names_only(folders):
+    batch = rollout(0, ['a', 'b', 'c'])
+    batch.references = [[picture(0)[0]] if group == 1 else [] for group in batch.groups.tolist()]
+    reward = make(folders, applies_to='reference')
+    scores = reward.score(batch)
+    assert scores.isfinite().tolist() == [group == 1 for group in batch.groups.tolist()]
+    images, pictures, pair, _ = reward._pairs(batch)
+    assert (len(images), len(pictures), pair.tolist()) == (4, 1, [0] * 4)
+    reward.learn(batch)
+    # A replica without such a prompt has nothing to add.
+    batch.references = [[] for _ in batch.images]
+    assert reward.score(batch).isnan().all() and len(reward._pairs(batch)[0]) == 0
+    reward.learn(batch)

@@ -2,7 +2,7 @@
 
 Noise is added to a finished image and the model has to take it out twice, once with the prompt and once with an empty one.
 If the prompt helps a lot, the image shows what the prompt says; if it helps no more than an empty prompt, it could be a
-picture of anything. (CANDOR, arXiv 2607.21227; docs/rl.md.)"""
+picture of anything. (CANDOR, arXiv 2611.25457; docs/rl.md.)"""
 
 import math
 
@@ -18,7 +18,7 @@ LEVELS = [0.79, 0.71, 0.60, 0.465, 0.28]
 class Candor(Reward):
     """Its score needs the model's layers, so the rollout calls measure() while it has them, and finish() afterwards."""
 
-    defaults = {'probes': 8, 'levels': LEVELS, 'per_level_scale': True}
+    defaults = {'probes': 8, 'levels': LEVELS, 'per_level_scale': True, 'std_floor': Reward.std_floor}
 
     def __init__(self, table, name):
         super().__init__(table, name)
@@ -37,6 +37,10 @@ class Candor(Reward):
     def forwards(self):
         """How many times one image goes through the model."""
         return 2 * self.table['probes'] * len(self.table['levels'])
+
+    def nothing(self, images):
+        """What measure() gives for a prompt that applies_to leaves out."""
+        return torch.full((images, len(self.table['levels'])), float('nan'), dtype=torch.float64)
 
     def measure(self, prompt, run):
         """_measure without the guidance of a guidance-distilled model, which would push both predictions the same way."""
