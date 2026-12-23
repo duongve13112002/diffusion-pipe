@@ -370,6 +370,10 @@ class CosmosPredict2Pipeline(BasePipeline):
         'TransformerBlock',  # LLM adapter
     ]
 
+    def turbo_shift(self, sample):
+        # Anima and its refiner have a shift of 3.
+        return 5.0 if self.model_config.get('type') == 'cosmos_predict2' else 3.0
+
     def __init__(self, config):
         self.config = config
         self.model_config = self.config['model']

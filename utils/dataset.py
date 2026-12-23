@@ -1837,7 +1837,7 @@ class SizeBucketDataset:
         raise RuntimeError(f'{self.path}: no sample of the size bucket {self.size_bucket} can be decoded'
                            + (f', the last one tried was {list(known.values())[-1]}' if known else ''))
 
-    # An [rl] run (utils/rl/source.py) takes no dropped captions, and every row with its empty caption and references.
+    # An [rl] or [turbo] run (utils/row_loader.py) takes no dropped captions, and every row with its empty caption and references.
     for_rl = False
 
     @property
@@ -1964,7 +1964,7 @@ class SizeBucketDataset:
             ret.update(emb_dict)
         ret['caption'] = caption
         if self.for_rl:
-            from utils.rl.source import FILES_KEY, NAME_KEY, NULL_KEY
+            from utils.row_loader import FILES_KEY, NAME_KEY, NULL_KEY
             row = self.metadata_dataset[int(entry['latents_idx'])]
             files = text_encoder_control_files(row)
             ret[FILES_KEY] = [str(file) for file in (files if isinstance(files, list) else [files]) if file]
@@ -4339,14 +4339,15 @@ class Dataset:
         for bucket in self.buckets:
             bucket.set_pixels_needed(needed)
 
-    def set_for_rl(self):
+    def set_for_rl(self, name='rl'):
         if self.conversation_sources:
-            raise ValueError('[rl] makes images from captions: take the directories with conversations out of the dataset')
+            raise ValueError(f'[{name}] trains on images with captions: take the directories with conversations out of the '
+                             'dataset')
         datasets = [dataset for bucket in self.buckets for dataset in bucket.datasets]
         for dataset in datasets:
             dataset.for_rl = True
         if any(dataset.caption_dropout_rate for dataset in datasets):
-            warn_ignored('caption_dropout_rate ignored: with [rl] every image is made and trained with its caption.')
+            warn_ignored(f'caption_dropout_rate ignored: with [{name}] every image is made and trained with its caption.')
 
     def batch_size_bucket(self, idx):
         """The size bucket, (..., width, height, frames), of the batch at idx."""

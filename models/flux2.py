@@ -1,3 +1,4 @@
+import math
 import os
 import sys
 sys.path.insert(0, os.path.join(os.path.abspath(os.path.dirname(__file__)), '../submodules/ComfyUI'))
@@ -13,6 +14,16 @@ from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, one_at_a_
 from utils.offloading import ModelOffloader
 import comfy.ldm.common_dit
 from comfy.ldm.flux.layers import timestep_embedding, ModulationOut
+
+
+def flux2_scheduler_shift(steps, width, height):
+    """The shift of ComfyUI's Flux2Scheduler node, which follows the size and the number of steps."""
+    tokens = width * height / 256
+    if tokens > 4300:
+        return math.exp(0.00016927 * tokens + 0.45666666)
+    low, high = 8.73809524e-05 * tokens + 1.89833333, 0.00016927 * tokens + 0.45666666
+    slope = (high - low) / 190.0
+    return math.exp(slope * steps + high - 200.0 * slope)
 
 
 class Flux2Pipeline(ComfyPipeline):
@@ -79,6 +90,9 @@ class Flux2Pipeline(ComfyPipeline):
     def preview_settings(self, edits):
         # FLUX.2-dev is guidance-distilled; the Kleins have no guidance embedding.
         return {**super().preview_settings(edits), 'shift': 7.5, **({'cfg': 1.0, 'guidance': 4.0} if self.is_32b else {})}
+
+    def turbo_shift(self, sample):
+        return flux2_scheduler_shift(sample['steps'], sample['width'], sample['height'])
 
     def load_diffusion_model(self):
         if self.is_32b:

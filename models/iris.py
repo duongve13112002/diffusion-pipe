@@ -628,12 +628,21 @@ class IrisPipeline(BasePipeline):
         # The schedule of prepare_inputs shifts them, by the image's size.
         return [1 - i / sample['steps'] for i in range(sample['steps'])]
 
+    def turbo_sigmas(self, sample):
+        # Those of the released Turbo models at every size, taken back through the shift prepare_inputs gives this one.
+        from utils.preview import flow_sigmas
+        shift = self._shift_for(sample['height'], sample['width'])
+        return [s / (shift - (shift - 1) * s) for s in flow_sigmas(sample['steps'], 5.0)]
+
     def preview_latents(self, state):
         # Its batches hold pixels in 0..1.
         return (state + 1) / 2
 
     def preview_decode(self, latents, vae):
         return (latents.movedim(1, -1) + 1) / 2
+
+    def turbo_vae(self, device):
+        return None
 
     def _schedule(self, shift):
         if shift not in self._schedules:

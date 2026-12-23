@@ -227,6 +227,12 @@ class CosmosPipeline(BasePipeline):
         high, low = 80 ** (1 / 7), 0.02 ** (1 / 7)
         return [(high + i / max(steps - 1, 1) * (low - high)) ** 7 for i in range(steps)]
 
+    def turbo_sigmas(self, sample):
+        # The noise levels of a flow model's four steps at a shift of 5, in the units of this one. The schedule above ends at a
+        # level without noise, a step of no use.
+        from utils.preview import flow_sigmas
+        return [min(s / (1 - s), 80.0) if s < 1 else 80.0 for s in flow_sigmas(sample['steps'], 5.0)]
+
     def preview_quantile(self, sigma):
         # prepare_inputs draws log(sigma) from a normal distribution.
         return float(torch.special.ndtr(torch.tensor(math.log(sigma), dtype=torch.float64)))

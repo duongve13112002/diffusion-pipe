@@ -777,6 +777,42 @@ class CommonPipeline:
         """preview_decode for a clean state of rl_denoiser."""
         return self.preview_decode(states, vae)
 
+    def turbo_check(self, table):
+        """Warn about settings of [turbo] this model cannot follow, or raise ValueError."""
+
+    def turbo_vae(self, device):
+        """The VAE of a run that decodes with a gradient ([turbo] method = 'pfm'), frozen and on this GPU; None for a model that
+        works on pixels. In vae_dtype, or float32."""
+        return self.load_vae(self.turbo_vae_dtype).requires_grad_(False).eval().to(device)
+
+    @property
+    def turbo_vae_dtype(self):
+        dtype = self.vae_dtypes.encode or torch.float32
+        # The gradient of a decoder in float16 rounds to 0.
+        return torch.bfloat16 if dtype == torch.float16 else dtype
+
+    def turbo_vae_module(self, vae):
+        """The network in what turbo_vae() gave."""
+        return vae
+
+    def turbo_decode(self, states, vae, sample):
+        """rl_decode with a gradient, which has to reach pixels outside 0..1 too: they are not clamped."""
+        return self.rl_decode(states, vae, sample)
+
+    def turbo_shift(self, sample):
+        """The shift a few-step ("turbo") model is sampled with when [turbo] names none: what ComfyUI samples the model with, so
+        that its LoRA needs no node of its own there."""
+        return self.preview_settings(bool(sample.reference_images))['shift']
+
+    def turbo_sigmas(self, sample):
+        """The noise levels of the few steps, from pure noise down, without the final 0, as preview_quantile() takes them.
+        ComfyUI's 'simple' scheduler: many models' own schedules end near 0, a step without use when there are four."""
+        from utils.preview import flow_sigmas
+        if sample.settings.get('shift') is None:
+            # A model with a schedule instead of a shift.
+            return self.preview_sigmas(sample)
+        return flow_sigmas(sample['steps'], sample['shift'])
+
     def preview_probe(self, sample):
         """Find out at start-up whether this model can be sampled from (utils.preview.Unsupported if not)."""
         from utils.preview import Denoiser
@@ -1480,6 +1516,23 @@ class ComfyPipeline(CommonPipeline):
 
     def preview_decode(self, latents, vae):
         return self.vae_decode(latents, vae)
+
+    def turbo_vae(self, device):
+        from utils.turbo.decoding import differentiable
+        vae = self.load_vae(self.turbo_vae_dtype)
+        vae = vae[0] if isinstance(vae, (list, tuple)) else vae
+        differentiable(vae.first_stage_model.requires_grad_(False).eval().to(device))
+        return vae
+
+    def turbo_vae_module(self, vae):
+        return vae.first_stage_model
+
+    def turbo_decode(self, states, vae, sample):
+        # Without the wrapper: it clamps in place, moves the weights and splits the batch by the memory it thinks is free.
+        from utils.turbo.decoding import comfy_pixels
+        if self.latent_format is not None:
+            states = self.latent_format.process_out(states)
+        return comfy_pixels(vae, states)
 
     def configure_adapter(self, adapter_config):
         super().configure_adapter(self.diffusion_model, adapter_config)

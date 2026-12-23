@@ -12,24 +12,12 @@ import torch
 from utils.preview import Sample, Unsupported, _replaced
 from utils.rl import objectives
 from utils.rl.objectives import Level
+from utils.row_loader import expand
 
 
 def generator(*key):
     digest = hashlib.sha256(repr(key).encode()).digest()
     return torch.Generator().manual_seed(int.from_bytes(digest[:8], 'little') >> 1)
-
-
-def expand(batch, rows):
-    """A batch of one row as one of `rows` equal rows. Everything a data loader collates is a tensor or a list by row."""
-    wide = {}
-    for key, value in batch.items():
-        if torch.is_tensor(value):
-            wide[key] = value.expand(rows, *value.shape[1:]).clone() if value.ndim and value.shape[0] == 1 else value
-        elif isinstance(value, list) and len(value) == 1:
-            wide[key] = value * rows
-        else:
-            wide[key] = value
-    return wide
 
 
 @dataclasses.dataclass

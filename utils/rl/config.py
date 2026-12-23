@@ -308,37 +308,44 @@ def _put_aside(config):
         warn_ignored('gradient_accumulation_steps ignored: with [rl] it follows from prompts_per_rollout, images_per_prompt, '
                      'train_steps, updates_per_rollout and micro_batch_size_per_gpu.')
         del config['gradient_accumulation_steps']
-    model = config.get('model', {})
-    for where, name, table in (('teacher', 'teacher', config), ('model.stream_loss', 'stream_loss', model)):
-        if name in table:
-            warn_ignored(f"[{where}] ignored: an [rl] run trains with the loss of its method, not on the dataset's images.")
-            del table[name]
+    if 'teacher' in config:
+        warn_ignored("[teacher] ignored: an [rl] run trains with the loss of its method, not on the dataset's images.")
+        del config['teacher']
     if 'image_micro_batch_size_per_gpu' in config:
         warn_ignored('image_micro_batch_size_per_gpu ignored: with [rl] every micro batch has micro_batch_size_per_gpu rows.')
         del config['image_micro_batch_size_per_gpu']
+    put_aside_loss_keys(config, KEY, "the noise levels are those of the images' own steps ([rl] steps and shift)",
+                        'a dropped weight would look like a change the training made since the images were', 'and the whole caption')
+    if config.get('model', {}).get('train_pdd_head', 'sigma') != 'sigma':
+        warn_ignored("[model] train_pdd_head ignored: with [rl] a noise level trains the head that made the images there.")
+        del config['model']['train_pdd_head']
+
+
+def put_aside_loss_keys(config, name, levels, dropout=None, and_caption=''):
+    """What shapes the ordinary loss and its noise levels, for a run ([rl], [turbo]) with a loss of its own. levels: what
+    chooses its noise levels. dropout: why an adapter's dropout is off, None where it stays."""
+    model = config.get('model', {})
+    if 'stream_loss' in model:
+        warn_ignored(f"[model.stream_loss] ignored: a run with [{name}] trains with the loss of its method.")
+        del model['stream_loss']
     optimizer = config.get('optimizer', {})
     if optimizer.get('gradient_release'):
-        warn_ignored('[optimizer] gradient_release ignored: with [rl] a step is the mean over a whole rollout, not one micro '
-                     'batch at a time.')
+        warn_ignored(f'[optimizer] gradient_release ignored: with [{name}] a step is the mean over all of its micro batches, not '
+                     'one micro batch at a time.')
         optimizer['gradient_release'] = False
     adapter = config.get('adapter', {})
-    if unused := [key for key in ('dropout', 'rank_dropout') if adapter.get(key)]:
-        warn_ignored(f'[adapter] {", ".join(unused)} ignored: a dropped weight would look like a change the training made since '
-                     'the images were.')
+    if dropout and (unused := [key for key in ('dropout', 'rank_dropout') if adapter.get(key)]):
+        warn_ignored(f'[adapter] {", ".join(unused)} ignored: {dropout}.')
         for key in unused:
             adapter[key] = 0.0
-    if model.get('train_pdd_head', 'sigma') != 'sigma':
-        warn_ignored("[model] train_pdd_head ignored: with [rl] a noise level trains the head that made the images there.")
-        del model['train_pdd_head']
     # One of the two experts of Wan 2.2 trains in its own range only.
     own_range = ('min_t', 'max_t') if model.get('type') == 'wan' else ()
     if unused := [key for key in NOISE_KEYS if key in model and key not in own_range]:
-        warn_ignored(f"[model] {', '.join(unused)} ignored: with [rl] the noise levels are those of the images' own steps "
-                     '([rl] steps and shift).')
+        warn_ignored(f"[model] {', '.join(unused)} ignored: with [{name}] {levels}.")
     for where, table, names in (('', config, LOSS_KEYS), ('[model] ', model, MODEL_LOSS_KEYS)):
-        if unused := [name for name in names if table.get(name)]:
-            warn_ignored(f'{where}{", ".join(unused)} ignored: an [rl] run trains with the loss of its method and the whole '
-                         'caption.')
+        if unused := [key for key in names if table.get(key)]:
+            warn_ignored(f'{where}{", ".join(unused)} ignored: a run with [{name}] trains with the loss of its method'
+                         f'{" " + and_caption if and_caption else ""}.')
     if model.get('repa_weight'):
         # Before the model loads the network it compares with.
         model['repa_weight'] = 0.0

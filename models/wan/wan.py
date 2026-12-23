@@ -77,6 +77,10 @@ class WanPipeline(BasePipeline):
     checkpointable_layers = ['TransformerLayer']
     adapter_target_modules = ['WanAttentionBlock']
 
+    def turbo_shift(self, sample):
+        # Every released few-step Wan is made for 5; ComfyUI's own is 8 and its templates set 5 with a node.
+        return 5.0
+
     def __init__(self, config):
         self.config = config
         self.model_config = self.config['model']
@@ -271,6 +275,10 @@ class WanPipeline(BasePipeline):
         wan_vae = self.load_wan_vae(dtype or self.model_config['dtype'])
         wan_vae.model.scale = wan_vae.scale
         return VaeAndClip(wan_vae.model, self.clip.model if self.model_type in ('i2v', 'flf2v') else None)
+
+    def turbo_vae(self, device):
+        # Without the image encoder.
+        return VaeAndClip(super().turbo_vae('cpu').vae.to(device), None)
 
     vae_latent_keys = ('latents', 'y')
 

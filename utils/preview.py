@@ -314,10 +314,40 @@ def split_state(x, prediction, level):
     return (d * x - b * prediction) / determinant, (a * prediction - c * x) / determinant
 
 
+def noise_share(denoiser, quantile):
+    """How much of the state at a noise level is noise, 0..1: the sigma of a flow model."""
+    a, b, _, _ = denoiser.level(quantile)
+    # The model's unit of noise, where it is not that of the images.
+    b = b / getattr(denoiser, 'noise_scale', 1.0)
+    return b / (a + b)
+
+
+def quantile_at_share(denoiser, share):
+    """The timestep_quantile at which noise makes up `share` of the state."""
+    if abs(noise_share(denoiser, share) - share) < 1e-5:
+        return share
+    low, high = 0.0, 1.0
+    for _ in range(24):
+        middle = (low + high) / 2
+        low, high = (middle, high) if noise_share(denoiser, middle) < share else (low, middle)
+    return high
+
+
+def step_quantiles(model, sample, denoiser):
+    """The timestep_quantile of every step of a sample."""
+    if not sample.settings.get('turbo'):
+        return [model.preview_quantile(sigma) for sigma in model.preview_sigmas(sample)]
+    if sample.settings.get('sigmas'):
+        return [quantile_at_share(denoiser, share) for share in sample['sigmas']]
+    if 'shift' in sample.settings and sample['shift'] is None:
+        sample.settings['shift'] = model.turbo_shift(sample)
+    return [model.preview_quantile(sigma) for sigma in model.turbo_sigmas(sample)]
+
+
 def denoise(model, sample, run):
     """The clean latents of `sample`. run(features, branch, step) gives the layers' prediction for the features."""
-    denoiser = Denoiser(model, sample.batches)
-    levels = [model.preview_quantile(sigma) for sigma in model.preview_sigmas(sample)]
+    denoiser = model.rl_denoiser(sample.batches)
+    levels = step_quantiles(model, sample, denoiser)
     numbers = [denoiser.level(q) for q in levels]
     ratios = [b / (a + b) for a, b, _, _ in numbers]
     if any(later >= earlier for earlier, later in zip(ratios, ratios[1:])):
@@ -330,8 +360,11 @@ def denoise(model, sample, run):
 
         prediction = model.preview_guidance(predict, step, len(levels), sample)
         x0, noise = split_state(x, prediction, level)
-        x = x0 if step + 1 == len(levels) else numbers[step + 1][0] * x0 + numbers[step + 1][1] * noise
-    return x
+        if step + 1 == len(levels):
+            return x0
+        if sample.settings.get('sampler') == 'lcm':
+            noise = torch.randn(denoiser.like.shape, generator=generator)
+        x = numbers[step + 1][0] * x0 + numbers[step + 1][1] * noise
 
 
 def flow_sigmas(steps, shift):
@@ -565,11 +598,11 @@ class StageForwards:
         output = output if torch.is_tensor(output) else output[0]
         return output.detach().float().cpu()
 
-    def _pipeline_forward(self, features):
+    def _pipeline_forward(self, features, engine=None):
         """engine.eval_batch without its barrier over all ranks: the replicas run different numbers of forwards. _tick,
         before each, is what keeps their collectives apart."""
         from utils.model_teacher import _release_engine_buffers
-        engine, grid = self.engine, self.engine.grid
+        engine, grid = engine or self.engine, self.engine.grid
         empty = torch.zeros(1)
         ends = engine.is_first_stage() or engine.is_last_stage()
         _release_engine_buffers(engine)

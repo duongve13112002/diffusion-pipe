@@ -150,12 +150,12 @@ class TokenDenoiser:
                            for i in range(len(self.captions))]
         height, width = self.images[0].shape[-2:]
         self.grid = height // 16, width // 16
-        self.scale = bd.noise_scale(self.grid[0] * self.grid[1], pipeline.build_settings)
+        self.noise_scale = bd.noise_scale(self.grid[0] * self.grid[1], pipeline.build_settings)
         self.like = torch.zeros(len(self.captions), self.grid[0] * self.grid[1], 768)
 
     def level(self, quantile):
         sigma = min(max(float(quantile), 1e-6), 1.0)
-        return 1.0 - sigma, sigma * self.scale, 1.0, 0.0
+        return 1.0 - sigma, sigma * self.noise_scale, 1.0, 0.0
 
     def features(self, x, quantile, branch):
         items = []
@@ -691,16 +691,28 @@ class BeersPipeline(BasePipeline):
         return beers_sampling.cheers_sigmas(
             sample['steps'], sample['shift'], float(self.model_config.get('sample_kappa', beers_sampling.DEFAULT_KAPPA)))
 
+    def turbo_sigmas(self, sample):
+        return self.preview_sigmas(sample)
+
     def rl_denoiser(self, batches):
         return TokenDenoiser(self, batches['cond'])
 
     def rl_decode(self, states, vae, sample):
         return beers_sampling.tokens_to_image(states, sample['height'] // 16, sample['width'] // 16)
 
+    def turbo_vae(self, device):
+        return None
+
+    def turbo_decode(self, states, vae, sample):
+        pixels = beers_sampling.tokens_to_pixels(states, sample['height'] // 16, sample['width'] // 16)
+        return ((pixels + 1) / 2).movedim(1, -1)
+
     def preview_probe(self, sample):
         """Beers has a sampler of its own (preview_sample)."""
 
     def preview_sample(self, sample, run):
+        if sample.settings.get('turbo'):
+            return self.rl_decode(super().preview_sample(sample, run), None, sample)
         hp, wp = sample['height'] // 16, sample['width'] // 16
         instruction = bs.resolve_instruction(self.build_settings.instruction, random.Random(sample['seed']))
         batch = sample.batches['cond']

@@ -15,6 +15,7 @@ from torch import nn
 
 from models.base import BasePipeline
 from utils.preview import Interrupted, Unsupported
+from utils import row_loader
 from utils.rl import objectives, source
 from utils.rl import run as rl_run
 from utils.rl.config import apply_rl_config_defaults
@@ -420,15 +421,15 @@ class TestPromptLoader:
         dataset_config = {}
         has_references = False
 
-        def set_for_rl(self):
-            self.marked = True
+        def set_for_rl(self, name):
+            self.marked = name
 
         def __len__(self):
             return 5
 
         def __getitem__(self, i):
             return {'latents': torch.full((1, 4, 2, 2), float(i)), 'caption': [f'c{i}'], 'text': torch.ones(1, 2) * i,
-                    source.FILES_KEY: [[f'r{i}']], source.NULL_KEY: [{'text': torch.zeros(2)}], source.NAME_KEY: [f'{i}.png']}
+                    row_loader.FILES_KEY: [[f'r{i}']], row_loader.NULL_KEY: [{'text': torch.zeros(2)}], row_loader.NAME_KEY: [f'{i}.png']}
 
         def batch_size_bucket(self, i):
             return (1.0, 64, 32 + i, 1)
@@ -441,7 +442,7 @@ class TestPromptLoader:
 
     def test_a_row_comes_with_its_size_its_files_and_its_empty_caption(self):
         loader = self.loader()
-        assert loader.dataset.marked
+        assert loader.dataset.marked == 'rl'
         rows = [next(loader) for _ in range(6)]
         assert [row['name'] for row in rows] == ['0.png', '1.png', '2.png', '3.png', '4.png', '0.png']
         assert rows[3]['size'] == (64, 35, 1) and rows[3]['references'] == ['r3']
@@ -449,7 +450,7 @@ class TestPromptLoader:
         batch, null = rows[2]['batch'], rows[2]['null']
         assert batch['caption'] == ['c2'] and null['caption'] == [''] and batch['mask'] is None
         assert batch['text'].tolist() == [[2, 2]] and null['text'].tolist() == [[0, 0]] and null['latents'] is batch['latents']
-        assert not {source.FILES_KEY, source.NULL_KEY, source.NAME_KEY} & (set(batch) | set(null))
+        assert not {row_loader.FILES_KEY, row_loader.NULL_KEY, row_loader.NAME_KEY} & (set(batch) | set(null))
 
     def test_a_rollout_that_is_given_up_is_made_again_from_its_first_prompt(self):
         loader = self.loader()
@@ -730,16 +731,16 @@ class TestTextOnTheFly:
         asked = []
 
         def encoding(batch):
-            asked.append((batch['caption'], batch[source.CONTROL_FILE_KEY]))
-            rest = {key: value for key, value in batch.items() if key not in (source.CONTROL_FILE_KEY, source.IS_VIDEO_KEY)}
+            asked.append((batch['caption'], batch[row_loader.CONTROL_FILE_KEY]))
+            rest = {key: value for key, value in batch.items() if key not in (row_loader.CONTROL_FILE_KEY, row_loader.IS_VIDEO_KEY)}
             return {**rest, 'text': torch.full((1, 2), float(len(asked)))}
 
         class Dataset(TestPromptLoader.Dataset):
             def __getitem__(self, i):
                 row = super().__getitem__(i)
-                del row['text'], row[source.NULL_KEY]
+                del row['text'], row[row_loader.NULL_KEY]
                 files = [f'r{i}'] if i % 2 else None
-                return {**row, source.FILES_KEY: [files or []], source.IS_VIDEO_KEY: [False], source.CONTROL_FILE_KEY: [files]}
+                return {**row, row_loader.FILES_KEY: [files or []], row_loader.IS_VIDEO_KEY: [False], row_loader.CONTROL_FILE_KEY: [files]}
         model = types.SimpleNamespace(rl_row=lambda row: row, keeps_references_on_caption_dropout=keeps)
         loader = source.PromptLoader(Dataset(), None, model, text_encoding=encoding, num_dataloader_workers=0)
         rows = [next(loader) for _ in range(4)]

@@ -184,6 +184,9 @@ class MiniMaxH3ImagePipeline(MinimaxH3Pipeline):
     def preview_sigmas(self, sample):
         return list(self.diffusion_model.pdd_sigmas[:-1]) if self.output_heads > 1 else super().preview_sigmas(sample)
 
+    def turbo_sigmas(self, sample):
+        return self.preview_sigmas(sample) if self.output_heads > 1 else super().turbo_sigmas(sample)
+
     @contextlib.contextmanager
     def preview_branch(self, branch, step):
         self.final_layer_module.head = step if self.output_heads > 1 else 0
