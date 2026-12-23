@@ -129,8 +129,22 @@ steps = 4             # only for the previews and turbo.json: this method learns
 
 - It draws like your dataset. Small, compressed or ugly pictures give such a model.
 - It is sampled with the `lcm` sampler, which adds fresh noise at every step.
-- The two networks are downloaded from Hugging Face at the first start (about 900 MB; `lpips_model` and `dino_model` take a folder).
-  The weights of LPIPS come with this repo.
+- The two networks are downloaded from Hugging Face at the first start (about 900 MB). The weights of LPIPS come with this repo.
+  To have them beforehand, for a machine without internet or several nodes:
+
+  ```bash
+  hf download timm/vgg16.tv_in1k model.safetensors --local-dir /data/models/vgg16.tv_in1k
+  hf download facebook/dinov2-base config.json model.safetensors --local-dir /data/models/dinov2-base
+  ```
+
+  ```toml
+  [turbo]
+  method = 'pfm'
+  lpips_model = '/data/models/vgg16.tv_in1k'
+  dino_model = '/data/models/dinov2-base'
+  ```
+
+  Without `--local-dir` they go to the Hugging Face cache (`HF_HOME`), where the defaults find them and nothing has to be set.
 - The paper names no hyper-parameters. Most defaults are those of its published scripts for SD3. Our own choices are the form of the
   DINOv2 distance (1 - cosine) and its weight, the second look at a crop in full resolution (`lpips_crop`), `resize_antialias`,
   `clamp_gradient`, and all that saves memory (`decode_...`).

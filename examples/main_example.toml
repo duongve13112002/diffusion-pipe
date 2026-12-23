@@ -454,3 +454,19 @@ wandb_run_name = ''
 #rewards = ['candor', 'adversarial']
 #prompts_per_rollout = 32
 #images_per_prompt = 16
+
+
+# A model that needs 4 steps and no cfg, made from the trained one, for every model type, as an adapter or in full: docs/turbo.md,
+# examples/turbo/. The table alone is enough: method 'dmd', 4 steps. It replaces the ordinary loss, and is not used together with
+# [rl]: first [rl], then [turbo] on what came out of it.
+#[turbo]
+#method = 'dmd'                 # or 'pfm' (learns from your pictures, no teacher), 'piflow' (steadier than dmd, softer pictures)
+#steps = 4
+#shift = 3.0                    # default: the model's own
+# dmd, piflow: the guidance that is built in. Default: what the model is usually sampled with.
+#cfg = 4.0
+# dmd: steps of the auxiliary network for each of the model.
+#fake_updates = 5
+# pfm: the two networks that compare the pictures, if you downloaded them yourself (else they come from Hugging Face).
+#lpips_model = '/data/models/vgg16.tv_in1k'
+#dino_model = '/data/models/dinov2-base'

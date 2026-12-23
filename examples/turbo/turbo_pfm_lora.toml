@@ -49,7 +49,8 @@ eps = 1e-8
 
 [turbo]
 # Perceptual Flow Matching: one prediction is decoded and compared with the picture of the dataset by VGG16 and DINOv2, which are
-# downloaded at the first start. No teacher and no second network, but good pictures are needed.
+# downloaded at the first start (or taken from where you have them, see below). No teacher and no second network, but good
+# pictures are needed.
 method = 'pfm'
 # For the previews: any number of steps can be used afterwards, with the 'lcm' sampler.
 steps = 4
@@ -57,6 +58,10 @@ steps = 4
 cfg_baking = 2.0
 # The two comparisons are of similar size. 2 or 3 for more weight on shapes and content.
 #dino_weight = 2.0
+# The two networks, if you downloaded them yourself: folders with the files of these repos on Hugging Face. What is in the
+# Hugging Face cache already is found without this.
+#lpips_model = '/data/models/vgg16.tv_in1k'    # timm/vgg16.tv_in1k: model.safetensors
+#dino_model = '/data/models/dinov2-base'       # facebook/dinov2-base: config.json and model.safetensors
 # Less memory: decode a random crop instead of the whole picture.
 #decode_crop = 512
 

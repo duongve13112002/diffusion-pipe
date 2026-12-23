@@ -216,6 +216,18 @@ def test_the_examples_are_valid_and_nothing_in_them_is_ignored(path, capsys):
         assert f'--config {path.relative_to(REPO)}' in text
 
 
+def test_the_table_in_the_main_example_is_valid(capsys):
+    text = (REPO / 'examples/main_example.toml').read_text()
+    lines = text[text.index('#[turbo]\n'):].splitlines()
+    table = toml.loads('\n'.join(re.sub(r'^#(?! )', '', line) for line in lines))['turbo']
+    assert set(table) >= {'method', 'steps', 'lpips_model', 'dino_model'}
+    for method in turbo.METHODS:
+        # The keys of the other methods are there to be chosen from.
+        applied({key: value for key, value in table.items() if key != 'method' and key in {**turbo.DEFAULTS, **turbo.METHOD_DEFAULTS[method]}}
+                | {'method': method})
+    assert 'ignored' not in capsys.readouterr().out
+
+
 def test_the_document_names_every_setting():
     text = (REPO / 'docs/turbo.md').read_text()
     keys = {*turbo.DEFAULTS, *(key for keys in turbo.METHOD_DEFAULTS.values() for key in keys)}

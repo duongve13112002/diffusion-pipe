@@ -103,8 +103,9 @@ class Dino(nn.Module):
     def __init__(self, name):
         super().__init__()
         import transformers
+        folder = Path(name).expanduser()
         try:
-            network = transformers.AutoModel.from_pretrained(name, dtype=torch.float32)
+            network = transformers.AutoModel.from_pretrained(folder if folder.is_dir() else name, dtype=torch.float32)
         except Exception as error:
             raise RuntimeError(f'[turbo] dino_model = {name!r} could not be loaded: {error}') from error
         self.network = network
