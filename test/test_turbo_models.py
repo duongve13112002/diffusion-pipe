@@ -17,6 +17,8 @@ from test.turbo_fixtures import made, step, without_networks
 from utils.offloading import ModelOffloader
 from utils.rl.objectives import Level
 from utils.turbo import mixture
+from utils.turbo.config import turbo_settings
+from utils.turbo.schedule import sample_for
 
 METHODS = {'dmd': {'fake_warmup': 0, 'cfg': 2.0}, 'pfm': {'caption_dropout': 0.0}, 'piflow': {'cfg': 2.0, 'states': 1},
            'gmflow': {'policy': 'gmflow', 'components': 2, 'policy_substeps': 8, 'cfg': 2.0, 'states': 1}}
@@ -40,6 +42,7 @@ def check(tmp_path, method, pipe, batch, null, size, references=(), run_model=ru
     run = made(tmp_path, pipe, None, lambda n: item, 'piflow' if method == 'gmflow' else method, run_layers=run_model,
                **{**METHODS[method], **settings})
     assert (run.head is not None) == (method == 'gmflow')
+    a_preview_is_made(run, item, batch, size, references)
     items, loss, gradients, scalars = step(run)
     assert loss > 0 and all(torch.isfinite(torch.tensor(value)) for value in scalars.values())
     assert gradients and all(g.isfinite().all() for g in gradients.values()) and any(g.any() for g in gradients.values())
@@ -49,6 +52,24 @@ def check(tmp_path, method, pipe, batch, null, size, references=(), run_model=ru
         return
     for item in items:
         the_gradient_is_that_of_the_picture(run, item, method)
+
+
+def a_preview_is_made(run, item, batch, size, references):
+    """As the few-step model is used, without a shift of [turbo]: the check at the start of a run, and the picture."""
+    pipe = run.model
+    settings = {**turbo_settings(pipe, run.table, bool(references)), 'steps': 2, 'seed': 5}
+    sample = sample_for(settings, size, references)
+    sample.batches = {'cond': item['batch'], 'uncond': item['null']}
+    calls = []
+
+    def forward(features, branch, number):
+        calls.append(branch)
+        return run.net(features)
+    with torch.no_grad():
+        pipe.preview_probe(sample)
+        with mixture.mode(pipe, 'mixture'):
+            latents = pipe.preview_sample(sample, forward)
+    assert calls == ['cond', 'cond'] and latents.isfinite().all() and latents.shape[0] == 1
 
 
 def the_gradient_is_that_of_the_picture(run, item, method):

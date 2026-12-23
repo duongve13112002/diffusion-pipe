@@ -151,7 +151,7 @@ def test_another_model_as_the_teacher(runs, method):
     """[teacher] merge_adapters: the model the run starts from, with an adapter of a run before."""
     runs.once('first', runs.options('pfm', 2, save_every_n_steps=2, **LORA))
     adapter = runs.saved('first') / 'step2/adapter_model.safetensors'
-    teacher = {'teacher': {'merge_adapters': [{'path': str(adapter), 'weight': 3.0}], 'loss_weight': 0.5}}
+    teacher = {'teacher': {'merge_adapters': [{'path': str(adapter), 'weight': 300.0}], 'loss_weight': 0.5}}
     own = steps(runs.once(f'{method}_lora', runs.options(method, **LORA)))
     found = []
     for stages in (1, 2):
