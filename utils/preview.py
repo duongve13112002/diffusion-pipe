@@ -462,62 +462,13 @@ def encode_samples(model, samples, preprocess):
             empty_cuda_cache()
 
 
-class Previews:
-    """The previews of a run. Every method is a collective."""
+class StageForwards:
+    """Forwards of the layers outside a training step, for a caller that runs on the first stage of each data-parallel
+    replica. The other stages follow its commands. Uses self.model."""
 
-    def __init__(self, config, model, dataset_config):
-        self.table = config[KEY]
-        self.samples = self.table['samples']
-        self.model = model
-        self.disable_block_swap = config.get('disable_block_swap_for_eval', False)
-        self.vae = None
-        self.vae_fp32 = False
-        self.enabled = True
-        self.preprocess = model.get_preprocess_media_file_fn()
-        complete_samples(model, self.samples, default_size(dataset_config), self.preprocess)
-
-    def prepare(self):
-        """Encode the samples on rank 0 and hand them to every rank. After the caching run, with the text encoders and the
-        VAE still loaded."""
-        error, reason, encoded = None, None, None
-        if is_main_process():
-            try:
-                with isolate_rng():
-                    self.model.encoding_previews = True
-                    encode_samples(self.model, self.samples, self.preprocess)
-                encoded = self.samples, getattr(self.model, 'uncond_dict', None)
-            except Unsupported as e:
-                reason = str(e)
-            except Exception as e:  # noqa: BLE001
-                error = e
-            finally:
-                self.model.encoding_previews = False
-        all_ok(error)
-        encoded, reason = _from_rank_0((encoded, reason))
-        if reason is not None:
-            self._turn_off(reason)
-            return
-        self.samples, uncond = encoded
-        if uncond is not None and getattr(self.model, 'uncond_dict', None) is None:
-            self.model.uncond_dict = uncond
-        # Kept for decoding: the VAE is freed with the text encoders otherwise.
-        with isolate_rng():
-            self.vae = self.model.get_vae()
-
-    def _turn_off(self, reason):
-        warn_ignored(f'[preview] is ignored: {reason}')
-        self.enabled = False
-        self.samples = []
-        self.vae = None
-
-    def start(self, engine, pipeline_model, ema, run_dir, tb_writer=None, wandb=None, vae_in_loader=False):
-        """Once the engine and the EMA exist."""
-        from utils.model_teacher import empty_weights
+    def _attach(self, engine, pipeline_model):
         from utils.zero_engine import ZeroEngine, is_partitioned
-        self.engine, self.pipeline_model, self.ema = engine, pipeline_model, ema
-        self.run_dir = Path(run_dir)
-        self.tb_writer, self.wandb = tb_writer, wandb
-        self.vae_in_loader = vae_in_loader
+        self.engine, self.pipeline_model = engine, pipeline_model
         grid = engine.grid
         self.replica, self.replicas = grid.get_data_parallel_rank(), grid.get_data_parallel_world_size()
         self.stages = engine.num_stages
@@ -525,63 +476,6 @@ class Previews:
         self.zero_engine = isinstance(engine, ZeroEngine)
         # [zero] stage = 3: a forward gathers each layer's weights from all GPUs, so all of them run it.
         self.together = any(is_partitioned(p) for p in pipeline_model.parameters())
-        if not self.enabled:
-            return
-        if not self.first:
-            # SDXL saves its VAE with the model.
-            if isinstance(self.vae, nn.Module) and not vae_in_loader and self.model.name != 'sdxl':
-                empty_weights([self.vae])
-            self.vae = None
-        elif isinstance(self.vae, nn.Module) and getattr(self.vae, 'clip', None) is not None and not vae_in_loader:
-            # Wan's image encoder has done its part.
-            empty_weights([self.vae.clip])
-        reason, error = None, None
-        for sample in self.samples:
-            # Once more: what a checkpoint is (a PDD bank with its own steps) is known now that it is loaded.
-            _drop_unused(self.model, sample)
-        if self.first:
-            try:
-                with sampling_noise_levels(self.model), torch.no_grad(), isolate_rng():
-                    for index in self._mine():
-                        self.model.preview_probe(self.samples[index])
-            except Unsupported as e:
-                reason = str(e)
-            except Exception as e:  # noqa: BLE001
-                error = e
-        all_ok(error)
-        reasons = [r for r in _from_every_rank(reason) if r is not None]
-        if reasons:
-            self._turn_off(reasons[0])
-        elif is_main_process():
-            self._describe()
-
-    def _describe(self):
-        folder = self.run_dir / 'previews'
-        folder.mkdir(parents=True, exist_ok=True)
-        lines = []
-        for index, sample in enumerate(self.samples):
-            settings = ', '.join(f'{key} {value}' for key, value in sample.settings.items() if value not in ('', None))
-            lines.append(f'{index:02d}: {sample.prompt}\n    {settings}')
-            lines += [f'    reference: {path}' for path in sample.reference_images]
-        write_atomic(folder / 'prompts.txt', ('\n'.join(lines) + '\n').encode('utf-8', 'surrogateescape'))
-        when = [f'{key} = {self.table[key]}' for key in WHEN_KEYS if self.table[key]]
-        print(f'Previews: {len(self.samples)} samples in {folder} ({", ".join(when)}, weights = {self.table["weights"]})')
-        low, high = self.model.preview_trained_levels()
-        if low > 0 or high < 1:
-            print(f'Previews: this run trains the noise levels {low} to {high} only ([model] min_t, max_t). A preview goes '
-                  'through all of them with this one model, so what it does outside that range is in the pictures too.')
-
-    def due(self, step=None, finished_epoch=None):
-        """Whether to make them after this step, or after the epoch that ended with it."""
-        if not self.enabled:
-            return False
-        steps, epochs = self.table['every_n_steps'], self.table['every_n_epochs']
-        return bool((step is not None and steps and step % steps == 0)
-                    or (finished_epoch is not None and epochs and finished_epoch % epochs == 0))
-
-    def _mine(self):
-        """The samples this replica makes."""
-        return [i for i in range(len(self.samples)) if self.together or i % self.replicas == self.replica]
 
     def _tick(self, busy, failed=False):
         """Before every forward, on every rank, and by ranks that are done until all are: whether to stop for SIGTERM,
@@ -663,6 +557,182 @@ class Previews:
         _release_engine_buffers(engine)
         engine.reset_activation_shape()
         return prediction
+
+
+class Decoding:
+    """Pictures of latents, on the first stage. self.vae is what model.get_vae gave. Uses self.model and self.engine."""
+
+    vae_fp32 = False
+
+    def _keep_vae(self, vae_in_loader):
+        """Free what decoding does not need. vae_in_loader: the data loader encodes every batch with this VAE."""
+        from utils.model_teacher import empty_weights
+        self.vae_in_loader = vae_in_loader
+        if not self.first:
+            # SDXL saves its VAE with the model.
+            if isinstance(self.vae, nn.Module) and not vae_in_loader and self.model.name != 'sdxl':
+                empty_weights([self.vae])
+            self.vae = None
+        elif isinstance(self.vae, nn.Module) and getattr(self.vae, 'clip', None) is not None and not vae_in_loader:
+            # Wan's image encoder has done its part.
+            empty_weights([self.vae.clip])
+
+    def _decode(self, x, sample):
+        """uint8 frames [F, H, W, 3] of the latents."""
+        device = self.engine.device
+        attempts = ['as it is', 'tiled', 'on the CPU']
+        module = isinstance(self.vae, nn.Module)
+        # Undone after the decode: the data loader may encode with this VAE. HunyuanVideo's tiles already.
+        if not (module and hasattr(self.vae, 'disable_tiling')) or getattr(self.vae, 'use_spatial_tiling', False):
+            attempts.remove('tiled')
+        if not module or sample['frames'] > 1:
+            # ComfyUI tiles by itself; a video on the CPU would take longer than the training step it interrupts.
+            attempts.remove('on the CPU')
+        for number, attempt in enumerate(attempts):
+            if module:
+                self.vae.to('cpu' if attempt == 'on the CPU' else device)
+            elif hasattr(self.vae, 'load_model_if_needed'):
+                self.vae.load_model_if_needed()
+            try:
+                if attempt == 'tiled':
+                    self.vae.enable_tiling()
+                images = self.model.preview_decode(x, self.vae)
+                break
+            except Exception as error:  # noqa: BLE001
+                # HunyuanImage's tiled decode fails for a reason of its own: after the first, any error means the next.
+                if number + 1 == len(attempts) or (number == 0 and not is_out_of_memory(error)):
+                    raise
+            finally:
+                if attempt == 'tiled':
+                    self.vae.disable_tiling()
+            empty_cuda_cache()
+        images = images.float().cpu()
+        if not torch.isfinite(images).all():
+            if self.vae_fp32:
+                raise FloatingPointError('the VAE gave NaN or inf')
+            # vae_dtype = 'float16' overflows in some VAEs. Encoding falls back per image; here one fp32 VAE takes over.
+            self._put_vae_away()
+            self.vae, self.vae_fp32, self.vae_in_loader = self.model.load_vae(torch.float32), True, False
+            return self._decode(x, sample)
+        images = images.reshape(-1, *images.shape[-3:])
+        return (images.clamp(0, 1) * 255).round().to(torch.uint8).numpy()
+
+    def _put_vae_away(self):
+        """Off the GPU, unless the data loader encodes every batch with it."""
+        if self.vae_in_loader:
+            if isinstance(self.vae, nn.Module):
+                self.vae.to(self.engine.device)
+            return
+        if isinstance(self.vae, nn.Module):
+            self.vae.to('cpu')
+        elif self.vae is not None:
+            _unload_comfy(self.vae)
+        empty_cuda_cache()
+
+
+class Previews(StageForwards, Decoding):
+    """The previews of a run. Every method is a collective."""
+
+    def __init__(self, config, model, dataset_config):
+        self.table = config[KEY]
+        self.samples = self.table['samples']
+        self.model = model
+        self.disable_block_swap = config.get('disable_block_swap_for_eval', False)
+        self.vae = None
+        self.enabled = True
+        self.preprocess = model.get_preprocess_media_file_fn()
+        complete_samples(model, self.samples, default_size(dataset_config), self.preprocess)
+
+    def prepare(self):
+        """Encode the samples on rank 0 and hand them to every rank. After the caching run, with the text encoders and the
+        VAE still loaded."""
+        error, reason, encoded = None, None, None
+        if is_main_process():
+            try:
+                with isolate_rng():
+                    self.model.encoding_previews = True
+                    encode_samples(self.model, self.samples, self.preprocess)
+                encoded = self.samples, getattr(self.model, 'uncond_dict', None)
+            except Unsupported as e:
+                reason = str(e)
+            except Exception as e:  # noqa: BLE001
+                error = e
+            finally:
+                self.model.encoding_previews = False
+        all_ok(error)
+        encoded, reason = _from_rank_0((encoded, reason))
+        if reason is not None:
+            self._turn_off(reason)
+            return
+        self.samples, uncond = encoded
+        if uncond is not None and getattr(self.model, 'uncond_dict', None) is None:
+            self.model.uncond_dict = uncond
+        # Kept for decoding: the VAE is freed with the text encoders otherwise.
+        with isolate_rng():
+            self.vae = self.model.get_vae()
+
+    def _turn_off(self, reason):
+        warn_ignored(f'[preview] is ignored: {reason}')
+        self.enabled = False
+        self.samples = []
+        self.vae = None
+
+    def start(self, engine, pipeline_model, ema, run_dir, tb_writer=None, wandb=None, vae_in_loader=False):
+        """Once the engine and the EMA exist."""
+        self.ema = ema
+        self.run_dir = Path(run_dir)
+        self.tb_writer, self.wandb = tb_writer, wandb
+        self._attach(engine, pipeline_model)
+        if not self.enabled:
+            return
+        self._keep_vae(vae_in_loader)
+        reason, error = None, None
+        for sample in self.samples:
+            # Once more: what a checkpoint is (a PDD bank with its own steps) is known now that it is loaded.
+            _drop_unused(self.model, sample)
+        if self.first:
+            try:
+                with sampling_noise_levels(self.model), torch.no_grad(), isolate_rng():
+                    for index in self._mine():
+                        self.model.preview_probe(self.samples[index])
+            except Unsupported as e:
+                reason = str(e)
+            except Exception as e:  # noqa: BLE001
+                error = e
+        all_ok(error)
+        reasons = [r for r in _from_every_rank(reason) if r is not None]
+        if reasons:
+            self._turn_off(reasons[0])
+        elif is_main_process():
+            self._describe()
+
+    def _describe(self):
+        folder = self.run_dir / 'previews'
+        folder.mkdir(parents=True, exist_ok=True)
+        lines = []
+        for index, sample in enumerate(self.samples):
+            settings = ', '.join(f'{key} {value}' for key, value in sample.settings.items() if value not in ('', None))
+            lines.append(f'{index:02d}: {sample.prompt}\n    {settings}')
+            lines += [f'    reference: {path}' for path in sample.reference_images]
+        write_atomic(folder / 'prompts.txt', ('\n'.join(lines) + '\n').encode('utf-8', 'surrogateescape'))
+        when = [f'{key} = {self.table[key]}' for key in WHEN_KEYS if self.table[key]]
+        print(f'Previews: {len(self.samples)} samples in {folder} ({", ".join(when)}, weights = {self.table["weights"]})')
+        low, high = self.model.preview_trained_levels()
+        if low > 0 or high < 1:
+            print(f'Previews: this run trains the noise levels {low} to {high} only ([model] min_t, max_t). A preview goes '
+                  'through all of them with this one model, so what it does outside that range is in the pictures too.')
+
+    def due(self, step=None, finished_epoch=None):
+        """Whether to make them after this step, or after the epoch that ended with it."""
+        if not self.enabled:
+            return False
+        steps, epochs = self.table['every_n_steps'], self.table['every_n_epochs']
+        return bool((step is not None and steps and step % steps == 0)
+                    or (finished_epoch is not None and epochs and finished_epoch % epochs == 0))
+
+    def _mine(self):
+        """The samples this replica makes."""
+        return [i for i in range(len(self.samples)) if self.together or i % self.replicas == self.replica]
 
     def _latents(self, errors):
         """{index: clean latents} of this replica's samples, on its first stage."""
@@ -816,58 +886,6 @@ class Previews:
         if self.wandb is not None:
             self.wandb.log({tag: self.wandb.Image(media, caption=prompt) if media is not None else
                             self.wandb.Video(str(path), caption=prompt), 'step': x_axis})
-
-    def _decode(self, x, sample):
-        """uint8 frames [F, H, W, 3] of the latents."""
-        device = self.engine.device
-        attempts = ['as it is', 'tiled', 'on the CPU']
-        module = isinstance(self.vae, nn.Module)
-        # Undone after the decode: the data loader may encode with this VAE. HunyuanVideo's tiles already.
-        if not (module and hasattr(self.vae, 'disable_tiling')) or getattr(self.vae, 'use_spatial_tiling', False):
-            attempts.remove('tiled')
-        if not module or sample['frames'] > 1:
-            # ComfyUI tiles by itself; a video on the CPU would take longer than the training step it interrupts.
-            attempts.remove('on the CPU')
-        for number, attempt in enumerate(attempts):
-            if module:
-                self.vae.to('cpu' if attempt == 'on the CPU' else device)
-            elif hasattr(self.vae, 'load_model_if_needed'):
-                self.vae.load_model_if_needed()
-            try:
-                if attempt == 'tiled':
-                    self.vae.enable_tiling()
-                images = self.model.preview_decode(x, self.vae)
-                break
-            except Exception as error:  # noqa: BLE001
-                # HunyuanImage's tiled decode fails for a reason of its own: after the first, any error means the next.
-                if number + 1 == len(attempts) or (number == 0 and not is_out_of_memory(error)):
-                    raise
-            finally:
-                if attempt == 'tiled':
-                    self.vae.disable_tiling()
-            empty_cuda_cache()
-        images = images.float().cpu()
-        if not torch.isfinite(images).all():
-            if self.vae_fp32:
-                raise FloatingPointError('the VAE gave NaN or inf')
-            # vae_dtype = 'float16' overflows in some VAEs. Encoding falls back per image; here one fp32 VAE takes over.
-            self._put_vae_away()
-            self.vae, self.vae_fp32, self.vae_in_loader = self.model.load_vae(torch.float32), True, False
-            return self._decode(x, sample)
-        images = images.reshape(-1, *images.shape[-3:])
-        return (images.clamp(0, 1) * 255).round().to(torch.uint8).numpy()
-
-    def _put_vae_away(self):
-        """Off the GPU, unless the data loader encodes every batch with it."""
-        if self.vae_in_loader:
-            if isinstance(self.vae, nn.Module):
-                self.vae.to(self.engine.device)
-            return
-        if isinstance(self.vae, nn.Module):
-            self.vae.to('cpu')
-        elif self.vae is not None:
-            _unload_comfy(self.vae)
-        empty_cuda_cache()
 
 
 def _short(error):
