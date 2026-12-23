@@ -37,7 +37,7 @@ METHOD_DEFAULTS = {
 # Keys only policy = 'gmflow' reads.
 GMFLOW_KEYS = ('components', 'policy_dropout', 'policy_substeps', 'final_step_scale', 'policy_temperature')
 # The settings of a trained student: another value of one of them in a resumed run asks the model for something else.
-RECIPE_KEYS = ('method', 'steps', 'sigmas', 'shift', 'sampler', 'guidance')
+RECIPE_KEYS = ('method', 'steps', 'sigmas', 'shift', 'sampler', 'guidance', 'policy', 'components', 'final_step_scale')
 # The least number of images an optimizer step should average over, by method.
 FEW_IMAGES = {'dmd': 8, 'pfm': 8, 'piflow': 8}
 
@@ -156,12 +156,16 @@ def _check_piflow(table, given):
     if table['policy'] == 'stock':
         if unused := [key for key in GMFLOW_KEYS if key in given]:
             warn_ignored(f"[turbo] {', '.join(unused)} ignored: policy = 'stock' keeps the model's own output layer.")
+            table.update({key: METHOD_DEFAULTS['piflow'][key] for key in unused})
         return
     _whole(table, 'components', 2)
     _whole(table, 'policy_substeps', 1)
     _number(table, 'policy_dropout', most=0.99)
     _number(table, 'final_step_scale', above=True, most=1.0)
     _optional(_number, table, 'policy_temperature', most=1.0)
+    if table['sigmas'] and 'final_step_scale' in given:
+        warn_ignored('[turbo] final_step_scale ignored: sigmas names the noise levels.')
+        table['final_step_scale'] = METHOD_DEFAULTS['piflow']['final_step_scale']
 
 
 def _take_teacher(config, table):
@@ -236,12 +240,24 @@ def apply_turbo_config_defaults(config):
         warn_ignored("[turbo] teacher_on = 'cpu' ignored: it puts the weights the run starts from in the place of the trained "
                      'ones for the forwards of the teacher, and [teacher] names another model.')
         table['teacher_on'] = 'gpu'
+    elif 'adapter' in config and 'teacher_on' in given:
+        warn_ignored('[turbo] teacher_on ignored: beside an adapter the frozen weights of the model are the teacher already, and '
+                     'there is no second copy of them to put anywhere.')
+        table['teacher_on'] = 'gpu'
+    optimizer = config.get('optimizer') or {}
+    if 'fake_lr_ratio' in given and (str(optimizer.get('type', '')).lower() == 'automagic' or optimizer.get('automagic')):
+        warn_ignored('[turbo] fake_lr_ratio ignored: the optimizer (automagic) finds the learning rates of the auxiliary network '
+                     'itself.')
     if table['steps'] == 1 and method != 'dmd':
         warn_ignored(f"[turbo] steps = 1 with method = '{method}': one step gives blurred pictures, and the papers advise 4 to "
                      '8 (2 at the least). It is trained as asked.')
     config[KEY] = table
     _put_aside(config, table)
-    if config.get('blocks_to_swap') and has_frozen_teacher(config):
+    if config.get('blocks_to_swap') and 'adapter' not in config:
+        warn_ignored('blocks_to_swap ignored: blocks can only be swapped beside an [adapter], which this full fine-tune does not '
+                     "have. [turbo] teacher_on = 'cpu' saves the memory of the teacher.")
+        config['blocks_to_swap'] = 0
+    elif config.get('blocks_to_swap') and has_frozen_teacher(config):
         warn_ignored('blocks_to_swap ignored: [teacher] names another model, which has to stay on the GPU beside the trained one. '
                      'Without [teacher] the weights the run starts from are the teacher, and the blocks can be swapped.')
         config['blocks_to_swap'] = 0
@@ -250,8 +266,8 @@ def apply_turbo_config_defaults(config):
 def _put_aside(config, table):
     """Settings of the ordinary training a [turbo] run has no use for."""
     if 'rl' in config:
-        warn_ignored('[rl] ignored: [turbo] and [rl] are two trainings. Train with [rl] first and distil what comes out, or the '
-                     'other way round.')
+        warn_ignored('[rl] ignored: [turbo] and [rl] are two trainings. Train with [rl] first and distil what comes out; a short '
+                     '[rl] run of the few-step model afterwards is possible too.')
         del config['rl']
     dropout = None if table['method'] == 'pfm' else \
         'the images are made without it, and a dropped weight would look like a change of the model'
@@ -293,7 +309,7 @@ def turbo_settings(model, table, edits):
         if key != 'steps':
             settings.pop(key, None)
     if 'shift' in settings:
-        # None: the model's turbo_quantiles() finds it, which may depend on the size.
+        # None: the model's turbo_shift() finds it, which may depend on the size.
         settings['shift'] = table['shift']
     return settings
 

@@ -236,9 +236,15 @@ class Ideogram46Pipeline(Ideogram4Pipeline):
     def preview_settings(self, edits):
         return {**super().preview_settings(edits), 'steps': int(self.model_config.get('sample_steps', SAMPLE_STEPS)), 'cfg': 1.0}
 
+    def _schedule(self):
+        return [self.model_config.get(key, default) for key, default in SCHEDULE_KEYS.items()]
+
     def preview_sigmas(self, sample):
-        schedule = [self.model_config.get(key, default) for key, default in SCHEDULE_KEYS.items()]
-        return ideogram46_sigmas(sample['steps'], sample['width'], sample['height'], *schedule)[:-1].tolist()
+        return ideogram46_sigmas(sample['steps'], sample['width'], sample['height'], *self._schedule())[:-1].tolist()
+
+    @property
+    def turbo_comfyui_scheduler(self):
+        return 'Ideogram4Scheduler (mu {:g}, std {:g}, alpha {:g})'.format(*self._schedule())
 
     def sample_references(self):
         return self.model_config.get('sample_reference_images', [])

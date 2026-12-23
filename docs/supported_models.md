@@ -5,6 +5,9 @@ source snapshots and configuration profiles, including when `--trust_cache` is s
 On-the-fly text encoding remains per-step; source caption edits require regeneration.
 See [source snapshots and cache profiles](caption-processing.md#source-snapshots-and-cache-profiles).
 
+Every model that trains through `train.py` can also be made into a few-step model with `[turbo]` ([turbo.md](turbo.md)) and be trained on
+its own images with `[rl]` ([rl.md](rl.md)).
+
 | Model          | LoRA | Full Fine Tune | fp8/quantization |
 |----------------|------|----------------|------------------|
 |SDXL            |✅    |✅              |❌                |

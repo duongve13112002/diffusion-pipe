@@ -83,6 +83,9 @@ class WanPipeline(BasePipeline):
         # Every released few-step Wan is made for 5; ComfyUI's own is 8 and its templates set 5 with a node.
         return 5.0
 
+    def turbo_comfyui_shift(self, sample):
+        return 8.0
+
     def __init__(self, config):
         self.config = config
         self.model_config = self.config['model']

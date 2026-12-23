@@ -8,6 +8,7 @@ import torch
 
 from utils.common import warn_ignored
 from utils.rl.sampler import generator
+from utils.turbo.config import METHOD_DEFAULTS
 from utils.turbo.losses import PERCEPTUAL, _marked, with_gradient
 from utils.turbo.schedule import sample_for
 
@@ -40,6 +41,8 @@ class PictureLoss:
         self.vae = model.turbo_vae(device)
         if self.vae is not None and table['decode_checkpoint']:
             checkpoint_blocks(model.turbo_vae_module(self.vae))
+        elif self.vae is None and not table['decode_checkpoint']:
+            warn_ignored(f'[turbo] decode_checkpoint ignored: {model.name} has no VAE to decode with.')
         self.perceptual = Perceptual(table, device)
 
     def __call__(self, output, rest, note):
@@ -75,6 +78,8 @@ class PictureLoss:
         spatial = latents.ndim >= 4
         if table['decode_crop'] and not spatial:
             warn_ignored(f"[turbo] decode_crop ignored: {self.model.name}'s pictures are decoded whole.")
+        if table['decode_frames'] != METHOD_DEFAULTS['pfm']['decode_frames'] and latents.ndim != 5:
+            warn_ignored(f'[turbo] decode_frames ignored: {self.model.name} has no clips.')
         pieces = []
         for _ in range(table['decode_crops']):
             region, settings = [slice(None)] * latents.ndim, dict(sample.settings)

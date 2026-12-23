@@ -184,7 +184,8 @@ path = '/models/other_checkpoint'   # optional: another checkpoint of the same m
 `L` is the model's own loss function, so its masking, `huber_delta` / `smooth_l1_beta` and weights apply to the
 second term as they do to the first, and `lambda = loss_weight * decay(step)`. This is for every model but
 MOSS-Image (which has its own table above) and works with LoRA, LoKr, DoRA, OPLoRA and full fine-tuning,
-with one GPU, several, several nodes and any `pipeline_stages`.
+with one GPU, several, several nodes and any `pipeline_stages`. In a run with `[turbo]` the table means something else: which model is
+distilled, with `path` and `merge_adapters` as its only keys ([turbo.md](turbo.md#another-model-as-the-teacher)).
 
 - Without `path` the teacher is the model the run starts from, as loaded (before an adapter, `[fp8_training]`
   or any training touches it). With `path` it is another checkpoint of the *same architecture*, read the way

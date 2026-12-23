@@ -29,6 +29,8 @@ import toml  # noqa: E402
 import torch  # noqa: E402
 
 root, options, flags = Path(sys.argv[1]), json.loads(sys.argv[2]), sys.argv[3:]
+# How many steps come before the one whose loss is NaN.
+poisoned_step = options.pop('poisoned_step', None)
 rank = int(os.environ['RANK'])
 
 
@@ -247,6 +249,22 @@ if 'fp8_training' in options and not ON_GPU:
 if not ON_GPU:
     init_distributed = deepspeed.init_distributed
     deepspeed.init_distributed = lambda *args, **kwargs: init_distributed('gloo', auto_mpi_discovery=False)
+if poisoned_step is not None:
+    from deepspeed.runtime.pipe.engine import PipelineEngine
+    from utils.zero_engine import ZeroEngine
+
+    def poisoned(train_batch):
+        def call(engine, *args, **kwargs):
+            loss_fn = engine.module.loss_fn
+            if engine.global_steps == poisoned_step:
+                engine.module.loss_fn = lambda *given: loss_fn(*given) * float('nan')
+            try:
+                return train_batch(engine, *args, **kwargs)
+            finally:
+                engine.module.loss_fn = loss_fn
+        return call
+    for cls in (PipelineEngine, ZeroEngine):
+        cls.train_batch = poisoned(cls.train_batch)
 # An adapter's first weights are drawn at random.
 torch.manual_seed(0)
 sys.argv = ['train.py', '--deepspeed', '--config', str(root / 'config.toml'), *flags]

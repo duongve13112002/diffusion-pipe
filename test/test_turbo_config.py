@@ -118,8 +118,24 @@ class TestTeacher:
 
     def test_blocks_can_be_swapped_without(self, capsys):
         assert applied({}, adapter={}, blocks_to_swap=4)['blocks_to_swap'] == 4
-        assert applied({'teacher_on': 'cpu'}, blocks_to_swap=4)['blocks_to_swap'] == 4
-        assert applied({}, blocks_to_swap=4)['blocks_to_swap'] == 0 and 'blocks_to_swap ignored' in capsys.readouterr().out
+        assert 'ignored' not in capsys.readouterr().out
+        # train.py swaps blocks beside an adapter only.
+        assert applied({'teacher_on': 'cpu'}, blocks_to_swap=4)['blocks_to_swap'] == 0
+        assert 'can only be swapped beside an [adapter]' in capsys.readouterr().out
+
+    def test_settings_without_an_effect_are_named(self, capsys):
+        assert applied({'teacher_on': 'cpu'}, adapter={})['turbo']['teacher_on'] == 'gpu'
+        assert 'teacher_on ignored' in capsys.readouterr().out
+        for optimizer in ({'type': 'Automagic'}, {'type': 'genericoptim', 'automagic': True}):
+            common._warned.clear()
+            applied({'fake_lr_ratio': 2.0}, optimizer=optimizer)
+            assert 'fake_lr_ratio ignored' in capsys.readouterr().out
+        applied({'fake_lr_ratio': 2.0}, optimizer={'type': 'adamw'})
+        applied({}, optimizer={'type': 'automagic'})
+        assert 'ignored' not in capsys.readouterr().out
+        table = applied({'method': 'piflow', 'policy': 'gmflow', 'sigmas': [1.0, 0.5], 'final_step_scale': 0.3})['turbo']
+        assert 'final_step_scale ignored' in capsys.readouterr().out and table['final_step_scale'] == 0.5
+        assert applied({'method': 'piflow', 'components': 4})['turbo']['components'] == 8
 
     def test_pfm_has_none(self, capsys):
         config = applied({'method': 'pfm'}, teacher={'path': 'x'})

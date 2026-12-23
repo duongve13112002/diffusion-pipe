@@ -48,13 +48,13 @@ python tools/turbo_smoke_test.py
 ```
 
 A tiny model with random weights goes through the real `train.py` on your GPUs, with every method, as an adapter and in full,
-and a resume. No download, no dataset, a few minutes. Then your own model and data, a few steps of each method:
+and a resume. No download, no dataset, a few minutes. Then your own model and data, a few steps of one method:
 
 ```bash
 python tools/turbo_smoke_test.py --config my_turbo.toml --methods dmd
 ```
 
-It tells the time of a step and the peak GPU memory, and stops before anything is saved. The first run caches the dataset as
+Without `--methods` it tries all of them. It tells the time of a step and the peak GPU memory, and stops before anything is saved. The first run caches the dataset as
 well; raise `--timeout` (60 minutes) if that takes longer. With several nodes, run it on one of them, then the real config with a
 small `max_steps` on all.
 
@@ -78,8 +78,9 @@ small `max_steps` on all.
 
 The three can follow each other: `piflow` or `pfm` first, then a short `dmd` from there for sharpness (`init_from_existing` for an
 adapter, with `[teacher]` naming the model to learn from, see [below](#another-model-as-the-teacher)). A `gmflow` run that starts from
-the adapter of another one takes its `turbo_head.safetensors` along, from the same folder; no other method can go on from a `gmflow` model. [`[rl]`](rl.md) comes before the
-distillation: its result is what the few-step model learns.
+the adapter of another one takes its `turbo_head.safetensors` along, from the same folder; the other methods cannot use that file, and
+a run that starts from such an adapter without it says so. [`[rl]`](rl.md) comes before the distillation: its result is what the
+few-step model learns. A short `[rl]` run of the finished few-step model is possible too.
 
 ## The methods
 
@@ -107,7 +108,8 @@ steps = 4
 - **It does not get better for ever.** In papers and in our experiments with a two-dimensional toy the pictures get better for some
   hundred updates and then drift: the pictures of the first step grow ever stronger, those of the last ever duller. Save often,
   look at the previews, and take the best save, not the last. The log's `x0_std_step1`, `x0_std_step2`, ... show it: they should stay
-  near each other. A warning is printed when one of them leaves its usual value by 30%.
+  near each other. A warning is printed when one of them has gone up by about 30% or down by a quarter for several steps, and again
+  each time it has got that much worse.
 - `schedule = 'shared'` and `normalize = 'separate'` are the older DMD2's way and another way to weigh the two forces.
 - Without a GAN loss, which some versions add; it would need real pictures and more memory. What it adds is fine texture.
 
@@ -129,8 +131,10 @@ steps = 4             # only for the previews and turbo.json: this method learns
 - It is sampled with the `lcm` sampler, which adds fresh noise at every step.
 - The two networks are downloaded from Hugging Face at the first start (about 900 MB; `lpips_model` and `dino_model` take a folder).
   The weights of LPIPS come with this repo.
-- The paper has no released hyper-parameters; the defaults are those of its published scripts for SD3.
-- Masks are used: what lies outside of a mask does not count.
+- The paper names no hyper-parameters. Most defaults are those of its published scripts for SD3. Our own choices are the form of the
+  DINOv2 distance (1 - cosine) and its weight, the second look at a crop in full resolution (`lpips_crop`), `resize_antialias`,
+  `clamp_gradient`, and all that saves memory (`decode_...`).
+- Masks are used: what lies outside of a mask does not count, for `latent_mse_weight` neither.
 
 ### piflow
 
@@ -163,21 +167,32 @@ Models whose output cannot be replaced so (Cosmos, Beers, Iris, MiniMax-H3-Image
 
 ## Using the result
 
-Next to every saved model is a `turbo.json` with everything a sampler needs: steps, sampler, shift, the noise levels, and a line on
-how to set up ComfyUI. The same is in the metadata of an adapter's file. In general:
+Next to every saved model is a `turbo.json` with everything a sampler needs. The same is in the metadata of an adapter's file. **Its line
+`how` says what to set up for this model**, and is one of these:
 
-- load the base model and the LoRA at strength 1, or the fully trained model;
-- `KSampler`: the trained number of steps, **cfg 1**, sampler `euler` (`lcm` for `pfm`), scheduler `simple`, and the shift of `turbo.json`
-  (ModelSamplingAuraFlow, ModelSamplingFlux or ModelSamplingSD3, as the model has it);
-- if you gave `sigmas`, or `turbo.json` has `comfyui_sigmas`: SamplerCustomAdvanced with a ManualSigmas node and those numbers;
-- no negative prompt: with cfg 1 it does nothing;
-- `policy = 'gmflow'`: the node *Turbo GMFlow* loads `turbo_head.safetensors`, with SamplerCustomAdvanced and BasicGuider.
+- **KSampler**, where ComfyUI's own noise levels are the trained ones: the trained number of steps, **cfg 1**, sampler `euler` (`lcm` for
+  `pfm`), scheduler `simple`, and no node that changes the shift.
+- **SamplerCustomAdvanced** with BasicGuider, KSamplerSelect and **ManualSigmas** everywhere else: with the numbers of `comfyui_sigmas`,
+  which are the trained noise levels as ComfyUI counts them for this model. This always works, for every model and any `shift` or
+  `sigmas`, and no shift has to be translated into the number that one of ComfyUI's ModelSampling nodes would want.
+- **FLUX.2 and Ideogram 4**, whose noise levels depend on the size of the picture: `comfyui_sigmas` is for 1024x1024. For other sizes the
+  line names the node that works them out (Flux2Scheduler, Ideogram4Scheduler), in the place of ManualSigmas.
+- **`policy = 'gmflow'`**: the node *Turbo GMFlow (pi-Flow)*, whose three outputs go to BasicGuider and SamplerCustomAdvanced. Put
+  `turbo_head.safetensors` into `ComfyUI/models/loras`, under a name or in a folder that says which model it belongs to: every save
+  calls it the same.
+- **Beers and Iris** are not in ComfyUI. For Beers it is the command of `tools/beers_inference.py` with the right numbers; for Iris its own
+  few-step sampler, which reads the noise levels from the `distill.yaml` that is saved along (a LoRA is merged first with
+  `tools/iris_merge_adapter.py`). That sampler knows `sampler = 'euler'` only.
+
+The base model and the LoRA are loaded at strength 1. A negative prompt does nothing at cfg 1. A model with embedded guidance
+(FLUX.1-dev) also gets the FluxGuidance the line names.
 
 `dmd` and `piflow` models know the noise levels they were trained at and no others: other steps, schedulers or shifts give blur or
 noise. `pfm` models take any number of steps from about 4.
 
-A Turbo LoRA can be used with other LoRAs. If the result is too harsh, 0.7 to 0.9 as its strength with one or two steps more
-often helps.
+A Turbo LoRA can be used with other LoRAs; with `gmflow`, what another LoRA changes in the last layer has no effect, as that layer is
+replaced. If a `pfm` result is too harsh, 0.7 to 0.9 as its strength with one or two steps more often helps. For `dmd` and `piflow` lower
+the strength only and keep the steps.
 
 ## All settings
 
@@ -185,13 +200,13 @@ often helps.
 
 | key | default | meaning and advice |
 |---|---|---|
-| `method` | `'dmd'` | |
+| `method` | `'dmd'` | `'dmd'`, `'pfm'` or `'piflow'`: [which to choose](#which-to-choose) |
 | `steps` | 4 | steps of the few-step model |
 | `shift` | the model's own | shift of its schedule: the noise levels at which the steps start. For four steps at shift 3: 1, 0.9, 0.75, 0.5. Many base models have a higher shift than few steps like: 3 is a good try |
 | `sigmas` | none | the noise levels themselves, from at most 1 down, without the final 0; in the place of `steps` and `shift`. The usual ones are those of ComfyUI's `simple`, so that no extra node is needed. For `piflow` a last step half as long as the others was closer to the teacher in a small test, as in the paper's own releases: `[1.0, 0.882, 0.692, 0.333]` for 4 steps at shift 3 |
 | `sampler` | `'euler'`; `pfm` `'lcm'` | `'lcm'` adds fresh noise at each step. `dmd` can use either; in our toy `'lcm'` drifted more slowly |
 | `guidance` | the model's own | the guidance number a model like FLUX.1-dev takes as an input. The few-step model is made for this one value |
-| `seed` | 0 | |
+| `seed` | 0 | of all noise that is drawn. Two runs with the same seed and data are the same |
 
 `dmd`:
 
@@ -199,7 +214,7 @@ often helps.
 |---|---|---|
 | `cfg` | the model's own | guidance to build in. For models with embedded guidance, `guidance` against 1 does the same |
 | `fake_updates` | 5 | steps of the auxiliary network for each of the model. 10 when it is unstable: most of the cost |
-| `fake_warmup` | 100 | its steps before the model's first |
+| `fake_warmup` | 100 | its steps before the model's first. They do not count as steps or epochs of the run |
 | `fake_lr_ratio` | 1.0 | its learning rate, as a share of the model's |
 | `schedule` | `'hybrid'` | noise levels: `'hybrid'` takes the guidance below the step's level and the matching anywhere; `'shared'` takes one level for both |
 | `normalize` | `'joint'` | `'separate'` brings each force to the same size by itself |
@@ -214,16 +229,17 @@ often helps.
 | `edit_cfg_baking` | 1.0 | the same for pictures with references |
 | `caption_dropout` | 0.1 | share trained without a caption, which `cfg_baking` compares with |
 | `noise_shift` | that of the schedule | shift of the noise levels it is trained at |
-| `lpips_weight`, `dino_weight` | 1.0 | weights of the two comparisons. DINOv2's is a hundred times weaker by itself: raise it to 10 or more for shapes and content |
+| `lpips_weight`, `dino_weight` | 1.0 | weights of the two comparisons, whose sizes are similar. LPIPS sees texture and sharpness, DINOv2 shapes and content: 2 or 3 for more of the latter |
 | `latent_mse_weight` | 0.0 | an ordinary loss beside them. It blurs |
 | `sigma_weight` | `'none'` | `'inverse'` counts low noise levels more |
 | `lpips_size`, `lpips_crop` | 224, 224 | LPIPS sees the picture at this size, and a crop of this size at full resolution (0: no crop) |
-| `dino_size` | 518 | |
+| `dino_size` | 518 | DINOv2 sees the picture at this size, the one it was trained at. Smaller is faster |
 | `lpips_model`, `dino_model` | `'timm/vgg16.tv_in1k'`, `'facebook/dinov2-base'` | names on Hugging Face, or folders |
-| `resize_antialias`, `clamp_gradient` | true | |
+| `resize_antialias` | true | smooth the picture before it is made smaller for the two networks, so that fine texture does not turn into false patterns |
+| `clamp_gradient` | true | a pixel brighter than white or darker than black is still pulled back into range |
 | `decode_crop`, `decode_crops` | 0, 1 | decode so many random crops of so many pixels instead of the whole picture |
 | `decode_frames` | 2 | frames of a clip that are compared |
-| `decode_checkpoint` | true | less memory for the VAE, a little slower |
+| `decode_checkpoint` | true | the VAE's blocks are computed a second time instead of being kept: much less memory, slower |
 
 `piflow`:
 
@@ -237,7 +253,7 @@ often helps.
 | `components` | 8 | pictures in the mixture |
 | `policy_dropout` | 0.1 | share of the mixture's parts left out while training |
 | `policy_substeps` | 128 | how finely a step's curve is followed |
-| `final_step_scale` | 0.5 | the last step is this much of the others |
+| `final_step_scale` | 0.5 | the last step is this much of the others. Not used with `sigmas` |
 | `policy_temperature` | by the number of steps: 0.1, 0.2, 0.3 for 2, 3, 4 | only for sampling: how far every step but the last goes toward the likeliest component. Lower is sharper, 1 is the mixture as trained. The previews and the ComfyUI node use it; the node can change it afterwards |
 
 ## The rest of the config
@@ -291,9 +307,18 @@ Memory, beside that of ordinary training with the same micro batch:
 - `dmd`: a second set of the trained weights and of its optimizer's state. For a LoRA that is nothing much; for a full fine-tune the
   trained weights and their optimizer are there twice, and a third model with `teacher_on = 'gpu'`.
 - `piflow`: with a full fine-tune the teacher; nothing for an adapter.
-- `pfm`: the decoder with gradients. Estimated from the shapes, not measured: at 1024 x 1024 about 4 to 5 GB for the VAEs of FLUX, SD3 and
-  Qwen-Image, and for a clip many times that, so clips are compared on `decode_frames` of their frames. `decode_crop = 512` makes it 1 GB.
-  This memory is free again before the model's own backward pass.
+- `pfm`: the decoder with gradients. The VAE runs in float32; `[model] vae_dtype = 'bfloat16'` halves its memory. Added up from the sizes
+  of the tensors, not measured on a GPU, in GiB:
+
+  | VAE | 1024 x 1024, float32 | bfloat16 | `decode_crop = 512`, float32 | bfloat16 |
+  |---|---|---|---|---|
+  | FLUX, SD3 | 8.5 | 4.3 | 2.1 | 1.1 |
+  | Qwen-Image | 9.3 | 4.9 | 2.3 | 1.2 |
+  | Qwen-Image-2.1 | 10.1 | 5.1 | 2.2 | 1.1 |
+  | Wan 2.1, a picture | 5.9 | 3.0 | 1.5 | 0.7 |
+  | Wan 2.1, a clip (`decode_frames = 2`) | 39 | 19 | 9.7 | 4.9 |
+
+  This memory is free again before the model's own backward pass. For clips set `decode_crop`.
 
 ## Reading the log
 
@@ -305,10 +330,13 @@ All under `turbo/` in TensorBoard and wandb.
 | `x0_std_step1`, ... | `dmd` | the same for each step of the sampler. Drifting apart: stop at an earlier save |
 | `ca_rms`, `dm_rms` | `dmd` | size of the guidance and of the matching. `dm_rms` starts near 0 (the auxiliary network is still the teacher), grows, then levels off. Growing on and on, and above `ca_rms`: the auxiliary network falls behind |
 | `fake_loss` | `dmd` | the auxiliary network's loss. Should be steady |
-| `normalizer` | `dmd` | |
+| `fake_skipped` | `dmd` | steps of the auxiliary network that were left out for a NaN or inf in the gradient, since the start; shown when there was one |
+| `normalizer` | `dmd` | what the two forces are divided by, so that the size of a step does not depend on them. Only of interest when it jumps |
 | `lpips`, `lpips_crop`, `dino`, `latent_mse` | `pfm` | the comparisons. They fall slowly and jump with the noise level. `latent_mse` is shown at `latent_mse_weight = 0` too |
 | `x0_spread` | `pfm` | spread of the predicted latents against that of the dataset's, below 1 where there is much noise. Rising above 1: the latents drift in a way the decoder does not show, and the trainer warns. `latent_mse_weight = 0.1` or a lower learning rate |
 | `teacher_gap` | `piflow` | distance between the model's own direction and the teacher's |
+
+Where a run mixes pictures with and without reference images, the loss is also shown for each kind.
 
 **The loss of `dmd` says nothing**: it is normalized. Judge by `[preview]`, with fixed prompts, and look at two seeds of the same prompt:
 if they become the same picture, the model has lost its variety.
@@ -325,7 +353,7 @@ if they become the same picture, the model has lost its variety.
 | a faint grid | fp8 or quantized base at inference, other than the trained one | use the base the training used |
 | like bad photos (`pfm`) | the dataset | better pictures; `dmd` |
 | fine in previews, broken in ComfyUI | cfg above 1, wrong shift, LoRA strength | cfg 1 and `turbo.json`'s line `how` |
-| out of memory in the first step | `dmd`, `piflow`: the teacher. `pfm`: the decoder | `teacher_on = 'cpu'`; `decode_crop = 512` |
+| out of memory in the first step | `dmd`, `piflow`: the teacher of a full fine-tune. `pfm`: the decoder | `teacher_on = 'cpu'`; `decode_crop = 512`, `vae_dtype = 'bfloat16'` |
 
 ## Datasets
 
@@ -350,13 +378,18 @@ reference pictures: the text cache of reference folders is made anew once. The c
 Works as in ordinary training: adapters and full fine-tuning, `[fp8_training]`, FlashAttention, activation checkpointing, block swap,
 learning rates per component, `[zero]` 2 and 3, `pipeline_stages`, several GPUs and nodes, EMA, evaluation, saving, resuming.
 
-- **`[preview]`** draws with the few-step model as it will be used: its steps, sampler and cfg 1. Those keys of `[preview]` are ignored
-  with a warning (`steps` is free with `pfm`).
+- **`[preview]`** draws with the few-step model as it will be used. Its keys `steps`, `cfg`, `shift`, `guidance` and `negative_prompt` are
+  ignored with a warning (`steps` is free with `pfm`).
 - **Resuming** goes on exactly, with the auxiliary network. After a SIGTERM the step that was under way is made again. With another
-  number of GPUs or stages under ZeRO, or after another method, the auxiliary network starts afresh, with its warm-up. Changing `method`,
-  `steps` or `shift` at a resume is allowed and said in a warning.
-- **Block swap** does not work together with a frozen second teacher: it is ignored with a `[teacher]`; without it, `teacher_on = 'cpu'`.
-- `save_every_n_examples` counts pictures of the dataset that a step takes; one step of `dmd` takes several batches.
+  number of `pipeline_stages`, another number of GPUs under ZeRO, or after another method, the auxiliary network starts afresh, with its
+  warm-up. Changing `method`, `steps`, `shift` and the like at a resume is allowed and said in a warning. Changing `policy` needs
+  `--reset_optimizer`, as the output layer is another one, and `components` cannot be changed at all.
+- **Checkpoints of `dmd`** also hold the auxiliary network and its optimizer: they are about twice as large as in ordinary training.
+- **Block swap** works beside an adapter, without a `[teacher]`. With one, or in a full fine-tune, it is ignored with a warning; there
+  `teacher_on = 'cpu'` saves the memory of the teacher.
+- `save_every_n_examples` and the epochs count the pictures of the dataset; the first only those the few-step model itself is trained on,
+  while one step of `dmd` also takes `fake_updates` batches for the auxiliary network from it.
+- `weight_decay_target`, `[outlier_decay]` and OPLoRA act on the few-step model. The auxiliary network is trained without them.
 
 Ignored with a warning: `[rl]`, `[reward]`, `[teacher]` keys other than `path` and `merge_adapters`, `[model.stream_loss]`, adapter dropout (`dmd`,
 `piflow`), masks (`dmd`, `piflow`), and the settings of the ordinary loss and of its noise levels (Huber, weighting, `min_snr_gamma`, ...).

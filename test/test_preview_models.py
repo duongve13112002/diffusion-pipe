@@ -33,7 +33,8 @@ def bare(cls, model_config=None, **attributes):
 
 def flux():
     from models.flux import FluxPipeline as cls
-    pipe = bare(cls, {'guidance': 1.0, 'shift': 3.0}, is_flex2=False)
+    transformer = SimpleNamespace(time_text_embed=SimpleNamespace(guidance_embedder=None))
+    pipe = bare(cls, {'guidance': 1.0, 'shift': 3.0}, is_flex2=False, transformer=transformer)
     pipe._prepare_latent_image_ids = lambda bs, h, w, device, dtype: torch.zeros(h * w, 3)
     return pipe, IMAGE, {'clip_embed': torch.zeros(1, 4), 't5_embed': torch.zeros(1, 5, 12)}
 

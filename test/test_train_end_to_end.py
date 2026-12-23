@@ -81,6 +81,14 @@ def test_a_mixed_run_with_a_teacher_and_a_broken_picture_trains_and_resumes(tmp_
     assert {'epoch1', 'epoch2'} <= {p.name for p in run.iterdir()}
 
 
+@pytest.mark.parametrize('stage', [2, 3])
+def test_a_step_that_deepspeed_leaves_out_is_not_in_the_averages(tmp_path, stage):
+    text = launch(tmp_path / 'run', {'zero': {'stage': stage}, 'poisoned_step': 1}, ranks=2)[0]
+    assert re.search(r'^step 2: skipped by DeepSpeed, the gradient is not finite \(loss nan\); 1 in all', text, re.M)
+    lines = steps(text)
+    assert len(lines) > 2 and all(line['loss_avg'] == line['loss_avg'] for line in lines)
+
+
 def test_a_run_whose_launcher_gets_sigterm_saves_a_checkpoint_and_resumes(tmp_path):
     """The real launcher: it sends SIGTERM to the DataLoader workers and to one training process after the other."""
     world = base64.urlsafe_b64encode(json.dumps({'localhost': [0, 1]}).encode()).decode()

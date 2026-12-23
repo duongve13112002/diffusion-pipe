@@ -19,6 +19,8 @@ class Rows:
         self.schedule = schedule
         self.settings = settings
         self.number, self.seed = number, seed
+        # Whether a NaN goes on to the loss, for the optimizer step to be left out, or ends the run here.
+        self.lets_nan_pass = False
         self.size, self.edits = item['size'], item['edits']
         self.mask = item['batch'].get('mask')
         batches = {'cond': {**item['batch'], 'mask': None}, 'uncond': {**item['null'], 'mask': None}}
@@ -52,7 +54,7 @@ class Rows:
     def predict_raw(self, run, x, quantile, step, branch='cond', conditioning='cond', guidance=None):
         """What the layers give for the states x, as they lay it out."""
         prediction = run(self.features(x, quantile, guidance, conditioning), branch, step, branch == 'cond')
-        if not torch.isfinite(prediction).all():
+        if not self.lets_nan_pass and not torch.isfinite(prediction).all():
             raise FloatingPointError(f'the model gave NaN or inf at noise level {quantile:.3f}')
         return prediction
 
@@ -101,8 +103,7 @@ class Rows:
             return y
         from utils.turbo.schedule import sample_for
         sample = sample_for({**self.settings, 'cfg': scale}, self.size)
-        # Where the step lies between the first (0) and the end (1) of the model's sampler.
-        guided = self.model.preview_guidance(predict, 1 - schedule.position(share), 1, sample)
+        guided = self.model.preview_guidance(predict, schedule.place(share), 1, sample)
         return plain['cond'], guided
 
     def order(self):

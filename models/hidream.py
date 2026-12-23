@@ -74,6 +74,10 @@ class HiDreamPipeline(BasePipeline):
     turbo_head = ('final_layer.linear', 'final_layer.adaLN_modulation.1')
     turbo_head_pixels_first = True
     preview_defaults = {'cfg': 5.0}
+
+    def turbo_comfyui_shift(self, sample):
+        return 1.0
+
     vae_config_keys = ('diffusers_path',)
 
     checkpointable_layers = [

@@ -195,6 +195,25 @@ def test_what_a_run_has_no_use_for_is_named_and_ignored(runs):
         assert name in text, name
 
 
+def test_the_warm_up_takes_nothing_from_the_epochs(runs):
+    keys = {'epochs': 2, 'micro_batch_size_per_gpu': 1, 'gradient_accumulation_steps': 1, **LORA}
+    counts = []
+    for warmup in (0, 20):
+        options = runs.options('dmd', 2, {'fake_updates': 1, 'fake_warmup': warmup}, **keys)
+        del options['max_steps']
+        counts.append(len(steps(runs.go(f'epochs{warmup}', options))))
+    assert counts[0] == counts[1] > 2
+
+
+@pytest.mark.parametrize('keys', [{'skip_nonfinite_steps': True}, {'zero': {'stage': 2}}], ids=['guard', 'zero'])
+def test_a_nan_costs_the_step_of_each_network(runs, keys):
+    text = runs.go(f'nan_{"zero" in keys}', runs.options('dmd', 4, poisoned_step=1, **keys))
+    lines = steps(text)
+    assert text.count('a step of the auxiliary network was skipped') == 1 and re.search('^step 2: skipped', text, re.M)
+    assert [line['step'] for line in lines][-2:] == [3, 4]
+    assert all(line[key] == line[key] for line in lines[-2:] for key in ('loss', 'loss_avg', 'fake_loss', 'dm_rms'))
+
+
 def test_going_on_with_another_method_is_said(runs):
     runs.go('other', runs.options('piflow', 1, checkpoint_every_n_steps=1, **LORA))
     text = runs.go('other', runs.options('dmd', 2, **LORA), '--resume_from_checkpoint')

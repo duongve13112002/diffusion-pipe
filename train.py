@@ -1456,6 +1456,8 @@ if __name__ == '__main__':
     # which starts creating dataloader internal state
     if resume_from_checkpoint:
         restore = None
+        if turbo_config.is_on(config):
+            maker.check_checkpoint(Path(run_dir) / resume_tag, args.reset_optimizer)
         if layer_shift:
             if is_main_process():
                 print(f'The checkpoint has the layout from before {layer_shift} layer(s) without parameters '
@@ -1525,7 +1527,7 @@ if __name__ == '__main__':
     if 'force_constant_lr' in config:
         model_engine.lr_scheduler = torch.optim.lr_scheduler.ConstantLR(optimizer, factor=1.0)
         for pg in optimizer.param_groups:
-            pg['lr'] = config['force_constant_lr']
+            pg['lr'] = pg['initial_lr'] = config['force_constant_lr']
 
     # The optimizer state of a run with weight_decay_target holds its groups with a decay of 0; give them the
     # decay they had, then let this run's own setting take over the groups it acts on.
@@ -1646,7 +1648,7 @@ if __name__ == '__main__':
                         vae_in_loader=vae_encoding is not None, resumed_from=resumed_from)
         else:
             maker.start(train_dataloader, run_dir, ema, resumed_from,
-                        weights_only=args.reset_optimizer or args.reset_optimizer_params)
+                        weights_only=args.reset_optimizer, new_params=args.reset_optimizer_params)
 
     startup_timing.mark('EMA, saver and the rest')
     startup_timing.report()
@@ -1673,6 +1675,9 @@ if __name__ == '__main__':
             items = teacher_pipeline.attach(get_micro_batches_for_step(train_dataloader, model_engine))
             iterator = None if items is None else iter(items)
         elif maker is not None:
+            if nan_check is not None:
+                # A NaN in the forwards of the rollouts is of this step too.
+                nan_check.before_step(step)
             try:
                 items = maker.next_step()
             except preview.Interrupted:
@@ -1696,8 +1701,11 @@ if __name__ == '__main__':
             outlier_decay.before_step()
         if weight_decay_target is not None:
             weight_decay_target.before_step()
+        # With [zero] DeepSpeed itself leaves out a step whose gradient is not finite.
+        left_out = model_engine.skipped_steps
         with fp8_training.step_scope(training=True):
             loss = model_engine.train_batch(iterator).item()
+        left_out = config.get('zero') is not None and model_engine.skipped_steps > left_out
         if not attention_reported:
             attention_util.report()
             fp8_training.report()
@@ -1706,10 +1714,13 @@ if __name__ == '__main__':
             nan_check.after_step(step, loss)
         # A step the guard dropped changed nothing, so what follows a step (the projections and
         # decays that act on its result, the EMA, the loss average) is left out for it.
-        step_skipped = nonfinite_guard is not None and nonfinite_guard.step_skipped
+        step_skipped = left_out or (nonfinite_guard is not None and nonfinite_guard.step_skipped)
         if step_skipped:
             if is_main_process():
-                if nonfinite_guard.scale_overflow:
+                if left_out:
+                    print(f'step {step}: skipped by DeepSpeed, the gradient is not finite (loss {loss:.4g}); '
+                          f'{model_engine.skipped_steps} in all')
+                elif nonfinite_guard.scale_overflow:
                     print(f'step {step}: skipped, the gradient overflowed at loss scale {loss_scaler.last_overflow_scale:g}; '
                           f'the scale is now {loss_scaler.scale:g} ({loss_scaler.overflows} overflows in all)')
                 else:
@@ -1717,7 +1728,8 @@ if __name__ == '__main__':
                           f'{nonfinite_guard.consecutive} in a row, {nonfinite_guard.skipped} in all')
             if outlier_decay is not None:
                 outlier_decay.reset_metrics()
-            nonfinite_guard.check_patience()
+            if not left_out:
+                nonfinite_guard.check_patience()
         else:
             loss_average.add(loss, train_dataloader.kind)
         if oplora_projector is not None and not step_skipped:

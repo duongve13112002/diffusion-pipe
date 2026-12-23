@@ -163,7 +163,7 @@ LR_PARTS = {
     'norm': re.compile(r'layers\.\d+\.norm[12]\.'),
     'text_refiner': re.compile(r'text_embedder\.'),
     'modulation': re.compile(r'(time_embedding|shared_block_modulation|video_head_modulation)\.'),
-    'embed_head': re.compile(r'(video_embedder|final_norm_video|final_linear_video)\.'),
+    'embed_head': re.compile(r'(video_embedder|final_norm_video|final_linear_video|turbo_head)\.'),
 }
 BLOCK_INDEX = re.compile(r'layers\.(\d+)\.')
 COSINE_ETA_MIN = 1e-6

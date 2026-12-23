@@ -245,7 +245,13 @@ def apply_fp8_training_config_defaults(config):
     for key in ('outside_blocks', 'text_encoder', 'teacher'):
         if not isinstance(table[key], bool):
             raise ValueError(f'[{TABLE}] {key} must be true or false, got {table[key]!r}')
-    if table['teacher'] and 'teacher' not in config:
+    # Late, for the import order. [turbo] has taken [teacher] for itself.
+    from utils.turbo import config as turbo_config
+    if table['teacher'] and turbo_config.is_on(config) and turbo_config.needs_teacher(config['turbo']):
+        if not turbo_config.has_frozen_teacher(config):
+            warn_ignored(f"[{TABLE}] teacher is ignored: the teacher is the trained model with the weights it started from, and its "
+                         'forwards run in the same number formats as those of the model')
+    elif table['teacher'] and 'teacher' not in config:
         warn_ignored(f"[{TABLE}] teacher is ignored: this config has no [teacher] table, so no teacher runs")
 
     has_adapter = 'adapter' in config

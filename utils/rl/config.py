@@ -316,9 +316,6 @@ def _put_aside(config):
         del config['image_micro_batch_size_per_gpu']
     put_aside_loss_keys(config, KEY, "the noise levels are those of the images' own steps ([rl] steps and shift)",
                         'a dropped weight would look like a change the training made since the images were', 'and the whole caption')
-    if config.get('model', {}).get('train_pdd_head', 'sigma') != 'sigma':
-        warn_ignored("[model] train_pdd_head ignored: with [rl] a noise level trains the head that made the images there.")
-        del config['model']['train_pdd_head']
 
 
 def put_aside_loss_keys(config, name, levels, dropout=None, and_caption=''):
@@ -328,6 +325,9 @@ def put_aside_loss_keys(config, name, levels, dropout=None, and_caption=''):
     if 'stream_loss' in model:
         warn_ignored(f"[model.stream_loss] ignored: a run with [{name}] trains with the loss of its method.")
         del model['stream_loss']
+    if model.get('train_pdd_head', 'sigma') != 'sigma':
+        warn_ignored(f'[model] train_pdd_head ignored: with [{name}] a noise level trains the head that makes the images there.')
+        del model['train_pdd_head']
     optimizer = config.get('optimizer', {})
     if optimizer.get('gradient_release'):
         warn_ignored(f'[optimizer] gradient_release ignored: with [{name}] a step is the mean over all of its micro batches, not '

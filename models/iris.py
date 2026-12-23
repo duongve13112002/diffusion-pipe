@@ -634,6 +634,22 @@ class IrisPipeline(BasePipeline):
         shift = self._shift_for(sample['height'], sample['width'])
         return [s / (shift - (shift - 1) * s) for s in flow_sigmas(sample['steps'], 5.0)]
 
+    def turbo_how(self, recipe):
+        if recipe['sampler'] != 'euler':
+            return ("Iris's own few-step sampler takes the steps of 'euler' and this model was trained with 'lcm': train with [turbo] "
+                    "sampler = 'euler' to use it, or sample with fresh noise at each of `sigmas`.")
+        sample = 'python submodules/iris-3b/scripts/sample.py --checkpoint {} --prompt "..." (it reads the noise levels from distill.yaml).'
+        if 'adapter' not in self.config:
+            return sample.format('<this folder>')
+        return (f'python -m tools.iris_merge_adapter --model {self.transformer_path} --adapter <this folder> --output <merged>, then '
+                + sample.format('<merged>'))
+
+    def turbo_saved(self, folder, recipe):
+        from omegaconf import OmegaConf
+        if recipe['sampler'] == 'euler':
+            OmegaConf.save(OmegaConf.create({'dmd': {'sigmas': recipe['sigmas'], 'cfg_scale': recipe.get('teacher_cfg', 1.0)},
+                                             'lora_teacher': str(self.transformer_path)}), str(folder / 'distill.yaml'))
+
     def preview_latents(self, state):
         # Its batches hold pixels in 0..1.
         return (state + 1) / 2

@@ -96,6 +96,11 @@ class Flux2Pipeline(ComfyPipeline):
     def turbo_shift(self, sample):
         return flux2_scheduler_shift(sample['steps'], sample['width'], sample['height'])
 
+    def turbo_comfyui_shift(self, sample):
+        return None
+
+    turbo_comfyui_scheduler = 'Flux2Scheduler'
+
     def load_diffusion_model(self):
         if self.is_32b:
             # Model is so big, it's easy to OOM while loading with multiple GPUs.

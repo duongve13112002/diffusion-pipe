@@ -470,6 +470,19 @@ class TestPromptLoader:
         resumed.hold()
         assert resumed.state_dict() == state
 
+    def test_rows_that_were_not_for_the_runs_own_steps_come_again(self):
+        loader = self.loader()
+        [next(loader) for _ in range(2)]
+        place = loader.state_dict()
+        loader.mark()
+        # Into the third epoch.
+        for _ in range(2):
+            [next(loader) for _ in range(5)]
+            loader.hold()
+        loader.go_back()
+        assert loader.epoch == 1 and loader.state_dict() == place
+        assert [next(loader)['name'] for _ in range(4)] == ['2.png', '3.png', '4.png', '0.png'] and loader.epoch == 2
+
     def test_an_epoch_ends_when_the_rollout_that_took_its_last_prompt_is_trained(self):
         loader = self.loader()
         loader.mark()
@@ -718,10 +731,17 @@ def test_the_models_features_count_as_much_as_they_are_told_to(tmp_path, monkeyp
 def test_the_masks_of_a_dataset_are_named_and_left(capsys):
     class Masked(TestPromptLoader.Dataset):
         def __getitem__(self, i):
-            return {**super().__getitem__(i), 'mask': torch.ones(1, 8, 8)}
-    loader = source.PromptLoader(Masked(), None, types.SimpleNamespace(rl_row=lambda row: row), num_dataloader_workers=0)
-    row = next(loader)
-    assert row['batch']['mask'] is None and 'masks of the dataset ignored' in capsys.readouterr().out
+            return {**super().__getitem__(i), 'mask': torch.ones(1, 8, 8) * (torch.arange(8) < limit)}
+
+    def told():
+        loader = source.PromptLoader(Masked(), None, types.SimpleNamespace(rl_row=lambda row: row), num_dataloader_workers=0)
+        assert next(loader)['batch']['mask'] is None
+        return 'masks of the dataset ignored' in capsys.readouterr().out
+    # batch_fill_strategy = 'fill' has a weight for the whole row there.
+    limit = 8
+    assert not told()
+    limit = 5
+    assert told()
 
 
 class TestTextOnTheFly:

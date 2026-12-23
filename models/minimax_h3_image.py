@@ -189,6 +189,10 @@ class MiniMaxH3ImagePipeline(MinimaxH3Pipeline):
     def turbo_sigmas(self, sample):
         return self.preview_sigmas(sample) if self.output_heads > 1 else super().turbo_sigmas(sample)
 
+    def turbo_comfyui_shift(self, sample):
+        # ComfyUI samples it on the checkpoint's own grid.
+        return None
+
     def turbo_check(self, table):
         if self.output_heads > 1 and (table['steps'] != self.output_heads or table['sigmas']):
             warn_ignored(f'[turbo] steps and sigmas ignored: the checkpoint has an output layer for each of the '

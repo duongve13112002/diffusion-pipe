@@ -3,10 +3,13 @@ says has to be right in the model's own layout, whatever its shift, its noise le
 test_turbo_rollout.py has the methods themselves."""
 
 import importlib
+import json
+import re
 import types
 
 import pytest
 import torch
+from omegaconf import OmegaConf
 
 from test import beers_fixtures, test_comfy_equivalence as tiny
 from test.test_comfy_equivalence import pytorch_attention, run_layers, training_path  # noqa: F401
@@ -49,9 +52,16 @@ def check(tmp_path, method, pipe, batch, null, size, references=(), run_model=ru
     if method == 'gmflow':
         assert gradients['turbo_head.means.weight'].any() and gradients['turbo_head.logweights.bias'].any()
         policy_leads_to_the_teacher(run, items[0])
-        return
+        return run
     for item in items:
         the_gradient_is_that_of_the_picture(run, item, method)
+    return run
+
+
+def saved_by(run, folder):
+    folder.mkdir()
+    run.saving({})(folder)
+    return json.loads((folder / 'turbo.json').read_text())
 
 
 def a_preview_is_made(run, item, batch, size, references):
@@ -223,10 +233,35 @@ def test_moss_image(tmp_path, references, method):
 def test_iris(tmp_path, ckpt, fake_hub, method):  # noqa: F811
     pipe = iris_pipeline(ckpt[0], cache_text_embeddings=True)
     pipe.load_diffusion_model()
-    embeds, _ = random_text(2, [3, 7])
+    embeds, mask = random_text(2, [3, 7])
+    start = {key: p.detach().clone() for key, p in pipe.transformer.named_parameters()}
     pixels = (torch.rand(1, 3, 32, 48) * 255).to(torch.uint8)
-    check(tmp_path, method, pipe, {'latents': pixels, 'prompt_embeds': [embeds[1, :7]]}, {'prompt_embeds': [embeds[0, :3]]},
-          (48, 32, 1))
+    run = check(tmp_path, method, pipe, {'latents': pixels, 'prompt_embeds': [embeds[1, :7]]}, {'prompt_embeds': [embeds[0, :3]]},
+                (48, 32, 1))
+    recipe = saved_by(run, tmp_path / 'saved')
+    # Its own sampler for few steps reads this file, and knows one way of sampling.
+    assert (tmp_path / 'saved/distill.yaml').exists() == (method != 'pfm')
+    if method == 'pfm':
+        assert "trained with 'lcm'" in recipe['how']
+        return
+    from iris3b.sampling import generate_few_step
+    sigmas = list(OmegaConf.load(tmp_path / 'saved/distill.yaml').dmd.sigmas)
+    assert sigmas == pytest.approx(recipe['sigmas']) and 'sample.py --checkpoint <this folder>' in recipe['how']
+    rows, noise = run.given_items[0].rows, torch.randn(1, 3, 32, 48)
+    network = ckpt[1].eval()
+    # Iris is trained with whole numbers of its time only; its sampler also gives it what lies between them.
+    network.register_forward_pre_hook(lambda _, args: (args[0], args[1].floor(), *args[2:]))
+    picture = generate_few_step(network, types.SimpleNamespace(
+        encode=lambda prompts: types.SimpleNamespace(embeddings=embeds[1:], mask=mask[1:])),
+        ['a cat'], 32, 48, sigmas, device='cpu', noise=noise, prediction=pipe.iris_config.flow.prediction)
+    rows.noise = lambda *key: noise
+    last = len(sigmas) - 1
+    with torch.no_grad():
+        for key, p in pipe.transformer.named_parameters():
+            p.copy_(start.get(key, p))
+        with run._making_inputs():
+            mine = rows.rollout(run._one, last)[1].clamp(-1, 1)
+        assert torch.allclose(mine, picture, atol=1e-3)
 
 
 def test_anima_refiner(tmp_path, method):
@@ -252,7 +287,18 @@ def test_beers(tmp_path, monkeypatch, references, method):
     batch = {'latents': u8(1, 3, 64, 96)}
     if references:
         batch['control_latents'] = [u8(3, 64, 64)]
-    check(tmp_path, method, pipe, batch, {}, (96, 64, 1), references=['x'] * references, run_model=beers_fixtures.run_layers)
+    run = check(tmp_path, method, pipe, batch, {}, (96, 64, 1), references=['x'] * references, run_model=beers_fixtures.run_layers)
+    # The line of turbo.json is a command that can be given as it is, with the noise levels of the training.
+    from models.beers_modeling import cheers_sigmas
+    from tools import beers_inference
+    recipe = saved_by(run, tmp_path / 'saved')
+    command, edit = re.search(r'beers_inference (.*?)\. With reference images: edit instead of t2i, --image-cfg 1 and --shift (\S+)\.$',
+                              recipe['how']).groups()
+    args = beers_inference.build_parser().parse_args([*command.replace('<this folder>', 'folder').split(), '--prompt', 'a cat'])
+    assert args.cfg == 1 and args.model == 'folder'
+    assert cheers_sigmas(args.steps, args.shift, args.kappa) == pytest.approx(recipe['sigmas'], abs=1e-5)
+    shift = float(edit) if references else args.shift
+    assert next(iter(run.schedules.values())).shares == pytest.approx(cheers_sigmas(args.steps, shift, args.kappa), abs=1e-4)
 
 
 def pytest_generate_tests(metafunc):

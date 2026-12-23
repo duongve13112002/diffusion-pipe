@@ -19,12 +19,17 @@ class Loader:
 
     def mark(self):
         self.calls.append('mark')
+        self.marked = self.given
 
     def hold(self):
         self.calls.append('hold')
 
     def release(self):
         self.calls.append('release')
+
+    def go_back(self):
+        self.calls.append('go_back')
+        self.given = self.marked
 
     def __next__(self):
         self.given += 1

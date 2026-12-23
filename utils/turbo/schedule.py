@@ -29,13 +29,25 @@ def shift_of(model, sample):
 def _between(x, xs, ys):
     """Linear interpolation; xs rise."""
     i = min(max(bisect.bisect_right(xs, x), 1), len(xs) - 1)
+    if xs[i] == xs[i - 1]:
+        return ys[i]
     share = (x - xs[i - 1]) / (xs[i] - xs[i - 1])
     return ys[i - 1] + min(max(share, 0.0), 1.0) * (ys[i] - ys[i - 1])
 
 
+def long_schedule(model, sample):
+    """The noise levels of the model's own sampler with many steps, for a sample's size."""
+    return model.turbo_sigmas(dataclasses.replace(sample, settings={**sample.settings, 'steps': SAMPLER_STEPS, 'sigmas': None}))
+
+
+def curve_of(shares):
+    return [i / len(shares) for i in range(len(shares) + 1)], [0.0, *map(float, reversed(shares))]
+
+
 class Schedule:
     """quantiles, levels: the steps of the few-step model. share(position) gives the noise level at a position 0..1 of the
-    model's usual sampler, which a uniform draw is turned into a training level with, and position(share) goes back."""
+    model's usual sampler, which a uniform draw is turned into a training level with, and position(share) goes back.
+    noise_shift: another shift for these draws."""
 
     def __init__(self, model, sample, denoiser, noise_shift=None):
         self.model = model
@@ -46,8 +58,9 @@ class Schedule:
             raise Unsupported(f'{model.name}: its noise levels do not fall from step to step')
         self.levels = [Level(*here, *(after[:2] if after else (1.0, 0.0)))
                        for here, after in zip(numbers, [*numbers[1:], None])]
-        self.shift = noise_shift or shift_of(model, sample)
-        self._curve = None if self.shift is not None else self._own_curve(sample, denoiser)
+        self._sampler_shift = shift_of(model, sample)
+        self.shift = noise_shift or self._sampler_shift
+        self._curve = None if self._sampler_shift is not None else self._own_curve(sample, denoiser)
         self._table = self._quantile_table(denoiser)
         self._known = dict(denoiser._levels) if hasattr(denoiser, '_levels') else {}
 
@@ -56,26 +69,22 @@ class Schedule:
 
     def numbers(self):
         """What a sampler elsewhere needs of it."""
-        return {'shares': [float(s) for s in self.shares], 'curve': self._curve,
-                'flow': all(abs(level.a + level.b - 1) < 1e-3 for level in self.levels)}
+        return {'shares': [float(s) for s in self.shares], 'curve': self._curve}
 
     def _own_curve(self, sample, denoiser):
-        model = self.model
-        long = dataclasses.replace(sample, settings={**sample.settings, 'steps': SAMPLER_STEPS, 'sigmas': None})
-        sigmas = model.turbo_sigmas(long)
+        model, sigmas = self.model, long_schedule(self.model, sample)
         if len(sigmas) != SAMPLER_STEPS:
             # Its grid is a part of the weights.
-            sigmas = [model.preview_quantile(s) for s in flow_sigmas(SAMPLER_STEPS, 3.0)]
-        else:
-            sigmas = [model.preview_quantile(s) for s in sigmas]
-        shares = [noise_share(denoiser, q) for q in sigmas]
-        positions = [i / len(shares) for i in range(len(shares) + 1)]
-        return positions, [0.0, *map(float, reversed(shares))]
+            sigmas = flow_sigmas(SAMPLER_STEPS, 3.0)
+        quantiles = [model.preview_quantile(s) for s in sigmas]
+        shares = [noise_share(denoiser, q) for q in quantiles]
+        return curve_of(shares)
 
     def _quantile_table(self, denoiser):
         if all(abs(noise_share(denoiser, q) - q) < 1e-5 for q in (0.125, 0.5, 0.875)):
             return None
-        quantiles = [min(i / POINTS, 1 - 1e-6) for i in range(POINTS + 1)]
+        # At 0 the target of a model that predicts the image itself has nothing of the noise.
+        quantiles = [min(max(i / POINTS, 1e-4), 1 - 1e-6) for i in range(POINTS + 1)]
         shares = [noise_share(denoiser, q) for q in quantiles]
         if any(b <= a for a, b in zip(shares, shares[1:])):
             raise Unsupported(f'{self.model.name}: more noise does not follow from a larger timestep_quantile')
@@ -87,8 +96,15 @@ class Schedule:
         return _between(position, *self._curve)
 
     def position(self, share):
-        if self.shift is not None:
-            return share / (self.shift - (self.shift - 1) * share)
+        return self._position(share, self.shift)
+
+    def place(self, share):
+        """Where this level lies between the start (0) and the end (1) of the model's usual sampler."""
+        return 1 - self._position(share, self._sampler_shift)
+
+    def _position(self, share, shift):
+        if shift is not None:
+            return share / (shift - (shift - 1) * share)
         positions, shares = self._curve
         return _between(share, shares, positions)
 

@@ -56,6 +56,8 @@ class Ideogram4Pipeline(ComfyPipeline):
         from models.ideogram46 import ideogram46_sigmas
         return ideogram46_sigmas(sample['steps'], sample['width'], sample['height'], 0.0, 1.75, 0.5)[:-1].tolist()
 
+    turbo_comfyui_scheduler = 'Ideogram4Scheduler (mu 0, std 1.75, alpha 0.5)'
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.refuse_unsupported_checkpoint()

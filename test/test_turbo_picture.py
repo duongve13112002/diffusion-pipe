@@ -18,6 +18,7 @@ from utils.turbo.config import apply_turbo_config_defaults
 from utils.turbo.decoding import CHECKPOINTED, checkpoint_blocks, comfy_pixels, differentiable
 from utils.turbo.perceptual import Perceptual, crop_box, fitted
 from utils.turbo.picture_loss import PictureLoss, straight_clamp
+from utils.turbo.schedule import sample_for
 
 SUBMODULES = Path(__file__).parents[1] / 'submodules'
 
@@ -210,6 +211,8 @@ VAES = {
     'wan21-video': (wan21, (1, 4, 3, 4, 4)),
     'wan22-video': (wan22, (1, 4, 2, 4, 4)),
     'minimax-h3-video': (lambda: minimax('MiniMaxH3VideoVAE', encoder=False, tile_size=64, tile_overlap_min=32), (1, 24, 7, 6, 6)),
+    'minimax-h3-video-noncausal': (lambda: minimax('MiniMaxH3VideoVAE', encoder=False, noncausal_decoder=True, tile_size=64,
+                                                   tile_overlap_min=32), (1, 24, 9, 4, 4)),
     'minimax-h3-image': (lambda: minimax('MiniMaxH3ImageVAE'), (1, 24, 1, 4, 4)),
     'p-h3-image': (lambda: minimax('PH3ImageVAE'), (1, 24, 1, 4, 4)),
     'flux': (lambda: diffusers_kl(use_quant_conv=False, use_post_quant_conv=False, shift_factor=0.1), (1, 4, 6, 6)),
@@ -297,6 +300,8 @@ class Decoder(torch.nn.Module):
 
 
 class Model:
+    name = 'toy'
+
     def __init__(self):
         self.vae, self.sizes = Decoder(), []
 
@@ -384,6 +389,11 @@ def test_only_what_the_mask_shows_is_compared(networks):
     other = y.clone()
     other[..., 6:] += 1
     assert float(run_loss(loss, other, rest_of(x, clean, mask=mask))[0]) == float(value)
+    # Two pictures that are the same inside are the same.
+    a, b, c, d = rest_of(x, clean)[3].tolist()[:4]
+    right = c * clean + d * (x - a * clean) / b
+    right[..., 6:] += 1
+    assert float(run_loss(loss, right, rest_of(x, clean, mask=mask))[0]) < 1e-5 < float(run_loss(loss, right, rest_of(x, clean))[0])
 
 
 @pytest.mark.parametrize('counts', [0.0, 1.5, 4.0])
@@ -436,6 +446,36 @@ def test_a_decoder_that_adds_noise_adds_the_same_to_both(networks):
     loss, state = PictureLoss(table_of(networks), model, 'cpu'), torch.get_rng_state()
     value, _ = run_loss(loss, noise - clean, rest_of(0.4 * clean + 0.6 * noise, clean))
     assert float(value) == pytest.approx(0, abs=1e-5) and torch.equal(torch.get_rng_state(), state)
+
+
+def test_a_piece_starts_at_whole_patches_of_the_decoder(networks):
+    loss = PictureLoss(table_of(networks, decode_crop=32, decode_crops=40), Model(), 'cpu')
+    pieces = loss._pieces(torch.zeros(1, 4, 11, 9), sample_for({}, (72, 88, 1)), torch.Generator().manual_seed(0))
+    starts = {(region[-2].start, region[-1].start) for region, _ in pieces}
+    assert {a for a, _ in starts} == {0, 2, 4, 6} and {b for _, b in starts} == {0, 2, 4}
+    assert all(region[-2].stop - region[-2].start == region[-1].stop - region[-1].start == 4 for region, _ in pieces)
+
+
+def test_the_weight_of_a_clean_state_has_an_end(networks):
+    torch.manual_seed(0)
+    x, clean, y = (torch.randn(1, 4, 8, 6) for _ in range(3))
+    rest = rest_of(x, clean)
+    rest[3] = torch.tensor([0.99, 0.01, *rest[3][2:4], 0.01, 1.0], dtype=torch.float64)
+    plain, inverse = (float(run_loss(PictureLoss(table_of(networks, sigma_weight=weight), Model(), 'cpu'), y, rest)[0])
+                      for weight in ('none', 'inverse'))
+    assert inverse == pytest.approx(20 * plain, rel=1e-4)
+
+
+def test_what_has_no_effect_on_a_model_is_told(networks, capsys):
+    loss = PictureLoss(table_of(networks, decode_frames=5, decode_checkpoint=False), Model(), 'cpu')
+    run_loss(loss, torch.randn(1, 4, 8, 6), rest_of(torch.randn(1, 4, 8, 6), torch.randn(1, 4, 8, 6)))
+    assert 'decode_frames ignored' in capsys.readouterr().out
+
+    class Without(Model):
+        def turbo_vae(self, device):
+            return None
+    PictureLoss(table_of(networks, decode_checkpoint=False), Without(), 'cpu')
+    assert 'decode_checkpoint ignored' in capsys.readouterr().out
 
 
 def test_a_piece_of_a_video_is_decoded(networks):

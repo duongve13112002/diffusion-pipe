@@ -816,9 +816,29 @@ class CommonPipeline:
     turbo_head_unfold = 1
 
     def turbo_shift(self, sample):
-        """The shift a few-step ("turbo") model is sampled with when [turbo] names none: what ComfyUI samples the model with, so
-        that its LoRA needs no node of its own there."""
+        """The shift a few-step ("turbo") model is sampled with when [turbo] names none: for most models what ComfyUI samples them
+        with, so that the LoRA needs no node for it there."""
         return self.preview_settings(bool(sample.reference_images))['shift']
+
+    def turbo_comfyui_shift(self, sample):
+        """The shift with which ComfyUI's 'simple' scheduler makes the noise levels of this model as it loads it, None if none
+        does."""
+        return self.turbo_shift(sample)
+
+    # Whether the noise levels ComfyUI takes for it are shares of noise. Of the other models they are the noise beside a whole
+    # picture, and the greatest there is.
+    turbo_comfyui_share = True
+    turbo_comfyui_most = float('inf')
+
+    # ComfyUI's node for a model whose noise levels go by the picture's size. They are shares of noise.
+    turbo_comfyui_scheduler = None
+
+    def turbo_how(self, recipe):
+        """How a few-step model of a kind ComfyUI does not have is sampled, or None."""
+        return None
+
+    def turbo_saved(self, folder, recipe):
+        """Add what the model's own sampler reads to the folder of a saved few-step model."""
 
     def turbo_sigmas(self, sample):
         """The noise levels of the few steps, from pure noise down, without the final 0, as preview_quantile() takes them.

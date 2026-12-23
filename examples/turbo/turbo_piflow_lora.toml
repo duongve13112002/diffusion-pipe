@@ -9,8 +9,7 @@ dataset = 'examples/turbo/dataset.toml'
 epochs = 1000
 # 3000 to 9000 with policy = 'gmflow'.
 max_steps = 1000
-# Pictures of an optimizer step = micro_batch_size_per_gpu x gradient_accumulation_steps x GPUs: 16 here on one GPU. The noise
-# level is drawn for each micro batch, so raise the accumulation rather than the micro batch if you have one GPU.
+# Pictures of an optimizer step = micro_batch_size_per_gpu x gradient_accumulation_steps x GPUs: 16 here on one GPU.
 # Every picture trains all 4 steps of the sampler, one after another.
 micro_batch_size_per_gpu = 2
 gradient_accumulation_steps = 8

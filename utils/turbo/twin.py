@@ -165,13 +165,18 @@ class Twin:
     def fits(self, state):
         return [tuple(t.shape) for t in state['weights']] == [tuple(t.shape) for t in self.spare]
 
-    def load_state_dict(self, state, optimizer=True):
+    def load_state_dict(self, state, optimizer=True, groups=True):
+        """groups: with the settings of its parameter groups, not those the optimizer was built with."""
         for mine, saved in zip(self.spare, state['weights'], strict=True):
             mine.copy_(saved)
         if not optimizer:
             return
         with self._grouped():
+            mine = [{key: value for key, value in group.items() if key != 'params'} for group in self.optimizer.param_groups]
             self.optimizer.load_state_dict(state['optimizer'])
+            if not groups:
+                for group, own in zip(self.optimizer.param_groups, mine):
+                    group.update(own)
         for holder, name in ((self.guard, 'guard'), (self.scaler, 'scaler'), (self.scheduler, 'scheduler')):
             if state.get(name) is not None and hasattr(holder, 'load_state_dict'):
                 holder.load_state_dict(state[name])

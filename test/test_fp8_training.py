@@ -2230,6 +2230,17 @@ def test_teacher_key_must_be_a_boolean_and_is_ignored_without_a_teacher_table(ca
     common._warned.clear()
     fp8_training.apply_fp8_training_config_defaults({'model': {'type': 'flux'}, 'fp8_training': {'teacher': True}})
     assert 'teacher is ignored: this config has no [teacher] table' in capsys.readouterr().out
+    from utils.turbo.config import apply_turbo_config_defaults
+    for keys, said in (({}, ''), ({'adapter': {'type': 'lora'}}, 'its forwards run in the same number formats'),
+                       ({'adapter': {'type': 'lora'}, 'teacher': {'path': '/other'}}, ''),
+                       ({'turbo': {'method': 'pfm'}}, 'this config has no [teacher] table')):
+        distilled = {'model': {'type': 'flux', 'dtype': 'bfloat16'}, 'turbo': {}, 'fp8_training': {'teacher': True}, **keys}
+        apply_turbo_config_defaults(distilled)
+        capsys.readouterr()
+        common._warned.clear()
+        fp8_training.apply_fp8_training_config_defaults(distilled)
+        out = capsys.readouterr().out
+        assert ('teacher is ignored' in out) == bool(said) and said in out
     common._warned.clear()
     fp8_training.apply_fp8_training_config_defaults(
         {'model': {'type': 'flux'}, 'teacher': {}, 'fp8_training': {'teacher': True}})

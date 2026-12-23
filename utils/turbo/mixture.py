@@ -29,7 +29,7 @@ def install(model, table, existing=None):
     head = MixtureHead(original, table['components'], model.turbo_head_pixels, modulation,
                        model.turbo_head_pixels_first)
     head.spread(generator=generator(table['seed'], 'components'))
-    if existing and (file := (Path(existing) if Path(existing).is_dir() else Path(existing).parent) / FILE).is_file():
+    if existing and (file := beside(existing)).is_file():
         take_existing(head, file)
     head.to(original.weight.device)
     for p in original.parameters():
@@ -44,6 +44,12 @@ def install(model, table, existing=None):
         print(f'[turbo] the output layer {path} now gives {table["components"]} components for each pixel of the latents: '
               f'{count / 1e6:.1f} M weights that are trained along')
     return head
+
+
+def beside(existing):
+    """Where the output layer of the run that saved this adapter is, if it had one."""
+    folder = Path(existing)
+    return (folder if folder.is_dir() else folder.parent) / FILE
 
 
 def take_existing(head, file):
@@ -91,6 +97,8 @@ def policy_of(raw, x, level, unpack, components, fold):
 def check_groups(rows, run, head, fold):
     """Whether the channels of the output layer are for the pixels the model says, from a forward in the mode 'channels'."""
     channels = rows.predict(run, rows.noise('start'), rows.schedule.quantiles[0], 0)
+    if not torch.isfinite(channels).all():
+        raise FloatingPointError('the model gives NaN or inf before its first step')
     found = pixel_groups(unfolded(channels.abs().round().long() - 1, fold), head.width)
     if not torch.equal(found, head.groups.cpu()):
         raise ValueError(f"[turbo] policy = 'gmflow': {rows.model.name} lays its output out in another order than expected; use "
@@ -192,7 +200,7 @@ def sample_mixture(model, sample, run):
     return x
 
 
-def write_head(path, tensors, model, table, recipe):
+def write_head(path, tensors, model, table, recipe, curve):
     """The output layer as the ComfyUI node reads it."""
     import safetensors.torch
     settings = {
@@ -201,6 +209,6 @@ def write_head(path, tensors, model, table, recipe):
         'head_comfy': model.turbo_head_comfy or model.turbo_head, 'pixels': model.turbo_head_pixels,
         'pixels_first': model.turbo_head_pixels_first, 'fold': model.turbo_head_unfold}
     if settings['shift'] is None:
-        settings['curve'] = recipe.pop('curve')
+        settings['curve'] = curve
     safetensors.torch.save_file({key: value.contiguous() for key, value in tensors.items()}, path,
                                 metadata={'format': 'pt', 'turbo': json.dumps(settings)})

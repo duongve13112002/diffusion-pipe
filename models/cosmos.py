@@ -227,11 +227,14 @@ class CosmosPipeline(BasePipeline):
         high, low = 80 ** (1 / 7), 0.02 ** (1 / 7)
         return [(high + i / max(steps - 1, 1) * (low - high)) ** 7 for i in range(steps)]
 
+    turbo_comfyui_share = False
+
     def turbo_sigmas(self, sample):
-        # The noise levels of a flow model's four steps at a shift of 5, in the units of this one. The schedule above ends at a
-        # level without noise, a step of no use.
+        # The noise levels of a flow model's four steps at a shift of 5, in the units of this one, where a share of 80 / 81 is as
+        # much noise as there is. The schedule above ends at a level without noise, a step of no use.
         from utils.preview import flow_sigmas
-        return [min(s / (1 - s), 80.0) if s < 1 else 80.0 for s in flow_sigmas(sample['steps'], 5.0)]
+        shares = [s * 80 / 81 for s in flow_sigmas(sample['steps'], 5.0)]
+        return [s / (1 - s) for s in shares]
 
     def preview_quantile(self, sigma):
         # prepare_inputs draws log(sigma) from a normal distribution.

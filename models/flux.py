@@ -157,11 +157,26 @@ class FluxPipeline(BasePipeline):
     turbo_head = ('proj_out', 'norm_out.linear')
     turbo_head_comfy = ('final_layer.linear', 'final_layer.adaLN_modulation.1')
     preview_defaults = {'cfg': 1.0, 'guidance': 3.5, 'shift': 3.16}
-    preview_unused = ()
+
+    @property
+    def _is_schnell(self):
+        return not hasattr(self.transformer.time_text_embed, 'guidance_embedder')
+
+    @property
+    def _reads_guidance(self):
+        return not self._is_schnell and not self.model_config.get('bypass_guidance_embedding', False)
+
+    @property
+    def preview_unused(self):
+        return () if self._reads_guidance else ('guidance',)
+
+    def preview_settings(self, edits):
+        # A model that is trained without its guidance embedding is guided as other models are.
+        return {**super().preview_settings(edits), **({} if self._reads_guidance or self._is_schnell else {'cfg': 3.5})}
 
     def turbo_shift(self, sample):
         # schnell is sampled without a shift.
-        return super().turbo_shift(sample) if hasattr(self.transformer.time_text_embed, 'guidance_embedder') else 1.0
+        return 1.0 if self._is_schnell else super().turbo_shift(sample)
     merge_adapter_is_a_file = True
     vae_config_keys = ('diffusers_path',)
     vae_latent_keys = ('latents', 'control_latents')

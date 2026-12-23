@@ -527,7 +527,8 @@ Ignored with a warning: `[teacher]`, `[model.stream_loss]`, `gradient_accumulati
 `[optimizer] gradient_release`, adapter dropout, masks, the settings of the ordinary loss (Huber, weighting by noise level,
 `repa_weight`, ...), and `[model]` settings about noise levels (an image is trained at the levels it was made at).
 
-Iris Turbo (`[turbo]`) distils with a trainer of its own: train Iris-3B with `[rl]` first, then make the Turbo from it.
+For a few-step model train with `[rl]` first and distil what comes out with `[turbo]` ([turbo.md](turbo.md)), for any model. An Iris-3B
+config whose `[turbo]` has no `method` uses the Iris Turbo trainer ([iris_turbo.md](iris_turbo.md)).
 
 ## Example configs
 

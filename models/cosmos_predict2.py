@@ -374,7 +374,16 @@ class CosmosPredict2Pipeline(BasePipeline):
 
     def turbo_shift(self, sample):
         # Anima and its refiner have a shift of 3.
-        return 5.0 if self.model_config.get('type') == 'cosmos_predict2' else 3.0
+        return 5.0 if self.turbo_comfyui_share is False else 3.0
+
+    @property
+    def turbo_comfyui_share(self):
+        return self.model_config.get('type') != 'cosmos_predict2'
+
+    turbo_comfyui_most = 80.0
+
+    def turbo_comfyui_shift(self, sample):
+        return self.turbo_shift(sample) if self.turbo_comfyui_share else None
 
     def __init__(self, config):
         self.config = config

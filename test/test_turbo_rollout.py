@@ -150,8 +150,13 @@ def test_dmd_moves_the_picture_by_the_two_scores_and_the_guidance(tmp_path, norm
     run = run_of(tmp_path, 'dmd', pipe, normalize=normalize, sampler=sampler, steps=3)
     net, launch = pipe.net, copy_of(pipe.net)
     step(run)
+    assert any(not torch.equal(value, launch[key]) for key, value in copy_of(net).items())
+    seen = {assert_dmd_step(run, net, launch, normalize, sampler) for _ in range(3)}
+    assert seen == {0, 1, 2}
+
+
+def assert_dmd_step(run, net, launch, normalize, sampler):
     student = copy_of(net)
-    assert any(not torch.equal(student[key], launch[key]) for key in launch)
     items, loss, found, _ = step(run)
     with run.twin.in_place():
         fake = copy_of(net)
@@ -192,6 +197,7 @@ def test_dmd_moves_the_picture_by_the_two_scores_and_the_guidance(tmp_path, norm
         expected = gradients_of(net, total)
     assert loss == pytest.approx(value, rel=1e-3)
     assert_same_gradients(found, expected)
+    return items[0].rows.step
 
 
 def test_dmd_with_one_level_for_both_parts(tmp_path):
@@ -201,7 +207,8 @@ def test_dmd_with_one_level_for_both_parts(tmp_path):
     rows = items[0].rows
     run._one = lambda features, *command: asked.append(float(features[1][0])) or rows.denoiser.pack(torch.zeros(rows.shape))
     run._ask_teacher(rows)
-    assert len(set(asked)) == 1 and asked[0] == pytest.approx(rows.match_share)
+    # One question with the caption and one without.
+    assert len(asked) == 2 and len(set(asked)) == 1 and asked[0] == pytest.approx(rows.match_share)
 
 
 def test_the_auxiliary_network_learns_the_pictures_of_the_few_step_model(tmp_path, monkeypatch):
@@ -228,11 +235,12 @@ def test_the_auxiliary_network_learns_the_pictures_of_the_few_step_model(tmp_pat
         return loss
     monkeypatch.setattr(run.engine, 'train_batch', train_batch)
     items = run.next_step()
-    # A warm-up of at least 3 steps, two for each round, and the two of this step.
-    assert len(run.engine.losses) == 6 and run.warmed == 4
+    # A warm-up of 3 steps and the two of this step, for which the dataset starts again.
+    assert len(run.engine.losses) == 5 and run.warmed == 3 and run.count == 6 + run.plan.pulled
+    assert run.loader.given == run.plan.pulled and run.loader.calls.count('go_back') == 1
     assert all(torch.equal(p, launch[key]) for key, p in net.state_dict().items())
     levels = [item.quantile for _, item in seen]
-    assert len(set(levels)) == len(levels) == 12
+    assert len(set(levels)) == len(levels) == 10
     for rows, item in seen:
         s = item.quantile
         torch.testing.assert_close(item.x, (1 - s) * rows.x0 + s * rows.noise('fake'), atol=1e-5, rtol=1e-4)
@@ -271,25 +279,25 @@ def test_the_auxiliary_network_sees_the_sampling_step_the_model_is_trained_on(tm
     assert picked[0] == picked[1]
 
 
-class Picture:
-    def __init__(self, std, step=0):
-        self.x0, self.step = torch.randn(1000, generator=torch.Generator().manual_seed(0)) * std, step
-
-
 @pytest.mark.parametrize('end', [1.5, 0.6])
 def test_pictures_that_spread_more_and_more_or_less_and_less_are_told_once(tmp_path, capsys, end):
     run = run_of(tmp_path, 'dmd')
+
+    def updates(spread, count, step=0):
+        for _ in range(count):
+            run._watch_spread(step, spread)
+        return capsys.readouterr().out.count('running away')
+    assert updates(1.0, ALARM_AFTER) == 0
+    # One odd batch is no alarm, nor is another step, which has its own usual spread.
+    assert updates(4.0, 1) + updates(0.98, ALARM_AFTER) + updates(end, 2 * ALARM_AFTER, step=1) == 0
     for _ in range(ALARM_AFTER):
-        run._watch([Picture(1.0)])
-    run._watch([Picture(1.2)])
-    run._watch([Picture(0.8)])
-    # Another step has its own usual spread.
-    run._watch([Picture(end, step=1)])
-    assert 'running away' not in capsys.readouterr().out
-    run._watch([Picture(end)])
-    run._watch([Picture(end)])
+        run._watch_spread(0, end)
     out = capsys.readouterr().out
     assert out.count('running away') == 1 and 'images of step 1 ' in out
+    assert updates(end, 3 * ALARM_AFTER) == 0
+    # It gets worse, and after it was well again it goes wrong a second time.
+    assert updates(end ** 2, ALARM_AFTER) == 1
+    assert updates(1.0, 2 * ALARM_AFTER) == 0 and updates(end, ALARM_AFTER) == 1
 
 
 def test_the_log_shows_the_pictures_of_each_step(tmp_path):
@@ -489,6 +497,9 @@ def test_the_mixture_is_trained_toward_the_teacher_along_its_own_way(tmp_path):
                     plain, empty = (ask(net, z, way[0], words, weights=launch) for words in (text, torch.zeros_like(text)))
                 torch.testing.assert_close(target, empty + 3.0 * (plain - empty), atol=1e-4, rtol=1e-3)
                 assert way[0] <= item.quantile + 1e-6 and way[-1] >= -1e-9 and len(way) == 4
+                # Three of the 32 parts the way from noise to picture is divided into.
+                start, stop = (share / (SHIFT - (SHIFT - 1) * share) for share in (way[0], way[-1]))
+                assert start - stop == pytest.approx(3 / 32, abs=1e-5)
                 ahead = policy.follow(z, way)
                 total = total + lengths[-1] * F.mse_loss((z - ahead) / (way[0] - way[-1]), target) / 2 / len(items)
         head.mode = 'mixture'
@@ -589,7 +600,7 @@ def test_a_resumed_run_goes_on_to_the_very_same_weights(tmp_path, method):
     pipe.net.load_state_dict(weights)
     again.engine.optimizer.load_state_dict(optimizer)
     again.start(again.loader, tmp_path, resumed_from=folder)
-    again.loader.given = again.count
+    again.loader.given = half.loader.given
     assert again.updates == 2 and again.count == half.count
     torch.testing.assert_close([step(again)[1] for _ in range(2)], lines[2:], **close)
     torch.testing.assert_close(list(pipe.net.parameters()), list(whole.net.parameters()), **close)
@@ -692,12 +703,276 @@ def test_nan_from_the_model_says_where(tmp_path):
         run.next_step()
 
 
+@pytest.mark.parametrize('method', METHODS)
+def test_a_step_with_nan_is_left_to_the_step_guard(tmp_path, method):
+    pipe = Toy()
+    run = method_run(tmp_path, method, pipe=pipe)
+    step(run)
+    run.skips_nan = True
+    draw, before = run._as_rows, dict(run.spread)
+    # In one of the micro batches the model trains on.
+    broken = run.count + run.plan.pulled - 1
+
+    def poisoned(item, number):
+        rows = draw(item, number)
+        if number == broken:
+            rows.noise = lambda kind, *key: float('nan') * type(rows).noise(rows, kind, *key)
+        return rows
+    run._as_rows = poisoned
+    batches = list(run.next_step())
+    losses = [float(run.loss_fn(run.net(features), label).detach()) for features, label in batches]
+    assert any(loss != loss for loss in losses) and any(loss == loss for loss in losses)
+    run.after_step()
+    assert {key: len(value) for key, value in run.spread.items()} == {key: len(value) for key, value in before.items()}
+
+
+def test_steps_of_the_auxiliary_network_that_are_left_out_are_counted(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr('utils.turbo.run.is_main_process', lambda: True)
+    run = run_of(tmp_path, 'dmd', fake_warmup=0, fake_updates=2)
+    guard = types.SimpleNamespace(step_skipped=True, check_patience=lambda: None)
+    run.twin.other['nonfinite_guard'] = guard
+    assert step(run)[3]['turbo/fake_skipped'] == 2
+    guard.step_skipped = False
+    assert step(run)[3]['turbo/fake_skipped'] == 2
+    assert capsys.readouterr().out.count('a step of the auxiliary network was skipped') == 2
+
+
+def test_new_optimizer_settings_keep_the_state_of_the_auxiliary_network(tmp_path):
+    run = method_run(tmp_path, 'dmd')
+    step(run)
+    run.save(tmp_path / 'checkpoint')
+    states = [value['exp_avg'].clone() for value in run.twin.optimizer.state.values()]
+    for new_params, decay in ((False, 0), (True, 0.3)):
+        other = method_run(tmp_path, 'dmd')
+        for group in other.twin.optimizer.param_groups:
+            group['weight_decay'] = 0.3
+        other._load(tmp_path / 'checkpoint', False, new_params)
+        assert {group['weight_decay'] for group in other.twin.optimizer.param_groups} == {decay}
+        torch.testing.assert_close([value['exp_avg'] for value in other.twin.optimizer.state.values()], states, atol=0, rtol=0)
+
+
+def test_the_noise_levels_of_pfm_are_spread_over_a_step(tmp_path):
+    run = run_of(tmp_path, 'pfm', caption_dropout=0.0, cfg_baking=1.0, seed=3)
+    run.plan.accumulation = 8
+    items = run._pfm(run._rows([batch(n) for n in range(8)]))
+    places = [item.rows.schedule.position(item.quantile) for item in items]
+    assert sorted(int(place * 8) for place in places) == list(range(8)) and places != sorted(places)
+
+
+def test_a_policy_is_asked_within_its_step(tmp_path):
+    run, _ = mixed_run(tmp_path, policy_substeps=4, steps=4)
+    step(run)
+    for item in run.given_items:
+        schedule = item.rows.schedule
+        positions = mixture.positions_of(schedule)
+        i = schedule.quantiles.index(item.quantile)
+        found = [schedule.position(float(share)) for share in item.label[3].flatten()]
+        assert max(found) <= positions[i] + 1e-6 and min(found) >= positions[i + 1] - 1e-6
+
+
+def test_the_teacher_is_told_which_step_it_is_asked_for(tmp_path):
+    class Embedded(Toy):
+        preview_defaults = {'cfg': 1.0, 'shift': SHIFT, 'guidance': 4.0}
+        preview_unused = ()
+    run = run_of(tmp_path, 'piflow', Embedded(guidance=1.0), repulsion=0.4)
+    rows, asked = step(run)[0][0].rows, []
+    rows.predict = lambda run, x, quantile, step, *args, **kwargs: asked.append(step) or torch.zeros_like(x)
+    for number, share in enumerate(rows.schedule.shares):
+        quantile, level = rows.schedule.at(rows.denoiser, share * 0.9)
+        run._teacher_velocity(rows, rows.noise('start'), quantile, level, number)
+        assert asked and set(asked) == {number}
+        asked.clear()
+
+
+def scheduler_of(optimizer, warmup):
+    from torch.optim.lr_scheduler import ConstantLR, LinearLR, SequentialLR
+    parts = LinearLR(optimizer, 0.1, total_iters=warmup), ConstantLR(optimizer, 0.5, total_iters=100)
+    return SequentialLR(optimizer, list(parts), [warmup])
+
+
+def test_the_auxiliary_network_does_not_take_part_in_the_warm_up_of_the_learning_rate(tmp_path):
+    run = run_of(tmp_path, 'dmd', fake_lr_ratio=2.0, lr=1e-3)
+    run.engine.lr_scheduler = scheduler = scheduler_of(run.engine.optimizer, 4)
+    # Whatever the number of the update is: with --reset_optimizer the warm-up comes again.
+    run.updates = 50
+    rates = []
+    for _ in range(6):
+        rates += run._fake_rates()
+        run.engine.optimizer.step()
+        scheduler.step()
+    assert rates == pytest.approx([2e-3] * 4 + [1e-3] * 2)
+
+
+def test_the_average_of_the_weights_is_read_before_the_auxiliary_network_takes_their_place(tmp_path):
+    run, waited = run_of(tmp_path, 'dmd'), []
+    run.ema = types.SimpleNamespace(wait=lambda: waited.append(run.twin.active))
+    step(run)
+    assert waited and not any(waited)
+
+
+def test_the_auxiliary_network_of_another_split_starts_again(tmp_path, capsys):
+    run = method_run(tmp_path, 'dmd')
+    step(run)
+    run.save(tmp_path / 'checkpoint')
+
+    def resumed(**layout):
+        path = tmp_path / 'checkpoint/turbo_fake_stage_00.pt'
+        state = torch.load(path, weights_only=False)
+        torch.save({**state, 'layout': {**state['layout'], **layout}}, path)
+        other = method_run(tmp_path, 'dmd')
+        other._load(tmp_path / 'checkpoint', False)
+        return other, [torch.equal(a, b) for a, b in zip(other.twin.spare, run.twin.spare)]
+    other, same = resumed()
+    assert all(same) and other.warmed == run.warmed == 2
+    assert 'no auxiliary network that fits' not in capsys.readouterr().out
+    other, same = resumed(stages=2)
+    assert not any(same) and other.warmed == 0 and not other.fake_done
+    assert 'no auxiliary network that fits' in capsys.readouterr().out
+
+
+def test_the_teacher_of_a_run_that_goes_on_from_other_weights_is_kept(tmp_path):
+    """From a checkpoint without [turbo] the teacher is what it holds, and a resume finds it again."""
+    pipe = Toy(Net(seed=5))
+    (tmp_path / 'plain').mkdir()
+    run = run_of(tmp_path, 'piflow', pipe, resumed_from=tmp_path / 'plain')
+    start = copy_of(pipe.net)
+    step(run)
+    run.save(tmp_path / 'checkpoint')
+    again = run_of(tmp_path, 'piflow')
+    assert not torch.equal(again.launch.shadow['into.weight'], start['into.weight'])
+    again._load(tmp_path / 'checkpoint', False)
+    assert again.launch.shadow and all(torch.equal(value, start[key]) for key, value in again.launch.shadow.items())
+    # Of a run whose teacher is the model of the config nothing has to be kept.
+    plain = run_of(tmp_path, 'piflow')
+    plain.save(tmp_path / 'other')
+    assert torch.load(tmp_path / 'other/turbo_stage_00.pt', weights_only=True)['launch'] == {}
+
+
+def test_a_checkpoint_with_another_output_layer_is_refused_before_it_is_loaded(tmp_path):
+    mixed, _ = mixed_run(tmp_path)
+    mixed.save(tmp_path / 'mixed')
+    stock = run_of(tmp_path, 'piflow')
+    stock.save(tmp_path / 'stock')
+    mixed.check_checkpoint(tmp_path / 'mixed', False)
+    stock.check_checkpoint(tmp_path / 'stock', False)
+    for run, folder in ((stock, 'mixed'), (mixed, 'stock')):
+        with pytest.raises(ValueError, match='another output layer.*--reset_optimizer'):
+            run.check_checkpoint(tmp_path / folder, False)
+        run.check_checkpoint(tmp_path / folder, True)
+        # Of an ordinary run.
+        run.check_checkpoint(tmp_path / 'none', False)
+    more, _ = mixed_run(tmp_path, components=4)
+    with pytest.raises(ValueError, match='3 components for each pixel and this run 4'):
+        more.check_checkpoint(tmp_path / 'mixed', True)
+
+
+def test_a_mixture_a_model_cannot_have_is_no_reason_to_refuse_its_own_checkpoint(tmp_path):
+    class Whole(Toy):
+        turbo_head = None
+    run, _ = mixed_run(tmp_path, Whole())
+    assert run.head is None and run._recipe()['policy'] == 'stock'
+    run.save(tmp_path / 'checkpoint')
+    run.check_checkpoint(tmp_path / 'checkpoint', False)
+
+
+def test_the_output_layer_beside_an_adapter_is_named(tmp_path, capsys):
+    adapter = tmp_path / 'step1'
+    adapter.mkdir()
+    config = {**configured('piflow'), 'adapter': {'type': 'lora', 'init_from_existing': str(adapter)}}
+
+    def start(config):
+        pipe = Toy()
+        made(tmp_path, pipe, pipe.net, batch, None, layers=[pipe.net], rows=ROWS, config=config)
+        return capsys.readouterr().out
+    assert 'ignored' not in start(config)
+    run, _ = mixed_run(tmp_path)
+    safetensors.torch.save_file({key: value.detach().contiguous() for key, value in run.head.tensors().items()}, adapter / mixture.FILE)
+    assert f'{mixture.FILE} ignored' in start(config)
+    config = {**configured('piflow', policy='gmflow', components=3), 'adapter': config['adapter']}
+    out = start(config)
+    assert 'goes on from' in out and 'Name the model the first run learned from in [teacher]' in out
+
+
+def test_the_loss_of_a_step_with_and_without_reference_images_is_logged_apart(tmp_path):
+    run = run_of(tmp_path, 'dmd', make=lambda n: batch(n, edits=n in (2, 3, 7)), fake_warmup=0)
+    kinds = []
+    for both in (False, True, True):
+        run.both_kinds = both
+        step(run)
+        # Of the four micro batches of a step the last two train the model.
+        kinds.append(run.loader.kind)
+    assert run.plan.pulled == 4 and kinds == [None, None, 'no_reference']
+    run.loader.given = 0
+    step(run)
+    assert run.loader.kind == 'reference'
+
+
+def test_what_an_embedded_guidance_is_in_each_forward(tmp_path):
+    class Embedded(Toy):
+        preview_defaults = {'cfg': 1.0, 'shift': SHIFT, 'guidance': 4.0}
+        preview_unused = ()
+    run = run_of(tmp_path, 'dmd', Embedded(guidance=1.0), fake_warmup=0)
+    asked, forward = [], run._one
+    run._one = lambda features, *command: asked.append(float(features[3][0])) or forward(features, *command)
+    items = step(run)[0]
+    # The sampler's own forwards have it, and so has the teacher's guided prediction; no other.
+    rows = items[0].rows
+    asked.clear()
+    run._ask_fake(rows)
+    assert asked == [1.0] and run._fake_item(rows).guidance == 1.0
+    asked.clear()
+    run._ask_teacher(rows)
+    assert asked == [1.0, 1.0, 4.0] and float(rows.pull.abs().max()) > 0
+
+
+def test_a_guidance_nothing_reads_is_told(tmp_path, capsys):
+    run_of(tmp_path, 'dmd', cfg=1.0)
+    assert 'no guidance to build into the few-step model' in capsys.readouterr().out
+
+
+def test_a_teacher_is_guided_by_how_far_the_sampler_is(tmp_path):
+    seen = []
+
+    class Watched(Toy):
+        def preview_guidance(self, predict, position, count, sample):
+            seen.append(position)
+            return super().preview_guidance(predict, position, count, sample)
+    run = run_of(tmp_path, 'dmd', Watched(), schedule='shared', noise_shift=5.0, fake_warmup=0)
+    rows = step(run)[0][-1].rows
+    # 0 at pure noise, whatever shift the levels are drawn with.
+    share = rows.match_share
+    assert seen[-1] == pytest.approx(1 - share / (SHIFT - (SHIFT - 1) * share))
+
+
+def test_the_step_a_noise_level_belongs_to(tmp_path):
+    run = run_of(tmp_path, 'dmd', steps=4, fake_warmup=0)
+    schedule = step(run)[0][0].rows.schedule
+    shares = shares_of(run)
+    assert [schedule.step_of(s + small) for s in shares for small in (-1e-5, 1e-5)] == [0, 0, 1, 1, 2, 2, 3, 3]
+    assert schedule.step_of(shares[1] + 0.01) == 0 and schedule.step_of(0.01) == 3
+
+
+def test_the_loss_scale_is_that_of_the_network_which_is_trained(tmp_path):
+    run = run_of(tmp_path, 'dmd')
+    items = run.next_step()
+    features, label = next(iter(items))
+    y = run.net(features)
+    plain = float(run.loss_fn(y, label))
+    mine, other = (types.SimpleNamespace(scale_loss=lambda loss, factor=factor: factor * loss) for factor in (8, 32))
+    run.model.loss_scaler = run.engine.loss_scaler = mine
+    run.twin.other['loss_scaler'] = other
+    assert float(run.loss_fn(y, label)) == pytest.approx(8 * plain)
+    with run.twin.in_place():
+        assert run.model.loss_scaler is other and float(run.loss_fn(y, label)) == pytest.approx(32 * plain)
+    assert run.model.loss_scaler is mine
+
+
 # Saved models
 
 
 @pytest.mark.parametrize('method', METHODS)
 def test_a_saved_model_says_how_it_is_sampled(tmp_path, method):
-    run = method_run(tmp_path, method, steps=4)
+    run = method_run(tmp_path, method, steps=4, adapter=True)
     step(run)
     state = {p.original_name: p.detach().clone() for p in run.net.parameters()}
     names = {name for name in state if not name.startswith('turbo_head.')}

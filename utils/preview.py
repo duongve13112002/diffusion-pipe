@@ -430,9 +430,11 @@ def _unload_comfy(model):
 
 
 def _drop_unused(model, sample):
-    if unused := [key for key in model.preview_unused if key in sample.named]:
+    # A few-step model has steps, whatever the schedule of the model it comes from.
+    keys = [key for key in model.preview_unused if key != 'steps' or not sample.settings.get('turbo')]
+    if unused := [key for key in keys if key in sample.named]:
         warn_ignored(f'[preview] {", ".join(unused)} ignored: {model.name} has no use for it.')
-    for key in model.preview_unused:
+    for key in keys:
         sample.settings.pop(key, None)
 
 

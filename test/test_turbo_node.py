@@ -389,7 +389,7 @@ def test_the_node_makes_what_the_previews_of_the_training_make(build, temperatur
     numbers = schedule.numbers()
     path = tmp_path / 'turbo_head.safetensors'
     mixture.write_head(path, {key: p.detach() for key, p in head.tensors().items()}, pipe, table,
-                       {'steps': 3, 'shift': schedule.shift, 'model': 'tiny', 'sigmas': numbers['shares'], 'curve': numbers['curve']})
+                       {'steps': 3, 'shift': schedule.shift, 'model': 'tiny', 'sigmas': numbers['shares']}, numbers['curve'])
     monkeypatch.setattr(nodes.folder_paths, 'get_full_path_or_raise', lambda folder, name: str(path), raising=False)
     model = patcher(network, kind, conditions, **getattr(comfy.supported_models, supported).sampling_settings)
     patched, sampler, sigmas = nodes.TurboGMFlow().load(model, path.name, 0, 0.0, -1.0)

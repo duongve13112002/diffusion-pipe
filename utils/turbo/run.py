@@ -11,6 +11,8 @@ import collections
 import contextlib
 import dataclasses
 import json
+import math
+import statistics
 from pathlib import Path
 
 import torch
@@ -28,7 +30,7 @@ from utils.turbo.export import add_metadata
 from utils.turbo.losses import linear_label, mse_label
 from utils.turbo.picture_loss import PictureLoss, picture_label
 from utils.turbo.rows import Rows
-from utils.turbo.schedule import FIRST, LAST, Schedule, sample_for, shift_of
+from utils.turbo.schedule import FIRST, LAST, Schedule, curve_of, long_schedule, sample_for, shift_of
 
 # A generator whose images spread this much more, or less, than at first is running away.
 ALARM = 1.3
@@ -96,13 +98,16 @@ class TurboRun(Rollouts):
         # The output layer of policy = 'gmflow'.
         self.head = mixture.install(model, table, (config.get('adapter') or {}).get('init_from_existing')) \
             if uses_mixture(model, table) else None
+        if self.head is None and 'policy' in table:
+            table['policy'] = 'stock'
         self.head_checked = False
         self.embedded_guidance = 'guidance' in self.settings[False]
         self.schedules = {}
         # Schedule.numbers() of the first one: what a saved model's recipe needs where the model has no shift.
         self.measured = None
         accumulation = config.get('gradient_accumulation_steps', 1)
-        low, high = model.rl_trained_levels()
+        # The model's own answer is another one while it samples.
+        self.trained = low, high = model.rl_trained_levels()
         self.partial = low > 0 or high < 1
         steps = self._steps_in_range()
         self.segments = len(steps)
@@ -117,8 +122,10 @@ class TurboRun(Rollouts):
         self.twin_optimizer = None
         # Updates of the auxiliary network before the first of the model, and whether it had those of the coming step.
         self.warmed, self.fake_done = 0, False
-        # The spread of each sampling step's images in its first updates.
-        self.spread = {}
+        # Its steps that were left out for a NaN or inf, since the process started.
+        self.fake_skipped = 0
+        # The spread of each sampling step's images in its first updates, in its last ones, and where it was warned about last.
+        self.spread, self.spread_now, self.warned_at = {}, {}, {}
         # x0_spread of pfm's last updates.
         self.recent = collections.deque(maxlen=SPREAD_UPDATES)
         self.alarmed = False
@@ -129,7 +136,7 @@ class TurboRun(Rollouts):
         for a picture of a usual size; each size has its own schedule."""
         if not self.partial:
             return list(range(self.table['steps']))
-        low, high = self.model.rl_trained_levels()
+        low, high = self.trained
         sample = sample_for(self.settings[False], (1024, 1024, 1))
         shift_of(self.model, sample)
         quantiles = [self.model.preview_quantile(s) for s in (self.table['sigmas'] or self.model.turbo_sigmas(sample))]
@@ -141,6 +148,14 @@ class TurboRun(Rollouts):
 
     def _warn(self, steps):
         table, model = self.table, self.model
+        existing = (self.config.get('adapter') or {}).get('init_from_existing')
+        if existing and self.head is None and mixture.beside(existing).is_file():
+            warn_ignored(f"[turbo] {mixture.beside(existing)} ignored: [adapter] init_from_existing is of a run with policy = 'gmflow', "
+                         "whose output layer this run does not have. Its adapter alone was not trained to be used without it.")
+        if existing and self.head is not None and self.teacher is None and mixture.beside(existing).is_file():
+            warn_ignored('[turbo] the teacher is the model with the adapter of init_from_existing and its original output layer, which '
+                         'were not trained together. Name the model the first run learned from in [teacher] '
+                         '(path, merge_adapters).')
         own = model.preview_settings(False)
         images = self.plan.images_per_step
         if images < FEW_IMAGES[self.method] and is_main_process():
@@ -151,21 +166,27 @@ class TurboRun(Rollouts):
             print(f'WARNING: [turbo] {model.name} is made for {own["steps"]} steps without guidance already: there is little to '
                   'win here.', flush=True)
         if self.partial and is_main_process():
-            low, high = model.rl_trained_levels()
+            low, high = self.trained
             print(f'WARNING: [turbo] this run trains the noise levels {low} to {high} only ([model] min_t, max_t): step(s) '
                   f'{", ".join(str(i + 1) for i in steps)} of {table["steps"]}. The other steps need the other model, distilled '
                   'by a run of its own with the same [turbo] table.', flush=True)
         self.scales = {edits: cfg_scale(table, model, edits) for edits in (False, True)} if self.method != 'pfm' else {}
         for edits, scale in self.scales.items():
             model.rl_check(sample_for({**self.settings[edits], 'cfg': scale}, (1024, 1024, 1)))
-        if self.method == 'dmd' and not self.embedded_guidance and all(scale == 1 for scale in self.scales.values()):
-            warn_ignored(f'[turbo] cfg = 1: {model.name} has no guidance to build into the few-step model, so only the matching '
-                         'of the distributions is left, which alone tends to give grey pictures. Set cfg if it can be guided.')
+        if self.method == 'dmd' and not self._guides:
+            warn_ignored(f'[turbo] {"guidance and cfg are" if self.embedded_guidance else "cfg is"} 1 for {model.name}: there is no '
+                         'guidance to build into the few-step model, so only the matching of the distributions is left, which '
+                         'alone tends to give grey pictures. Set cfg if the model can be guided.')
         if self.method == 'pfm' and not self._bakes and table['caption_dropout'] != METHOD_DEFAULTS['pfm']['caption_dropout']:
             warn_ignored('[turbo] caption_dropout ignored: without cfg_baking no prediction without a caption is asked for.')
         if self.method == 'piflow' and table['repulsion'] and not self.embedded_guidance:
             warn_ignored(f'[turbo] repulsion ignored: {model.name} is guided by cfg, and a higher cfg is the same thing.')
             table['repulsion'] = 0.0
+
+    @property
+    def _guides(self):
+        return any(scale != 1 for scale in self.scales.values()) or \
+            (self.embedded_guidance and any(settings['guidance'] != 1 for settings in self.settings.values()))
 
     @property
     def needs_twin(self):
@@ -218,16 +239,19 @@ class TurboRun(Rollouts):
                          by_content=self.block_swap)
         self.twin_optimizer = None
 
-    def start(self, loader, run_dir, ema=None, resumed_from=None, weights_only=False):
+    def start(self, loader, run_dir, ema=None, resumed_from=None, weights_only=False, new_params=False):
         """Before the first step, after a checkpoint is loaded. resumed_from: its folder. weights_only: without the state of
-        the optimizers."""
+        the optimizers. new_params: with it, but with the settings the config has now (--reset_optimizer_params)."""
         self.loader = loader
+        self.both_kinds = getattr(getattr(loader, 'dataset', None), 'has_both_kinds', lambda: False)()
         self.run_dir = Path(run_dir)
         self.ema = ema
+        # An optimizer step with a NaN in its gradient is left out: by the step guard, and by DeepSpeed itself with [zero].
+        self.skips_nan = self.zero_engine or getattr(self.engine, 'nonfinite_guard', None) is not None
         self.optimizer = self.engine.optimizer.optimizer if self.zero_engine and self.twin is not None else \
             self.engine.optimizer
         if resumed_from is not None:
-            self._load(Path(resumed_from), weights_only)
+            self._load(Path(resumed_from), weights_only, new_params)
         self._describe()
 
     def _describe(self):
@@ -272,14 +296,19 @@ class TurboRun(Rollouts):
             self.schedules[key] = schedule = Schedule(self.model, sample, self.model.rl_denoiser(batches),
                                                       self.table.get('noise_shift'))
             self.measured = self.measured or schedule.numbers()
-        return Rows(self.model, item, self.schedules[key], settings, number, self.table['seed'])
+            if self.table['sigmas'] and any(abs(a - b) > 0.01 for a, b in zip(schedule.shares, self.table['sigmas'])):
+                warn_ignored(f'[turbo] sigmas: {self.model.name} is not trained at all of these noise levels. The nearest are used: '
+                             f'{[round(float(s), 4) for s in schedule.shares]}.')
+        rows = Rows(self.model, item, self.schedules[key], settings, number, self.table['seed'])
+        rows.lets_nan_pass = self.skips_nan
+        return rows
 
     def _span(self, rows):
         """(the steps this run trains, the lowest and the highest position of its noise levels)."""
         schedule = rows.schedule
         if not self.partial:
             return list(range(len(schedule))), 0.0, 1.0
-        low, high = self.model.rl_trained_levels()
+        low, high = self.trained
         steps = [i for i, q in enumerate(schedule.quantiles) if low - 1e-6 <= q <= high + 1e-6]
         if len(steps) != self.segments:
             raise ValueError(f'[turbo] at {rows.size[0]}x{rows.size[1]} {len(steps)} of the steps lie in the trained noise levels '
@@ -338,6 +367,7 @@ class TurboRun(Rollouts):
         self.loader.mark()
         raw = self._pull(self.plan.pulled)
         self.loader.hold()
+        self.loader.kind = self._kind(raw)
         items = {'pfm': self._pfm, 'dmd': self._dmd, 'piflow': self._piflow}[self.method](self._rows(raw))
         # Nothing can give the step up any more.
         self.count += self.plan.pulled
@@ -347,6 +377,13 @@ class TurboRun(Rollouts):
             # Until after_step().
             self.head.mode = 'mixture'
         return self._hand_out([(item,) for item in items], self.plan.accumulation)
+
+    def _kind(self, raw):
+        """In a run with and without reference images, what this step trains the model on (see LossAverage.add); None if both."""
+        if raw is None or not self.both_kinds:
+            return None
+        kinds = {'reference' if item['edits'] else 'no_reference' for item in raw[-self.plan.gradient_accumulation:]}
+        return kinds.pop() if len(kinds) == 1 else None
 
     def _pfm(self, batches):
         """One step from a noised picture of the dataset, whose result the loss decodes and compares with it."""
@@ -367,10 +404,11 @@ class TurboRun(Rollouts):
             def ask():
                 if self.together and drawn:
                     # Another GPU may ask while this one has nothing to ask, and needs its forward for the weights.
-                    rows, x, _, quantile, *_ = drawn[0]
-                    self._last = rows.features(x, quantile, conditioning='uncond'), 'uncond', 0, False
-                return [None if scale == 1 else rows.predict(self._one, x, quantile, 0, 'uncond', 'uncond')
-                        for rows, x, _, quantile, _, scale, _ in drawn]
+                    rows, x, _, quantile, level, *_ = drawn[0]
+                    self._last = rows.features(x, quantile, conditioning='uncond'), 'uncond', rows.schedule.step_of(level.s), False
+                return [None if scale == 1 else
+                        rows.predict(self._one, x, quantile, rows.schedule.step_of(level.s), 'uncond', 'uncond')
+                        for rows, x, _, quantile, level, scale, _ in drawn]
             with self._sampling():
                 nulls = self._phase(ask)
         return [Item(rows, x, quantile, picture_label(rows, x, x0, level, null, level.s, 1 / scale),
@@ -412,10 +450,15 @@ class TurboRun(Rollouts):
         """The guidance an embedded-guidance model takes for its prediction without any."""
         return 1.0 if self.embedded_guidance else None
 
+    @staticmethod
+    def _drawn_range(low, high, most=1.0):
+        """The positions the auxiliary network is trained and asked at."""
+        return max(FIRST, low), min(LAST, high, most)
+
     def _fake_item(self, rows):
         """The auxiliary network learns to denoise the few-step model's images as any diffusion model learns its dataset."""
-        _, low, high = self._span(rows)
-        place = low + (high - low) * (FIRST + (LAST - FIRST) * rows.draw('fake level'))
+        first, last = self._drawn_range(*self._span(rows)[1:])
+        place = first + (last - first) * rows.draw('fake level')
         noise = rows.noise('fake')
         quantile, level, x = rows.noised(rows.x0, noise, rows.schedule.share(place))
         return Item(rows, x, quantile, mse_label(rows.target(rows.x0, noise, level), [1.0] * len(rows)),
@@ -423,14 +466,15 @@ class TurboRun(Rollouts):
 
     def _fake_rates(self):
         """The auxiliary network's learning rates: a share of the model's, whose warm-up it does not take part in."""
-        ratio, warming = self.table['fake_lr_ratio'], self.updates < self.config.get('warmup_steps', 0)
+        ratio, scheduler = self.table['fake_lr_ratio'], self.engine.lr_scheduler
+        warming = isinstance(scheduler, torch.optim.lr_scheduler.SequentialLR) and scheduler.last_epoch < scheduler._milestones[0]
         return [ratio * (group.get('initial_lr', group['lr']) if warming else group['lr']) for group in self.optimizer.param_groups]
 
-    def _train_fake(self, batches):
-        """Its optimizer steps on these images, inside twin.in_place()."""
+    def _train_fake(self, batches, updates):
+        """Its optimizer steps on these images, inside twin.in_place(). updates: how many, as the other stages have no images to
+        count."""
         size, rates = self.plan.gradient_accumulation, self._rates
-        # The other stages have no images to count.
-        for start in range(0, self.table['fake_updates'] * size, size):
+        for start in range(0, updates * size, size):
             items = []
             if self.first:
                 with self._making_inputs():
@@ -440,8 +484,14 @@ class TurboRun(Rollouts):
                 group['lr'] = lr
             self.engine.reset_activation_shape()
             with fp8_training.step_scope(training=True):
+                before = self.engine.skipped_steps
                 self.engine.train_batch(iterator)
             guard = getattr(self.engine, 'nonfinite_guard', None)
+            if self.engine.skipped_steps > before if self.zero_engine else guard is not None and guard.step_skipped:
+                self.fake_skipped += 1
+                if is_main_process():
+                    print('[turbo] a step of the auxiliary network was skipped, its gradient is not finite; '
+                          f'{self.fake_skipped} in all', flush=True)
             if guard is not None:
                 guard.check_patience()
 
@@ -465,22 +515,25 @@ class TurboRun(Rollouts):
 
     def _warm_up(self):
         """The auxiliary network starts as the model and has to know the few-step images before it is of use."""
-        updates, size = self.table['fake_updates'], self.plan.gradient_accumulation
-        if self.warmed < self.table['fake_warmup'] and is_main_process():
-            print(f'[turbo] the auxiliary network takes {self.table["fake_warmup"] - self.warmed} steps before the model\'s first',
-                  flush=True)
-        while self.warmed < self.table['fake_warmup']:
-            self.loader.mark()
+        size, most = self.plan.gradient_accumulation, self.table['fake_warmup']
+        if self.warmed >= most:
+            return
+        if is_main_process():
+            print(f'[turbo] the auxiliary network takes {most - self.warmed} steps before the model\'s first', flush=True)
+        self.loader.mark()
+        while self.warmed < most:
+            updates = min(self.table['fake_updates'], most - self.warmed)
             raw = self._pull(updates * size)
             self.loader.hold()
             batches = self._rows(raw)
             with self._sampling():
                 self._phase(lambda: self._roll_out(batches))
             with self._as_fake():
-                self._train_fake(batches)
+                self._train_fake(batches, updates)
             self.warmed += updates
             self.count += updates * size
-            self.loader.release()
+        # The epochs of the run are those of the model's own steps.
+        self.loader.go_back()
 
     def _dmd(self, batches):
         size = self.plan.gradient_accumulation
@@ -492,7 +545,7 @@ class TurboRun(Rollouts):
             self._phase(lambda: [self._ask_teacher(rows) for rows in mine])
         with self._as_fake():
             if not self.fake_done:
-                self._train_fake(fakes)
+                self._train_fake(fakes, self.table['fake_updates'])
                 self.fake_done = True
             with self._sampling():
                 self._phase(lambda: [self._ask_fake(rows) for rows in mine])
@@ -506,26 +559,24 @@ class TurboRun(Rollouts):
         _, low, high = self._span(rows)
 
         def position(kind, most=1.0):
-            first, last = max(FIRST, low), min(LAST, high, most)
+            first, last = self._drawn_range(low, high, most)
             return first + (last - first) * rows.draw(kind) if last > first else None
-        own = schedule.position(schedule.shares[rows.step])
-        shared = table['schedule'] == 'shared'
         rows.match_share = schedule.share(position('match'))
+        rows.match_noise = rows.noise('match')
+        plain, scale = self._plain_guidance, self.scales[rows.edits]
+        guides, shared = self.embedded_guidance or scale != 1, table['schedule'] == 'shared'
+        if not (guides and shared):
+            quantile, level, x = rows.noised(rows.x0, rows.match_noise, rows.match_share)
+            y = rows.predict(self._one, x, quantile, schedule.step_of(rows.match_share), guidance=plain)
+            rows.teacher_x0 = rows.guide_x0 = level.split(x, y)[0]
+        if not guides:
+            rows.pull = torch.zeros_like(rows.x0)
+            return
         if shared:
             guide_share = rows.match_share
         else:
-            place = position('guide', own)
-            guide_share = schedule.shares[rows.step] / 2 if place is None else schedule.share(place)
-        plain = self._plain_guidance
-        rows.match_noise = rows.noise('match')
-        quantile, level, x = rows.noised(rows.x0, rows.match_noise, rows.match_share)
-        y = rows.predict(self._one, x, quantile, schedule.step_of(rows.match_share), guidance=plain)
-        rows.teacher_x0 = level.split(x, y)[0]
-        scale = self.scales[rows.edits]
-        rows.guide_x0 = rows.teacher_x0
-        if not self.embedded_guidance and scale == 1:
-            rows.pull = torch.zeros_like(rows.x0)
-            return
+            place = position('guide', schedule.position(schedule.shares[rows.step]))
+            guide_share = max(schedule.shares[rows.step] / 2, schedule.share(low)) if place is None else schedule.share(place)
         quantile, level, x = rows.noised(rows.x0, rows.match_noise if shared else rows.noise('guide'), guide_share)
         step = schedule.step_of(guide_share)
         if self.embedded_guidance:
@@ -537,6 +588,9 @@ class TurboRun(Rollouts):
         else:
             conditional, guided = rows.guided(self._one, x, quantile, guide_share, scale)
         rows.guide_x0 = level.split(x, conditional)[0]
+        if shared:
+            # The same question, asked once.
+            rows.teacher_x0 = rows.guide_x0
         rows.pull = level.split(x, guided)[0] - rows.guide_x0
 
     def _ask_fake(self, rows):
@@ -555,8 +609,6 @@ class TurboRun(Rollouts):
         else:
             normalizer = distance(rows.x0 - rows.teacher_x0)
             direction = match / normalizer + rows.pull / distance(rows.x0 - rows.guide_x0)
-        if not torch.isfinite(direction).all():
-            raise FloatingPointError('the prediction of the teacher or of the auxiliary network gave NaN or inf')
         level = rows.schedule.levels[rows.step]
         # x0 = (d x - b y) / (a d - b c), and the loss is half the mean square of the way that is left.
         slope = -level.b / level.determinant
@@ -568,7 +620,6 @@ class TurboRun(Rollouts):
                     linear_label(gradient, 0.5 * direction.square().flatten(1).mean(1)))
 
     def _watch(self, batches):
-        """Pictures whose latents spread more and more are the usual way this training fails."""
         if not batches:
             return
         spread = sum(float(rows.x0.std()) for rows in batches) / len(batches)
@@ -578,14 +629,34 @@ class TurboRun(Rollouts):
         for name in ('', f'_step{step + 1}'):
             self._note(f'x0_std{name}', spread)
             self._note(f'x0_mean{name}', mean)
+
+    def _watch_spread(self, step, spread):
+        """Pictures whose latents spread more and more are the usual way this training fails. spread: of all replicas' images of
+        this sampling step in the last update."""
+        if not math.isfinite(spread):
+            return
         usual = self.spread.setdefault(step, [])
         if len(usual) < ALARM_AFTER:
             usual.append(spread)
             return
-        first = sum(usual) / len(usual)
-        if not first / ALARM < spread < first * ALARM and not self.alarmed:
-            self.alarmed = True
-            print(f'WARNING: [turbo] the latents of the images of step {step + 1} now have a standard deviation of {spread:.3f}, '
+        last = self.spread_now.setdefault(step, collections.deque(maxlen=ALARM_AFTER))
+        last.append(spread)
+        if len(last) < ALARM_AFTER:
+            return
+        # Medians, so that a single odd batch is no alarm.
+        first, now = statistics.median(usual), statistics.median(last)
+        if first / ALARM < now < first * ALARM:
+            self.warned_at.pop(step, None)
+            return
+        known = self.warned_at.get(step, first)
+        if (now > first) != (known > first):
+            known = first
+        # Again only when it has got worse by as much once more.
+        if max(now / known, known / now) < ALARM or (now > known) != (now > first):
+            return
+        self.warned_at[step] = now
+        if is_main_process():
+            print(f'WARNING: [turbo] the latents of the images of step {step + 1} now have a standard deviation of {now:.3f}, '
                   f'and at first {first:.3f}: colours and contrast are probably running away. Look at the previews; stop at an '
                   'earlier save, or use a lower learning rate, a lower cfg or more fake_updates.', flush=True)
 
@@ -682,11 +753,16 @@ class TurboRun(Rollouts):
             table = table.to(_object_device() or 'cpu')
             torch_dist.all_reduce(table)
         scalars = {f'turbo/{name}': total / count for name, (total, count) in zip(self.loss_fn.stats, table.tolist()) if count}
+        if self.fake_skipped:
+            scalars['turbo/fake_skipped'] = float(self.fake_skipped)
         self._watch_drift(scalars.get('turbo/x0_spread'))
+        for step in range(self.table['steps']):
+            if f'turbo/x0_std_step{step + 1}' in scalars:
+                self._watch_spread(step, scalars[f'turbo/x0_std_step{step + 1}'])
         return scalars
 
     def _watch_drift(self, spread):
-        if spread is None or self.alarmed:
+        if spread is None or self.alarmed or not math.isfinite(spread):
             return
         self.recent.append(spread)
         average = sum(self.recent) / len(self.recent)
@@ -704,38 +780,54 @@ class TurboRun(Rollouts):
 
     def recipe_for_samplers(self):
         """How the few-step model is sampled, for a person (turbo.json) and for the ComfyUI node. None: not known yet."""
-        table, model = self.table, self.model
+        table, model, measured = self.table, self.model, self.measured
         sample = sample_for(self.settings[False], (1024, 1024, 1))
-        source = shift_of(model, sample)
-        if source is None and self.measured is None:
+        shift = shift_of(model, sample)
+        if shift is None and measured is None:
             return None
-        shares = table['sigmas'] or (self.measured['shares'] if source is None else model.turbo_sigmas(sample))
+        # A schedule that goes by the picture's size is given for this one, not for that of the first batch.
+        fits = shift is not None or model.turbo_comfyui_scheduler
+        if table['sigmas']:
+            shares = table['sigmas'] if measured is None else measured['shares']
+        else:
+            shares = model.turbo_sigmas(sample) if fits else measured['shares']
+        shares = [float(s) for s in shares]
         recipe = {
-            'method': self.method, 'steps': table['steps'], 'cfg': 1.0, 'sampler': table['sampler'], 'shift': source,
-            'sigmas': [round(float(s), 6) for s in shares], 'model': model.name, 'updates': self.updates}
-        if source is None:
-            recipe['curve'] = self.measured['curve']
-        # The state of a flow model is (1 - s) x0 + s n, of the others in ComfyUI x0 + sigma n.
-        flow = source is not None or self.measured['flow']
-        manual = bool(table['sigmas']) or source is None
-        if manual:
-            recipe['comfyui_sigmas'] = [round(s if flow else s / (1 - s), 6) for s in shares] + [0.0]
+            'method': self.method, 'steps': table['steps'], 'cfg': 1.0, 'sampler': table['sampler'], 'shift': shift,
+            'sigmas': [round(s, 6) for s in shares], 'model': model.name, 'updates': self.updates}
+        if shift is None:
+            recipe['curve'] = curve_of(long_schedule(model, sample)) if fits else measured['curve']
+        if model.turbo_comfyui_share:
+            sigmas = shares
+        else:
+            sigmas = [min(s / (1 - min(s, 0.9999)), model.turbo_comfyui_most) for s in shares]
+        recipe['comfyui_sigmas'] = [*(round(s, 6) for s in sigmas), 0.0]
         if self.embedded_guidance:
             recipe['guidance'] = sample['guidance']
         if self.method != 'pfm':
             recipe['teacher_cfg'] = self.scales[False]
-        if self.head is None:
-            recipe['how'] = (
-                f"ComfyUI: load {'the base model with this LoRA at strength 1' if self.is_adapter else 'this model'}; KSampler with "
-                f"steps {table['steps']}, cfg 1, sampler '{table['sampler']}', "
-                + ('and `comfyui_sigmas` in a ManualSigmas node (SamplerCustomAdvanced)' if manual else
-                   f"scheduler 'simple' and shift {source:g} (at 1024x1024)") + '. No negative prompt.')
-        else:
-            recipe['how'] = (
-                "ComfyUI: the nodes of tools/comfyui_turbo_gmflow; load "
-                + ('the base model with this LoRA at strength 1' if self.is_adapter else 'this model')
-                + f', then Turbo GMFlow with {mixture.FILE}, SamplerCustomAdvanced and BasicGuider. No negative prompt.')
+        recipe['how'] = model.turbo_how(recipe) or self._how_in_comfyui(recipe, sample)
         return recipe
+
+    def _how_in_comfyui(self, recipe, sample):
+        model, steps = self.model, recipe['steps']
+        this = 'the base model with this LoRA at strength 1' if self.is_adapter else 'this model'
+        guidance = f" FluxGuidance {recipe['guidance']:g}." if 'guidance' in recipe else ''
+        if self.head is not None:
+            by_size = ' Its noise levels are for pictures of about 1024x1024.' if model.turbo_comfyui_scheduler else ''
+            return (f'ComfyUI, with the folder tools/comfyui_turbo_gmflow in its custom_nodes and {mixture.FILE} in models/loras: load '
+                    f'{this}, then "Turbo GMFlow (pi-Flow)" with {mixture.FILE}, whose three outputs go to BasicGuider and '
+                    f'SamplerCustomAdvanced.{guidance} No negative prompt.{by_size}')
+        own = model.turbo_comfyui_shift(sample)
+        if not self.table['sigmas'] and None not in (own, recipe['shift']) and abs(own - recipe['shift']) < 0.01:
+            return (f"ComfyUI: load {this}; KSampler with steps {steps}, cfg 1, sampler '{recipe['sampler']}', scheduler 'simple', "
+                    f"denoise 1.{guidance} No negative prompt, and no node that changes the shift.")
+        other = ''
+        if model.turbo_comfyui_scheduler and not self.table['sigmas'] and self.table['shift'] is None:
+            other = (f' These are for 1024x1024: for another size take the node {model.turbo_comfyui_scheduler} with steps {steps} and '
+                     'that size instead of ManualSigmas.')
+        return (f"ComfyUI: load {this}; SamplerCustomAdvanced with BasicGuider, KSamplerSelect '{recipe['sampler']}' and ManualSigmas "
+                f"with {', '.join(f'{s:g}' for s in recipe['comfyui_sigmas'])}.{other}{guidance} No negative prompt.")
 
     def saving(self, state_dict):
         """Take what is not the model's out of a saved model's tensors, on the rank that writes it. Returns what adds the rest to
@@ -747,17 +839,21 @@ class TurboRun(Rollouts):
             if recipe is None:
                 # Saved before the first step, and this model's noise levels are only known from its inputs.
                 return
+            curve = recipe.pop('curve', None)
             if head:
-                mixture.write_head(folder / mixture.FILE, head, self.model, self.table, recipe)
-            for path in folder.glob('adapter_model.safetensors'):
-                add_metadata(path, {f'turbo.{key}': str(value) for key, value in recipe.items()})
+                mixture.write_head(folder / mixture.FILE, head, self.model, self.table, recipe, curve)
+            self.model.turbo_saved(folder, recipe)
+            if self.is_adapter:
+                for path in folder.glob('*.safetensors'):
+                    if path.name != mixture.FILE:
+                        add_metadata(path, {f'turbo.{key}': str(value) for key, value in recipe.items()})
             write_atomic(folder / 'turbo.json', (json.dumps(recipe, indent=2) + '\n').encode())
         return finish
 
     # Checkpoints.
 
     def _recipe(self):
-        return {key: self.table[key] for key in RECIPE_KEYS}
+        return {key: self.table.get(key) for key in RECIPE_KEYS}
 
     def _twin_file(self):
         """With ZeRO every rank holds a part of the auxiliary network's weights."""
@@ -788,13 +884,13 @@ class TurboRun(Rollouts):
         return {'stages': self.stages, 'replicas': self.replicas if self.zero_engine else 1,
                 'zero': self.twin.stage}
 
-    def _load(self, folder, weights_only):
+    def _load(self, folder, weights_only, new_params=False):
         error, files, fits = None, [], True
         try:
             files = sorted(folder.glob('turbo_stage_*.pt'))
             self._load_files(files)
             if self.twin is not None:
-                fits = self._load_twin(folder, weights_only)
+                fits = self._load_twin(folder, weights_only, new_params)
         except Exception as e:  # noqa: BLE001
             error = e
         all_ok(error)
@@ -821,15 +917,33 @@ class TurboRun(Rollouts):
         torch_dist.all_reduce(count)
         return not int(count)
 
-    def _load_twin(self, folder, weights_only):
+    def _load_twin(self, folder, weights_only, new_params):
         path = folder / self._twin_file()
         if not path.exists():
             return False
         state = torch.load(path, map_location='cpu', weights_only=False, mmap=True)
         if state['layout'] != self._layout() or not self.twin.fits(state):
             return False
-        self.twin.load_state_dict(state, optimizer=not weights_only)
+        self.twin.load_state_dict(state, optimizer=not weights_only, groups=not new_params)
         return True
+
+    def check_checkpoint(self, folder, reset_optimizer):
+        """Before a checkpoint is loaded: whether it has the output layer of this run."""
+        error = None
+        try:
+            files = sorted(folder.glob('turbo_stage_*.pt'))
+            before = torch.load(files[0], map_location='cpu', weights_only=True, mmap=True)['recipe'] if files else {}
+            mixed = before.get('policy') == 'gmflow'
+            if mixed and self.head is not None and before['components'] != self.table['components']:
+                raise ValueError(f'[turbo] the checkpoint has {before["components"]} components for each pixel and this run '
+                                 f'{self.table["components"]}: another number needs a new run')
+            if mixed != (self.head is not None) and files and not reset_optimizer:
+                raise ValueError(f"[turbo] the checkpoint was trained with policy = {before.get('policy') or 'stock'!r} and this run has "
+                                 'another output layer, which its optimizer state does not fit: resume with --reset_optimizer, or '
+                                 'start a new run')
+        except Exception as e:  # noqa: BLE001
+            error = e
+        all_ok(error)
 
     def _load_files(self, files):
         """Every rank reads every stage's file, so a run may resume with another split over the stages."""

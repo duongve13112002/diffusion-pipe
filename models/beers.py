@@ -694,6 +694,17 @@ class BeersPipeline(BasePipeline):
     def turbo_sigmas(self, sample):
         return self.preview_sigmas(sample)
 
+    def turbo_how(self, recipe):
+        if recipe['shift'] is None:
+            return ('Beers is not in ComfyUI, and tools/beers_inference.py takes no list of noise levels: give [turbo] steps and shift '
+                    'instead of sigmas, or use a sampler of your own with `sigmas`.')
+        kappa = float(self.model_config.get('sample_kappa', beers_sampling.DEFAULT_KAPPA))
+        given = '--model <the model it was trained from> --adapter <this folder>' if 'adapter' in self.config else '--model <this folder>'
+        edits = (self.config.get('turbo') or {}).get('shift') or self.preview_settings(True)['shift']
+        return (f"Beers is not in ComfyUI: python -m tools.beers_inference t2i {given} --steps {recipe['steps']} --shift "
+                f"{recipe['shift']:g} --kappa {kappa:g} --cfg 1. With reference images: edit instead of t2i, --image-cfg 1 and "
+                f"--shift {edits:g}.")
+
     def rl_denoiser(self, batches):
         return TokenDenoiser(self, batches['cond'])
 

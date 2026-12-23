@@ -179,6 +179,8 @@ def config_checks(runner, folder):
         lines = step_lines(text)
         problems = ([] if fine else [runner.unfinished(method)]) + problems_of(method, lines)
         notes = [f'{LOWERS[method]} {lines[-1][LOWERS[method]]:.4g}'] if method in LOWERS and lines and not problems else []
+        if method == 'gmflow' and "policy = 'gmflow' ignored" in text:
+            notes.append("this model has no place for the mixture: policy = 'stock' was run")
         times = [line['step_time'] for line in lines if 'step_time' in line and line['step'] > 1]
         if times:
             notes.append(f'{statistics.median(times):.1f} s per step')

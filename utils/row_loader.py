@@ -77,8 +77,10 @@ class RowLoader(PipelineDataLoader):
             if self.vae_encoding is not None:
                 batch = self.vae_encoding(batch)
             batch = self.model.rl_row(batch)
-            if batch.get('mask') is not None and not self.keeps_masks:
-                warn_ignored(f'[{self.table}] the masks of the dataset ignored: the images made have none.')
+            if (mask := batch.get('mask')) is not None and not self.keeps_masks:
+                # batch_fill_strategy = 'fill' weighs whole rows with it: the repeated ones are prompts like the others here.
+                if (mask.amax(tuple(range(1, mask.ndim))) != mask.amin(tuple(range(1, mask.ndim)))).any():
+                    warn_ignored(f'[{self.table}] the masks of the dataset ignored: the images made have none.')
                 batch['mask'] = None
             batch.setdefault('mask', None)
             self.num_batches_pulled += 1
@@ -110,6 +112,14 @@ class RowLoader(PipelineDataLoader):
     def release(self):
         """The last update on them is about to be made."""
         self._held = self._marked = None
+
+    def go_back(self):
+        """To where mark() was: what was pulled since then was not for the run's own steps."""
+        state = self._marked
+        self.release()
+        self.iter_called = False
+        self.next_micro_batch = None
+        self.load_state_dict(state)
 
     def state_dict(self):
         return self._marked or self._loaded or super().state_dict()

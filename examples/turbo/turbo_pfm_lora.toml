@@ -55,8 +55,8 @@ method = 'pfm'
 steps = 4
 # How much guidance is built in. 1.0 for models that take a guidance number (FLUX.1-dev).
 cfg_baking = 2.0
-# DINOv2 counts little next to LPIPS by itself. 10 or more for shapes and content.
-#dino_weight = 10.0
+# The two comparisons are of similar size. 2 or 3 for more weight on shapes and content.
+#dino_weight = 2.0
 # Less memory: decode a random crop instead of the whole picture.
 #decode_crop = 512
 

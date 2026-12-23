@@ -367,6 +367,7 @@ class SDXLPipeline(BasePipeline):
     # Unique name, used to make the cache_dir path.
     name = 'sdxl'
     turbo_head = ('unet.conv_out', None)
+    turbo_comfyui_share = False
     turbo_head_comfy = ('out.2', None)
     turbo_head_pixels = 1
     preview_defaults = {'cfg': 6.0}
@@ -729,7 +730,7 @@ class SDXLPipeline(BasePipeline):
     def get_param_groups(self, parameters):
         unet_params, text_encoder_params, text_encoder_2_params = [], [], []
         for p in parameters:
-            if p.original_name.startswith('unet.'):
+            if p.original_name.startswith(('unet.', 'turbo_head.')):
                 unet_params.append(p)
             elif p.original_name.startswith('text_encoder.'):
                 text_encoder_params.append(p)
