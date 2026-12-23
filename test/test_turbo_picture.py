@@ -534,6 +534,7 @@ def test_a_table_without_one_network_loads_the_other_only(networks):
     assert Perceptual(table, 'cpu').dino is None
     with pytest.raises(RuntimeError, match='dino_model'):
         Perceptual({**table, 'dino_weight': 1.0, 'lpips_weight': 0.0}, 'cpu')
+    assert types.SimpleNamespace(**table).lpips_model == networks['lpips_model']
 
 
 def test_the_networks_may_lie_in_the_home_directory(networks, monkeypatch):
@@ -541,4 +542,3 @@ def test_the_networks_may_lie_in_the_home_directory(networks, monkeypatch):
     monkeypatch.setenv('HOME', str(dino.parent))
     both = Perceptual(table_of({'lpips_model': f'~/{lpips.name}', 'dino_model': f'~/{dino.name}'}), 'cpu')
     assert both.lpips is not None and both.dino is not None
-    assert types.SimpleNamespace(**table).lpips_model == networks['lpips_model']
