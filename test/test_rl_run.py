@@ -132,7 +132,7 @@ def test_a_judge_and_what_the_model_knows_itself_score_a_mixed_dataset_together(
 
 
 def test_spin_takes_the_datasets_pictures_and_says_what_it_ignores(tmp_path):
-    [text] = launch(tmp_path / 'run', options('spin', 3, {'rewards': ['candor']}, gradient_accumulation_steps=7, **LORA))
+    [text] = launch(tmp_path / 'run', options('spin', 3, rl={'rewards': ['candor']}, gradient_accumulation_steps=7, **LORA))
     lines = steps(text)
     assert not smoke.first_step_problems('spin', lines) and lines[0]['loss'] == pytest.approx(math.log(2), abs=1e-3)
     assert '[rl] rewards ignored' in text and 'gradient_accumulation_steps ignored' in text

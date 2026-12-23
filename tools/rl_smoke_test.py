@@ -46,8 +46,9 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 METHODS = ('rdm', 'art', 'nft', 'grpo', 'spin')
-LEARNING_ROLLOUTS = 14
-# Brightness is between 0 and 1. Fourteen rollouts part the two runs by 0.05 to 0.3; without learning they differ by 0.01.
+# grpo trains the least of each rollout.
+LEARNING_ROLLOUTS = {'rdm': 14, 'art': 14, 'nft': 18, 'grpo': 24}
+# Brightness is between 0 and 1. That many rollouts part the two runs by 0.05 to 0.3; without learning they differ by 0.01.
 LEAST_DIFFERENCE = 0.025
 
 
@@ -215,7 +216,7 @@ def check_learning(runner, folder, method, trained):
 
     def start(aim):
         return tiny_run(runner, folder, f'{method}_{trained}_{aim}',
-                        tiny_options(method, LEARNING_ROLLOUTS, mock(aim), **TRAINED[trained]))
+                        tiny_options(method, LEARNING_ROLLOUTS[method], mock(aim), **TRAINED[trained]))
     with ThreadPoolExecutor(2) as pool:
         runs = dict(zip(('bright', 'dark'), pool.map(start, ('bright', 'dark'))))
     for aim, (fine, text) in runs.items():
