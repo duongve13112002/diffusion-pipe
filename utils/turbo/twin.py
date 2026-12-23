@@ -159,7 +159,8 @@ class Twin:
         return {'weights': [t.detach().cpu().clone() for t in self.spare], 'optimizer': optimizer,
                 'counters': {k: self.other[k] for k in ('global_steps', 'global_samples', 'skipped_steps', 'micro_steps')},
                 'guard': self.guard.state_dict() if hasattr(self.guard, 'state_dict') else None,
-                'scaler': self.scaler.state_dict() if hasattr(self.scaler, 'state_dict') else None}
+                'scaler': self.scaler.state_dict() if hasattr(self.scaler, 'state_dict') else None,
+                'scheduler': self.scheduler.state_dict() if hasattr(self.scheduler, 'state_dict') else None}
 
     def fits(self, state):
         return [tuple(t.shape) for t in state['weights']] == [tuple(t.shape) for t in self.spare]
@@ -171,7 +172,7 @@ class Twin:
             return
         with self._grouped():
             self.optimizer.load_state_dict(state['optimizer'])
-        for holder, name in ((self.guard, 'guard'), (self.scaler, 'scaler')):
+        for holder, name in ((self.guard, 'guard'), (self.scaler, 'scaler'), (self.scheduler, 'scheduler')):
             if state.get(name) is not None and hasattr(holder, 'load_state_dict'):
                 holder.load_state_dict(state[name])
         self.other.update(state['counters'])

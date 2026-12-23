@@ -1603,13 +1603,17 @@ class MossImagePipeline(ComfyPipeline):
         a path that is the starting model: the adapters of [model] merge_adapters and then the teacher's."""
         if self.distill is None or not self.distill.merge_adapters or self.distill.path is not None:
             return
+        self.distill.path = self.transformer_path
+        self.distill.merge_adapters = self.with_own_adapters(self.distill.merge_adapters)
+
+    def with_own_adapters(self, adapters):
+        """The adapters that make the starting model with `adapters` out of the transformer."""
         student = parse_merge_adapters(self.model_config.get('merge_adapters'))
-        for repeated in repeated_adapters(student, self.distill.merge_adapters):
+        for repeated in repeated_adapters(student, adapters):
             warn_ignored(f'[teacher] merge_adapters: {repeated.path} has the same weights (SHA-256) as an '
                          'adapter of [model] merge_adapters, which the teacher already holds (it is the '
                          'starting model), so it is merged into the teacher twice.')
-        self.distill.path = self.transformer_path
-        self.distill.merge_adapters = student + self.distill.merge_adapters
+        return student + list(adapters)
 
     def teacher_in_pipeline(self):
         """Whether [teacher] runs as a second, forward-only pipeline (model_teacher.TeacherPipeline): with more
@@ -1631,12 +1635,15 @@ class MossImagePipeline(ComfyPipeline):
         the frozen copy's layers (its own state: no stream vector, never sampling). The copy is the starting model
         (the snapshot load_diffusion_model took) or the transformer at `path`; on the CPU, where the engine moves
         each stage's share to its GPU."""
+        adapters = parse_merge_adapters(merge_adapters, '[teacher] merge_adapters')
+        if path is None and adapters:
+            path, adapters = self.transformer_path, self.with_own_adapters(adapters)
         if path is None:
             # train.py builds the teacher right after load_diffusion_model, before fp8 training and the adapter
             # change the student's modules, so this is the starting model.
             model = self.teacher_snapshot if self.teacher_snapshot is not None else copy.deepcopy(self.diffusion_model)
         else:
-            model = self.load_teacher_model(path)
+            model = self.load_teacher_model(path, adapters)
         self.teacher_snapshot = None
         model.requires_grad_(False).eval()
         state = self.teacher_layer_state = self.new_layer_state(model)
@@ -1977,7 +1984,7 @@ class MossImagePipeline(ComfyPipeline):
         if path is None and self.teacher_snapshot is None:
             raise RuntimeError('[teacher]: the starting model was not copied by load_diffusion_model (a full fine-tune '
                                'copies it there, before fp8 training changes the student)')
-        copy_of_model = (self.teacher_snapshot if path is None else self.load_teacher_model(path))
+        copy_of_model = (self.teacher_snapshot if path is None else self.load_teacher_model(path, self.distill.merge_adapters))
         copy_of_model.requires_grad_(False).eval()
         copy_of_model.to(comfy.model_management.get_torch_device())
         state.rope_fn = copy_of_model.rope
@@ -1993,16 +2000,16 @@ class MossImagePipeline(ComfyPipeline):
         d = self.distill
         return d is not None and d.decay != 'none' and self.training_step >= d.decay_steps
 
-    def load_teacher_model(self, path):
-        """The transformer at `path`, loaded the way the starting one is (dtype, fp16 fold) on a copy
+    def load_teacher_model(self, path, adapters=()):
+        """The transformer at `path` with `adapters` merged in, loaded the way the starting one is (dtype, fp16 fold) on a copy
         of the pipeline, so the student's diffusion_model and layer state stay as they are."""
         teacher = object.__new__(type(self))
         teacher.__dict__.update(self.__dict__)
         teacher.transformer_path = path
         # the adapters merged into the student's base are not part of this checkpoint; the teacher's own are
         teacher.model_config = {k: v for k, v in self.model_config.items() if k != 'merge_adapters'}
-        if self.distill is not None and self.distill.merge_adapters:
-            teacher.model_config['merge_adapters'] = list(self.distill.merge_adapters)
+        if adapters:
+            teacher.model_config['merge_adapters'] = list(adapters)
         teacher.load_diffusion_model()
         return teacher.diffusion_model
 

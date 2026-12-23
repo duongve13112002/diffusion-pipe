@@ -1,0 +1,81 @@
+# A LoRA that makes a model draw in 4 steps without cfg and stays closest to the model
+# (docs/turbo.md). For any model: put your model's own [model] table in. First:
+#   python tools/turbo_smoke_test.py                                                      # does it work on this machine?
+#   python tools/turbo_smoke_test.py --config examples/turbo/turbo_piflow_lora.toml     # does it fit?
+#   deepspeed --num_gpus=1 train.py --deepspeed --config examples/turbo/turbo_piflow_lora.toml
+output_dir = '/data/diffusion_pipe_training_runs/turbo_piflow_lora'
+dataset = 'examples/turbo/dataset.toml'
+
+epochs = 1000
+# 3000 to 9000 with policy = 'gmflow'.
+max_steps = 1000
+# Pictures of an optimizer step = micro_batch_size_per_gpu x gradient_accumulation_steps x GPUs: 16 here on one GPU. The noise
+# level is drawn for each micro batch, so raise the accumulation rather than the micro batch if you have one GPU.
+# Every picture trains all 4 steps of the sampler, one after another.
+micro_batch_size_per_gpu = 2
+gradient_accumulation_steps = 8
+pipeline_stages = 1
+gradient_clipping = 10.0
+warmup_steps = 20
+activation_checkpointing = true
+save_dtype = 'bfloat16'
+caching_batch_size = 4
+steps_per_print = 1
+
+ema_decay = 0.99
+
+save_every_n_steps = 100
+keep_last_n_models = 10
+checkpoint_every_n_minutes = 60
+
+[model]
+type = 'flux2'
+diffusion_model = '/data/models/flux2/flux2-klein-base-9b.safetensors'
+vae = '/data/models/flux2/flux2-vae.safetensors'
+text_encoders = [{path = '/data/models/flux2/qwen_3_8b.safetensors', type = 'flux2'}]
+dtype = 'bfloat16'
+
+[adapter]
+type = 'lora'
+rank = 128
+# The steps are small: in bfloat16 many of them would round to nothing.
+dtype = 'float32'
+
+[optimizer]
+type = 'adamw_optimi'
+lr = 1e-4
+betas = [0.9, 0.95]
+weight_decay = 0.0
+eps = 1e-8
+
+[turbo]
+# pi-Flow: the model takes its own few steps, and learns at each where the teacher would go from there.
+method = 'piflow'
+steps = 4
+#shift = 3.0
+#cfg = 4.0
+# Questions to the teacher for each step.
+states = 2
+# 'gmflow': each step is a curve instead of a line. Saves turbo_head.safetensors beside the LoRA and needs the ComfyUI node in
+# tools/comfyui_turbo_gmflow. More variety, a longer training.
+policy = 'stock'
+
+# With the few steps and without cfg, as the model will be used. Two seeds of one prompt: if they become the same picture, the
+# model has lost its variety.
+[preview]
+every_n_steps = 50
+before_first_step = true
+width = 1024
+height = 1024
+
+[[preview.sample]]
+prompt = 'a photo of two cats and a dog on a red sofa'
+seed = 1
+
+[[preview.sample]]
+prompt = 'a photo of two cats and a dog on a red sofa'
+seed = 2
+
+[[preview.sample]]
+prompt = 'a storefront with a hand-painted sign that reads "OPEN LATE"'
+seed = 1

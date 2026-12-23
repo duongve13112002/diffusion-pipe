@@ -1,0 +1,104 @@
+# A MOSS-Image LoRA that draws in 4 steps without cfg, for text to image and reference images (docs/turbo.md), on one GPU or
+# more. The first thing to try before the full fine-tune of moss_image_turbo_full_8xb200.toml. Nobody has run this recipe yet: the
+# numbers come from the papers in docs/turbo.md, measured on other models.
+#   python tools/turbo_smoke_test.py
+#   python tools/turbo_smoke_test.py --config examples/moss_image/moss_image_turbo_lora.toml
+#   deepspeed --num_gpus=8 train.py --deepspeed --config examples/moss_image/moss_image_turbo_lora.toml
+output_dir = '/pvc/runs/moss_image_turbo_lora'
+dataset = 'examples/moss_image/moss_image_turbo_dataset.toml'
+
+epochs = 1000
+# It is often best long before the end and then drifts: compare the saves, do not take the last one unseen.
+max_steps = 2000
+# Pictures of an optimizer step = this x gradient_accumulation_steps x GPUs, 32 here on 8 GPUs. 8 is the least; with one GPU set
+# gradient_accumulation_steps = 4.
+micro_batch_size_per_gpu = 4
+gradient_accumulation_steps = 1
+pipeline_stages = 1
+gradient_clipping = 1.0
+warmup_steps = 20
+skip_nonfinite_steps = true
+activation_checkpointing = true
+save_dtype = 'bfloat16'
+caching_batch_size = 4
+steps_per_print = 1
+dataloader_workers = 4
+
+ema_decay = 0.99
+
+save_every_n_steps = 100
+keep_last_n_models = 10
+checkpoint_every_n_minutes = 60
+keep_last_n_checkpoints = 2
+
+[model]
+type = 'moss_image'
+diffusers_path = '/pvc/models/MOSS-Image-SFT'
+# Your own fine-tune instead of the released transformer:
+#transformer_path = '/pvc/runs/moss_image_stage2_1024/RUN_DIR/epoch1/ema'
+dtype = 'bfloat16'
+cache_latents = false
+vae_dtype = 'float16'
+cache_text_embeddings = false
+max_reference_images = 10
+max_reference_tokens = 20480
+
+[adapter]
+type = 'lora'
+rank = 64
+# The steps are small: in bfloat16 many of them would round to nothing.
+dtype = 'float32'
+
+[optimizer]
+type = 'adamw_optimi'
+lr = 5e-5
+betas = [0.0, 0.999]
+weight_decay = 0.0
+eps = 1e-8
+
+[turbo]
+# Decoupled DMD: the model's own guidance is built in, and a second network, trained along, keeps the pictures like the model's.
+# 'piflow' stays closest to the model and is the steadiest; 'pfm' learns from the pictures of the dataset (docs/turbo.md).
+method = 'dmd'
+# With and without reference images. 8 is easier to get right.
+steps = 4
+# MOSS-Image's own shift is the default.
+#shift = 3.0
+# How much guidance is built in; the default is what MOSS-Image is usually sampled with. Too contrasty: lower it.
+#cfg = 4.0
+# Steps of the second network for each of the model: 10 when the pictures get worse quickly.
+fake_updates = 5
+fake_warmup = 100
+
+# Learn from another model than the one trained: your fine-tune, or this one with LoRAs merged in.
+#[teacher]
+#path = '/pvc/runs/moss_image_stage2_1024/RUN_DIR/epoch1/ema'
+#merge_adapters = [{path = '/pvc/loras/style.safetensors', weight = 0.8}]
+
+# The few-step model as it will be used, always with the same noise. Two seeds of one prompt: if they become the same picture, the
+# model has lost its variety.
+[preview]
+every_n_steps = 100
+before_first_step = true
+width = 1024
+height = 1024
+
+[[preview.sample]]
+prompt = '1girl, solo, long silver hair, school uniform, standing on a rooftop at sunset, wind, looking back'
+seed = 1
+[[preview.sample]]
+prompt = '1girl, solo, long silver hair, school uniform, standing on a rooftop at sunset, wind, looking back'
+seed = 2
+[[preview.sample]]
+prompt = 'A photograph of an old fisherman mending a net on a wooden pier, early morning fog, soft light.'
+seed = 1
+[[preview.sample]]
+prompt = 'A storefront with a hand-painted sign that reads "OPEN LATE", neon reflections on wet asphalt.'
+seed = 1
+# Uncomment once the paths are yours: a file that does not exist stops the run at the start.
+#[[preview.sample]]
+#prompt = 'Make it snow and keep everything else as it is.'
+#reference_images = ['/pvc/previews/street.png']
+#[[preview.sample]]
+#prompt = 'The same person reading a book in a library.'
+#reference_images = ['/pvc/previews/person.png']

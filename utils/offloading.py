@@ -52,10 +52,13 @@ def swap_weight_devices_cuda(device: torch.device, layer_to_cpu: nn.Module, laye
     #         weight_swap_jobs.append((module_to_cpu, module_to_cuda, module_to_cpu.weight.data, module_to_cuda.weight.data))
 
     modules_to_cpu = {k: v for k, v in layer_to_cpu.named_modules()}
+    # An adapter's layer and its base_layer give the same weight, which has to be copied once.
+    seen = set()
     for module_to_cuda_name, module_to_cuda in layer_to_cuda.named_modules():
         if 'lora' in module_to_cuda_name:
             continue
-        if (weight_to_cuda := getattr(module_to_cuda, 'weight', None)) is not None:
+        if (weight_to_cuda := getattr(module_to_cuda, 'weight', None)) is not None and id(weight_to_cuda) not in seen:
+            seen.add(id(weight_to_cuda))
             weight_to_cpu = modules_to_cpu[module_to_cuda_name].weight if module_to_cuda_name in modules_to_cpu else None
             if weight_to_cpu is not None and weight_to_cpu.shape == weight_to_cuda.shape:
                 if hasattr(weight_to_cuda, '_qdata'):

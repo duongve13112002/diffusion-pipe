@@ -7,6 +7,7 @@ fp8, block swap, saves) as in any other run.
 The items are made on the first pipeline stage of each data-parallel replica, which has the other stages run the forwards with
 it (utils/rollout.py)."""
 
+import collections
 import contextlib
 import dataclasses
 import json
@@ -29,10 +30,13 @@ from utils.turbo.picture_loss import PictureLoss, picture_label
 from utils.turbo.rows import Rows
 from utils.turbo.schedule import FIRST, LAST, Schedule, sample_for, shift_of
 
-# A generator whose images spread this much more than at first is running away.
+# A generator whose images spread this much more, or less, than at first is running away.
 ALARM = 1.3
-# Steps the usual spread is measured over.
-ALARM_AFTER = 20
+# Updates of each sampling step that the usual spread is measured over.
+ALARM_AFTER = 8
+# pfm: how much more than the dataset's latents the predicted ones may spread, on average over this many updates. A prediction
+# from much noise is an average of pictures, which spreads less.
+SPREAD_ALARM, SPREAD_UPDATES = 1.25, 20
 LEAST_NORMALIZER = 1e-6
 # Queries of the teacher for each step of piflow.
 STATES, STATES_DISTILLED = 2, 4
@@ -112,7 +116,10 @@ class TurboRun(Rollouts):
         self.twin_optimizer = None
         # Updates of the auxiliary network before the first of the model, and whether it had those of the coming step.
         self.warmed, self.fake_done = 0, False
-        self.spread = []
+        # The spread of each sampling step's images in its first updates.
+        self.spread = {}
+        # x0_spread of pfm's last updates.
+        self.recent = collections.deque(maxlen=SPREAD_UPDATES)
         self.alarmed = False
         self._warn(steps)
 
@@ -180,6 +187,8 @@ class TurboRun(Rollouts):
         """Once the optimizer exists and before a checkpoint is loaded: the weights are those the run starts from."""
         self._attach(engine, pipeline_model)
         self.loss_fn = loss_fn
+        if self.method == 'dmd':
+            loss_fn.stats += tuple(f'x0_{name}_step{i + 1}' for i in range(self.table['steps']) for name in ('std', 'mean'))
         if self.head is not None:
             loss_fn.gmflow = mixture.MixtureLoss(self.table['components'])
         if self.method != 'pfm' and self.teacher is None:
@@ -381,17 +390,18 @@ class TurboRun(Rollouts):
 
     # dmd: Decoupled DMD (spec in docs/turbo.md).
 
-    def _start_step(self, number, steps):
-        """The step whose prediction a micro batch trains: each once in as many micro batches. The same on every replica."""
-        turn = number // self.replicas
+    def _start_step(self, turn, steps):
+        """The sampling step that is trained in this turn: each once in as many turns. The same on every replica."""
         order = torch.randperm(len(steps), generator=generator(self.table['seed'], 'turn', turn // len(steps)))
         return steps[int(order[turn % len(steps)])]
 
-    def _roll_out(self, batches):
-        """The few-step model's images from noise, each stopped at a random step: what it predicts there is trained."""
+    def _roll_out(self, batches, turn=None):
+        """The few-step model's images from noise, stopped at a random step: what it predicts there is trained. turn: one step for
+        all of them. The images of the sampling steps differ, and the auxiliary network is not told which one it sees: it has to
+        know those the model is about to be trained on. None: one for each micro batch."""
         for rows in batches:
             steps, _, _ = self._span(rows)
-            rows.step = self._start_step(rows.number, steps)
+            rows.step = self._start_step(rows.number // self.replicas if turn is None else turn, steps)
             rows.x, rows.x0, _ = rows.rollout(self._one, rows.step, steps[0])
 
     @property
@@ -474,7 +484,7 @@ class TurboRun(Rollouts):
         fakes, mine = batches[:-size], batches[-size:]
         with self._sampling():
             # After SIGTERM in the middle of a step the auxiliary network has had its part of it.
-            self._phase(lambda: self._roll_out(mine if self.fake_done else [*fakes, *mine]))
+            self._phase(lambda: self._roll_out(mine if self.fake_done else [*fakes, *mine], self.updates))
         with self._teaching():
             self._phase(lambda: [self._ask_teacher(rows) for rows in mine])
         with self._as_fake():
@@ -559,15 +569,22 @@ class TurboRun(Rollouts):
         if not batches:
             return
         spread = sum(float(rows.x0.std()) for rows in batches) / len(batches)
-        self._note('x0_std', spread)
-        self._note('x0_mean', sum(float(rows.x0.mean()) for rows in batches) / len(batches))
-        if len(self.spread) < ALARM_AFTER:
-            self.spread.append(spread)
-        elif spread > ALARM * sum(self.spread) / len(self.spread) and not self.alarmed:
+        mean = sum(float(rows.x0.mean()) for rows in batches) / len(batches)
+        # All of one sampling step. The average over the steps can look normal while the first grow and the last shrink.
+        step = batches[0].step
+        for name in ('', f'_step{step + 1}'):
+            self._note(f'x0_std{name}', spread)
+            self._note(f'x0_mean{name}', mean)
+        usual = self.spread.setdefault(step, [])
+        if len(usual) < ALARM_AFTER:
+            usual.append(spread)
+            return
+        first = sum(usual) / len(usual)
+        if not first / ALARM < spread < first * ALARM and not self.alarmed:
             self.alarmed = True
-            print(f'WARNING: [turbo] the latents of the images now have a standard deviation of {spread:.3f}, and at first '
-                  f'{sum(self.spread) / len(self.spread):.3f}: colours and contrast are probably running away. Look at the '
-                  'previews; a lower learning rate or cfg, or more fake_updates, helps.', flush=True)
+            print(f'WARNING: [turbo] the latents of the images of step {step + 1} now have a standard deviation of {spread:.3f}, '
+                  f'and at first {first:.3f}: colours and contrast are probably running away. Look at the previews; stop at an '
+                  'earlier save, or use a lower learning rate, a lower cfg or more fake_updates.', flush=True)
 
     # piflow: pi-Flow, with the model's own output as a velocity that holds for the whole step.
 
@@ -661,7 +678,21 @@ class TurboRun(Rollouts):
         if torch_dist.is_available() and torch_dist.is_initialized() and torch_dist.get_world_size() > 1:
             table = table.to(_object_device() or 'cpu')
             torch_dist.all_reduce(table)
-        return {f'turbo/{name}': total / count for name, (total, count) in zip(self.loss_fn.STATS, table.tolist()) if count}
+        scalars = {f'turbo/{name}': total / count for name, (total, count) in zip(self.loss_fn.stats, table.tolist()) if count}
+        self._watch_drift(scalars.get('turbo/x0_spread'))
+        return scalars
+
+    def _watch_drift(self, spread):
+        if spread is None or self.alarmed:
+            return
+        self.recent.append(spread)
+        average = sum(self.recent) / len(self.recent)
+        if len(self.recent) == SPREAD_UPDATES and average > SPREAD_ALARM:
+            self.alarmed = True
+            if is_main_process():
+                print(f'WARNING: [turbo] the predicted latents spread {average:.2f} times as much as those of the dataset: they drift '
+                      'in a way the decoder does not show. Use latent_mse_weight = 0.1 or a lower learning rate, from an earlier save.',
+                      flush=True)
 
     # Saved models.
 
@@ -806,7 +837,7 @@ class TurboRun(Rollouts):
         state = states[0]
         self.count, self.measured = state['count'], state['measured']
         if state['recipe'] == self._recipe():
-            self.updates, self.warmed, self.spread = state['updates'], state['warmed'], list(state['spread'])
+            self.updates, self.warmed, self.spread = state['updates'], state['warmed'], dict(state['spread'])
             self.fake_done = state['fake_done']
         else:
             changed = [f'{key} = {state["recipe"].get(key)!r} -> {value!r}' for key, value in self._recipe().items()

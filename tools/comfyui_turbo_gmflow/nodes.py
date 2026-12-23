@@ -94,7 +94,9 @@ def make_sampler(settings, schedule, temperature):
         shares = [b / (a + b) for a, b in scales]
         positions = [schedule.position(share) for share in shares]
         steps = len(sigmas) - 1
-        heat = temperature_for(steps) if temperature < 0 else temperature
+        heat = settings.get('policy_temperature') if temperature < 0 else temperature
+        if heat is None:
+            heat = temperature_for(steps)
         for step in trange(steps, disable=disable):
             sigma = sigmas[step]
             head.last = None
@@ -126,7 +128,7 @@ class TurboGMFlow:
             'steps': ('INT', {'default': 0, 'min': 0, 'max': 100, 'tooltip': '0: as trained.'}),
             'shift': ('FLOAT', {'default': 0.0, 'min': 0.0, 'max': 100.0, 'step': 0.01, 'tooltip': '0: as trained.'}),
             'temperature': ('FLOAT', {'default': -1.0, 'min': -1.0, 'max': 1.0, 'step': 0.05,
-                                      'tooltip': '-1: by the number of steps. Lower is sharper.'}),
+                                      'tooltip': '-1: as in the previews of the training. Lower is sharper.'}),
         }}
 
     RETURN_TYPES = ('MODEL', 'SAMPLER', 'SIGMAS')

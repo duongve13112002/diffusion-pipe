@@ -410,12 +410,17 @@ def main():
     parser.add_argument('--methods', nargs='+', choices=METHODS, default=list(METHODS))
     parser.add_argument('--train', nargs='+', choices=list(TRAINED), default=list(TRAINED),
                         help='without --config: what is trained, every weight and / or a LoRA (default: both)')
-    parser.add_argument('--num_gpus', type=int, help='default: all visible GPUs with --config, else at most 2')
-    parser.add_argument('--steps', type=int, default=3, help='with --config: optimizer steps of each method')
     parser.add_argument('--full_rollout', action='store_true',
                         help='with --config: keep its prompts_per_rollout and images_per_prompt (default: 2 prompts per replica '
                              'and 4 images each)')
     parser.add_argument('--mock_reward', action='store_true', help='with --config: score by brightness, not with its rewards')
+    main_with(parser, tiny_checks, config_checks, 'rl_smoke_', 3, ('full_rollout', 'mock_reward'))
+
+
+def main_with(parser, tiny_checks, config_checks, prefix, steps, config_only=()):
+    """The rest of the command line, and the checks. config_only: options that mean nothing without --config."""
+    parser.add_argument('--num_gpus', type=int, help='default: all visible GPUs with --config, else at most 2')
+    parser.add_argument('--steps', type=int, default=steps, help='with --config: optimizer steps of each method')
     parser.add_argument('--cpu', action='store_true', help='the tiny model on the CPU')
     parser.add_argument('--logs', type=Path, help='folder for the logs (default: a new one in the temporary directory)')
     parser.add_argument('--timeout', type=float, default=60, help='minutes after which a run counts as stuck')
@@ -425,7 +430,7 @@ def main():
             import pytest  # noqa: F401
         except ImportError:
             sys.exit('The tiny model comes from the repository\'s tests, which need pytest: pip install pytest')
-        if missing := [option for option in ('full_rollout', 'mock_reward') if getattr(args, option)]:
+        if missing := [option for option in config_only if getattr(args, option)]:
             sys.exit(f'--{missing[0]} goes with --config')
     elif args.cpu:
         sys.exit('--cpu is for the tiny model: --config needs GPUs')
@@ -446,14 +451,14 @@ def main():
             sys.exit(f'--num_gpus {args.num_gpus}, and {count} are visible')
         gpus = gpus[:args.num_gpus]
     args.num_gpus = args.num_gpus or 1
-    args.logs = args.logs or Path(tempfile.mkdtemp(prefix='rl_smoke_logs_'))
+    args.logs = args.logs or Path(tempfile.mkdtemp(prefix=f'{prefix}logs_'))
     args.logs = args.logs.resolve()
     args.logs.mkdir(parents=True, exist_ok=True)
     print(f'{args.num_gpus} {"GPU(s)" if gpus else "CPU process(es)"}; logs in {args.logs}', flush=True)
     runner = Runner(args, gpus)
     # As Ctrl-C does: leave through what is below, which stops the runs. They are in process groups of their own.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM))
-    with tempfile.TemporaryDirectory(prefix='rl_smoke_') as folder:
+    with tempfile.TemporaryDirectory(prefix=prefix) as folder:
         try:
             (config_checks if args.config else tiny_checks)(runner, Path(folder))
         finally:

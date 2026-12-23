@@ -5,6 +5,7 @@ are compared with the same chain trained by torch on one process on the mean gra
 """
 
 import json
+import math
 import os
 
 import pytest
@@ -208,7 +209,10 @@ def worker(rank, case, init_file, out_dir):
             from utils.zero_engine import restore_counters
             restore_counters(engine, client_state)
     for step in range(first, case['steps']):
-        losses.append(engine.train_batch(iter(micro_batches(rank, case['gas'], step))).item())
+        batches = micro_batches(rank, case['gas'], step)
+        if (rank, step) == (WORLD - 1, case.get('poisoned_step')):
+            batches[0][0][0, 0] = float('nan')
+        losses.append(engine.train_batch(iter(batches)).item())
         if case.get('clip'):
             norms.append(float(engine.last_grad_norm))
         if case.get('halve_lr'):
@@ -504,3 +508,16 @@ def test_a_stage_2_checkpoint_loads_its_weights_on_another_number_of_gpus_withou
     assert resumed[0]['master_matches']
     # The checkpoint tags, the pruning and the schedules count from it.
     assert resumed[0]['global_steps'] == 2
+
+
+@pytest.mark.parametrize('dtype', ['float32', 'bfloat16'])
+@pytest.mark.parametrize('stage', [2, 3])
+def test_a_step_with_nan_on_one_rank_changes_nothing(tmp_path, stage, dtype):
+    keys = {'stage': stage, 'dtype': dtype, **({'comm': 'bf16'} if dtype == 'bfloat16' else {})}
+    ended = []
+    for name, case in (('two', {'steps': 2}), ('three', {'steps': 3, 'poisoned_step': 2})):
+        (tmp_path / name).mkdir()
+        ended.append(run(tmp_path / name, **keys, **case)[1])
+    assert math.isnan(ended[1][0]['losses'][-1])
+    for before, after in zip(*ended):
+        assert after['weights'] == before['weights']

@@ -315,6 +315,7 @@ class QwenImagePipeline(BasePipeline):
         finally:
             hook.remove()
         return (torch.cat(frames, 2).movedim(1, -1).float() + 1) / 2
+
     def get_call_vae_fn(self, vae):
         def fn(*args):
             image = args[0]

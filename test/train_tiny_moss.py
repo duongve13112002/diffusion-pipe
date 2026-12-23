@@ -129,6 +129,61 @@ for name in () if ON_GPU else ('prepare', 'start', 'make'):
     setattr(preview.Previews, name, checked(getattr(preview.Previews, name)))
 
 
+def swap_on_the_cpu():
+    """blocks_to_swap without a GPU: what is copied where as in utils/offloading.py, with a note of the weights that would be on the
+    GPU. A block that runs without them fails."""
+    from utils import offloading
+    on_gpu = set()
+
+    def weights(block):
+        # An adapter's layer gives the weight of its base_layer.
+        found = {id(module.weight): (name, module.weight) for name, module in block.named_modules()
+                 if 'lora' not in name and getattr(module, 'weight', None) is not None}
+        return dict(found.values())
+
+    def move(layer, device):
+        for weight in weights(layer).values():
+            (on_gpu.discard if device.type == 'cpu' else on_gpu.add)(id(weight))
+
+    def swap(device, to_cpu, to_gpu):
+        there = weights(to_cpu)
+        for name, coming in weights(to_gpu).items():
+            going = there[name]
+            assert id(going) in on_gpu and id(coming) not in on_gpu, f'{name}: the swap is the wrong way round'
+            buffer = going.data
+            going.data = buffer.clone()
+            buffer.copy_(coming.data)
+            coming.data = buffer
+            on_gpu.discard(id(going))
+            on_gpu.add(id(coming))
+        swap.done += 1
+
+    def check(block, *_):
+        assert all(id(weight) in on_gpu for weight in weights(block).values()), 'a block runs with its weights on the CPU'
+
+    def init(self, block_type, blocks, *args, **kwargs):
+        make(self, block_type, blocks, *args, **kwargs)
+        if self.blocks_to_swap:
+            for block in blocks:
+                block.register_forward_pre_hook(check)
+
+    swap.done = 0
+    make, offloading.ModelOffloader.__init__ = offloading.ModelOffloader.__init__, init
+    offloading.weights_to_device, offloading.swap_weight_devices_cuda = move, swap
+    offloading.synchronize_device = offloading.clean_memory_on_device = lambda device: None
+    return swap
+
+
+def stand_in_for_transformer_engine():
+    from test.test_fp8_training import FakeTE
+    from utils import fp8_training
+    fp8_training.reset(FakeTE())
+    fp8_training.check_environment = fp8_training.configure_settings
+
+
+swaps = swap_on_the_cpu() if options.get('blocks_to_swap') and not ON_GPU else None
+
+
 def write_model():
     root.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(0)
@@ -186,9 +241,16 @@ while not ready.exists():
 
 import deepspeed  # noqa: E402
 
+if 'fp8_training' in options and not ON_GPU:
+    stand_in_for_transformer_engine()
+
 if not ON_GPU:
     init_distributed = deepspeed.init_distributed
     deepspeed.init_distributed = lambda *args, **kwargs: init_distributed('gloo', auto_mpi_discovery=False)
+# An adapter's first weights are drawn at random.
+torch.manual_seed(0)
 sys.argv = ['train.py', '--deepspeed', '--config', str(root / 'config.toml'), *flags]
 runpy.run_path('train.py', run_name='__main__')
+if swaps is not None:
+    print(f'SWAPPED {swaps.done} times')
 print('TRAINED TO THE END')

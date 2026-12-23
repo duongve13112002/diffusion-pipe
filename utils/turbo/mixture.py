@@ -156,7 +156,9 @@ def sample_mixture(model, sample, run):
     denoiser = model.rl_denoiser(sample.batches)
     schedule = Schedule(model, sample, denoiser)
     fold, settings = model.turbo_head_unfold, sample.settings
-    positions, temperature = positions_of(schedule), temperature_for(len(schedule))
+    positions, temperature = positions_of(schedule), settings['policy_temperature']
+    if temperature is None:
+        temperature = temperature_for(len(schedule))
     x = schedule.levels[0].b * torch.randn(denoiser.like.shape, generator=torch.Generator().manual_seed(sample['seed']))
     for step, (quantile, level) in enumerate(zip(schedule.quantiles, schedule.levels)):
         raw = run(denoiser.features(x, quantile, 'cond'), 'cond', step)
@@ -176,7 +178,7 @@ def write_head(path, tensors, model, table, recipe):
     import safetensors.torch
     settings = {
         **{key: recipe[key] for key in ('steps', 'shift', 'model')}, 'shares': recipe['sigmas'],
-        **{key: table[key] for key in ('components', 'policy_substeps', 'final_step_scale')},
+        **{key: table[key] for key in ('components', 'policy_substeps', 'final_step_scale', 'policy_temperature')},
         'head_comfy': model.turbo_head_comfy or model.turbo_head, 'pixels': model.turbo_head_pixels,
         'pixels_first': model.turbo_head_pixels_first, 'fold': model.turbo_head_unfold}
     if settings['shift'] is None:

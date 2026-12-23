@@ -51,6 +51,8 @@ class PictureLoss:
         y = y.flatten()[order.flatten()].reshape(x.shape)
         mixed = y.detach() if not null.numel() else bake * y.detach() + (1 - bake) * null
         predicted = (d * x - b * mixed) / determinant
+        # Latents may drift where the decoder is blind to it, for the most part in their size, with a loss that looks fine.
+        note('x0_spread', sum(float(p.std() / t.std().clamp(min=1e-6)) for p, t in zip(predicted, x0)), len(x))
         weight = 1 / max(share, LEAST_SHARE) if self.table['sigma_weight'] == 'inverse' else 1.0
         sample = sample_for({}, (width, height, frames))
         total, gradients = 0.0, []
@@ -115,10 +117,9 @@ class PictureLoss:
             for name, distance in parts.items():
                 note(name, distance, 1)
             value += float(total.detach()) / len(pieces)
-        gradient = leaf.grad
+        gradient, difference = leaf.grad, predicted - clean
+        note('latent_mse', difference.square().mean(), 1)
         if table['latent_mse_weight']:
-            difference = predicted - clean
-            note('latent_mse', difference.square().mean(), 1)
             value += table['latent_mse_weight'] * float(difference.square().mean())
             gradient = gradient + table['latent_mse_weight'] * 2 * difference / difference.numel()
         return torch.tensor(value, device=gradient.device), gradient

@@ -1,0 +1,14 @@
+# The dataset of the examples in this folder, as for ordinary training. dmd and piflow use the captions and the sizes (and
+# reference images, control_path) and never look at the pictures: tools/prompts_to_dataset.py makes such a folder from a file of
+# prompts. pfm learns from the pictures: use your best ones.
+# The size the model will be used at. 512 first is four times cheaper.
+resolutions = [1024]
+enable_ar_bucket = true
+min_ar = 0.5
+max_ar = 2.0
+num_ar_buckets = 7
+
+[[directory]]
+# 10,000 captions and more, of all the kinds the model will be asked with (tags, prose, ...).
+path = '/data/turbo/pictures'
+num_repeats = 1

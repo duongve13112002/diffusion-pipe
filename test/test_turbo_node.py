@@ -50,9 +50,12 @@ def chroma():
 
 def sd3():
     from comfy.ldm.modules.diffusionmodules.mmdit import OpenAISignatureMMDITWrapper
-    return OpenAISignatureMMDITWrapper(
+    network = OpenAISignatureMMDITWrapper(
         input_size=None, patch_size=2, in_channels=16, depth=2, adm_in_channels=16, pos_embed_max_size=16, num_patches=256,
         context_embedder_config={'target': 'torch.nn.Linear', 'params': {'in_features': WIDTH, 'out_features': 128}}, **OPS)
+    # Memory as it was found until a checkpoint is loaded.
+    torch.nn.init.normal_(network.pos_embed, std=0.02)
+    return network
 
 
 def auraflow():
@@ -209,8 +212,7 @@ def test_the_channels_are_for_the_pixels_the_model_says(case):
     head = new_head(network, settings, 0.05)
     head.mode = 'channels'
     gmflow.put_in_place(network, settings['head_comfy'][0], head)
-    out = network.double()(torch.randn(shape).double(), torch.tensor([0.5]).double(), context=torch.randn(1, 7, WIDTH).double(),
-                           **{k: v.double() if torch.is_tensor(v) else v for k, v in conditions.items()})
+    out = network(torch.randn(shape), torch.tensor([0.5]), context=torch.randn(1, 7, WIDTH), **conditions)
     channels = gmflow.unfolded(out.abs().round().long() - 1, cls.turbo_head_unfold)
     assert torch.equal(gmflow.pixel_groups(channels, head.width), head.groups)
 
@@ -281,13 +283,13 @@ def moss_image():
     return pipe, (1, 128, 4, 6), {'prompt_embeds': [torch.randn(9, 48)]}, 'MOSSImage', KIND.FLOW, {}
 
 
-@pytest.mark.parametrize('build', [z_image, flux2, krea2, ernie_image, moss_image])
-def test_the_node_makes_what_the_previews_of_the_training_make(build, tmp_path, monkeypatch):
+@pytest.mark.parametrize('build, temperature', [(z_image, None), (z_image, 0.7), (flux2, None), (krea2, None), (ernie_image, None), (moss_image, None)])
+def test_the_node_makes_what_the_previews_of_the_training_make(build, temperature, tmp_path, monkeypatch):
     monkeypatch.setattr(mixture, 'is_main_process', lambda: False)
     pipe, shape, batch, supported, kind, conditions = build()
     context = next(value for key, value in batch.items() if key != 'attention_mask_0')[0][None]
     network = copy.deepcopy(pipe.diffusion_model if hasattr(pipe, 'diffusion_model') else pipe.transformer)
-    table = {'components': 3, 'policy_substeps': 16, 'final_step_scale': 0.5, 'seed': 0}
+    table = {'components': 3, 'policy_substeps': 16, 'final_step_scale': 0.5, 'seed': 0, 'policy_temperature': temperature}
     head = mixture.install(pipe, table)
     generator = torch.Generator().manual_seed(3)
     with torch.no_grad():

@@ -1,0 +1,39 @@
+# The data of moss_image_turbo_lora.toml and moss_image_turbo_full_8xb200.toml. dmd and piflow use the captions, the sizes and the
+# reference images; the target pictures are not looked at (pfm learns from them). 100k captions of all kinds are plenty, and
+# a file of prompts will do (tools/prompts_to_dataset.py). The size is the one the model will be used at.
+resolutions = [1024]
+enable_ar_bucket = true
+min_ar = 0.5
+max_ar = 2.0
+num_ar_buckets = 9
+
+# As in the training, so that the prompts look like the ones the model knows (see moss_image_mixed_stage2_1024_dataset.toml).
+multiline_captions = true
+prefix_tag_caption = 'Special:'
+caption_sampling = 'random_per_epoch'
+tag_dropout_rate = 0.1
+# Dropped captions are not used by [turbo].
+
+# Half to two thirds text to image; num_repeats sets the shares.
+[[directory]]
+path = '/pvc/data/turbo/t2i_anime'
+num_repeats = 1
+
+[[directory]]
+path = '/pvc/data/turbo/t2i_realistic'
+num_repeats = 1
+
+[[directory]]
+path = '/pvc/data/turbo/edit/target'
+control_path = '/pvc/data/turbo/edit/source'
+num_repeats = 1
+
+[[directory]]
+path = '/pvc/data/turbo/subject/target'
+control_path = '/pvc/data/turbo/subject/reference'
+num_repeats = 1
+
+[[directory]]
+path = '/pvc/data/turbo/style/target'
+control_path = '/pvc/data/turbo/style/reference'
+num_repeats = 1

@@ -1,0 +1,85 @@
+# A LoRA that makes a model draw in 4 steps without cfg, learned from the model itself
+# (docs/turbo.md). For any model: put your model's own [model] table in. First:
+#   python tools/turbo_smoke_test.py                                                      # does it work on this machine?
+#   python tools/turbo_smoke_test.py --config examples/turbo/turbo_lora.toml     # does it fit?
+#   deepspeed --num_gpus=1 train.py --deepspeed --config examples/turbo/turbo_lora.toml
+output_dir = '/data/diffusion_pipe_training_runs/turbo_lora'
+dataset = 'examples/turbo/dataset.toml'
+
+epochs = 1000
+# It is often best long before the end and then drifts: compare the saves, do not take the last one unseen.
+max_steps = 2000
+# Pictures of an optimizer step = micro_batch_size_per_gpu x gradient_accumulation_steps x GPUs: 8 here on one GPU. The noise
+# level is drawn for each micro batch, so raise the accumulation rather than the micro batch if you have one GPU.
+micro_batch_size_per_gpu = 2
+gradient_accumulation_steps = 4
+pipeline_stages = 1
+gradient_clipping = 1.0
+warmup_steps = 20
+activation_checkpointing = true
+save_dtype = 'bfloat16'
+caching_batch_size = 4
+steps_per_print = 1
+
+ema_decay = 0.99
+
+save_every_n_steps = 100
+keep_last_n_models = 10
+checkpoint_every_n_minutes = 60
+
+[model]
+type = 'flux2'
+diffusion_model = '/data/models/flux2/flux2-klein-base-9b.safetensors'
+vae = '/data/models/flux2/flux2-vae.safetensors'
+text_encoders = [{path = '/data/models/flux2/qwen_3_8b.safetensors', type = 'flux2'}]
+dtype = 'bfloat16'
+
+[adapter]
+type = 'lora'
+rank = 64
+# The steps are small: in bfloat16 many of them would round to nothing.
+dtype = 'float32'
+
+[optimizer]
+type = 'adamw_optimi'
+lr = 5e-5
+betas = [0.0, 0.999]
+weight_decay = 0.0
+eps = 1e-8
+
+[turbo]
+# Decoupled DMD: the model's own guidance is built in, and a second network, trained along, keeps the pictures like the model's.
+method = 'dmd'
+# 8 is easier to get right.
+steps = 4
+# Noise levels of the steps. The default is the model's own shift, which for many models is made for more steps; try 3.
+#shift = 3.0
+# How much guidance is built in. The default is what the model is usually sampled with. Too contrasty: lower it.
+#cfg = 4.0
+# Steps of the second network for each of the model: 10 when the pictures get worse quickly.
+fake_updates = 5
+
+# Learn from another model than the one trained: your fine-tune, or the base with LoRAs merged in.
+#[teacher]
+#path = '/data/models/my_finetune.safetensors'
+#merge_adapters = [{path = '/data/loras/style.safetensors', weight = 0.8}]
+
+# With the few steps and without cfg, as the model will be used. Two seeds of one prompt: if they become the same picture, the
+# model has lost its variety.
+[preview]
+every_n_steps = 50
+before_first_step = true
+width = 1024
+height = 1024
+
+[[preview.sample]]
+prompt = 'a photo of two cats and a dog on a red sofa'
+seed = 1
+
+[[preview.sample]]
+prompt = 'a photo of two cats and a dog on a red sofa'
+seed = 2
+
+[[preview.sample]]
+prompt = 'a storefront with a hand-painted sign that reads "OPEN LATE"'
+seed = 1

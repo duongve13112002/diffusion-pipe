@@ -1,0 +1,219 @@
+"""Whole [turbo] runs of train.py with a tiny MOSS-Image on the CPU (train_tiny_moss.py)."""
+
+import contextlib
+import json
+import re
+import signal
+import time
+
+import pytest
+import safetensors
+import safetensors.torch
+import torch
+
+from test.test_train_end_to_end import launch, start, steps
+from tools import turbo_smoke_test as smoke
+
+LORA = {'adapter': {'type': 'lora', 'rank': 4, 'dtype': 'float32'}}
+FLY = {'cache_latents': False, 'cache_text_embeddings': False}
+
+
+class Runs:
+    """Runs that see the same pictures in the same order, which depends on where they lie: all in one folder, whose caches they
+    share. Each keeps its saves under its name; one that comes again under a name finds them, to resume."""
+
+    def __init__(self, folder):
+        self.folder, self.done = folder, {}
+        smoke.write_networks(folder)
+        self.root = folder / 'run'
+        self.root.mkdir()
+
+    def options(self, method, updates=2, turbo=None, **keys):
+        return smoke.tiny_options(method, updates, self.folder, turbo, **keys)
+
+    def out(self, name):
+        return self.root / f'out_{name}'
+
+    def go(self, name, options, *flags, ranks=1):
+        """What rank 0 wrote."""
+        with self.named(name):
+            return launch(self.root, options, *flags, ranks=ranks)[0]
+
+    @contextlib.contextmanager
+    def named(self, name):
+        if self.out(name).exists():
+            self.out(name).rename(self.root / 'out')
+        try:
+            yield
+        finally:
+            if (self.root / 'out').exists():
+                (self.root / 'out').rename(self.out(name))
+
+    def once(self, name, options, ranks=1):
+        """For what several tests compare with."""
+        if name not in self.done:
+            self.done[name] = self.go(name, options, ranks=ranks)
+        return self.done[name]
+
+    def saved(self, name):
+        [run] = self.out(name).iterdir()
+        return run
+
+
+@pytest.fixture(scope='module')
+def runs(tmp_path_factory):
+    return Runs(tmp_path_factory.mktemp('turbo'))
+
+
+def weights(folder):
+    [file] = [path for path in folder.glob('*.safetensors') if path.name != 'turbo_head.safetensors']
+    return safetensors.torch.load_file(file)
+
+
+def same_steps(one, other, tolerance, *keys):
+    assert len(one) == len(other) > 0
+    for a, b in zip(one, other):
+        for key in ('step', 'loss', 'grad_norm', *keys):
+            assert a[key] == pytest.approx(b[key], rel=tolerance, abs=1e-6), (a['step'], key)
+
+
+SCALARS = {'dmd': ['fake_loss', 'x0_std', 'ca_rms'], 'pfm': ['lpips', 'dino'], 'piflow': ['teacher_gap'], 'gmflow': ['teacher_gap']}
+
+
+@pytest.mark.parametrize('method, trained', [('dmd', {}), ('dmd', LORA), ('pfm', {}), ('piflow', LORA), ('gmflow', {}), ('gmflow', LORA)],
+                         ids=['dmd-full', 'dmd-lora', 'pfm-full', 'piflow-lora', 'gmflow-full', 'gmflow-lora'])
+def test_two_pipeline_stages_make_the_steps_of_one(runs, method, trained):
+    kind = f'{method}_{"lora" if trained else "full"}'
+    one = steps(runs.once(kind, runs.options(method, **trained)))
+    two = steps(runs.go(f'{kind}_stages', runs.options(method, pipeline_stages=2, **trained), ranks=2))
+    assert [line['step'] for line in one] == [1, 2] and all(line['grad_norm'] > 0 for line in one)
+    same_steps(one, two, 1e-3, *SCALARS[method])
+
+
+@pytest.mark.parametrize('method, stage', [('dmd', 2), ('dmd', 3), ('pfm', 3), ('piflow', 3), ('gmflow', 3)])
+def test_zero_shards_and_trains_as_plain_replicas_do(runs, method, stage):
+    plain = steps(runs.once(f'{method}_replicas', runs.options(method), ranks=2))
+    zero = steps(runs.go(f'{method}_zero{stage}', runs.options(method, zero={'stage': stage}), ranks=2))
+    same_steps(plain, zero, 1e-3, *SCALARS[method])
+
+
+@pytest.mark.parametrize('method', SCALARS)
+def test_a_lora_goes_on_from_a_checkpoint_as_if_nothing_had_happened(runs, method):
+    """On two replicas, with an average of the weights and nothing cached."""
+    keys = {**LORA, 'ema_decay': 0.5, 'model': FLY, 'checkpoint_every_n_steps': 2, 'save_every_n_steps': 4, 'lr_scheduler': 'constant'}
+    whole, part = f'{method}_whole', f'{method}_part'
+    first = steps(runs.go(whole, runs.options(method, 4, **keys), ranks=2))
+    runs.go(part, runs.options(method, 2, **keys), ranks=2)
+    last = steps(runs.go(part, runs.options(method, 4, **keys), '--resume_from_checkpoint', ranks=2))
+    assert [line['step'] for line in last] == [3, 4]
+    same_steps(first[2:], last, 2e-4 if method == 'gmflow' else 1e-6, *SCALARS[method])
+    for folder in ('.', 'ema'):
+        one, two = (weights(runs.saved(name) / 'step4' / folder) for name in (whole, part))
+        torch.testing.assert_close(one, two, atol=1e-5 if method == 'gmflow' else 0, rtol=0)
+
+
+def test_what_a_saved_model_says_about_itself(runs):
+    text = runs.go('says', runs.options('gmflow', 1, {'components': 3, 'steps': 3}, ema_decay=0.5, save_every_n_steps=1, **LORA))
+    folder = runs.saved('says') / 'step1'
+    names = {path.name for path in folder.iterdir()}
+    assert names >= {'adapter_model.safetensors', 'turbo_head.safetensors', 'turbo.json', 'ema'}
+    recipe = json.loads((folder / 'turbo.json').read_text())
+    assert recipe['steps'] == 3 and recipe['method'] == 'piflow' and len(recipe['sigmas']) == 3 and recipe['sigmas'][0] == 1
+    with safetensors.safe_open(folder / 'turbo_head.safetensors', 'pt') as file:
+        settings = json.loads(file.metadata()['turbo'])
+        assert settings['components'] == 3 and settings['shares'] == recipe['sigmas']
+        assert file.get_tensor('means.weight').shape[0] == 3 * 128
+    assert not any('turbo_head' in key for key in weights(folder))
+    with safetensors.safe_open(folder / 'adapter_model.safetensors', 'pt') as file:
+        assert file.metadata()['turbo.steps'] == '3'
+    assert (folder / 'ema/turbo_head.safetensors').exists() and 'weights that are trained along' in text
+
+
+@pytest.mark.parametrize('method', ['dmd', 'gmflow'])
+def test_previews_and_evaluations_come_between_the_steps(runs, method):
+    """train_tiny_moss.py checks that a preview changes nothing of the training."""
+    keys = {'eval_datasets': [{'name': 'ref', 'config': str(runs.root / 'eval.toml')}], 'eval_before_first_step': True,
+            'eval_every_n_steps': 1, 'ema_decay': 0.5,
+            'preview': {'every_n_steps': 1, 'before_first_step': True, 'cfg': 5.0,
+                        'sample': [{'prompt': 'a cat', 'width': 64, 'height': 64},
+                                   {'prompt': 'the same', 'width': 64, 'height': 64, 'reference_images': ['{data}/ref1/0.png']}]}}
+    plain = steps(runs.once(f'{method}_full', runs.options(method)))
+    text = runs.go(f'{method}_previews', runs.options(method, **keys))
+    same_steps(plain, steps(text), 2e-4)
+    assert text.count('UNCHANGED BY make') == 3 and text.count('Running eval') == 3
+    assert '[preview] cfg ignored' in text
+    pictures = [path for path in runs.saved(f'{method}_previews').rglob('*') if path.suffix in ('.png', '.jpg', '.webp')]
+    assert len(pictures) >= 6
+
+
+@pytest.mark.parametrize('method', ['dmd', 'piflow'])
+def test_another_model_as_the_teacher(runs, method):
+    """[teacher] merge_adapters: the model the run starts from, with an adapter of a run before."""
+    runs.once('first', runs.options('pfm', 2, save_every_n_steps=2, **LORA))
+    adapter = runs.saved('first') / 'step2/adapter_model.safetensors'
+    teacher = {'teacher': {'merge_adapters': [{'path': str(adapter), 'weight': 3.0}], 'loss_weight': 0.5}}
+    own = steps(runs.once(f'{method}_lora', runs.options(method, **LORA)))
+    found = []
+    for stages in (1, 2):
+        text = runs.go(f'{method}_teacher{stages}', runs.options(method, pipeline_stages=stages, **LORA, **teacher), ranks=stages)
+        assert '[teacher] loss_weight ignored' in text
+        found.append(steps(text))
+    key = {'dmd': 'loss', 'piflow': 'teacher_gap'}[method]
+    assert abs(own[0][key] - found[0][0][key]) > 1e-3 * abs(own[0][key])
+    same_steps(*found, 1e-3, *SCALARS[method])
+
+
+@pytest.mark.parametrize('method', ['dmd', 'gmflow'])
+def test_a_sigterm_while_images_are_made_saves_the_step_before(runs, method):
+    keys = {'gradient_accumulation_steps': 12, 'save_on_sigterm': True}
+    with runs.named(f'{method}_sigterm'):
+        [(process, log)] = start(runs.root, runs.options(method, 50, {'steps': 6}, **keys))
+        try:
+            deadline = time.time() + 300
+            while not steps(log.read_text()):
+                assert process.poll() is None and time.time() < deadline, log.read_text()[-5000:]
+                time.sleep(0.05)
+            time.sleep(0.5)
+            process.send_signal(signal.SIGTERM)
+            process.wait(timeout=60)
+        finally:
+            process.kill()
+    text = log.read_text()
+    [saved] = map(int, re.findall(r'SIGTERM: the training checkpoint of step (\d+) is saved', text))
+    assert steps(text)[-1]['step'] == saved
+    text = runs.go(f'{method}_sigterm', runs.options(method, saved + 1, {'steps': 6}, **keys), '--resume_from_checkpoint')
+    assert [line['step'] for line in steps(text)] == [saved + 1]
+
+
+def test_what_a_run_has_no_use_for_is_named_and_ignored(runs):
+    keys = {'rl': {'method': 'rdm'}, 'teacher': {'loss_weight': 0.1}, 'uncond_fraction': 0.2,
+            'model': {'timestep_sample_method': 'logit_normal', 'shift': 2.0}}
+    text = runs.go('ignored', runs.options('dmd', 1, {'cfg_baking': 2.0, 'policy': 'gmflow', 'nonsense': 1}, **LORA, **keys))
+    assert len(steps(text)) == 1
+    for name in ('[rl] ignored', '[turbo] cfg_baking, policy ignored', 'nonsense', '[teacher] loss_weight ignored', 'timestep_sample_method',
+                 'caption_dropout_rate ignored', 'uncond_fraction ignored'):
+        assert name in text, name
+
+
+def test_going_on_with_another_method_is_said(runs):
+    runs.go('other', runs.options('piflow', 1, checkpoint_every_n_steps=1, **LORA))
+    text = runs.go('other', runs.options('dmd', 2, **LORA), '--resume_from_checkpoint')
+    assert [line['step'] for line in steps(text)] == [2]
+    assert "method = 'piflow' -> 'dmd'" in text and 'it starts from the model as it is now, with its warm-up' in text
+
+
+@pytest.mark.parametrize('method', ['dmd', 'gmflow', 'pfm'])
+def test_swapped_blocks_make_the_same_steps(runs, method):
+    plain = steps(runs.once(f'{method}_lora', runs.options(method, **LORA)))
+    text = runs.go(f'{method}_swap', runs.options(method, blocks_to_swap=1, **LORA))
+    assert int(re.search(r'SWAPPED (\d+) times', text)[1]) > 8
+    same_steps(plain, steps(text), 1e-3, *SCALARS[method])
+
+
+@pytest.mark.parametrize('keys', [{'fp8_training': {'recipe': 'mxfp8'}}, {'model': {'dtype': 'float16'}, 'loss_scale': {'init_scale': 1024.0}, **LORA}],
+                         ids=['mxfp8', 'float16'])
+@pytest.mark.parametrize('method', ['dmd', 'gmflow', 'pfm'])
+def test_with_other_number_formats(runs, method, keys):
+    """fp8 with a stand-in for Transformer Engine."""
+    lines = steps(runs.go(f'{method}_{"_".join(keys)}', runs.options(method, **keys)))
+    assert len(lines) == 2 and not smoke.problems_of(method, lines)

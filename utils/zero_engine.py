@@ -224,8 +224,8 @@ def apply_zero_config_defaults(config):
                      'the CPU, and ZeRO shards the weights across the GPUs instead.')
         config['blocks_to_swap'] = 0
     if config.get('skip_nonfinite_steps'):
-        warn_ignored(f'skip_nonfinite_steps is ignored with [{KEY}]: ZeRO reduces the gradients in buckets, so a '
-                     'step cannot be dropped on the norm of whole gradients.')
+        warn_ignored(f'skip_nonfinite_steps is ignored with [{KEY}]: DeepSpeed itself leaves out a '
+                     'step whose gradient has a NaN or inf in it.')
         config['skip_nonfinite_steps'] = False
     if 'outlier_decay' in config:
         warn_ignored(f'[outlier_decay] is ignored with [{KEY}]: it edits the weights, which ZeRO keeps as shards of a '
@@ -393,5 +393,10 @@ def create_engine(args, module, ds_config, optimizer, parameters, table=None):
 
     # Without ZeRO (stage 0, the baseline tools/zero_smoke_test.py compares with) DeepSpeed all-reduces the gradients
     # itself, on the data-parallel group of the module's grid.
-    return ZeroEngine(args=args, model=module, optimizer=build_optimizer, model_parameters=parameters, config=ds_config,
-                      config_class=config_class, mpu=None if stage > 0 else module.mpu(), dist_init_required=False)
+    engine = ZeroEngine(args=args, model=module, optimizer=build_optimizer, model_parameters=parameters, config=ds_config,
+                        config_class=config_class, mpu=None if stage > 0 else module.mpu(), dist_init_required=False)
+    if stage == 2:
+        # DeepSpeed skips a step with a NaN or inf in its gradient in stage 3, and in stage 2 only below bfloat16: one such step
+        # makes every weight NaN.
+        engine.optimizer.check_grad_overflow = True
+    return engine

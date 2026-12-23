@@ -250,3 +250,14 @@ def test_sigterm_to_one_rank_during_a_preview_saves_the_step_before_it(stages, t
     assert 'Previews of step 1: stopped for SIGTERM' in text and [s['step'] for s in steps(text)] == [1]
     [run] = (tmp_path / 'run/out').iterdir()
     assert (run / 'latest').read_text() == 'global_step1' and not (run / 'previews/step1').exists()
+
+
+def test_swapped_blocks_make_the_same_steps(tmp_path):
+    runs, keys = [], {'eval_before_first_step': False, 'adapter': {'type': 'lora', 'rank': 4, 'dtype': 'float32'}}
+    for swapped in ({}, {'blocks_to_swap': 1}):
+        # The same folder: the order of the pictures goes by their paths.
+        [text] = launch(tmp_path / 'run', {**keys, **swapped})
+        runs.append(steps(text))
+        shutil.rmtree(tmp_path / 'run/out')
+        assert ('SWAPPED' in text) == bool(swapped)
+    assert len(runs[0]) > 2 and [line['loss'] for line in runs[0]] == pytest.approx([line['loss'] for line in runs[1]], rel=1e-3)

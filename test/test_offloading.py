@@ -5,6 +5,9 @@ one backward pass. The swap it starts has to happen once: a second one takes the
 the one on the GPU, and the two blocks end up sharing one set of weights.
 """
 
+import contextlib
+import types
+
 import pytest
 import torch
 from torch.utils.checkpoint import checkpoint
@@ -76,3 +79,28 @@ def test_one_swap_per_layer_and_backward_pass(num_layers, blocks_to_swap, length
         assert len(moves) == len(set(moves)) == blocks_to_swap
         # The next step finds every block where the first one did.
         assert pipe.offloader.on_gpu == start
+
+
+def test_the_weight_of_an_adapted_layer_is_copied_once(monkeypatch):
+    """peft's layer and its base_layer both give it."""
+    import peft
+
+    from utils.offloading import swap_weight_devices_cuda
+    stream = types.SimpleNamespace(synchronize=lambda: None)
+    monkeypatch.setattr(torch.cuda, 'current_stream', lambda: stream)
+    monkeypatch.setattr(torch.cuda, 'Stream', lambda: stream)
+    monkeypatch.setattr(torch.cuda, 'stream', lambda _: contextlib.nullcontext())
+    monkeypatch.setattr(torch.Tensor, 'record_stream', lambda *_: None)
+    copies, to = [], torch.Tensor.to
+    # On the CPU .to('cpu') copies nothing.
+    monkeypatch.setattr(torch.Tensor, 'to', lambda self, *args, **kwargs: copies.append(1) or to(self, *args, **kwargs).clone())
+    blocks = [peft.get_peft_model(torch.nn.Sequential(torch.nn.Linear(3, 3), torch.nn.Linear(3, 3)),
+                                  peft.LoraConfig(r=2, target_modules=['0'])) for _ in range(2)]
+    layers = [(block.base_model.model[0].base_layer, block.base_model.model[1]) for block in blocks]
+    before = [[layer.weight.detach().clone() for layer in pair] for pair in layers]
+    copies.clear()
+    swap_weight_devices_cuda(torch.device('cpu'), *blocks)
+    assert len(copies) == 2
+    for pair, held in zip(layers, before):
+        for layer, weight in zip(pair, held):
+            assert torch.equal(layer.weight, weight)

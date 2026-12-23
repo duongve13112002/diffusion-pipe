@@ -88,7 +88,7 @@ def test_moss_teacher_with_adapters_and_no_path_is_the_students_base_plus_theirs
     pipe.resolve_teacher_adapters()
     assert pipe.distill.path == str(transformer)
     assert [(Path(a.path).name, a.weight) for a in pipe.distill.merge_adapters] == [('adapter', 0.5), ('adapter', 1.0)]
-    teacher = pipe.load_teacher_model(pipe.distill.path)
+    teacher = pipe.load_teacher_model(pipe.distill.path, pipe.distill.merge_adapters)
     in_order = [{'path': str(adapter), 'weight': 0.5}, {'path': str(adapter), 'weight': 1.0}]
     expected = pipeline_from_transformer(transformer, {'merge_adapters': in_order})
     for (name, a), (_, b) in zip(teacher.named_parameters(), expected.diffusion_model.named_parameters()):
@@ -101,10 +101,28 @@ def test_moss_teacher_with_adapters_and_a_path_has_only_its_own(moss_adapter):
     pipe.distill = cfg(path=str(transformer), merge_adapters=[{'path': str(adapter), 'weight': 0.25}])
     pipe.resolve_teacher_adapters()
     assert pipe.distill.path == str(transformer) and len(pipe.distill.merge_adapters) == 1
-    teacher = pipe.load_teacher_model(str(transformer))
+    teacher = pipe.load_teacher_model(str(transformer), pipe.distill.merge_adapters)
     expected = pipeline_from_transformer(transformer, {'merge_adapters': [{'path': str(adapter), 'weight': 0.25}]})
     for (name, a), (_, b) in zip(teacher.named_parameters(), expected.diffusion_model.named_parameters()):
         torch.testing.assert_close(a, b, rtol=1e-5, atol=1e-5, msg=name)
+
+
+@pytest.mark.parametrize('named', [False, True])
+def test_moss_teacher_layers_without_a_teacher_table_of_its_own_take_the_adapters(moss_adapter, named):
+    """[turbo] takes [teacher] for itself: the pipeline has no `distill`, and the adapters come with the call."""
+    transformer, adapter = moss_adapter
+    own, more = {'path': str(adapter), 'weight': 0.5}, {'path': str(adapter), 'weight': 0.25}
+    pipe = pipeline_from_transformer(transformer, {'merge_adapters': [own]})
+    pipe.transformer_path = str(transformer)
+    assert pipe.distill is None
+    layers = pipe.make_teacher_layers(str(transformer) if named else None, [more])
+    expected = pipeline_from_transformer(transformer, {'merge_adapters': [more] if named else [own, more]}).diffusion_model
+    expected = {id_: p for id_, p in expected.named_parameters() if id_.startswith('layers.')}
+    found = {f'layers.{i}.{name}': p for i, block in enumerate(layer.block for layer in layers if hasattr(layer, 'block'))
+             for name, p in block.named_parameters()}
+    assert found.keys() == expected.keys()
+    for name, p in expected.items():
+        torch.testing.assert_close(found[name], p, rtol=1e-5, atol=1e-5, msg=name)
 
 
 def test_moss_teacher_without_adapters_keeps_its_old_meaning(moss_adapter):

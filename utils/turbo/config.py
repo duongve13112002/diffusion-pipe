@@ -31,10 +31,11 @@ METHOD_DEFAULTS = {
             'resize_antialias': True, 'clamp_gradient': True, 'decode_crop': 0, 'decode_crops': 1, 'decode_frames': 2,
             'decode_checkpoint': True},
     'piflow': {'cfg': None, 'policy': 'stock', 'states': None, 'repulsion': 0.0, 'teacher_on': None, 'components': 8,
-               'policy_dropout': 0.1, 'policy_substeps': 128, 'final_step_scale': 0.5},
+               'policy_dropout': 0.1, 'policy_substeps': 128, 'final_step_scale': 0.5,
+               'policy_temperature': None},
 }
 # Keys only policy = 'gmflow' reads.
-GMFLOW_KEYS = ('components', 'policy_dropout', 'policy_substeps', 'final_step_scale')
+GMFLOW_KEYS = ('components', 'policy_dropout', 'policy_substeps', 'final_step_scale', 'policy_temperature')
 # The settings of a trained student: another value of one of them in a resumed run asks the model for something else.
 RECIPE_KEYS = ('method', 'steps', 'sigmas', 'shift', 'sampler', 'guidance')
 # The least number of images an optimizer step should average over, by method.
@@ -157,6 +158,7 @@ def _check_piflow(table, given):
     _whole(table, 'policy_substeps', 1)
     _number(table, 'policy_dropout', most=0.99)
     _number(table, 'final_step_scale', above=True, most=1.0)
+    _optional(_number, table, 'policy_temperature', most=1.0)
 
 
 def _take_teacher(config, table):
@@ -279,7 +281,7 @@ def turbo_settings(model, table, edits):
     settings = {**model.preview_settings(edits), 'steps': table['steps'], 'cfg': 1.0, 'negative_prompt': '',
                 'sampler': table['sampler'], 'sigmas': table['sigmas'], 'seed': table['seed'], 'turbo': True}
     if uses_mixture(model, table):
-        settings |= {'mixture': True, **{key: table[key] for key in ('components', 'policy_substeps', 'final_step_scale')}}
+        settings |= {'mixture': True, **{key: table[key] for key in ('components', 'policy_substeps', 'final_step_scale', 'policy_temperature')}}
     if table['guidance'] is not None:
         settings['guidance'] = table['guidance']
     if unused := [key for key in model.preview_unused if table.get(key) is not None and key != 'steps']:

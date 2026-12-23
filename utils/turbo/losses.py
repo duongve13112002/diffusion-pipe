@@ -42,7 +42,8 @@ def is_label(value):
 def with_gradient(value, y, gradient):
     """A loss with this value whose gradient with respect to y is `gradient`."""
     line = (y * gradient).sum()
-    return value.to(line) + line - line.detach()
+    # In this order: what is added to the value is exactly 0, however large the line is.
+    return value.to(line) + (line - line.detach())
 
 
 class TurboLoss:
@@ -51,7 +52,7 @@ class TurboLoss:
 
     # In the order they are reduced over the GPUs.
     STATS = ('fake_loss', 'lpips', 'lpips_crop', 'dino', 'latent_mse', 'dm_rms', 'ca_rms', 'normalizer', 'x0_std',
-             'x0_mean', 'teacher_gap')
+             'x0_mean', 'x0_spread', 'teacher_gap')
 
     def __init__(self, model_loss, model=None):
         self.model_loss = model_loss
@@ -62,6 +63,7 @@ class TurboLoss:
         self.pictures = None
         # utils.turbo.mixture.MixtureLoss, for piflow with policy = 'gmflow'.
         self.gmflow = None
+        self.stats = self.STATS
         self.collected = {}
 
     def note(self, name, total, count):
@@ -93,9 +95,9 @@ class TurboLoss:
         return loss if scaler is None else scaler.scale_loss(loss)
 
     def take(self):
-        """[len(STATS), 2] float64 sums and counts since the last call."""
-        table = torch.zeros(len(self.STATS), 2, dtype=torch.float64)
-        for i, name in enumerate(self.STATS):
+        """[len(stats), 2] float64 sums and counts since the last call."""
+        table = torch.zeros(len(self.stats), 2, dtype=torch.float64)
+        for i, name in enumerate(self.stats):
             if name in self.collected:
                 table[i, 0], table[i, 1] = self.collected[name]
         self.collected = {}

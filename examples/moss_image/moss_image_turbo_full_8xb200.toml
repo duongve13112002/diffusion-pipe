@@ -1,0 +1,104 @@
+# MOSS-Image as a model of 4 steps without cfg, a full fine-tune for text to image and reference images, on 8 x B200 or B300
+# (docs/turbo.md). The last stage, after moss_image_full_mixed_stage2_1024.toml and, if you do it, moss_image_rl_full_8xb200.toml:
+# the few-step model learns what the model it starts from can do, and nothing more.
+#   1. A LoRA first: moss_image_turbo_lora.toml shows in a fraction of the time whether steps, shift and cfg are right.
+#   2. python tools/turbo_smoke_test.py
+#      python tools/turbo_smoke_test.py --config examples/moss_image/moss_image_turbo_full_8xb200.toml
+#   3. deepspeed --num_gpus=8 train.py --deepspeed --config examples/moss_image/moss_image_turbo_full_8xb200.toml
+#
+# Nobody has run this recipe yet: the numbers come from the papers in docs/turbo.md, measured on other models. The GPU holds
+# the trained model, the teacher, and the second network with an optimizer of its own; teacher_on = 'cpu' saves one of the models.
+output_dir = '/pvc/runs/moss_image_turbo'
+dataset = 'examples/moss_image/moss_image_turbo_dataset.toml'
+
+epochs = 1000
+# It is often best long before the end and then drifts: compare the saves, do not take the last one unseen.
+max_steps = 3000
+# 64 pictures for each optimizer step: 4 x 2 on each of 8 GPUs.
+micro_batch_size_per_gpu = 4
+gradient_accumulation_steps = 2
+pipeline_stages = 1
+gradient_clipping = 1.0
+warmup_steps = 50
+skip_nonfinite_steps = true
+activation_checkpointing = true
+save_dtype = 'bfloat16'
+caching_batch_size = 4
+steps_per_print = 1
+dataloader_workers = 4
+
+ema_decay = 0.99
+ema_device = 'cpu'
+
+save_every_n_steps = 200
+keep_last_n_models = 8
+checkpoint_every_n_minutes = 120
+keep_last_n_checkpoints = 2
+
+[model]
+type = 'moss_image'
+diffusers_path = '/pvc/models/MOSS-Image-SFT'
+# The average of the training before this one: it is the start and the teacher. Put your run dir here.
+transformer_path = '/pvc/runs/moss_image_stage2_1024/RUN_DIR/epoch1/ema'
+dtype = 'bfloat16'
+cache_latents = false
+vae_dtype = 'float16'
+cache_text_embeddings = false
+max_reference_images = 10
+max_reference_tokens = 20480
+
+[fp8_training]
+recipe = 'mxfp8'
+text_encoder = true
+
+[optimizer]
+# Keeps what bfloat16 rounds away: at this learning rate an ordinary optimizer would hardly move the weights.
+type = 'adamw8bitkahan'
+lr = 2e-6
+betas = [0.0, 0.999]
+weight_decay = 0.01
+eps = 1e-8
+
+[turbo]
+# Decoupled DMD: the model's own guidance is built in, and a second network, trained along, keeps the pictures like the model's.
+# 'piflow' stays closest to the model and is the steadiest; 'pfm' learns from the pictures of the dataset (docs/turbo.md).
+method = 'dmd'
+# With and without reference images. 8 is easier to get right.
+steps = 4
+# MOSS-Image's own shift is the default.
+#shift = 3.0
+# How much guidance is built in; the default is what MOSS-Image is usually sampled with. Too contrasty: lower it.
+#cfg = 4.0
+# Steps of the second network for each of the model: 10 when the pictures get worse quickly.
+fake_updates = 5
+fake_warmup = 100
+# The model it starts from, as a frozen copy on the GPU. 'cpu' keeps it in main memory and swaps it in: slower.
+teacher_on = 'gpu'
+
+# The few-step model as it will be used, always with the same noise. Two seeds of one prompt: if they become the same picture, the
+# model has lost its variety.
+[preview]
+every_n_steps = 100
+before_first_step = true
+width = 1024
+height = 1024
+
+[[preview.sample]]
+prompt = '1girl, solo, long silver hair, school uniform, standing on a rooftop at sunset, wind, looking back'
+seed = 1
+[[preview.sample]]
+prompt = '1girl, solo, long silver hair, school uniform, standing on a rooftop at sunset, wind, looking back'
+seed = 2
+[[preview.sample]]
+prompt = 'A photograph of an old fisherman mending a net on a wooden pier, early morning fog, soft light.'
+seed = 1
+[[preview.sample]]
+prompt = 'A storefront with a hand-painted sign that reads "OPEN LATE", neon reflections on wet asphalt.'
+seed = 1
+# Uncomment once the paths are yours: a file that does not exist stops the run at the start.
+#[[preview.sample]]
+#prompt = 'Make it snow and keep everything else as it is.'
+#reference_images = ['/pvc/previews/street.png']
+#[[preview.sample]]
+#prompt = 'The same person reading a book in a library.'
+#reference_images = ['/pvc/previews/person.png']

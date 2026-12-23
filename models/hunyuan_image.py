@@ -12,6 +12,10 @@ from accelerate import init_empty_weights
 from accelerate.utils import set_module_tensor_to_device
 import transformers
 
+if not hasattr(transformers, 'AutoModelForVision2Seq'):
+    # Its name since transformers 5; the submodule imports the old one.
+    transformers.AutoModelForVision2Seq = transformers.AutoModelForImageTextToText
+
 from models.base import BasePipeline, make_contiguous
 from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, iterate_safetensors, is_main_process
 from utils.offloading import ModelOffloader

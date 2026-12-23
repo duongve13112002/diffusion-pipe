@@ -3,6 +3,7 @@ the same thing worked out by hand. test_turbo_run.py has whole runs of train.py.
 
 import contextlib
 import json
+import types
 
 import pytest
 import safetensors.torch
@@ -14,7 +15,7 @@ from models.base import BasePipeline
 from test.turbo_fixtures import configured, made, step, without_networks
 from utils.preview import Interrupted
 from utils.turbo import mixture
-from utils.turbo.run import ALARM_AFTER
+from utils.turbo.run import ALARM_AFTER, SPREAD_UPDATES
 
 ROWS = 3
 SHIFT = 3.0
@@ -240,28 +241,67 @@ def test_the_auxiliary_network_learns_the_pictures_of_the_few_step_model(tmp_pat
 
 def test_every_step_is_trained_as_often_as_the_others(tmp_path):
     run = run_of(tmp_path, 'dmd', steps=4, fake_warmup=0)
-    steps = []
-    for number in range(16):
-        steps.append(run._start_step(number, [0, 1, 2, 3]))
+    steps = [run._start_step(turn, [0, 1, 2, 3]) for turn in range(16)]
     assert all(sorted(steps[i:i + 4]) == [0, 1, 2, 3] for i in range(0, 16, 4)) and steps[:4] != steps[4:8] != steps[8:12]
+
+
+def test_the_auxiliary_network_sees_the_sampling_step_the_model_is_trained_on(tmp_path, monkeypatch):
+    run = run_of(tmp_path, 'dmd', steps=4, fake_updates=3, fake_warmup=6)
+    seen, made_items = [], run._fake_item
+    monkeypatch.setattr(run, '_fake_item', lambda rows: seen.append(rows.step) or made_items(rows))
+    trained = []
+    for update in range(8):
+        items = step(run)[0]
+        if not update:
+            # Before the first update it has to know all of them: 6 steps of 2 micro batches.
+            assert len(seen) == 12 + 6 and all(seen[:12].count(i) == 3 for i in range(4))
+            del seen[:12]
+        assert len(seen) == 6 and len(items) == 2 and {item.rows.step for item in items} == set(seen)
+        trained.append(seen[0])
+        seen.clear()
+    assert sorted(trained[:4]) == sorted(trained[4:]) == [0, 1, 2, 3]
+    # Two GPUs wait for each other: they need as many forwards.
     run.replicas = 2
-    # Together they need as many forwards for it, so the GPUs do not wait for each other.
-    assert run._start_step(6, [0, 1]) == run._start_step(7, [0, 1])
+    picked = []
+    monkeypatch.setattr(run, '_span', lambda rows: ([0, 1, 2, 3], 0.0, 1.0))
+    for numbers in ((8, 10), (9, 11)):
+        batches = [types.SimpleNamespace(number=n, rollout=lambda run, last, first: (None, None, None)) for n in numbers]
+        run._roll_out(batches)
+        picked.append([rows.step for rows in batches])
+    assert picked[0] == picked[1]
 
 
-def test_pictures_that_spread_more_and_more_are_told_once(tmp_path, capsys):
+class Picture:
+    def __init__(self, std, step=0):
+        self.x0, self.step = torch.randn(1000, generator=torch.Generator().manual_seed(0)) * std, step
+
+
+@pytest.mark.parametrize('end', [1.5, 0.6])
+def test_pictures_that_spread_more_and_more_or_less_and_less_are_told_once(tmp_path, capsys, end):
     run = run_of(tmp_path, 'dmd')
-
-    class Picture:
-        def __init__(self, std):
-            self.x0 = torch.randn(1000, generator=torch.Generator().manual_seed(0)) * std
     for _ in range(ALARM_AFTER):
         run._watch([Picture(1.0)])
     run._watch([Picture(1.2)])
+    run._watch([Picture(0.8)])
+    # Another step has its own usual spread.
+    run._watch([Picture(end, step=1)])
     assert 'running away' not in capsys.readouterr().out
-    run._watch([Picture(1.5)])
-    run._watch([Picture(1.6)])
-    assert capsys.readouterr().out.count('running away') == 1
+    run._watch([Picture(end)])
+    run._watch([Picture(end)])
+    out = capsys.readouterr().out
+    assert out.count('running away') == 1 and 'images of step 1 ' in out
+
+
+def test_the_log_shows_the_pictures_of_each_step(tmp_path):
+    run = run_of(tmp_path, 'dmd', steps=2, fake_warmup=0)
+    seen = {}
+    for _ in range(2):
+        items, _, _, scalars = step(run)
+        number = items[0].rows.step + 1
+        assert scalars['turbo/x0_std'] == scalars[f'turbo/x0_std_step{number}'] and f'turbo/x0_mean_step{number}' in scalars
+        assert f'turbo/x0_std_step{3 - number}' not in scalars
+        seen[number] = scalars
+    assert set(seen) == {1, 2}
 
 
 # piflow
@@ -350,6 +390,20 @@ def test_pfm_compares_the_picture_of_one_step(tmp_path, baking):
     assert sorted(int(2 * place) for place in places) == [0, 1]
     assert loss == pytest.approx(float(total), rel=1e-3)
     assert_same_gradients(found, expected)
+
+
+def test_latents_that_spread_more_than_the_datasets_are_told_once(tmp_path, capsys):
+    run = run_of(tmp_path, 'pfm')
+
+    def updates(spread, count):
+        for _ in range(count):
+            run.loss_fn.note('x0_spread', 2 * spread, 2)
+            assert run.after_step()['turbo/x0_spread'] == pytest.approx(spread)
+    updates(1.1, SPREAD_UPDATES)
+    updates(1.5, 5)
+    assert 'drift' not in capsys.readouterr().out
+    updates(1.5, SPREAD_UPDATES)
+    assert capsys.readouterr().out.count('they drift') == 1
 
 
 def test_pfm_weights_and_dropped_captions(tmp_path):
@@ -459,11 +513,12 @@ def test_training_brings_the_mixture_to_the_teacher(tmp_path):
     assert sum(gaps[-10:]) < 0.75 * sum(gaps[:10])
 
 
-def test_the_previews_of_a_mixture_follow_it(tmp_path):
+@pytest.mark.parametrize('temperature, meant', [(None, 0.1), (0.6, 0.6), (1.0, 1.0)])
+def test_the_previews_of_a_mixture_follow_it(tmp_path, temperature, meant):
     """sample_mixture, against the policy followed in many small steps."""
     from utils.turbo.config import turbo_settings
     from utils.turbo.schedule import sample_for
-    run, pipe = mixed_run(tmp_path, steps=2)
+    run, pipe = mixed_run(tmp_path, steps=2, policy_temperature=temperature)
     step(run)
     item, net = batch(0, rows=1), pipe.net
     sample = sample_for({**turbo_settings(pipe, run.table, False), 'seed': 5, 'policy_substeps': 2000}, (32, 32, 1))
@@ -476,7 +531,7 @@ def test_the_previews_of_a_mixture_follow_it(tmp_path):
             level = run.schedules[((32, 32, 1), False)].levels[0 if s == first else 1]
             policy = mixture.policy_of(ask(net, x, s, item['batch']['text']), x, level, lambda y: y, 3, 1)
             if end:
-                policy = policy.cooled(0.1)
+                policy = policy.cooled(meant)
             x = policy.follow(x, torch.linspace(s, end, 4001).tolist())
     torch.testing.assert_close(found, x, atol=5e-3, rtol=5e-3)
 
@@ -581,6 +636,9 @@ def test_a_model_of_the_low_noise_levels_starts_from_noised_pictures(tmp_path, m
     assert shares == pytest.approx([1, 0.9, 0.75, 0.5]) and all(item.quantile <= 0.8 for item in items)
     if method != 'pfm':
         assert {round(item.quantile, 3) for item in items} <= {0.75, 0.5}
+        if method == 'dmd':
+            # One of the steps in each update.
+            items = [*items, *step(run)[0]]
         start = next(item for item in items if item.quantile == pytest.approx(low))
         torch.testing.assert_close(start.x, (1 - low) * start.rows.clean() + low * start.rows.noise('start'))
 
