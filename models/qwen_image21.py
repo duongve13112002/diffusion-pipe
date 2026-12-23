@@ -48,7 +48,7 @@ def unpack_segments(endpoints, masks):
 
 class QwenImage21Pipeline(ComfyPipeline):
     name = 'qwen_image21'
-    preview_defaults = {'shift': 3.0}
+    preview_defaults = {'shift': 1.99}
     spatial_compression = 16
     channels = 64
     checkpointable_layers = ['TransformerLayer']

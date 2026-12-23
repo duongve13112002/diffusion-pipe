@@ -125,7 +125,7 @@ modulation_distribute_dict = distribute_modulations()
 
 class ChromaPipeline(BasePipeline):
     name = 'chroma'
-    preview_defaults = {'shift': 1.0}
+    preview_defaults = {'shift': 3.16}
     vae_config_keys = ('diffusers_path',)
 
     checkpointable_layers = [

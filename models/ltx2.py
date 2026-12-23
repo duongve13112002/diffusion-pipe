@@ -188,7 +188,7 @@ BasicAVTransformerBlock.forward = forward
 
 class LTX2Pipeline(ComfyPipeline):
     name = 'ltx2'
-    preview_defaults = {'cfg': 3.0, 'shift': 2.37}
+    preview_defaults = {'cfg': 3.0, 'shift': 10.7}
     official_max_text_tokens = 1024
     checkpointable_layers = ['TransformerLayer']
     adapter_target_modules = ['BasicAVTransformerBlock']
