@@ -25,24 +25,28 @@ def exchange(a, b, chunk=CHUNK):
 
 
 class ParamWeights:
-    """No ZeRO: the tensors behind the trained parameters change places. Nothing else points at them."""
+    """No ZeRO: the tensors behind the trained parameters change places. Nothing else points at them, but for block swapping,
+    which moves some to the CPU: by_content."""
 
-    def __init__(self, engine, params):
-        self.params = params
+    def __init__(self, engine, params, by_content=False):
+        self.params, self.by_content = params, by_content
 
     def copy(self):
         return [p.data.clone() for p in self.params]
 
     def swap(self, spare):
         for i, p in enumerate(self.params):
-            p.data, spare[i] = spare[i], p.data
+            if self.by_content:
+                exchange(p.data, spare[i])
+            else:
+                p.data, spare[i] = spare[i], p.data
 
 
 class Zero2Weights:
     """The fp32 partitions by content (the optimizer's state is keyed by those tensors); the replicated weights are made
     from them again, as after a step."""
 
-    def __init__(self, engine, params):
+    def __init__(self, engine, params, by_content=False):
         self.zero = engine.optimizer
 
     def tensors(self):
@@ -90,13 +94,14 @@ class Twin:
                   'nonfinite_guard', 'loss_scaler', 'last_grad_norm', 'measure_grad_norm', '_global_grad_norm',
                   '_step_applied', 'agg_train_loss')
 
-    def __init__(self, engine, params, optimizer, scheduler=None, guard=None, scaler=None, model=None):
+    def __init__(self, engine, params, optimizer, scheduler=None, guard=None, scaler=None, model=None,
+                 by_content=False):
         from deepspeed.utils.timer import NoopTimer
         from utils.zero_engine import ZeroEngine
         self.engine = engine
         self.model = model
         self.stage = engine.zero_optimization_stage() if isinstance(engine, ZeroEngine) else 0
-        self.weights = {0: ParamWeights, 2: Zero2Weights, 3: Zero3Weights}[self.stage](engine, params)
+        self.weights = {0: ParamWeights, 2: Zero2Weights, 3: Zero3Weights}[self.stage](engine, params, by_content)
         if self.stage:
             attach_to_partitions(engine.optimizer, optimizer)
         self.optimizer = optimizer
@@ -146,11 +151,6 @@ class Twin:
         finally:
             self._swap()
             self.active = False
-
-    def set_lr(self, rates):
-        """One learning rate per group."""
-        for group, lr in zip(self.optimizer.param_groups, rates):
-            group['lr'] = lr
 
     def state_dict(self):
         """This rank's share: its partitions with ZeRO, its stage's parameters without."""

@@ -358,7 +358,9 @@ def denoise(model, sample, run):
         def predict(branch, conditioning='cond'):
             return denoiser.unpack(run(denoiser.features(x, quantile, conditioning), branch, step))
 
-        prediction = model.preview_guidance(predict, step, len(levels), sample)
+        # A few-step model has its guidance built in, whatever the model it was made from adds without cfg.
+        prediction = predict('cond') if sample.settings.get('turbo') else \
+            model.preview_guidance(predict, step, len(levels), sample)
         x0, noise = split_state(x, prediction, level)
         if step + 1 == len(levels):
             return x0
@@ -434,16 +436,21 @@ def _drop_unused(model, sample):
         sample.settings.pop(key, None)
 
 
-def complete_samples(model, samples, size, preprocess):
+def complete_samples(model, samples, size, preprocess, turbo=None):
     """Fill in what the samples leave open with the model's settings and round their sizes to what it can make. Raises
-    ValueError for a sample it cannot make, so that a mistake stops the run before the caching and not after it."""
+    ValueError for a sample it cannot make, so that a mistake stops the run before the caching and not after it. turbo: the
+    [turbo] table of a run that makes a few-step model, which is sampled as it will be used."""
     takes = getattr(model, 'max_control_images', 0)
     for sample in samples:
         edits = bool(sample.reference_images)
         if sample.settings.get('frames', 1) > 1 and not preprocess.support_video:
             warn_ignored(f'[preview] frames ignored: {model.name} makes images.')
         sample.named = tuple(sample.settings)
-        sample.settings = {'width': size[0], 'height': size[1], 'seed': 0, **model.preview_settings(edits), **sample.settings}
+        if turbo is not None:
+            from utils.turbo.config import preview_settings
+            sample.settings = {'width': size[0], 'height': size[1], **preview_settings(model, turbo, edits, sample.settings)}
+        else:
+            sample.settings = {'width': size[0], 'height': size[1], 'seed': 0, **model.preview_settings(edits), **sample.settings}
         _drop_unused(model, sample)
         sample.settings['width'] = max(round(sample['width'] / preprocess.round_width), 1) * preprocess.round_width
         sample.settings['height'] = max(round(sample['height'] / preprocess.round_height), 1) * preprocess.round_height
@@ -705,6 +712,7 @@ class Previews(StageForwards, Decoding):
     """The previews of a run. Every method is a collective."""
 
     def __init__(self, config, model, dataset_config):
+        from utils.turbo import config as turbo_config
         self.table = config[KEY]
         self.samples = self.table['samples']
         self.model = model
@@ -712,7 +720,8 @@ class Previews(StageForwards, Decoding):
         self.vae = None
         self.enabled = True
         self.preprocess = model.get_preprocess_media_file_fn()
-        complete_samples(model, self.samples, default_size(dataset_config), self.preprocess)
+        complete_samples(model, self.samples, default_size(dataset_config), self.preprocess,
+                         config['turbo'] if turbo_config.is_on(config) else None)
 
     def prepare(self):
         """Encode the samples on rank 0 and hand them to every rank. After the caching run, with the text encoders and the

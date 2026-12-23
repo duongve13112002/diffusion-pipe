@@ -79,6 +79,9 @@ class Vae:
         # Without random weights: when it is loaded must not decide what the training draws.
         self.first_stage_model = torch.nn.Module()
         self.first_stage_model.register_parameter('x', torch.nn.Parameter(torch.zeros(1)))
+        # What a loss with a gradient calls (utils/turbo/decoding.py): pixels first by channel, and already in 0..1.
+        self.first_stage_model.decode = lambda latents: self.decode(latents).movedim(-1, 1)
+        self.process_output = lambda pixels: pixels
         self.patcher = types.SimpleNamespace(model=self.first_stage_model, load_device=torch.device('cpu'))
 
     def encode(self, pixels):

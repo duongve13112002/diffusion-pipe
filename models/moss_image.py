@@ -1318,7 +1318,7 @@ class MossImagePipeline(ComfyPipeline):
         self.has_references = any('control_path' in directory for config in dataset_configs
                                   for directory in config.get('directory', []))
         # [rl] compares an image with what the model makes of the pictures alone.
-        self.drops_reference_captions = 'rl' in self.config or any(
+        self.drops_reference_captions = 'rl' in self.config or 'turbo' in self.config or any(
             reference_caption_dropout(config, self.config.get('uncond_fraction', 0)) > 0 for config in dataset_configs)
         self.encodes_text_on_the_fly = not self.has_references
         if not self.has_references and not self.sample_references():
@@ -1637,10 +1637,10 @@ class MossImagePipeline(ComfyPipeline):
             model = self.load_teacher_model(path)
         self.teacher_snapshot = None
         model.requires_grad_(False).eval()
-        state = self.new_layer_state(model)
+        state = self.teacher_layer_state = self.new_layer_state(model)
         text_encoder = self.text_encoders[0] if self.layer_encodes_text() else None
-        layer = TextEncoderLayer(text_encoder, self.dtype, self.text_dim, state, share=self.caption_share(),
-                                 publishes=True)
+        share = self.caption_share()
+        layer = TextEncoderLayer(text_encoder, self.dtype, self.text_dim, state, share=share, publishes=share is not None)
         return [layer, *teacher_chain(model, state)]
 
     def caption_share(self):
@@ -2201,6 +2201,15 @@ class MossImagePipeline(ComfyPipeline):
             self.layer_state.reference_cache = {}
         with self.preview_branch(branch, step):
             yield
+
+    @contextmanager
+    def turbo_teacher_branch(self, branch, step, fresh):
+        own, self.layer_state = self.layer_state, self.teacher_layer_state
+        try:
+            with self.rl_branch(branch, step, fresh):
+                yield
+        finally:
+            self.layer_state = own
 
     def _sample_steps(self, x, sigmas, cfg, uncond_skip, slg_layers, slg_scale, slg_start, slg_stop):
         num_steps = len(sigmas)

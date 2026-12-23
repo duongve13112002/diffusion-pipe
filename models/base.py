@@ -780,6 +780,10 @@ class CommonPipeline:
     def turbo_check(self, table):
         """Warn about settings of [turbo] this model cannot follow, or raise ValueError."""
 
+    def turbo_teacher_branch(self, branch, step, fresh):
+        """rl_branch for the layers make_teacher_layers() gave last."""
+        return self.teacher_copy.rl_branch(branch, step, fresh)
+
     def turbo_vae(self, device):
         """The VAE of a run that decodes with a gradient ([turbo] method = 'pfm'), frozen and on this GPU; None for a model that
         works on pixels. In vae_dtype, or float32."""
@@ -969,7 +973,10 @@ class CommonPipeline:
             teacher.load_teacher_denoiser(path)
         if into_copy:
             teacher.fuse_adapters_into_denoiser(into_copy)
-        return teacher.to_layers()
+        layers = teacher.to_layers()
+        # What a forward sets on a pipeline (an output head by the step) has to reach the layers of this one.
+        self.teacher_copy = teacher
+        return layers
 
 
 def shallow_clone(obj):

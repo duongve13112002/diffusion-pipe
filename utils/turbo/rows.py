@@ -56,12 +56,15 @@ class Rows:
             raise FloatingPointError(f'the model gave NaN or inf at noise level {quantile:.3f}')
         return self.denoiser.unpack(prediction)
 
-    def rollout(self, run, last):
+    def rollout(self, run, last, first=0):
         """The few-step model's own way from noise to step number `last`: (the state there, the clean images it predicts from
-        it, every state on the way as (x, x0, n))."""
+        it, every state on the way as (x, x0, n)). A model that does not have the levels before step `first` starts there, from
+        noised pictures of the dataset."""
         schedule, visited = self.schedule, []
-        x = schedule.levels[0].b * self.noise('start')
-        for step in range(last + 1):
+        x = schedule.levels[first].b * self.noise('start')
+        if first:
+            x = x + schedule.levels[first].a * self.clean()
+        for step in range(first, last + 1):
             level = schedule.levels[step]
             y = self.predict(run, x, schedule.quantiles[step], step)
             x0, n = level.split(x, y)

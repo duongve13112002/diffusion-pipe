@@ -1,4 +1,5 @@
 import argparse
+import copy
 import os
 import wandb
 from datetime import datetime, timezone
@@ -54,6 +55,9 @@ from utils.rl import config as rl_config
 from utils.rl.objectives import RLLoss
 from utils.rl.run import RLRun
 from utils.rl.source import PromptLoader
+from utils.turbo import config as turbo_config
+from utils.turbo.losses import TurboLoss
+from utils.turbo.run import TurboRun
 from utils.adapter_merge import parse_merge_adapters
 from utils import zero_engine
 from utils.checkpoint_layout import (check_checkpoint_files, check_checkpoint_layers, check_zero_checkpoint_files,
@@ -185,6 +189,9 @@ def set_config_defaults(config):
     # Float16 compute (MOSS-Image compute_dtype = 'float16'): the loss scale, which needs the non-finite step
     # guard to drop the steps whose gradient overflows (utils/loss_scale.py).
     apply_loss_scale_config_defaults(config)
+
+    # Distillation into a few-step model (utils/turbo/run.py). It takes [teacher] for itself and puts [rl] aside.
+    turbo_config.apply_turbo_config_defaults(config)
 
     # Reinforcement learning on the model's own images (utils/rl/run.py). Before the settings below, some of which it puts
     # aside.
@@ -401,7 +408,7 @@ if __name__ == '__main__':
             ('--metadata_only', args.metadata_only), ('--cache_only', args.cache_only),
             ('--dump_dataset', args.dump_dataset is not None), ('--test_sample', args.test_sample),
             ('--regenerate_cache', args.regenerate_cache),
-            ('a [turbo] config', 'turbo' in config)) if given]
+            ('an Iris [turbo] config without a method', turbo_config.is_iris_turbo(config))) if given]
         if conflicting:
             raise SystemExit(f'--cache_status only reads the caches; it does not go with {", ".join(conflicting)}')
 
@@ -409,11 +416,11 @@ if __name__ == '__main__':
         conflicting = [flag for flag, given in (
             ('--cache_only', args.cache_only), ('--dump_dataset', args.dump_dataset is not None),
             ('--test_sample', args.test_sample), ('--resume_from_checkpoint', args.resume_from_checkpoint is not None),
-            ('a [turbo] config', 'turbo' in config)) if given]
+            ('an Iris [turbo] config without a method', turbo_config.is_iris_turbo(config))) if given]
         if conflicting:
             raise SystemExit(f'--metadata_only only caches dataset metadata; it does not go with {", ".join(conflicting)}')
 
-    if 'turbo' in config:
+    if turbo_config.is_iris_turbo(config):
         # Iris-3B Turbo: few-step distillation with its own trainers, not this training loop.
         from utils import iris_turbo
         try:
@@ -862,6 +869,9 @@ if __name__ == '__main__':
     pipeline_teacher_config = teacher_config
     if pipeline_teacher_config is None and hasattr(model, 'own_teacher_config'):
         pipeline_teacher_config = model.own_teacher_config()
+    if turbo_config.has_frozen_teacher(config):
+        pipeline_teacher_config = model_teacher.ModelTeacherConfig(1.0, 'none', 0, config['turbo']['teacher_path'],
+                                                                   config['turbo']['teacher_adapters'])
     if pipeline_teacher_config is not None:
         # With one stage the loader runs the teacher on the same GPU as the student. With several, every rank builds
         # the teacher's layers (on the CPU) and the second, forward-only pipeline engine below keeps its own
@@ -891,7 +901,8 @@ if __name__ == '__main__':
                       or 'the model the run started from')
             where = ('on the same GPU as the student' if teacher_stages == 1 else
                      f'as a second, forward-only pipeline split over the {teacher_stages} stages')
-            print(f'[teacher] on: a frozen copy of {source} runs {where} '
+            print(f'[teacher] on: a frozen copy of {source} runs {where}' if turbo_config.is_on(config) else
+                  f'[teacher] on: a frozen copy of {source} runs {where} '
                   f'(lambda = {pipeline_teacher_config.loss_weight} x decay {pipeline_teacher_config.decay!r})')
     # Before the adapter, which then wraps the fp8 layers like any Linear.
     fp8_training.prepare_model(model)
@@ -963,13 +974,18 @@ if __name__ == '__main__':
         deepspeed.pipe.PipelineModule.to = to
         model.enable_block_swap(blocks_to_swap)
 
-    rl = None
-    if rl_config.is_on(config):
+    # What makes the training items of a run that does not take them from the dataset as they are: an RLRun or a TurboRun.
+    maker = None
+    data_parallel_size = dist.get_world_size() // config.get('pipeline_stages', 1)
+    if turbo_config.is_on(config):
+        # Before the engine is built, as below: piflow trains every step of an image in one optimizer step.
+        maker = TurboRun(config, model, data_parallel_size, ds_config['train_micro_batch_size_per_gpu'], teacher)
+        ds_config['gradient_accumulation_steps'] = maker.plan.accumulation
+    elif rl_config.is_on(config):
         # Before the engine is built: a rollout decides how many micro batches an optimizer step has.
-        rl = RLRun(config, model, dataset_config, dist.get_world_size() // config.get('pipeline_stages', 1),
-                   micro_batch_size_per_gpu, rl_vae)
-        ds_config['train_micro_batch_size_per_gpu'] = rl.plan.rows
-        ds_config['gradient_accumulation_steps'] = rl.plan.accumulation
+        maker = RLRun(config, model, dataset_config, data_parallel_size, micro_batch_size_per_gpu, rl_vae)
+        ds_config['train_micro_batch_size_per_gpu'] = maker.plan.rows
+        ds_config['gradient_accumulation_steps'] = maker.plan.accumulation
 
     layers = model.to_layers()
     layer_shift = None
@@ -1025,8 +1041,10 @@ if __name__ == '__main__':
     elif str(partition_method).lower() == 'memory':
         student_method = 'uniform'
     loss_fn = model_teacher.wrap_loss_fn(model.get_loss_fn(), teacher) if teacher_config is not None else model.get_loss_fn()
-    if rl is not None:
-        loss_fn = RLLoss(rl.method, loss_fn, model)
+    if turbo_config.is_on(config):
+        loss_fn = TurboLoss(loss_fn, model)
+    elif maker is not None:
+        loss_fn = RLLoss(maker.method, loss_fn, model)
     pipeline_model = ManualPipelineModule(
         layers=layers,
         num_stages=num_stages,
@@ -1094,9 +1112,13 @@ if __name__ == '__main__':
         teacher_module._layer_specs = []
         teacher.layers = None
         del teacher_module, teacher_layers
-        teacher_pipeline = model_teacher.TeacherPipeline(
-            teacher, teacher_engine, protect=pipeline_model,
-            hooks=model_teacher.label_hooks_for(model, own_teacher=teacher_config is None))
+        if turbo_config.is_on(config):
+            # Asked for more than the forwards of a step's micro batches.
+            maker.teacher_engine = teacher_engine
+        else:
+            teacher_pipeline = model_teacher.TeacherPipeline(
+                teacher, teacher_engine, protect=pipeline_model,
+                hooks=model_teacher.label_hooks_for(model, own_teacher=teacher_config is None))
         gc.collect()
     # Read by the engine step in utils/patches.py.
     nonfinite_guard = None
@@ -1118,9 +1140,9 @@ if __name__ == '__main__':
     startup_timing.mark('pipeline layers and DeepSpeed engine')
     global_batch_size = (ds_config['train_micro_batch_size_per_gpu'] * ds_config['gradient_accumulation_steps']
                          * pipeline_model.mpu().get_data_parallel_world_size())
-    if rl is not None:
+    if maker is not None:
         # An image is trained at several noise levels.
-        global_batch_size = rl.plan.images_per_step
+        global_batch_size = maker.plan.images_per_step
     print(f'Global batch size = {global_batch_size}')
 
     if args.test_sample:
@@ -1149,8 +1171,18 @@ if __name__ == '__main__':
     # The parameter names of each optimizer group, kept in the checkpoint (zero_engine.param_group_layout).
     zero_layout = []
 
+    # The second network of [turbo] method = 'dmd' has an optimizer of its own with the same settings.
+    second_optim_config = copy.deepcopy(config['optimizer']) if turbo_config.is_on(config) and maker.needs_twin else None
+
     def get_optimizer(model_parameters):
-        optim_config = config['optimizer']
+        if second_optim_config is None:
+            return build_optimizer(model_parameters, config['optimizer'])
+        # Both before ZeRO shards the parameters, whose shapes are gone then.
+        model_parameters = list(model_parameters)
+        maker.twin_optimizer = build_optimizer(model_parameters, second_optim_config)
+        return build_optimizer(model_parameters, config['optimizer'])
+
+    def build_optimizer(model_parameters, optim_config):
         optim_type = optim_config['type']
         optim_type_lower = optim_type.lower()
         collective = pipeline_collective(optim_type_lower, optim_config.get('gradient_release', False), pipeline_model.num_stages)
@@ -1319,17 +1351,18 @@ if __name__ == '__main__':
 
     model.model_engine = model_engine
     startup_timing.mark('optimizer')
-    if rl is not None:
+    if maker is not None:
         # The weights are still those the run starts from, also in a resumed one.
-        rl.attach(model_engine, pipeline_model, loss_fn)
-        # One prompt per replica at a time.
-        micro_batch_size_per_gpu = image_micro_batch_size_per_gpu = {None: 1}
+        maker.attach(model_engine, pipeline_model, loss_fn)
+        if isinstance(maker, RLRun):
+            # One prompt per replica at a time.
+            micro_batch_size_per_gpu = image_micro_batch_size_per_gpu = {None: 1}
 
     train_data.post_init(
         model_engine.grid.get_data_parallel_rank(),
         model_engine.grid.get_data_parallel_world_size(),
         micro_batch_size_per_gpu,
-        1 if rl is not None else model_engine.gradient_accumulation_steps(),
+        1 if maker is not None else model_engine.gradient_accumulation_steps(),
         image_micro_batch_size_per_gpu,
     )
     for eval_data in eval_data_map.values():
@@ -1353,9 +1386,10 @@ if __name__ == '__main__':
     # (models with load_media_on_the_fly, e.g. iris, or cache_latents = false); cached latents need only the default.
     dataloader_kwargs = {'num_dataloader_workers': config.get('dataloader_workers', 1), 'text_encoding': text_encoding,
                          'vae_encoding': vae_encoding}
-    if rl is not None:
-        train_dataloader = PromptLoader(train_data, model_engine, model, **dataloader_kwargs)
-        steps_per_epoch = rl.steps_per_epoch(len(train_dataloader))
+    if maker is not None:
+        loader_class = PromptLoader if isinstance(maker, RLRun) else maker.loader_class
+        train_dataloader = loader_class(train_data, model_engine, model, **dataloader_kwargs)
+        steps_per_epoch = maker.steps_per_epoch(len(train_dataloader))
     else:
         train_dataloader = dataset_util.PipelineDataLoader(
             train_data, model_engine, model_engine.gradient_accumulation_steps(), model, **dataloader_kwargs,
@@ -1576,7 +1610,7 @@ if __name__ == '__main__':
     epoch = train_dataloader.epoch
     tb_writer = SummaryWriter(log_dir=run_dir) if is_main_process() else None
     saver = utils.saver.Saver(args, config, is_adapter, run_dir, model, train_dataloader, model_engine, pipeline_model,
-                              ema=ema, loss_average=loss_average, rl=rl)
+                              ema=ema, loss_average=loss_average, maker=maker)
     if resume_from_checkpoint and not (args.reset_optimizer or args.reset_optimizer_params or args.reset_dataloader):
         # Stopped before its first step, the run has nothing that is not in the checkpoint it came from.
         saver.checkpointed_step = step - 1
@@ -1603,10 +1637,14 @@ if __name__ == '__main__':
             previews.make(0)
             saver.quit_if_terminated(0, 0)
 
-    if rl is not None:
-        rl.start(train_dataloader, run_dir, tb_writer, wandb if wandb_enable and is_main_process() else None,
-                 vae_in_loader=vae_encoding is not None,
-                 resumed_from=Path(run_dir) / resume_tag if resume_from_checkpoint else None)
+    if maker is not None:
+        resumed_from = Path(run_dir) / resume_tag if resume_from_checkpoint else None
+        if isinstance(maker, RLRun):
+            maker.start(train_dataloader, run_dir, tb_writer, wandb if wandb_enable and is_main_process() else None,
+                        vae_in_loader=vae_encoding is not None, resumed_from=resumed_from)
+        else:
+            maker.start(train_dataloader, run_dir, ema, resumed_from,
+                        weights_only=args.reset_optimizer or args.reset_optimizer_params)
 
     startup_timing.mark('EMA, saver and the rest')
     startup_timing.report()
@@ -1632,9 +1670,9 @@ if __name__ == '__main__':
             teacher.set_step(step)
             items = teacher_pipeline.attach(get_micro_batches_for_step(train_dataloader, model_engine))
             iterator = None if items is None else iter(items)
-        elif rl is not None:
+        elif maker is not None:
             try:
-                items = rl.next_step()
+                items = maker.next_step()
             except preview.Interrupted:
                 # In the middle of making images: the last finished step is what there is to save.
                 saver.quit_if_terminated(step - 1, examples - global_batch_size)
@@ -1695,7 +1733,7 @@ if __name__ == '__main__':
                      **(loss_average.averages_by_kind() if train_dataloader.kind else {}), **stats}
         if ema is not None and not step_skipped:
             ema.update(step)
-        rl_scalars = rl.after_step() if rl is not None else {}
+        maker_scalars = maker.after_step() if maker is not None else {}
         train_dataloader.sync_epoch()
         step_seconds = time.monotonic() - step_started
 
@@ -1704,14 +1742,14 @@ if __name__ == '__main__':
         epoch_loss = loss_average.end_epoch() if train_dataloader.epoch != epoch else None
         new_epoch, checkpointed, saved = saver.process_epoch(epoch, step, examples)
         finished_epoch = True if new_epoch != epoch else False
-        # More than one when an [rl] rollout takes more prompts than the dataset has.
+        # More than one when a step of [rl] or [turbo] takes more rows than the dataset has.
         finished_epochs = range(epoch, train_dataloader.epoch)
 
         x_axis = examples if config['x_axis_examples'] else step
 
         # Models may expose extra per-step scalars. Reached through getattr so a model that
         # defines nothing logs nothing and is untouched by this.
-        extra_scalars = {**getattr(model, 'get_extra_log_scalars', lambda: {})(), **rl_scalars}
+        extra_scalars = {**getattr(model, 'get_extra_log_scalars', lambda: {})(), **maker_scalars}
         if nonfinite_guard is not None:
             extra_scalars = {**extra_scalars, **nonfinite_guard.log_scalars()}
         if loss_scaler is not None:

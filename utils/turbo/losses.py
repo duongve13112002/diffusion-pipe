@@ -49,7 +49,8 @@ class TurboLoss:
     apart for the two networks of dmd."""
 
     # In the order they are reduced over the GPUs.
-    STATS = ('loss', 'fake_loss', 'lpips', 'lpips_crop', 'dino', 'latent_mse')
+    STATS = ('fake_loss', 'lpips', 'lpips_crop', 'dino', 'latent_mse', 'dm_rms', 'ca_rms', 'normalizer', 'x0_std',
+             'x0_mean', 'teacher_gap')
 
     def __init__(self, model_loss, model=None):
         self.model_loss = model_loss
@@ -84,7 +85,8 @@ class TurboLoss:
                 loss = self.pictures(output, rest, self.note)
             else:
                 loss = self.gmflow(output, rest)
-        self.note('fake_loss' if self.on_fake else 'loss', loss.detach(), 1)
+        if self.on_fake:
+            self.note('fake_loss', loss.detach(), 1)
         scaler = getattr(self.model, 'loss_scaler', None)
         return loss if scaler is None else scaler.scale_loss(loss)
 

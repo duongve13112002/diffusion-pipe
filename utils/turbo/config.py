@@ -57,6 +57,15 @@ def needs_teacher(table):
     return table['method'] != 'pfm'
 
 
+def has_frozen_teacher(config):
+    """Whether the teacher is a second set of layers. Where it is the launch weights of an adapter, or of a full fine-tune with
+    teacher_on = 'cpu', they take the place of the trained ones instead."""
+    if not is_on(config) or not needs_teacher(config[KEY]):
+        return False
+    table = config[KEY]
+    return bool(table['teacher_path'] or table['teacher_adapters'] or ('adapter' not in config and table['teacher_on'] == 'gpu'))
+
+
 def _whole(table, key, least):
     value = table[key]
     if type(value) is not int or value < least:
@@ -265,3 +274,19 @@ def turbo_settings(model, table, edits):
         # None: the model's turbo_quantiles() finds it, which may depend on the size.
         settings['shift'] = table['shift']
     return settings
+
+
+def preview_settings(model, table, edits, named):
+    """The settings of a [preview] sample in a [turbo] run: the few-step model as it will be used. named: what [preview] sets."""
+    fixed = ['cfg', 'shift', 'guidance', 'negative_prompt']
+    if table['method'] != 'pfm':
+        # A model of pfm learns every noise level, the others those of their steps.
+        fixed.append('steps')
+    settings = turbo_settings(model, table, edits)
+    if clashing := [key for key in fixed if key in named and named[key] != settings.get(key)]:
+        warn_ignored(f'[preview] {", ".join(clashing)} ignored: the previews of a [turbo] run are made with the settings the '
+                     'few-step model is trained for.')
+    kept = {key: value for key, value in named.items() if key not in fixed}
+    if kept.get('steps', settings['steps']) != settings['steps']:
+        settings['sigmas'] = None
+    return {**settings, **kept}
