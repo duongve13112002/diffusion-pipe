@@ -93,7 +93,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from utils.common import warn_ignored
+from utils.common import ABOVE_THE_TABLES, warn_ignored
 
 TABLE = 'fp8_training'
 RECIPES = ('block', 'current', 'mxfp8')
@@ -200,7 +200,7 @@ def apply_fp8_training_config_defaults(config):
         raise ValueError(f'[{TABLE}] must be a table, got {table!r}')
     unknown = sorted(set(table) - set(DEFAULTS))
     if unknown:
-        raise ValueError(f'[{TABLE}] has unknown keys {unknown}; the keys are {sorted(DEFAULTS)}')
+        raise ValueError(f'[{TABLE}] has unknown keys {unknown}; the keys are {sorted(DEFAULTS)}. {ABOVE_THE_TABLES}')
     given = set(table)
     for key, value in DEFAULTS.items():
         table.setdefault(key, list(value) if isinstance(value, list) else value)

@@ -17,7 +17,7 @@ import torch
 import torch.distributed as dist
 from deepspeed.runtime.engine import DeepSpeedEngine
 
-from utils.common import warn_ignored
+from utils.common import ABOVE_THE_TABLES, warn_ignored
 
 ZERO_STAGES = (2, 3)
 KEY = 'zero'
@@ -176,7 +176,7 @@ def apply_zero_config_defaults(config):
         raise ValueError(f'[{KEY}] must be a table, got {table!r}')
     unknown = sorted(set(table) - set(DEFAULTS))
     if unknown:
-        raise ValueError(f'[{KEY}]: unknown option(s) {unknown}; the options are {sorted(DEFAULTS)}')
+        raise ValueError(f'[{KEY}]: unknown option(s) {unknown}; the options are {sorted(DEFAULTS)}. {ABOVE_THE_TABLES}')
     table = {**DEFAULTS, **table}
     if table['stage'] not in ZERO_STAGES:
         raise ValueError(f'[{KEY}] stage must be 2 (gradients and optimizer state sharded) or 3 (the parameters too), '

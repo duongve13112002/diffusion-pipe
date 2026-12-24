@@ -41,7 +41,7 @@ import torch
 from models.teacher_guidance import DECAYS, decay_at, is_anima_teacher, should_announce
 from utils import fp8_training
 from utils.adapter_merge import parse_merge_adapters
-from utils.common import all_ok, warn_ignored
+from utils.common import ABOVE_THE_TABLES, all_ok, warn_ignored
 from utils.distillation import DistillConfig, distill_warnings
 
 KEY = 'teacher'
@@ -86,7 +86,7 @@ def parse_model_teacher_config(config):
                      'always sees the control / reference images the student sees.')
     unknown = sorted(set(table) - set(_KEYS) - {'references'})
     if unknown:
-        raise ValueError(f'[{KEY}] has unknown keys {unknown}; known keys: {", ".join(_KEYS)}')
+        raise ValueError(f'[{KEY}] has unknown keys {unknown}; known keys: {", ".join(_KEYS)}. {ABOVE_THE_TABLES}')
     loss_weight = _number(table, 'loss_weight', 0.0)
     if loss_weight < 0:
         raise ValueError(f'[{KEY}] loss_weight must be >= 0, got {loss_weight}')

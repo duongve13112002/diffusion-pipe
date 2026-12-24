@@ -384,6 +384,20 @@ def limit_cpu_threads(local_world_size, cgroup_root=Path('/sys/fs/cgroup')):
     return threads
 
 
+ABOVE_THE_TABLES = ('In TOML every key below a [name] belongs to that table: a key of the run itself, like epochs or save_every_n_epochs, has '
+                    'to stand above the first [name] of the config.')
+
+
+def require_save_interval(config):
+    keys = ('save_every_n_epochs', 'save_every_n_steps', 'save_every_n_examples')
+    if any(key in config for key in keys):
+        return
+    # {table: the key that ended up in it}
+    swallowed = {name: key for name, table in config.items() if isinstance(table, dict) for key in keys if key in table}
+    found = ''.join(f' {key} is in the table [{name}]. {ABOVE_THE_TABLES}' for name, key in list(swallowed.items())[:1])
+    raise ValueError(f'The config needs one of {", ".join(keys)}.{found}')
+
+
 def ensure_writable_dir(path, setting):
     """Create `path` now, so a run whose output directory cannot be written stops before the
     dataset and model load instead of after."""

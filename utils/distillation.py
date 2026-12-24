@@ -41,7 +41,7 @@ import torch.nn.functional as F
 
 from models.teacher_guidance import DECAYS, SHAPES, lambda_at
 from utils.adapter_merge import parse_merge_adapters
-from utils.common import warn_ignored
+from utils.common import ABOVE_THE_TABLES, warn_ignored
 
 KEY = 'teacher'
 _KEYS = ('loss_weight', 'shape', 't_mid', 'width', 'decay', 'decay_steps', 'path', 'merge_adapters', 'references')
@@ -86,7 +86,7 @@ def parse_distill_config(config):
         raise ValueError(f'[{KEY}] must be a table, got {table!r}')
     unknown = sorted(set(table) - set(_KEYS))
     if unknown:
-        raise ValueError(f'[{KEY}] has unknown keys {unknown}; known keys: {", ".join(_KEYS)}')
+        raise ValueError(f'[{KEY}] has unknown keys {unknown}; known keys: {", ".join(_KEYS)}. {ABOVE_THE_TABLES}')
     loss_weight = _number(table, 'loss_weight', 0.0)
     if loss_weight < 0:
         raise ValueError(f'[{KEY}] loss_weight must be >= 0, got {loss_weight}')
