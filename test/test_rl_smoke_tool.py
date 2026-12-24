@@ -146,6 +146,17 @@ class TestRunnerProcess:
         assert not self.run(tmp_path, 'sys.exit(3)\n')[0]
         assert self.run(tmp_path, 'print("done")\n')[0]
 
+    def test_a_run_tells_how_far_it_is(self, tmp_path, monkeypatch, capsys):
+        monkeypatch.setattr(smoke.Runner, 'TELL_EVERY', 0)
+        code = 'time.sleep(1.5)\nprint("step 7: loss=0.5", flush=True)\ntime.sleep(1.5)\n'
+        assert self.run(tmp_path, code)[0]
+        first, *others = capsys.readouterr().out.splitlines()
+        assert 'started' in first and str(tmp_path / 'x.log') in first
+        assert 'imports its Python packages' in others[0] and others[-1].endswith('s: step 7')
+        monkeypatch.undo()
+        self.run(tmp_path, 'time.sleep(1.5)\n')
+        assert len(capsys.readouterr().out.splitlines()) == 1
+
     def test_ctrl_c_and_sigterm_stop_every_run(self, tmp_path):
         """The runs are in process groups of their own, and two of them go at a time."""
         script = tmp_path / 'main.py'
@@ -178,6 +189,14 @@ smoke.main()
                 with pytest.raises(ProcessLookupError):
                     os.kill(int(file.read_text()), 0)
                 file.unlink()
+
+
+def test_how_far_a_run_is_by_its_log():
+    phases = '[startup] model setup: 0.3 s (4 s since launch)\n[startup] optimizer: 0.0 s (12 s since launch)\n'
+    report = '[startup] time to the first step, rank 0 and the slowest rank per phase:\n[startup]   optimizer: 0.0 s\n'
+    assert 'imports' in smoke.progress_of('a warning')
+    assert smoke.progress_of(phases + report) == 'starting; done: optimizer'
+    assert smoke.progress_of(phases + 'step 1: loss=0.5\nstep 2: loss=0.4\n') == 'step 2'
 
 
 def test_the_errors_of_a_log_are_told_apart_from_what_mentions_one():

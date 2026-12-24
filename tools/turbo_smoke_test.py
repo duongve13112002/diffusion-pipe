@@ -113,7 +113,9 @@ TRAINED = {'full': {}, 'lora': {'adapter': {'type': 'lora', 'rank': 8, 'dtype': 
 
 
 def tiny_checks(runner, folder):
-    write_networks(folder)
+    if 'pfm' in runner.args.methods:
+        print(f'{"...":>7}  {"":<22} writing the tiny networks pfm compares pictures with', flush=True)
+        write_networks(folder)
 
     def go(name, method, updates, *flags, **keys):
         fine, text = tiny_run(runner, folder, name, tiny_options(method, updates, folder, **keys), *flags)

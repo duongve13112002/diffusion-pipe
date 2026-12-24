@@ -206,8 +206,10 @@ def write_model():
 def write_configs():
     data = root / 'data'
     if not data.exists():
-        # A batch for every replica.
-        make_data(data, max(4, int(os.environ['WORLD_SIZE'])))
+        # A batch of each kind of picture for every replica. An [rl] run takes one prompt for each, whatever its micro batch.
+        world = int(os.environ['WORLD_SIZE'])
+        rows = 1 if 'rl' in options else options.get('micro_batch_size_per_gpu', 1)
+        make_data(data, max(4, world, world // options.get('pipeline_stages', 1) * rows))
     for name in options.pop('truncate', []):
         content = (data / name).read_bytes()
         (data / name).write_bytes(content[:len(content) // 2])

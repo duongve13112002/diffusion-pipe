@@ -272,3 +272,9 @@ def test_with_other_number_formats(runs, method, keys):
     """fp8 with a stand-in for Transformer Engine."""
     lines = steps(runs.go(f'{method}_{"_".join(keys)}', runs.options(method, **keys)))
     assert len(lines) == 2 and not smoke.problems_of(method, lines)
+
+
+def test_the_tiny_dataset_has_a_batch_for_each_of_many_gpus(tmp_path):
+    """The smoke test with --num_gpus: more replicas than half its pictures."""
+    found = launch(tmp_path / 'run', smoke.tiny_options('piflow', 1, tmp_path), ranks=3)[0]
+    assert len(steps(found)) == 1

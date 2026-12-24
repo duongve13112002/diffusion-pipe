@@ -134,7 +134,19 @@ class GpuMemory:
                 self.most = max(self.most or 0, *used)
 
 
+def progress_of(text):
+    """How far a run is, in a few words, from its log."""
+    if steps := step_lines(text):
+        return f'step {steps[-1]["step"]}'
+    if phases := re.findall(r'\[startup\] (.*?): [\d.]+ s \(', text):
+        return f'starting; done: {phases[-1]}'
+    return 'starting: every process imports its Python packages, which takes minutes where they are on a network volume'
+
+
 class Runner:
+    # Seconds between two words about a run that is still going.
+    TELL_EVERY = 30
+
     def __init__(self, args, gpus):
         self.args, self.gpus = args, gpus
         self.results = []
@@ -156,8 +168,10 @@ class Runner:
         env = {**os.environ, 'TINY_LAUNCH': str(port), 'TINY_DEVICE': 'cuda' if self.gpus else 'cpu'}
         if not self.gpus:
             env['OMP_NUM_THREADS'] = '1'
-        deadline = time.monotonic() + self.args.timeout * 60
+        started = told = time.monotonic()
+        deadline = started + self.args.timeout * 60
         stopped = False
+        print(f'{"...":>7}  {name:<22} started; its log: {log}', flush=True)
         with open(log, 'w') as out:
             process = subprocess.Popen(command, cwd=REPO, env=env, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
         self.running.add(process)
@@ -166,10 +180,16 @@ class Runner:
                 time.sleep(0.5)
                 if self.leaving:
                     break
-                if until and len(step_lines(log.read_text(errors='replace'))) >= until:
+                now = time.monotonic()
+                tells = now - told >= self.TELL_EVERY
+                text = log.read_text(errors='replace') if until or tells else ''
+                if until and len(step_lines(text)) >= until:
                     stopped = True
                     break
-                if time.monotonic() > deadline:
+                if tells:
+                    told = now
+                    print(f'{"...":>7}  {name:<22} {now - started:.0f} s: {progress_of(text)}', flush=True)
+                if now > deadline:
                     self.reasons[name] = f'stopped after {self.args.timeout:g} minutes (--timeout)'
                     break
         finally:
