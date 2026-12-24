@@ -290,13 +290,14 @@ _attention_biases = TensorCache()
 
 
 @torch.compiler.disable
-def encoder_attention_bias(encoder_attention_mask, dtype):
-    """A 0/1 prompt mask of shape (B, S) as the additive bias (B, 1, S) the blocks take. The mask crosses the
+def encoder_attention_bias(encoder_attention_mask, dtype, heads=1):
+    """A 0/1 prompt mask of shape (B, S) as the additive bias (B * heads, 1, S) the blocks take (given one row per head,
+    they do not copy it, and all blocks see one tensor, which utils/attention.py looks at once). The mask crosses the
     pipeline stages as it is and this runs in each block: a float bias would be marked as requiring grad by every
     stage that receives it, which turns off FlashAttention and fp8 attention."""
     if encoder_attention_mask is not None and encoder_attention_mask.ndim == 2:
-        return _attention_biases.get(encoder_attention_mask, dtype,
-                                     lambda: ((1 - encoder_attention_mask.to(dtype)) * -10000.0).unsqueeze(1))
+        return _attention_biases.get(encoder_attention_mask, (dtype, heads),
+                                     lambda: ((1 - encoder_attention_mask.to(dtype)) * -10000.0).unsqueeze(1).repeat_interleave(heads, dim=0))
     return encoder_attention_mask
 
 
@@ -313,7 +314,7 @@ class TransformerLayer(nn.Module):
             freqs_cis=(freqs_cos, freqs_sin),
             attention_mask=None,
             encoder_hidden_states=encoder_hidden_states,
-            encoder_attention_mask=encoder_attention_bias(encoder_attention_mask, hidden_states.dtype),
+            encoder_attention_mask=encoder_attention_bias(encoder_attention_mask, hidden_states.dtype, self.block.attn2.heads),
             timestep=timestep,
         )
         return make_contiguous(hidden_states, encoder_hidden_states, timestep, embedded_timestep, freqs_cos, freqs_sin, encoder_attention_mask)

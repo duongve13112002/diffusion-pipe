@@ -1,3 +1,4 @@
+import inspect
 import json
 from pathlib import Path
 from typing import Union, Tuple, Optional
@@ -552,6 +553,7 @@ class InitialLayer(nn.Module):
         self.txt_in = model.txt_in
         self.time_text_embed = model.time_text_embed
         self.pos_embed = model.pos_embed
+        self.pos_embed_takes_max = 'max_txt_seq_len' in inspect.signature(model.pos_embed.forward).parameters
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
@@ -571,7 +573,9 @@ class InitialLayer(nn.Module):
 
         img_shapes = img_shapes.tolist()
         txt_seq_lens = txt_seq_lens.tolist()
-        vid_freqs, txt_freqs = self.pos_embed(img_shapes, txt_seq_lens, device=hidden_states.device)
+        # diffusers 0.37 replaced the list of text lengths by their maximum, and 0.39 removed it.
+        lengths = {'max_txt_seq_len': max(txt_seq_lens)} if self.pos_embed_takes_max else {'txt_seq_lens': txt_seq_lens}
+        vid_freqs, txt_freqs = self.pos_embed(img_shapes, device=hidden_states.device, **lengths)
 
         return make_contiguous(hidden_states, encoder_hidden_states, attention_mask, temb, vid_freqs, txt_freqs) + tuple(extra)
 

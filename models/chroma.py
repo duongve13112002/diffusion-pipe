@@ -407,13 +407,9 @@ class InitialLayer(nn.Module):
                 ],
                 dim=1,
             )
-            txt_img_mask = txt_img_mask.float().T @ txt_img_mask.float()
-            txt_img_mask = (
-                txt_img_mask[None, None, ...]
-                .repeat(txt.shape[0], self.num_heads, 1, 1)
-                .int()
-                .bool()
-            )
+            # Different from source, which multiplies the batch's masks into one: there a token hidden in one caption was
+            # visible as soon as another sample of the batch had a real token at its place. Here every sample hides its own.
+            txt_img_mask = txt_img_mask.bool()[:, None, None, :]
 
         return make_contiguous(img, txt, pe, mod_vectors, txt_img_mask)
 

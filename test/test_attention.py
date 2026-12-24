@@ -483,6 +483,22 @@ def test_fa4_deterministic_on_sm120_runs_sdpa(fa3, monkeypatch):
     assert list(attention.counts()) == ['deterministic mode (FA4 has no deterministic backward on this GPU)']
 
 
+def test_fa3_has_no_deterministic_backward_for_head_dim_256(fa3, monkeypatch):
+    monkeypatch.setattr(attention, '_backend', 'flash3')
+    monkeypatch.setattr(attention, '_module', load_fake('flash3', monkeypatch))
+    torch.use_deterministic_algorithms(True)
+    try:
+        compare(*qkv(b=1, hq=1, hk=1, lq=4, lk=4, d=256))
+        assert list(attention.counts()) == ['deterministic mode (FA3 has no deterministic backward for head_dim 256)']
+        q = make(1, 6, 2, 256)
+        with pytest.raises(RuntimeError, match='no deterministic backward for head_dim 256'):
+            attention.flash_dense(q, q, q)
+        q = make(1, 6, 2, 128)
+        attention.flash_dense(q, q, q)
+    finally:
+        torch.use_deterministic_algorithms(False)
+
+
 def test_window_size_spelling(fa3):
     q = make(1, 8, 2, 32)
     attention.flash_dense(q, q, q, window_size=(2, 0))

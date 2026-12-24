@@ -288,7 +288,7 @@ class PH3ImagePipeline(MinimaxH3Pipeline):
         else:
             n = text_embeds.shape[1]
             # Padding takes the text modality; it is masked out as a key.
-            token_tags = torch.stack([torch.cat([u.long(), u.new_ones(n - u.shape[0], dtype=torch.long)]) for u in token_tags])
+            token_tags = torch.stack([F.pad(u[:n].long(), (0, n - u[:n].shape[0]), value=1) for u in token_tags])
         assert token_tags.shape == attention_mask.shape, (token_tags.shape, attention_mask.shape)
         return text_embeds, attention_mask, token_tags.to(text_embeds.device)
 

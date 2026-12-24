@@ -688,67 +688,137 @@ def test_mxfp8_attention_runs_fp8_from_its_first_call_without_calibration(te):
 
 
 def test_mxfp8_attention_runs_the_calls_te_cannot_take_without_fp8_and_counts_why(te):
-    net = mxfp8_attention_net(blocks=1)
-    setup_attention(net, attention_recipe='mxfp8')
-    # 100 tokens: not a multiple of 128
-    train_step(net, inputs(2, 100, 64))
-    counts = fp8_training.counts()[1]
-    assert counts.get('fp8', 0) == 0
-    assert counts['sequence lengths that are not multiples of 128 (attention_recipe mxfp8)'] == 1
-    # a key padding mask: padding masks are not taken
-    keep = torch.ones(2, 1, 1, 128, dtype=torch.bool)
-    keep[1, ..., 100:] = False
-    block = net.blocks[0]
-    block.attn.mask = keep
-    train_step(net, inputs(2, 128, 64))
-    assert fp8_training.counts()[1]['packed varlen or padding-mask calls (attention_recipe mxfp8)'] == 1
-    assert fp8_training.counts()[1].get('fp8', 0) == 0
-    block.attn.mask = None
     # head size 16 (dim 32 over 2 heads) is not a multiple of 32
     narrow = attention_net(blocks=1)
-    fp8_training.reset(te)
     setup_attention(narrow, attention_recipe='mxfp8')
     train_step(narrow, inputs(2, 128, 32))
-    assert fp8_training.counts()[1]['head_dim 16 (attention_recipe mxfp8 needs a multiple of 32)'] == 1
-    # a causal call fits (inside a block: a call has a site only there)
+    assert fp8_training.counts()[1] == {'head_dim 16 (attention_recipe mxfp8 needs a multiple of 32)': 1}
+    # a causal call fits (inside a block: a call has a site only there), one of another length does not
     fp8_training.reset(te)
     causal = mxfp8_attention_net(blocks=1)
     setup_attention(causal, attention_recipe='mxfp8')
-    q = torch.randn(1, 2, 128, 32, dtype=torch.bfloat16)
-    with fp8_training.step_scope(training=True), in_block():
-        out = attention_util.fp8_dense(q.transpose(1, 2), q.transpose(1, 2), q.transpose(1, 2), None, True,
-                                       lambda: REAL_SDPA(q, q, q, is_causal=True).transpose(1, 2))
-    assert out.shape == (1, 128, 2, 32)
-    assert fp8_training.counts()[1] == {'fp8': 1}
+    for length in (128, 100):
+        q = torch.randn(1, 2, length, 32, dtype=torch.bfloat16)
+        with fp8_training.step_scope(training=True), in_block():
+            out = attention_util.fp8_dense(q.transpose(1, 2), q.transpose(1, 2), q.transpose(1, 2), None, True,
+                                           lambda: REAL_SDPA(q, q, q, is_causal=True).transpose(1, 2))
+        assert out.shape == (1, length, 2, 32)
+    assert fp8_training.counts()[1] == {'fp8': 1, fp8_training.MXFP8_CAUSAL_REASON: 1}
     assert [call['mask_type'] for call in te.attention_calls] == ['causal']
 
 
-def test_mxfp8_attention_reads_the_sequence_length_off_the_axis_of_each_layout(te):
-    """SDPA is (B, H, S, D) and the flash-attn dense call (B, L, H, D): the 128 multiple is asked of the
-    sequence axis of both, of the keys as well as the queries."""
+def padded_mxfp8_calls():
+    """(name, call(q, k, v), q, k, v, mask or None) of every kind MXFP8 attention pads."""
+    generator = torch.Generator().manual_seed(1)
+
+    def random(*shape):
+        return torch.randn(*shape, generator=generator).to(torch.bfloat16)
+
+    def sdpa(mask=None):
+        return lambda q, k, v: F.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=q.shape[1] != k.shape[1])
+
+    prefix = torch.arange(200)[None] < torch.tensor([200, 1, 40])[:, None]
+    holes = prefix.clone()
+    holes[0, 20:90] = False
+    whole = torch.arange(256)[None] < torch.tensor([256, 7, 129])[:, None]
+    yield 'length', sdpa(), random(3, 4, 100, 32), random(3, 4, 200, 32), random(3, 4, 200, 32), None
+    for name, keep in (('prefix', prefix), ('holes', holes), ('whole length', whole)):
+        mask = keep[:, None, None]
+        n = keep.shape[1]
+        yield name, sdpa(mask), random(3, 4, 150, 32), random(3, 2, n, 32), random(3, 2, n, 32), mask
+
+    def dense(q, k, v):
+        return attention_util.fp8_dense(*(t.transpose(1, 2) for t in (q, k, v)), None, False, no_fallback).transpose(1, 2)
+
+    def packed(q, k, v):
+        return attention_util.flash_unpadded(*(t.transpose(1, 2) for t in (q, k, v)), prefix,
+                                             fallback=no_fallback).transpose(1, 2)
+    yield 'dense', dense, random(3, 4, 100, 32), random(3, 4, 200, 32), random(3, 4, 200, 32), None
+    yield 'packed', packed, random(3, 4, 200, 32), random(3, 4, 200, 32), random(3, 4, 200, 32), prefix[:, None, None]
+
+
+def no_fallback():
+    raise AssertionError('the call ran without fp8')
+
+
+@pytest.mark.parametrize('kind', ['length', 'prefix', 'holes', 'whole length', 'dense', 'packed'])
+def test_mxfp8_attention_pads_what_its_kernel_does_not_take(te, kind):
+    """Calls of another length, with a padding mask or packed: TE gets multiples of 128 with zeros under both masks, and
+    the caller gets the rows and the gradients of the plain attention under its mask."""
+    call, q, k, v, mask = next(row[1:] for row in padded_mxfp8_calls() if row[0] == kind)
     setup_attention(mxfp8_attention_net(blocks=1), attention_recipe='mxfp8')
-    reason = 'sequence lengths that are not multiples of 128 (attention_recipe mxfp8)'
+    seen = []
+    run = te.run_attention
+    te.run_attention = lambda *a, **kw: seen.append((a, kw)) or run(*a, **kw)
 
-    def sdpa(lq, lk):
-        q, k = (torch.randn(1, 2, n, 32, dtype=torch.bfloat16) for n in (lq, lk))
+    def step(function):
+        leaves = [t.clone().requires_grad_() for t in (q, k, v)]
+        out = function(*leaves)
+        if kind == 'packed':
+            out = out * mask.transpose(2, 3)
+        return [out.detach(), *torch.autograd.grad(out, leaves, torch.ones_like(out))]
+    with fp8_training.step_scope(training=True), in_block():
+        got = step(call)
+    want = step(lambda q, k, v: REAL_SDPA(q, k, v, attn_mask=mask, enable_gqa=q.shape[1] != k.shape[1]))
+    for name, g, w in zip(('out', 'dq', 'dk', 'dv'), got, want):
+        assert (g - w).float().norm() / w.float().norm() < 0.2, name
+    assert fp8_training.counts()[1] == {'fp8': 1}
+    (_, _, tq, tk, tv, mask_type), kwargs = seen[-1]
+    assert mask_type == 'padding' and tk.shape == tv.shape
+    assert tq.shape[1] % 128 == 0 and tk.shape[1] % 128 == 0 and tq.shape[1] - q.shape[2] < 128
+    mask_q, mask_k = kwargs['attention_mask']
+    lengths_q = mask.sum(-1).flatten().tolist() if kind == 'packed' else [q.shape[2]] * 3
+    lengths_k = [k.shape[2]] * 3 if mask is None else mask.sum(-1).flatten().tolist()
+    for tensor, hidden, lengths in ((tq, mask_q, lengths_q), (tk, mask_k, lengths_k), (tv, mask_k, lengths_k)):
+        assert hidden.shape == (3, 1, 1, tensor.shape[1])
+        assert (~hidden).sum(-1).flatten().tolist() == lengths
+        assert not tensor[hidden[:, 0, 0]].any(), 'zeros in the padding: MXFP8 scales are shared by 32 rows'
+
+
+def test_mxfp8_attention_leaves_calls_that_need_no_padding_as_they_are(te):
+    setup_attention(mxfp8_attention_net(blocks=1), attention_recipe='mxfp8')
+    q = torch.randn(2, 2, 128, 32, dtype=torch.bfloat16)
+    for mask in (None, torch.ones(2, 1, 1, 128, dtype=torch.bool)):
         with fp8_training.step_scope(training=True), in_block():
-            return F.scaled_dot_product_attention(q, k, k)
+            F.scaled_dot_product_attention(q, q, q, attn_mask=mask)
+    assert [(call['mask_type'], call['mask']) for call in te.attention_calls] == [('no_mask', None)] * 2
+    assert not fp8_training._attention.padding_problems, 'nothing padded, nothing to check'
 
-    def dense(length):
-        q = torch.randn(1, length, 2, 32, dtype=torch.bfloat16)
+
+@pytest.mark.parametrize('broken', ['ignores the mask', 'raises'])
+def test_padded_mxfp8_attention_that_fails_its_first_check_runs_without_fp8(te, capsys, broken):
+    """TE is not known to test this kind of call: one whose numbers are off is not trained with. Whole calls stay fp8."""
+    setup_attention(mxfp8_attention_net(blocks=1), attention_recipe='mxfp8')
+    run = te.run_attention
+
+    def padded_goes_wrong(module, recipe, q, k, v, mask_type, attention_mask=None, **kwargs):
+        if mask_type == 'padding':
+            if broken == 'raises':
+                raise RuntimeError('no such kernel')
+            attention_mask = tuple(torch.zeros_like(m) for m in attention_mask)
+        return run(module, recipe, q, k, v, mask_type, attention_mask=attention_mask, **kwargs)
+    te.run_attention = padded_goes_wrong
+    q, whole = torch.randn(2, 2, 100, 32, dtype=torch.bfloat16), torch.randn(2, 2, 128, 32, dtype=torch.bfloat16)
+    state = torch.get_rng_state()
+    for _ in range(2):
         with fp8_training.step_scope(training=True), in_block():
-            return attention_util.fp8_dense(q, q, q, None, False, lambda: torch.zeros_like(q))
+            torch.testing.assert_close(F.scaled_dot_product_attention(q, q, q), REAL_SDPA(q, q, q))
+            F.scaled_dot_product_attention(whole, whole, whole)
+    reason = 'padded calls, which failed their start-up check (attention_recipe mxfp8)'
+    assert fp8_training.counts()[1] == {'fp8': 2, reason: 2}
+    out = capsys.readouterr().out
+    assert out.count('WARNING: padded MXFP8 attention') == 1
+    assert ('no such kernel' if broken == 'raises' else '% off') in out
+    assert torch.equal(torch.get_rng_state(), state), "the check leaves the run's random numbers alone"
 
-    sdpa(128, 128)
-    dense(128)
-    assert fp8_training.counts()[1] == {'fp8': 2}
-    # 2 heads would pass a 128 test of the wrong axis, 100 tokens must not
-    dense(100)
-    sdpa(128, 100)         # cross attention: only the keys are off
-    sdpa(100, 128)
-    sdpa(100, 100)
-    assert fp8_training.counts()[1] == {'fp8': 2, reason: 4}
-    assert len(te.attention_calls) == 2
+
+@pytest.mark.parametrize('mode', [torch.no_grad, torch.inference_mode])
+def test_the_first_padded_mxfp8_call_may_come_without_gradients(te, mode):
+    setup_attention(mxfp8_attention_net(blocks=1), attention_recipe='mxfp8')
+    q = torch.randn(2, 2, 100, 32, dtype=torch.bfloat16)
+    with fp8_training.step_scope(training=False), in_block(), mode():
+        F.scaled_dot_product_attention(q, q, q)
+    assert fp8_training.counts()[1] == {'fp8': 1}
 
 
 def test_mxfp8_attention_falls_back_where_te_refuses_a_site_at_its_first_call(te, capsys):
@@ -923,7 +993,7 @@ def test_report_has_every_rank_join_the_attention_gather_also_where_attention_wa
     assert len(gathers) == 1
 
 
-def test_mxfp8_attention_does_not_take_packed_varlen_calls(te):
+def test_mxfp8_attention_runs_packed_varlen_calls_padded(te):
     net = mxfp8_attention_net(blocks=1)
     setup_attention(net, attention_recipe='mxfp8')
     cu = torch.tensor([0, 128, 256], dtype=torch.int32)
@@ -932,11 +1002,12 @@ def test_mxfp8_attention_does_not_take_packed_varlen_calls(te):
         # a call has a site only inside a transformer block
         fp8_training._attention.stack.append(fp8_training._Block('blocks.0'))
         try:
-            attention_util.fp8_varlen(q, q, q, cu, cu, 128, 128, None, False, lambda: torch.zeros_like(q))
+            attention_util.fp8_varlen(q, q, q, cu, cu, 128, 128, None, False, no_fallback)
         finally:
             fp8_training._attention.stack.pop()
-    assert fp8_training.counts()[1]['packed varlen or padding-mask calls (attention_recipe mxfp8)'] == 1
-    assert not te.attention_calls
+    assert fp8_training.counts()[1] == {'fp8': 1}
+    # MXFP8 has no thd kernel, whatever the GPU trains with delayed scaling
+    assert te.thd and te.attention_calls[-1]['cu'] is None and te.attention_calls[-1]['mask_type'] == 'padding'
 
 
 def test_te_backend_checks_the_gpu_for_mxfp8_attention_and_drops_fp8_attention_on_sm120(monkeypatch, capsys):
@@ -1641,7 +1712,8 @@ def tool_attention_cases(check_fp8_training):
     padded, padded32 = check_fp8_training.sdpa_bhsd(mask=mask)
     shape = (2, 2, 128, 32)
     return [('SDPA, no mask', fn, fn32, [shape] * 3, shape),
-            ('SDPA, key padding (bool mask)', padded, padded32, [shape] * 3, shape)]
+            ('SDPA, key padding (bool mask)', padded, padded32, [shape] * 3, shape),
+            ('flash-attn varlen (thd), causal', *check_fp8_training.varlen_case([100, 30], True), [(130, 2, 32)] * 3, (130, 2, 32))]
 
 
 @pytest.fixture
@@ -1660,11 +1732,11 @@ def check_tool(te, monkeypatch):
 def test_the_check_tool_passes_mxfp8_attention_only_where_the_kernel_ran(check_tool, te):
     report = ToolReport()
     check_tool.check_attention(report, 'mxfp8')
-    assert [ok for _, ok in report.records] == [True, True], report.lines
-    assert 'runs without fp8, as expected' in report.lines[1]
+    assert [ok for _, ok in report.records] == [True, True, True], report.lines
+    assert 'as expected' not in report.lines[1] and any(call['mask_type'] == 'padding' for call in te.attention_calls)
+    assert 'runs without fp8, as expected' in report.lines[2]
     # the last case: all its calls (the step, the plain one, the checkpointed one and its recomputation)
-    assert set(fp8_training.counts()[1]) == {'packed varlen or padding-mask calls (attention_recipe mxfp8)'}
-    assert all(call['mask_type'] != 'padding' for call in te.attention_calls)
+    assert set(fp8_training.counts()[1]) == {fp8_training.MXFP8_CAUSAL_REASON}
 
 
 def test_the_check_tool_fails_a_mxfp8_call_that_te_refuses_where_delayed_scaling_takes_it_as_bf16(check_tool, te):
@@ -1681,12 +1753,12 @@ def test_the_check_tool_fails_a_mxfp8_call_that_te_refuses_where_delayed_scaling
 
 
 def test_the_check_tool_fails_an_unsupported_mxfp8_call_that_did_not_come_out_as_counted(check_tool, te, monkeypatch):
-    # the padding call reaches no counter: the tool cannot tell it was skipped for the reason it expects
+    # the causal packed call reaches no counter: the tool cannot tell it was skipped for the reason it expects
     monkeypatch.setattr(check_tool, 'MXFP8_UNSUPPORTED_REASON', 'some other reason')
     report = ToolReport()
     check_tool.check_attention(report, 'mxfp8')
-    assert report.records[1][1] is False and report.lines[1].startswith('FAIL')
-    assert 'counted: False' in report.lines[1]
+    assert report.records[2][1] is False and report.lines[2].startswith('FAIL')
+    assert 'counted: False' in report.lines[2]
 
 
 def test_the_check_tool_passes_a_training_variant_only_where_fp8_ran_in_what_it_asked(check_tool):

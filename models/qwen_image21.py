@@ -6,11 +6,11 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
-from models.base import ComfyPipeline, make_contiguous
+from models.base import ComfyPipeline, make_contiguous, pad_text_rows
 from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift
 from utils.offloading import ModelOffloader
 import comfy.latent_formats
-from comfy.ldm.qwen_image21.model import block_causal_attention
+from comfy.ldm.modules.attention import AttentionTensorContainer, optimized_attention
 
 
 def _gated_residual(x, y, gate, prefix_len):
@@ -29,10 +29,35 @@ def _split_rows(p):
     return p[-1:].unsqueeze(1), p[:-1].unsqueeze(1)
 
 
+# The mask of a segment whose tokens see the ones before them, and nothing else is hidden.
+CAUSAL = 'causal'
+
+
+def segment_attention(segments, transformer_options, block_index):
+    """ComfyUI's block_causal_attention for training, with causal segments run without a mask (is_causal), which every
+    attention kernel takes; as a mask it is one that neither FlashAttention nor PyTorch's flash kernel runs."""
+    def attn(q, k, v, heads, preferred_attention=None):
+        q, k, v = q.take(), k.take(), v.take()
+        outs = []
+        for start, end, mask in segments:
+            if mask is CAUSAL:
+                out = F.scaled_dot_product_attention(*(t[:, start:end].transpose(1, 2) for t in (q, k, v)), is_causal=True)
+                outs.append(out.transpose(1, 2).flatten(2))
+                continue
+            query = AttentionTensorContainer(q[:, start:end].flatten(2))
+            key = AttentionTensorContainer(k[:, :end].flatten(2))
+            value = AttentionTensorContainer(v[:, :end].flatten(2))
+            outs.append(optimized_attention(query, key, value, heads, mask=mask, transformer_options=transformer_options,
+                                            preferred_attention=preferred_attention))
+        return torch.cat(outs, dim=1) if len(outs) > 1 else outs[0]
+    return attn
+
+
 def pack_segments(segments, device):
     endpoints = torch.tensor([row[:2] for row in segments], device=device)
     masks = [row[2] for row in segments]
     masks = [m if m is not None else torch.tensor([], dtype=bool, device=device) for m in masks]
+    masks = [m if m is not CAUSAL else torch.ones(1, dtype=torch.bool, device=device) for m in masks]
     return endpoints, masks
 
 
@@ -42,6 +67,8 @@ def unpack_segments(endpoints, masks):
     for ((start, end), mask) in zip(endpoints, masks):
         if mask.numel() == 0:
             mask = None
+        elif mask.ndim == 1:
+            mask = CAUSAL
         segments.append((start, end, mask))
     return segments
 
@@ -95,14 +122,7 @@ class QwenImage21Pipeline(ComfyPipeline):
     def get_conds(self, inputs):
         text_embeds = inputs['text_embeds_0']
         attention_mask = inputs['attention_mask_0']
-        # text embeds are variable length
-        max_seq_len = max([e.size(0) for e in text_embeds])
-        text_embeds = torch.stack(
-            [torch.cat([u, u.new_zeros(max_seq_len - u.size(0), u.size(1))]) for u in text_embeds]
-        )
-        attention_mask = torch.stack(
-            [torch.cat([u, u.new_zeros(max_seq_len - u.size(0))]) for u in attention_mask]
-        )
+        text_embeds, attention_mask = pad_text_rows(text_embeds, attention_mask)
         assert text_embeds.shape[:2] == attention_mask.shape[:2]
         attention_mask = attention_mask.to(torch.bool)
         return text_embeds, attention_mask
@@ -216,6 +236,9 @@ class InitialLayer(nn.Module):
                 # Different from source. Exactly 1 text segment, so we can do: 1D attention mask -> expand to n x n -> tril().
                 # Thus, padding tokens are masked + attention is causal.
                 mask = context_mask[:, None, None, :].expand(bs, 1, n, n).tril()
+                # With every caption's padding behind its real tokens no real token sees any: causal is all there is.
+                if start == 0 and bool((context_mask[:, 1:] <= context_mask[:, :-1]).all()):
+                    mask = CAUSAL
                 segments.append((length, length + n, mask))
                 pos = pos + real[:, start:end].sum(1)
                 length += n
@@ -289,7 +312,7 @@ class TransformerLayer(nn.Module):
         prefix_len = seq_len - H*W
         segments = unpack_segments(endpoints, masks)
 
-        attn_fn = block_causal_attention(segments, self.transformer_options, None, self.block_idx, prefix_len)
+        attn_fn = segment_attention(segments, self.transformer_options, self.block_idx)
 
         self.offloader.wait_for_block(self.block_idx)
         hidden_states = self.layer(hidden_states, mod, pe, attn_fn, prefix_len, self.transformer_options)

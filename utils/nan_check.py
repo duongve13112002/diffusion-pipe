@@ -184,23 +184,25 @@ class NanCheck:
                    '(backward runs last layer first: this is the first parameter it reached)',
                    _describe_tensor(p.grad), extra)
 
-    def _replay(self, index, kernel=nullcontext, sample=None):
+    def _replay(self, index, kernel=nullcontext, sample=None, slice_integers=False):
         """Forward and backward of layer `index` on its recorded inputs and output gradients.
         Returns the names of the parameters and inputs whose gradient is non-finite."""
         layer = self.layers[index]
         args = self.layer_inputs[index]
         batch = next(t.shape[0] for t in args if torch.is_tensor(t) and t.ndim)
+        shared = getattr(layer, 'batch_shared_inputs', None)
 
-        def pick(t):
-            # Samples are the leading dim of every per-sample tensor; a non-floating 2-D tensor
-            # (Iris's patch grid marker) is shared by the batch.
-            if (sample is not None and torch.is_tensor(t) and t.ndim and t.shape[0] == batch
-                    and (torch.is_floating_point(t) or t.ndim >= 3)):
+        def pick(t, i):
+            # Samples are the leading dim of every per-sample tensor. An integer tensor of 1 or 2 dims may be one
+            # (lengths, a mask) or be shared by the batch (Iris's patch grid marker, a size): a layer that says which
+            # inputs are shared (batch_shared_inputs) settles it, otherwise slice_integers does.
+            if sample is not None and torch.is_tensor(t) and t.ndim and t.shape[0] == batch and (
+                    i not in shared if shared is not None else torch.is_floating_point(t) or t.ndim >= 3 or slice_integers):
                 t = t[sample:sample + 1]
             if torch.is_tensor(t) and torch.is_floating_point(t):
                 return t.detach().requires_grad_()
             return t
-        replay_args = tuple(pick(t) for t in args)
+        replay_args = tuple(pick(t, i) for i, t in enumerate(args))
         grads = {j: (g[sample:sample + 1] if sample is not None else g)
                  for j, g in self.output_grads[index].items()}
         named = [(getattr(p, 'original_name', n), p) for n, p in layer.named_parameters() if p.requires_grad]
@@ -210,7 +212,9 @@ class NanCheck:
             with torch.enable_grad(), kernel():
                 outputs = layer(replay_args)
                 outputs = outputs if isinstance(outputs, (tuple, list)) else (outputs,)
-                pairs = [(outputs[j], g) for j, g in grads.items()]
+                # A layer may cut a sample that is alone to its own length: the rest of its gradient was padding's.
+                pairs = [(outputs[j], g[tuple(slice(n) for n in outputs[j].shape)] if sample is not None else g)
+                         for j, g in grads.items()]
                 found = torch.autograd.grad([o for o, _ in pairs], [t for _, t in named],
                                             [g for _, g in pairs], allow_unused=True)
         finally:
@@ -228,12 +232,20 @@ class NanCheck:
 
         def attempt(kernel, sample=None):
             try:
-                bad = self._replay(index, kernel, sample)
+                try:
+                    bad = self._replay(index, kernel, sample)
+                except torch.cuda.OutOfMemoryError:
+                    raise
+                except Exception:
+                    if sample is None:
+                        raise
+                    bad = self._replay(index, kernel, sample, slice_integers=True)
             except torch.cuda.OutOfMemoryError:
                 torch.cuda.empty_cache()
                 return 'out of memory'
-            except RuntimeError as error:
-                return f'unavailable ({str(error).strip().splitlines()[0][:80]})'
+            except Exception as error:
+                # A replay that cannot run must not take the place of the report it belongs to.
+                return f'unavailable ({(str(error).strip() or type(error).__name__).splitlines()[0][:80]})'
             return f'NaN/inf in {bad[:4]}{" ..." if len(bad) > 4 else ""}' if bad else 'finite'
 
         for name, kernel in _attention_kernels():

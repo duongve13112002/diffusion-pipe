@@ -333,6 +333,11 @@ def attention_cases():
     holes[0, ..., 100:300] = False
     fn, fn32 = sdpa_bhsd(mask=holes)
     cases.append(('SDPA, key padding with masked keys in the middle', fn, fn32, [(b, h, s, 128)] * 3, (b, h, s, 128)))
+    # The mask of one item keeps a single key, and no length is a multiple of 128 (MXFP8 pads those).
+    few = torch.arange(1000, device=DEVICE)[None, None, None] < torch.tensor([1000, 1], device=DEVICE)[:, None, None, None]
+    fn, fn32 = sdpa_bhsd(mask=few)
+    cases.append(('SDPA, 900 queries / 1000 keys, one item keeps 1 key', fn, fn32,
+                  [(b, h, 900, 128), (b, h, 1000, 128), (b, h, 1000, 128)], (b, h, 900, 128)))
     fn, fn32 = sdpa_bhsd(gqa=True)
     cases.append(('SDPA, GQA 16 query / 4 key heads', fn, fn32, [(b, h, s, 128), (b, 4, s, 128), (b, 4, s, 128)],
                   (b, h, s, 128)))
@@ -361,9 +366,9 @@ def attention_cases():
     return cases
 
 
-# Calls TE's MXFP8 attention does not take (padding masks, packed varlen): they must run as without fp8.
-MXFP8_UNSUPPORTED = ('key padding', 'varlen')
-MXFP8_UNSUPPORTED_REASON = 'packed varlen or padding-mask calls (attention_recipe mxfp8)'
+# Calls the MXFP8 attention path does not take (causal packed varlen): they must run as without fp8.
+MXFP8_UNSUPPORTED = ('varlen (thd), causal',)
+MXFP8_UNSUPPORTED_REASON = fp8_training.MXFP8_CAUSAL_REASON
 
 
 def check_attention(report, attention_recipe='delayed'):

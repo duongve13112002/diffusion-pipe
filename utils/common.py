@@ -9,6 +9,7 @@ import importlib.util
 import os
 import socket
 import sys
+import weakref
 
 import torch
 import deepspeed.comm.comm as dist
@@ -29,6 +30,37 @@ for x in imageio.config.video_extensions:
     VIDEO_EXTENSIONS.add(x.extension)
     VIDEO_EXTENSIONS.add(x.extension.upper())
 AUTOCAST_DTYPE = None
+
+
+class TensorCache:
+    """A value built once per (tensor object, key), for the life of the tensor.
+
+    The blocks of a pipeline stage receive the same tensor object from the layer before, so a value derived from it
+    (an additive mask) is built once per micro-batch and every block gets the same object, which lets the attention's
+    per-mask caches (utils/attention.py) hit where the model passes the mask on as it is. Under a reentrant checkpoint
+    each block gets a new view of the tensor and rebuilds it, as it would without the cache. Keyed by id with a weakref that drops the entry when the tensor dies
+    (a WeakKeyDictionary compares tensors with ==, which is elementwise)."""
+
+    def __init__(self):
+        self.entries = {}
+
+    def __len__(self):
+        return len(self.entries)
+
+    def get(self, tensor, key, build):
+        tensor_id = id(tensor)
+        entry = self.entries.get(tensor_id)
+        if entry is None or entry[0]() is not tensor:
+            def forget(ref, tensor_id=tensor_id):
+                current = self.entries.get(tensor_id)
+                if current is not None and current[0] is ref:
+                    del self.entries[tensor_id]
+
+            entry = self.entries[tensor_id] = (weakref.ref(tensor, forget), {})
+        values = entry[1]
+        if key not in values:
+            values[key] = build()
+        return values[key]
 
 
 class ComfyUtilsFallback(importlib.abc.MetaPathFinder):

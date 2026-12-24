@@ -14,6 +14,8 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
+from utils.common import TensorCache
+
 
 class RMSNorm(nn.Module):
     def __init__(self, hidden_size, eps=1e-6):
@@ -69,6 +71,9 @@ class RotaryEmbedding(nn.Module):
         return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)
 
 
+_widened_masks = TensorCache()
+
+
 def allow_fully_masked_rows(mask):
     """Let a query row with no unmasked key attend freely, instead of masking everything.
 
@@ -89,7 +94,10 @@ def allow_fully_masked_rows(mask):
         return mask
     # No .any() short circuit: that would be a host sync on every attention call, and the
     # or-ing is a no-op for rows that already have a key.
-    return mask | ~mask.any(dim=-1, keepdim=True)
+    if torch.compiler.is_compiling():
+        return mask | ~mask.any(dim=-1, keepdim=True)
+    # One result for all the blocks that get this mask, so that utils/attention.py looks at it once.
+    return _widened_masks.get(mask, None, lambda: mask | ~mask.any(dim=-1, keepdim=True))
 
 
 class Attention(nn.Module):

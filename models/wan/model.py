@@ -147,7 +147,9 @@ class WanSelfAttention(nn.Module):
             q=rope_apply(q, grid_sizes, freqs),
             k=rope_apply(k, grid_sizes, freqs),
             v=v,
-            k_lens=seq_lens,
+            # Not seq_lens: the videos of a batch have one shape, so no row is padded, and a length per row would come out
+            # as a mask, which PyTorch's flash kernel refuses.
+            k_lens=None,
             window_size=self.window_size)
 
         # output

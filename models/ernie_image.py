@@ -6,7 +6,7 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
-from models.base import ComfyPipeline, make_contiguous
+from models.base import ComfyPipeline, make_contiguous, pad_text_rows
 from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift
 from utils.offloading import ModelOffloader
 import comfy.ldm.common_dit
@@ -95,14 +95,7 @@ class ErnieImagePipeline(ComfyPipeline):
         bs, c, h, w = latents.shape
         device = latents.device
 
-        # text embeds are variable length
-        max_seq_len = max([e.size(0) for e in text_embeds])
-        text_embeds = torch.stack(
-            [torch.cat([u, u.new_zeros(max_seq_len - u.size(0), u.size(1))]) for u in text_embeds]
-        )
-        attention_mask = torch.stack(
-            [torch.cat([u, u.new_zeros(max_seq_len - u.size(0))]) for u in attention_mask]
-        )
+        text_embeds, attention_mask = pad_text_rows(text_embeds, attention_mask)
         attention_mask = attention_mask.bool()
         assert text_embeds.shape[:2] == attention_mask.shape[:2]
 

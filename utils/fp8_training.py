@@ -133,6 +133,11 @@ MXFP8_ATTENTION_BAD_CUDNN = (92300, 92301)
 # MXFP8 attention wants the sequence lengths in multiples of 128 and the head sizes in multiples of 32.
 MXFP8_ATTENTION_SEQUENCE = 128
 MXFP8_ATTENTION_HEAD = 32
+MXFP8_CAUSAL_REASON = (f'causal calls that are packed or not a multiple of {MXFP8_ATTENTION_SEQUENCE} tokens long '
+                       '(attention_recipe mxfp8)')
+# Relative error of the output or a gradient over which the first padded MXFP8 call counts as broken. Random inputs
+# round to a few percent; a mask that is ignored or misread gives tens of percent.
+MXFP8_PADDING_LIMIT = 0.15
 # fp8 attention pays off only on long sequences: on H200 (TE 2.20, cuDNN 9.20) 4096 tokens ran at
 # 0.36x the speed of cuDNN's bf16 attention, 16384 at 1.06x, two of 8192 at 1.31x.
 ATTENTION_MODES = (False, True, 'auto')
@@ -497,10 +502,11 @@ class TransformerEngineBackend:
                             device=data.device)
 
     def thd_ok(self, tensor):
-        """Whether TE trains fp8 attention on packed (thd) inputs here: Blackwell (sm100) and newer
-        with cuDNN 9.23 or newer (TE's fused_attn.cpp); before it they run padded."""
+        """Whether TE trains fp8 attention on packed (thd) inputs here: Blackwell (sm100) and newer with a TE on cuDNN
+        9.23 or newer and head sizes up to 128 (TE's fused_attn.cpp); otherwise they run padded."""
         major, _ = torch.cuda.get_device_capability(tensor.device)
-        return major >= 10 and (torch.backends.cudnn.version() or 0) >= 92300
+        return (major >= 10 and tensor.shape[-1] <= 128
+                and (self.te_cudnn() or torch.backends.cudnn.version() or 0) >= 92300)
 
     def make_attention(self, heads, kv_heads, head_dim, layout, mask_type, scale):
         # A padding mask comes as (query mask, key mask): queries stay valid where only keys are
@@ -1216,6 +1222,8 @@ class AttentionSites:
         # Set while a call runs: attention that TE or a fallback runs inside it (through the SDPA
         # replacement) is that call's own, not another site.
         self.running = False
+        # Per (device, head_dim, query heads per key head): why padded MXFP8 calls do not run here, or None.
+        self.padding_problems = {}
 
     def hook_blocks(self, target_model, classes):
         def enter(module, args, name):
@@ -1300,7 +1308,7 @@ class AttentionSites:
                 reason = 'sequences shorter than attention_min_tokens'
         # after the length: a call 'auto' runs bf16 for its length is not reported as a shape to fix
         if not reason and _settings.attention_recipe == 'mxfp8':
-            reason = self._mxfp8_reason(layout, q, k, mask_type, kv_pack)
+            reason, mask_type = self._mxfp8_call(layout, q, k, mask_type)
         if reason:
             self._skip(reason, q)
             return fallback()
@@ -1359,25 +1367,75 @@ class AttentionSites:
             return 'query heads that are not a multiple of key heads'
         return None
 
-    @staticmethod
-    def _mxfp8_reason(layout, q, k, mask_type, kv_pack):
-        """What TE's MXFP8 attention takes beyond what every fp8 attention does (TE's
-        get_attention_backend and combine_and_quantize): bshd / sbhd with no padding mask, sequence
-        lengths in multiples of 128, head sizes in multiples of 32."""
-        if layout == 'thd' or kv_pack is not None or 'padding' in mask_type:
-            return 'packed varlen or padding-mask calls (attention_recipe mxfp8)'
-        axis = 2 if layout == 'bhsd' else 1
-        if q.shape[axis] % MXFP8_ATTENTION_SEQUENCE or k.shape[axis] % MXFP8_ATTENTION_SEQUENCE:
-            return f'sequence lengths that are not multiples of {MXFP8_ATTENTION_SEQUENCE} (attention_recipe mxfp8)'
+    def _mxfp8_call(self, layout, q, k, mask_type):
+        """(why TE's MXFP8 attention cannot take a call or None, the mask type to run it with). TE's
+        combine_and_quantize wants sequence lengths in multiples of 128 and head sizes in multiples of 32, and its
+        backends take no packed (thd) input: a call of another length, with a padding mask or packed runs padded to the
+        next multiple, with a query and a key padding mask."""
         if q.shape[-1] % MXFP8_ATTENTION_HEAD:
-            return f'head_dim {q.shape[-1]} (attention_recipe mxfp8 needs a multiple of {MXFP8_ATTENTION_HEAD})'
-        return None
+            return f'head_dim {q.shape[-1]} (attention_recipe mxfp8 needs a multiple of {MXFP8_ATTENTION_HEAD})', mask_type
+        axis = 2 if layout == 'bhsd' else 1
+        whole = layout != 'thd' and not (q.shape[axis] % MXFP8_ATTENTION_SEQUENCE or k.shape[axis] % MXFP8_ATTENTION_SEQUENCE)
+        if mask_type == 'padding_causal' or (mask_type == 'causal' and not whole):
+            return MXFP8_CAUSAL_REASON, mask_type
+        if whole and mask_type != 'padding':
+            return None, mask_type
+        return self._mxfp8_padding_problem(layout, q, k), 'padding'
+
+    def _mxfp8_padding_problem(self, layout, q, k):
+        """Why padded MXFP8 calls stay bf16, or None: TE's own tests of padded MXFP8 attention have queries and keys of
+        one length and one mask, so the first call of each head layout runs a small one against PyTorch and compares."""
+        heads, kv_heads = (q.shape[1], k.shape[1]) if layout == 'bhsd' else (q.shape[-2], k.shape[-2])
+        key = (q.device, q.shape[-1], heads // kv_heads)
+        if key not in self.padding_problems:
+            try:
+                error = self._padded_error(*key)
+                problem = None if error < MXFP8_PADDING_LIMIT else f'a small padded call is {error:.0%} off'
+            except torch.OutOfMemoryError:
+                raise
+            except Exception as failure:
+                problem = f'{type(failure).__name__}: {failure}'
+            if problem:
+                _print(f'WARNING: padded MXFP8 attention (head_dim {key[1]}) does not work with this Transformer Engine '
+                       f'({problem}); calls with padding or of a length that is not a multiple of '
+                       f'{MXFP8_ATTENTION_SEQUENCE} run without fp8')
+                problem = 'padded calls, which failed their start-up check (attention_recipe mxfp8)'
+            self.padding_problems[key] = problem
+        return self.padding_problems[key]
+
+    def _padded_error(self, device, head_dim, ratio):
+        """The largest relative error of the output and of each gradient of a padded MXFP8 call against PyTorch's."""
+        generator = torch.Generator('cpu').manual_seed(0)
+        lq, counts = 150, (1, 33, 200)
+        longest = max(counts)
+        # not under a surrounding no_grad or inference mode (a preview, an eval pass), nor its autocast
+        with torch.inference_mode(False), torch.enable_grad(), torch.autocast(device.type, enabled=False):
+            keep = torch.arange(longest)[None] < torch.tensor(counts)[:, None]
+            batch, keys = (i.to(device) for i in keep.nonzero(as_tuple=True))
+            cu = torch.tensor([0, *torch.tensor(counts).cumsum(0).tolist()], dtype=torch.int32, device=device)
+
+            def random(heads, length):
+                return torch.randn(len(counts), heads, length, head_dim, generator=generator).to(device, torch.bfloat16)
+
+            q, k, v = random(2 * ratio, lq), random(2, longest), random(2, longest)
+            grad = random(2 * ratio, lq)
+            site = _Site('padding check', (2 * ratio, 2, head_dim, 'bshd', 'padding', None, q.dtype), device)
+
+            def step(run):
+                leaves = [t.clone().requires_grad_() for t in (q, k, v)]
+                out = run(*leaves)
+                return [out.detach().float(), *(g.float() for g in torch.autograd.grad(out, leaves, grad))]
+
+            got = step(lambda q, k, v: self._fp8(site, 'bhsd', q, k, v, (batch, keys, cu, longest), None, None, None, None))
+            mask = keep[:, None, None].to(device)
+            want = step(lambda q, k, v: _plain_attention(q, k, v, mask))
+            return max(float((g - w).norm() / w.norm()) for g, w in zip(got, want))
 
     @staticmethod
     def _te_layout(layout, q):
         """The qkv_format TE runs a call in. Packed (thd) calls run padded (bshd) where TE has no
-        fp8 backward for thd (before Blackwell)."""
-        if layout == 'bhsd' or (layout == 'thd' and not _backend.thd_ok(q)):
+        fp8 backward for thd (before Blackwell, and with MXFP8)."""
+        if layout == 'bhsd' or (layout == 'thd' and (_settings.attention_recipe == 'mxfp8' or not _backend.thd_ok(q))):
             return 'bshd'
         return layout
 
@@ -1386,19 +1444,30 @@ class AttentionSites:
         if site.module is None:
             site.module = self._make_module(site)
         mask_type = site.signature[4]
+        multiple = MXFP8_ATTENTION_SEQUENCE if _settings.attention_recipe == 'mxfp8' else 1
         if layout == 'thd' and site.signature[3] == 'bshd':
-            return self._fp8_padded(site, recipe, mask_type, q, k, v, cu_seqlens_q, cu_seqlens_kv, int(max_seqlen_q),
-                                    int(max_seqlen_kv))
+            return self._fp8_padded(site, recipe, mask_type, q, k, v, cu_seqlens_q, cu_seqlens_kv,
+                                    _round_up(int(max_seqlen_q), multiple), _round_up(int(max_seqlen_kv), multiple))
         if layout == 'bhsd':
             qt, kt, vt = (t.transpose(1, 2).contiguous() for t in (q, k, v))
         else:
             qt, kt, vt = q.contiguous(), k.contiguous(), v.contiguous()
         mask = None
+        lq = qt.shape[1]
+        if mask_type == 'padding' and layout != 'thd':
+            # MXFP8's padding to a multiple: queries and keys of zeros, masked. (Its scales are shared by 32 consecutive
+            # tokens, so what stands in the padding matters to the last real ones.)
+            qt = F.pad(qt, (0, 0, 0, 0, 0, _round_up(lq, multiple) - lq))
+        if kv_pack is None and mask_type == 'padding' and layout != 'thd':
+            lk = kt.shape[1]
+            kt, vt = (F.pad(t, (0, 0, 0, 0, 0, _round_up(lk, multiple) - lk)) for t in (kt, vt))
+            mask = (_padded_after(lq, qt), _padded_after(lk, kt))
         if kv_pack is not None:
             # TE reads only how many keys each item keeps from a padding mask (the first ones), so
             # the kept keys are gathered to the front, as FlashAttention's varlen path does.
             batch, keys, cu_seqlens_kv, max_seqlen_kv = kv_pack
-            b, lq = qt.shape[:2]
+            b = qt.shape[0]
+            max_seqlen_kv = _round_up(max_seqlen_kv, multiple)
             rows, mask_kv = _padding(cu_seqlens_kv, max_seqlen_kv, batch.shape[0])
 
             def gather(t):
@@ -1407,11 +1476,13 @@ class AttentionSites:
                 return full.view(b, max_seqlen_kv, *packed.shape[1:])
 
             kt, vt = gather(kt), gather(vt)
-            mask = (torch.zeros((b, 1, 1, lq), dtype=torch.bool, device=q.device), mask_kv)
+            mask = (_padded_after(lq, qt), mask_kv)
         out = _backend.run_attention(site.module, recipe, qt, kt, vt, mask_type, attention_mask=mask,
                                      cu_seqlens_q=cu_seqlens_q, cu_seqlens_kv=cu_seqlens_kv,
                                      max_seqlen_q=max_seqlen_q, max_seqlen_kv=max_seqlen_kv)
         out = out.view(*qt.shape[:-2], qt.shape[-2], vt.shape[-1])
+        if layout != 'thd':
+            out = out[:, :lq]
         return out.transpose(1, 2) if layout == 'bhsd' else out
 
     def _fp8_padded(self, site, recipe, mask_type, q, k, v, cu_seqlens_q, cu_seqlens_kv, max_seqlen_q, max_seqlen_kv):
@@ -1429,6 +1500,23 @@ class AttentionSites:
         kp, vp = pad(k, rows_kv, max_seqlen_kv), pad(v, rows_kv, max_seqlen_kv)
         out = _backend.run_attention(site.module, recipe, qp, kp, vp, mask_type, attention_mask=(mask_q, mask_kv))
         return out.reshape(b * max_seqlen_q, q.shape[-2], v.shape[-1]).index_select(0, rows_q)
+
+
+def _round_up(n, multiple):
+    return -(-n // multiple) * multiple
+
+
+def _padded_after(length, t):
+    """The padding mask (B, 1, 1, S), True where padded, of t (B, S, H, D) whose first `length` rows are real."""
+    mask = torch.zeros((t.shape[0], 1, 1, t.shape[1]), dtype=torch.bool, device=t.device)
+    mask[..., length:] = True
+    return mask
+
+
+def _plain_attention(q, k, v, mask):
+    # imported here: utils/attention.py imports this module
+    from utils import attention
+    return attention._plain_sdpa(q, k, v, mask, enable_gqa=q.shape[1] != k.shape[1])
 
 
 def _padding(cu_seqlens, max_seqlen, total):

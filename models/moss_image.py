@@ -2751,6 +2751,9 @@ class InitialLayer(nn.Module):
         self.latent_channels = model.latent_channels
         self.state = state
 
+    # Inputs whose first dim is not the batch, for the replay of utils/nan_check.py.
+    batch_shared_inputs = ()
+
     @torch.compiler.disable
     def forward(self, inputs):
         for item in inputs:
@@ -2895,6 +2898,11 @@ class TransformerLayer(nn.Module):
         rows = torch.tensor([group.indices.index(i) for i in indices], device=kv.device)
         return kv.new_zeros(len(group.indices), *kv.shape[1:]).index_copy(0, rows, kv)
 
+    @property
+    def batch_shared_inputs(self):
+        # sizes, and the stream vector when there is one
+        return (4,) if self.state is None or self.state.stream is None else (4, 5)
+
     def forward(self, inputs):
         hidden, mod, head, lengths, sizes, *extra = inputs
         extra, references = _split_references(extra, 3)
@@ -2956,6 +2964,11 @@ class FinalLayer(nn.Module):
         self.final_norm_video = model.final_norm_video
         self.final_linear_video = model.final_linear_video
         self.state = state
+
+    @property
+    def batch_shared_inputs(self):
+        # sizes, and the stream vector when there is one
+        return (4,) if self.state is None or self.state.stream is None else (4, 5)
 
     def forward(self, inputs):
         hidden, mod, head, lengths, sizes, *extra = inputs

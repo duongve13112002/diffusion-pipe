@@ -236,3 +236,24 @@ def test_the_packed_kernel_gets_every_padded_call(monkeypatch, dtype):
     finally:
         attention.uninstall()
         attention.reset_counts()
+
+
+@pytest.mark.parametrize('layer', [0, 1, 3])
+def test_nan_check_replays_a_layer_per_sample(packed, layer):
+    """The replay slices what is per sample (the text mask, the lengths) and not the picture's size, of two entries as a
+    batch of two samples."""
+    from utils.nan_check import NanCheck
+    pipe = trainable_pipeline(tiny_reference())
+    layers = pipe.to_layers()
+    check = NanCheck.__new__(NanCheck)
+    inputs = with_references(many_inputs([5, 8]), latents_of(SIZES))
+    for i in range(layer):
+        inputs = layers[i](inputs)
+    inputs = tuple(t.detach() for t in inputs)
+    out = layers[layer](inputs)
+    out = out if isinstance(out, (tuple, list)) else (out,)
+    check.layers, check.replaying = layers, False
+    check.layer_inputs = {layer: inputs}
+    check.output_grads = {layer: {0: torch.ones_like(out[0])}}
+    for sample in (None, 0, 1):
+        assert check._replay(layer, sample=sample) == []

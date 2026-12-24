@@ -560,11 +560,14 @@ def _varlen(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, sof
         window_size=_window(window_size), deterministic=deterministic))
 
 
-def _check_deterministic(deterministic, where):
+def _check_deterministic(deterministic, where, head_dim=None):
     """The deterministic flag to pass: the global setting unless given; refused where FA4 has no
     deterministic backward (the SDPA replacement runs SDPA there instead)."""
     if deterministic is None:
         deterministic = _deterministic()
+    if deterministic and _backend == 'flash3' and head_dim == 256:
+        raise RuntimeError(f'{where}: FlashAttention-3 has no deterministic backward for head_dim 256; turn deterministic '
+                           "algorithms off, or use [model] attention = 'sdpa'")
     if deterministic and _backend == 'flash4' and _arch == 12:
         raise RuntimeError(f'{where}: FlashAttention-4 has no deterministic backward on this GPU (compute capability '
                            "12.x); turn deterministic algorithms off, or use [model] attention = 'sdpa'")
@@ -575,7 +578,7 @@ def flash_dense(q, k, v, softmax_scale=None, causal=False, window_size=(-1, -1),
     """FlashAttention on (B, L, H, D) tensors; returns (B, Lq, H, D)."""
     q, k, v = _half(q, k, v)
     _check_half(q, k, v, 'flash_dense')
-    deterministic = _check_deterministic(deterministic, 'flash_dense')
+    deterministic = _check_deterministic(deterministic, 'flash_dense', q.shape[-1])
     return _dense(q, k, v, softmax_scale, causal, window_size, deterministic)
 
 
@@ -586,7 +589,7 @@ def flash_varlen(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k
         raise ValueError(f'{label()} has no attention dropout (dropout_p={dropout_p})')
     q, k, v = _half(q, k, v)
     _check_half(q, k, v, 'flash_varlen')
-    deterministic = _check_deterministic(deterministic, 'flash_varlen')
+    deterministic = _check_deterministic(deterministic, 'flash_varlen', q.shape[-1])
     return _varlen(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, softmax_scale, causal,
                    window_size, deterministic)
 
@@ -755,6 +758,8 @@ def _flash_reason(q, k, v, dropout_p, is_causal, enable_gqa, extra):
         return 'is_causal with different query and key lengths'
     if _backend == 'flash4' and _arch == 12 and _deterministic():
         return 'deterministic mode (FA4 has no deterministic backward on this GPU)'
+    if _backend == 'flash3' and d == 256 and _deterministic():
+        return 'deterministic mode (FA3 has no deterministic backward for head_dim 256)'
     return None
 
 

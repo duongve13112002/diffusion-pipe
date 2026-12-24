@@ -6,7 +6,7 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
-from models.base import ComfyPipeline, make_contiguous
+from models.base import ComfyPipeline, TensorCache, make_contiguous, pad_text_rows
 from utils.common import AUTOCAST_DTYPE, get_lin_function, is_main_process, time_shift, warn_ignored
 from utils.offloading import ModelOffloader
 import comfy.latent_formats
@@ -15,7 +15,6 @@ from comfy.text_encoders.llama import precompute_freqs_cis
 from comfy.ldm.ideogram4.model import _split_half_rope_matrix
 
 
-SEQUENCE_PADDING_INDICATOR = -1
 IMAGE_POSITION_OFFSET = 65536
 AE_CHANNELS = 32
 PATCH_SIZE = 2
@@ -126,14 +125,7 @@ class Ideogram4Pipeline(ComfyPipeline):
     def get_conds(self, inputs):
         text_embeds = inputs['text_embeds_0']
         attention_mask = inputs['attention_mask_0']
-        # text embeds are variable length
-        max_seq_len = max([e.size(0) for e in text_embeds])
-        text_embeds = torch.stack(
-            [torch.cat([u, u.new_zeros(max_seq_len - u.size(0), u.size(1))]) for u in text_embeds]
-        )
-        attention_mask = torch.stack(
-            [torch.cat([u, u.new_zeros(max_seq_len - u.size(0))]) for u in attention_mask]
-        )
+        text_embeds, attention_mask = pad_text_rows(text_embeds, attention_mask)
         assert text_embeds.shape[:2] == attention_mask.shape[:2]
         attention_mask = attention_mask.to(torch.bool)
         return text_embeds, attention_mask
@@ -340,12 +332,13 @@ class InitialLayer(nn.Module):
         if refs:
             freqs_cis = freqs_cis.reshape(B, L, *freqs_cis.shape[2:])
 
-        # Block-diagonal mask from segment ids: padding is a segment of its own, (B, 1, L, L), True = attend.
-        segment_ids = torch.ones(B, L, dtype=torch.long, device=device)
-        segment_ids[:, :L_text][~text_valid] = SEQUENCE_PADDING_INDICATOR
+        # ComfyUI gives padding a segment of its own, in a (B, 1, L, L) mask. Nothing reads what the padding rows compute, so
+        # hiding the padding as keys, (B, 1, 1, L), True = attend, gives the real tokens the same and lets the attention
+        # calls leave it out (utils/attention.py).
+        attn_mask = torch.ones(B, 1, 1, L, dtype=torch.bool, device=device)
+        attn_mask[:, 0, 0, :L_text] = text_valid
         if refs:
-            segment_ids[:, L_text:L_cond][~ref_valid] = SEQUENCE_PADDING_INDICATOR
-        attn_mask = (segment_ids.unsqueeze(2) == segment_ids.unsqueeze(1)).unsqueeze(1)
+            attn_mask[:, 0, 0, L_text:L_cond] = ref_valid
 
         # The mask travels as bool (no gradient, half the memory); every TransformerLayer turns it into the additive
         # float mask. A float constant in the tuple would reach a stage's backward without a graph (pipeline_stages > 1).
@@ -354,6 +347,9 @@ class InitialLayer(nn.Module):
         sizes = torch.tensor([L_cond, gh, gw], device=h.device)
 
         return make_contiguous(h, attn_mask, adaln_input, sizes, freqs_cis)
+
+
+_additive_masks = TensorCache()
 
 
 class TransformerLayer(nn.Module):
@@ -370,7 +366,8 @@ class TransformerLayer(nn.Module):
         self.offloader.wait_for_block(self.block_idx)
         additive_mask = attn_mask
         if attn_mask.dtype == torch.bool:
-            additive_mask = torch.zeros_like(attn_mask, dtype=h.dtype).masked_fill_(~attn_mask, -torch.finfo(h.dtype).max)
+            additive_mask = _additive_masks.get(attn_mask, h.dtype, lambda: torch.zeros_like(attn_mask, dtype=h.dtype).masked_fill_(
+                ~attn_mask, -torch.finfo(h.dtype).max))
         h = self.layer(h, additive_mask, freqs_cis, adaln_input)
         self.offloader.submit_move_blocks_forward(self.block_idx)
 

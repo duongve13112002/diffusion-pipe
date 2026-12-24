@@ -128,9 +128,9 @@ def test_ideogram4_does_not_carry_a_float_mask_or_a_graphless_rope_across_stages
     initial = method_source('ideogram4.py', 'InitialLayer', 'forward')
     assert 'freqs_cis.requires_grad_(True)' in initial
     # the additive float mask is built in each block, from the bool mask that travels
-    assert 'masked_fill_' not in initial and 'attn_mask = (segment_ids' in initial
+    assert 'masked_fill_' not in initial and 'attn_mask = torch.ones(B, 1, 1, L, dtype=torch.bool' in initial
     block = method_source('ideogram4.py', 'TransformerLayer', 'forward')
-    assert 'masked_fill_(~attn_mask' in block and 'self.layer(h, additive_mask, freqs_cis, adaln_input)' in block
+    assert 'masked_fill_(\n' in block and '~attn_mask' in block and 'self.layer(h, additive_mask, freqs_cis, adaln_input)' in block
     assert 'return make_contiguous(h, attn_mask, adaln_input, sizes, freqs_cis)' in block
 
 
@@ -231,7 +231,7 @@ def test_ltx_video_carries_its_prompt_mask_as_it_is_and_builds_the_bias_in_each_
     assert encoder_attention_bias(None, torch.float32) is None
     assert '-10000' not in method_source('ltx_video.py', 'InitialLayer', 'forward')
     block = method_source('ltx_video.py', 'TransformerLayer', 'forward')
-    assert 'encoder_attention_bias(encoder_attention_mask, hidden_states.dtype)' in block
+    assert 'encoder_attention_bias(encoder_attention_mask, hidden_states.dtype, self.block.attn2.heads)' in block
 
 
 def test_with_a_reentrant_checkpoint_the_first_stage_inputs_are_marked(monkeypatch):

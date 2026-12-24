@@ -8,7 +8,7 @@ from torch import nn
 import torch.nn.functional as F
 from torch.nn.utils.rnn import pad_sequence
 
-from models.base import ComfyPipeline, make_contiguous, checkpoint_transformer_config
+from models.base import ComfyPipeline, make_contiguous, pad_text_rows, checkpoint_transformer_config
 from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift
 from utils.offloading import ModelOffloader
 import comfy.ldm.common_dit
@@ -66,14 +66,7 @@ class ZImagePipeline(ComfyPipeline):
         attention_mask = inputs['attention_mask_0']
         mask = inputs['mask']
 
-        # text embeds are variable length
-        max_seq_len = max([e.size(0) for e in text_embeds])
-        text_embeds = torch.stack(
-            [torch.cat([u, u.new_zeros(max_seq_len - u.size(0), u.size(1))]) for u in text_embeds]
-        )
-        attention_mask = torch.stack(
-            [torch.cat([u, u.new_zeros(max_seq_len - u.size(0))]) for u in attention_mask]
-        )
+        text_embeds, attention_mask = pad_text_rows(text_embeds, attention_mask)
         assert text_embeds.shape[:2] == attention_mask.shape[:2]
 
         attention_mask = attention_mask.to(torch.bool)

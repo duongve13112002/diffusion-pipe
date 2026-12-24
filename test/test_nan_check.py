@@ -129,6 +129,48 @@ def test_non_finite_gradient_is_replayed_per_sample(capsys):
     assert "sample 1 two.png: NaN/inf in ['linear.weight', 'input 0']" in message
 
 
+class LengthSqrt(SqrtLinear):
+    """Also takes the lengths of the samples and a size that is the batch's, both integer tensors of one entry per sample."""
+
+    def forward(self, inputs):
+        x, lengths, size = inputs
+        assert lengths.shape == (len(x),), 'one length per sample'
+        assert size.tolist() == [7, 9], 'the size is not per sample'
+        return self.linear(x).abs().sqrt(), lengths, size
+
+
+@pytest.mark.parametrize('declared', [True, False], ids=['shared inputs declared', 'not declared'])
+def test_replay_of_a_sample_takes_its_integer_inputs_along(declared):
+    layer = LengthSqrt()
+    if declared:
+        layer.batch_shared_inputs = (2,)
+    pipeline, check, _ = setup(layer)
+    check.names = ['one.png', 'two.png']
+    out = run(pipeline, (torch.tensor([[1.0, 2.0, 3.0], [0.0, 1.0, 1.0]]), torch.tensor([3, 2]), torch.tensor([7, 9])))
+    with pytest.raises(NonFiniteError) as error:
+        out[0].sum().backward()
+    message = str(error.value)
+    if declared:
+        assert 'each sample alone, default kernel: 1 of 2 non-finite' in message
+    else:
+        # neither guess fits this layer (two integer tensors, one of each kind): said, not raised over the report
+        assert 'gradient of 0.linear.weight is non-finite' in message and message.count('unavailable (') == 2
+
+
+class NeedsSampleMask(SqrtLinear):
+    def forward(self, inputs):
+        x, lengths = inputs
+        assert lengths.shape == (len(x),)
+        return self.linear(x).abs().sqrt(), lengths
+
+
+def test_replay_of_a_sample_tries_its_integer_inputs_both_ways():
+    pipeline, check, _ = setup(NeedsSampleMask())
+    out = run(pipeline, (torch.tensor([[1.0, 2.0, 3.0], [0.0, 1.0, 1.0]]), torch.tensor([3, 2])))
+    with pytest.raises(NonFiniteError, match='each sample alone, default kernel: 1 of 2 non-finite'):
+        out[0].sum().backward()
+
+
 def test_replay_reports_a_gradient_that_arrives_non_finite():
     pipeline, check, features = setup(Scale(1.0), Scale(1.0))
     out = run(pipeline, features)

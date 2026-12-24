@@ -19,7 +19,7 @@ import copy
 # otherwise hit 'ModuleNotFoundError: No module named utils.common'.
 from utils.adapter_merge import adapter_file, parse_merge_adapters, repeated_adapters
 from utils.broken_media import BrokenMedia, media_name
-from utils.common import warn_ignored, is_main_process, VIDEO_EXTENSIONS, round_to_nearest_multiple, round_down_to_multiple, AUTOCAST_DTYPE, empty_cuda_cache
+from utils.common import warn_ignored, is_main_process, VIDEO_EXTENSIONS, round_to_nearest_multiple, round_down_to_multiple, AUTOCAST_DTYPE, empty_cuda_cache, TensorCache
 from utils.table_source import is_table_file, open_media, open_member
 from utils.vae_on_the_fly import cache_latents_setting
 
@@ -27,7 +27,6 @@ sys.path.insert(0, os.path.join(os.path.abspath(os.path.dirname(__file__)), '../
 
 import peft
 from utils.dora import DORA_SCALE, check_dora_matches_model, saved_key
-import weakref
 
 import torch
 
@@ -80,35 +79,17 @@ def make_contiguous(*values):
     return tuple(x.contiguous() if torch.is_tensor(x) else x for x in values)
 
 
-class TensorCache:
-    """A value built once per (tensor object, key), for the life of the tensor.
+def pad_text_rows(embeds, masks):
+    """(embeddings [B, L, D], masks [B, L]) of captions of several lengths, padded with zeros to the longest real one.
 
-    The blocks of a pipeline stage receive the same tensor object from the layer before, so a value derived from it
-    (an additive mask) is built once per micro-batch and every block gets the same object, which lets the attention's
-    per-mask caches (utils/attention.py) hit where the model passes the mask on as it is. Under a reentrant checkpoint
-    each block gets a new view of the tensor and rebuilds it, as it would without the cache. Keyed by id with a weakref that drops the entry when the tensor dies
-    (a WeakKeyDictionary compares tensors with ==, which is elementwise)."""
-
-    def __init__(self):
-        self.entries = {}
-
-    def __len__(self):
-        return len(self.entries)
-
-    def get(self, tensor, key, build):
-        tensor_id = id(tensor)
-        entry = self.entries.get(tensor_id)
-        if entry is None or entry[0]() is not tensor:
-            def forget(ref, tensor_id=tensor_id):
-                current = self.entries.get(tensor_id)
-                if current is not None and current[0] is ref:
-                    del self.entries[tensor_id]
-
-            entry = self.entries[tensor_id] = (weakref.ref(tensor, forget), {})
-        values = entry[1]
-        if key not in values:
-            values[key] = build()
-        return values[key]
+    A caption cached in a batch (caching_batch_size > 1) is stored padded to the longest of that batch: what follows its
+    last real token is cut off first, so a batch is no longer than its captions and one of equal lengths has no padding.
+    A caption without any real token keeps one row."""
+    lengths = [max((m != 0).nonzero().max().item() + 1 if m.any() else 0, min(1, m.shape[0])) for m in masks]
+    longest = max(lengths)
+    embeds = torch.stack([F.pad(e[:n], (0, 0, 0, longest - n)) for e, n in zip(embeds, lengths)])
+    masks = torch.stack([F.pad(m[:n], (0, longest - n)) for m, n in zip(masks, lengths)])
+    return embeds, masks
 
 
 def tie_unused(out, *unused):
