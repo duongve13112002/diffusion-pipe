@@ -22,6 +22,16 @@ every `attention` value and first offers each call to Transformer Engine's fp8 a
 does not take go on as described above. The direct flash-attn models offer theirs through
 fp8_dense / fp8_varlen / flash_unpadded.
 
+`[model] packed_attention` (on by default) handles the masks of batches whose samples differ in
+length, for every `attention` value. PyTorch's flash kernel refuses any mask, also one that hides
+nothing, so such a call runs a slower kernel. With the key on, a mask that hides nothing is
+dropped, and one that only hides padding keys (key padding) is replaced by the kept keys
+themselves: FlashAttention-3 / -4 take them packed; where PyTorch SDPA runs, PyTorch's own flash
+kernel does ('varlen', PACKED_VARLEN), or, where that cannot run, one SDPA call without a mask per
+key count ('split': the samples of a batch grouped by length inside the attention call, the rest of
+the block still running the whole batch). The output is the masked call's, padded query rows
+included. Any other mask (causal, segments, biases) goes to SDPA as it is.
+
 settle_sdpa_priority fixes PyTorch's SDPA kernel order before the model runs, for every
 `attention` value: PyTorch (2.9 on) changes that order the first time SDPA picks a kernel, and
 when that first time falls inside ComfyUI's sdpa_kernel(..., set_priority=True), the change is
@@ -40,6 +50,7 @@ import torch.nn.functional as F
 from torch.nn.attention import SDPBackend
 
 from utils import fp8_training
+from utils.common import warn_ignored
 
 CHOICES = ('sdpa', 'flash3', 'flash4')
 LABELS = {'flash3': 'FlashAttention-3', 'flash4': 'FlashAttention-4'}
@@ -70,6 +81,15 @@ _settled = None
 FLASH_CALL = 'flash'
 FLASH_PADDED = 'flash with key padding'
 
+# [model] packed_attention: None (off), 'varlen' (_pytorch_flash_varlen, 'split' for the calls it cannot take) or
+# 'split'. Set by configure(); in effect from install() on.
+_packed = None
+_varlen_attn = None
+_packed_counts = collections.Counter()
+MASK_DROPPED = 'mask that hides nothing dropped'
+PACKED_VARLEN = 'packed for PyTorch\'s flash kernel'
+PACKED_SPLIT = 'one SDPA call per length'
+
 
 def attention_setting(config):
     """The checked `[model] attention` value; refuses combinations FlashAttention cannot run with."""
@@ -85,6 +105,7 @@ def attention_setting(config):
             raise ValueError(f"[model] attention = {value!r} does not apply to cosmos: Cosmos runs its attention "
                              "through Transformer Engine, not PyTorch SDPA or flash-attn")
     sdpa_prefer_cudnn_setting(config)
+    packed_attention_setting(config)
     return value
 
 
@@ -96,6 +117,23 @@ def sdpa_prefer_cudnn_setting(config):
     if not isinstance(value, bool):
         raise ValueError(f'[model] sdpa_prefer_cudnn must be true or false, got {value!r}')
     return value
+
+
+def packed_attention_setting(config):
+    """The checked `[model] packed_attention` value: True (default), 'split' or False."""
+    value = config['model'].get('packed_attention', True)
+    if not (isinstance(value, bool) or value == 'split'):
+        raise ValueError(f"[model] packed_attention must be true, 'split' or false, got {value!r}")
+    return value
+
+
+def packed_attention_ignored(config):
+    """Why packed_attention does nothing in this run, or None."""
+    if config.get('compile', False):
+        return 'compile = true traces through the attention calls, which then keep their masks'
+    if config['model']['type'] == 'cosmos':
+        return 'Cosmos runs its attention through Transformer Engine, without a mask'
+    return None
 
 
 def _backend_names(order):
@@ -202,6 +240,7 @@ def configure(config):
     train with it."""
     global _backend, _arch, _module
     value = attention_setting(config)
+    _configure_packed(config)
     if value != 'sdpa':
         name = LABELS[value]
         try:
@@ -227,6 +266,85 @@ def configure(config):
         _arch, _module = major, module
     _backend = value
     return value
+
+
+def _configure_packed(config):
+    global _packed, _varlen_attn
+    _packed = _varlen_attn = None
+    value = packed_attention_setting(config)
+    if not value:
+        return
+    ignored = packed_attention_ignored(config)
+    if ignored is not None:
+        if 'packed_attention' in config['model']:
+            warn_ignored(f'[model] packed_attention is ignored: {ignored}')
+        return
+    _packed = 'split' if value == 'split' else 'varlen'
+
+
+def _pytorch_flash_varlen(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, scale=None):
+    """The FlashAttention-2 kernel PyTorch is built with, on packed (tokens, heads, head_dim) inputs.
+
+    The operator below torch.nn.attention.varlen.varlen_attn, with the same signature and gradient from PyTorch 2.8 on.
+    Not that function: it exists from 2.10 on, and on Hopper and Blackwell it runs cuDNN from 2.14 on, where 2.14 lets
+    nobody choose. cuDNN builds and keeps a graph for every new number of tokens, which is every batch here, and
+    before 2.16 its backward takes far too much memory when the lengths differ much.
+    """
+    return torch.ops.aten._flash_attention_forward(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
+                                                   0.0, False, False, scale=scale)[0]
+
+
+def _find_varlen():
+    """(_pytorch_flash_varlen, None) where it trains here, else (None, the reason): a small forward and backward on
+    this GPU, compared with the same samples run one by one."""
+    if not torch.cuda.is_available():
+        return None, 'no CUDA GPU'
+    try:
+        error = _check_varlen(_pytorch_flash_varlen)
+    except Exception as e:  # whatever is missing here, the other way always runs
+        return None, f'PyTorch\'s flash kernel does not take packed inputs here: {type(e).__name__}: {(str(e).splitlines() or [""])[0][:120]}'
+    if error is not None:
+        return None, error
+    return _pytorch_flash_varlen, None
+
+
+# (dtype, query heads, key heads, head_dim, scale) _check_varlen runs.
+_VARLEN_CHECKS = ((torch.bfloat16, 2, 2, 64, None), (torch.float16, 4, 2, 128, 0.1))
+
+
+def _check_varlen(function, device='cuda'):
+    """None when `function` gives the output and gradients of SDPA on each sample alone, else what differs."""
+    lq, counts = 160, (137, 160, 1)
+    lk = max(counts)
+    keep = torch.arange(lk)[None] < torch.tensor(counts)[:, None]
+    for dtype, heads, kv_heads, head_dim, scale in _VARLEN_CHECKS:
+        generator = torch.Generator().manual_seed(0)
+        q, k, v = (torch.randn(len(counts), h, n, head_dim, generator=generator).to(device, dtype)
+                   for h, n in ((heads, lq), (kv_heads, lk), (kv_heads, lk)))
+        info = _analyse_mask(keep[:, None, None].to(device), len(counts), heads, lq, lk)
+        results = []
+        with torch.enable_grad(), torch.autocast(torch.device(device).type, enabled=False):
+            for run in (lambda *t: _packed_varlen(*t, info, scale, function),
+                        lambda *t: _packed_split(*t, info, scale, heads != kv_heads)):
+                leaves = [t.clone().requires_grad_() for t in (q, k, v)]
+                out = run(*leaves)
+                grads = torch.autograd.grad((out.float() * q.float()).sum(), leaves)
+                results.append([t.float() for t in (out, *grads)])
+        for name, a, b in zip(('output', 'query gradient', 'key gradient', 'value gradient'), *results):
+            difference = ((a - b).norm() / b.norm()).item()
+            if not difference < 0.02:
+                return f'PyTorch\'s flash kernel on packed inputs is off by {difference:.1%} in the {name} on this GPU'
+    return None
+
+
+def packed_active():
+    """Whether [model] packed_attention is in effect: a model may then run samples of several lengths in one call with
+    a key-padding mask, instead of one call per length. Decided by the configuration alone, so every rank agrees."""
+    return _original_sdpa is not None and _packed is not None
+
+
+def packed_label():
+    return {None: 'off', 'varlen': PACKED_VARLEN, 'split': PACKED_SPLIT}[_packed]
 
 
 def skip_kernel_checks():
@@ -256,13 +374,21 @@ def note_if_unused(model_name, used):
 
 def install():
     """Routes torch.nn.functional.scaled_dot_product_attention through FlashAttention and, with
-    [fp8_training] attention on, through Transformer Engine's fp8 attention."""
-    global _original_sdpa
+    [fp8_training] attention on, through Transformer Engine's fp8 attention; with [model] packed_attention, takes the
+    masks off the calls where they only hide padding."""
+    global _original_sdpa, _packed, _varlen_attn
     fp8 = fp8_training.attention_enabled()
-    if (_backend == 'sdpa' and not fp8) or _original_sdpa is not None:
+    if (_backend == 'sdpa' and not fp8 and _packed is None) or _original_sdpa is not None:
         return
     if _backend != 'sdpa':
         flash_module()
+    if _packed == 'varlen' and _varlen_attn is None:
+        # Here and not in configure(): it calls SDPA, whose kernel order settle_sdpa_priority settles in between.
+        _varlen_attn, reason = _find_varlen()
+        if _varlen_attn is None:
+            _packed = 'split'
+            if _is_main():
+                print(f'[attention] packed_attention: {PACKED_SPLIT} is used: {reason}')
     _original_sdpa = F.scaled_dot_product_attention
     F.scaled_dot_product_attention = scaled_dot_product_attention
     if _is_main():
@@ -274,6 +400,9 @@ def install():
             print(line)
         if fp8:
             print('[attention] Transformer Engine fp8 attention is offered every attention call from here on')
+        if _packed is not None:
+            print(f'[attention] packed_attention: masks that only hide padding are replaced by the kept keys '
+                  f'({label() + ", else " if _backend != "sdpa" else ""}{packed_label()})')
         _note_comfy_attention()
 
 
@@ -283,9 +412,10 @@ def _note_comfy_attention():
     comfy_attention = sys.modules.get('comfy.ldm.modules.attention')
     name = getattr(getattr(comfy_attention, 'optimized_attention', None), '__name__', '')
     if name in ('attention_xformers', 'attention_sage', 'attention_flash'):
+        what = label() if _backend != 'sdpa' or _packed is None else 'packed_attention'
         print(f'[attention] WARNING: ComfyUI runs its models\' attention with {name}, not PyTorch SDPA, so '
-              f'{label()} does not reach the models built on ComfyUI. Uninstall '
-              'xformers / sageattention, or train them with attention = \'sdpa\'')
+              f'{what} does not reach the models built on ComfyUI. Uninstall xformers / sageattention'
+              + (', or train them with attention = \'sdpa\'' if _backend != 'sdpa' else ''))
 
 
 def uninstall():
@@ -312,8 +442,13 @@ def counts():
     return dict(_counts)
 
 
+def packed_counts():
+    return dict(_packed_counts)
+
+
 def reset_counts():
     _counts.clear()
+    _packed_counts.clear()
     _reported_reasons.clear()
 
 
@@ -321,17 +456,30 @@ def _is_main():
     return not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
 
 
+def _all_ranks(counter):
+    if not torch.distributed.is_initialized():
+        return collections.Counter(counter)
+    gathered = [None] * torch.distributed.get_world_size()
+    torch.distributed.all_gather_object(gathered, dict(counter))
+    totals = collections.Counter()
+    for c in gathered:
+        totals.update(c)
+    return totals
+
+
 def report():
-    """Prints how many attention calls ran FlashAttention and SDPA (and why), all ranks together."""
-    if _original_sdpa is None or _backend == 'sdpa':
+    """Prints how many attention calls ran FlashAttention and SDPA (and why), and what became of the masks of the SDPA
+    calls, all ranks together."""
+    if _original_sdpa is None:
         return
-    totals = collections.Counter(_counts)
-    if torch.distributed.is_initialized():
-        gathered = [None] * torch.distributed.get_world_size()
-        torch.distributed.all_gather_object(gathered, dict(_counts))
-        totals = collections.Counter()
-        for c in gathered:
-            totals.update(c)
+    if _packed is not None:
+        totals = _all_ranks(_packed_counts)
+        if totals and _is_main():
+            print('[attention] so far, all ranks: PyTorch SDPA calls that came with a mask: '
+                  + ', '.join(f'{n} {what}' for what, n in totals.most_common()))
+    if _backend == 'sdpa':
+        return
+    totals = _all_ranks(_counts)
     if not _is_main():
         return
     padded = totals.pop(FLASH_PADDED, 0)
@@ -493,9 +641,11 @@ def flash_unpadded(q, k, v, keep, softmax_scale=None, causal=False, deterministi
 class _KeyPadding:
     """What a mask means to FlashAttention: no mask at all, or the keys each batch item keeps."""
 
-    def __init__(self, batch=None, key=None, cu_seqlens_k=None, max_seqlen_k=None):
+    def __init__(self, batch=None, key=None, cu_seqlens_k=None, max_seqlen_k=None, counts=None, prefix=False):
         self.batch, self.key = batch, key
         self.cu_seqlens_k, self.max_seqlen_k = cu_seqlens_k, max_seqlen_k
+        # keys kept per batch item, and whether they are the first ones in every item
+        self.counts, self.prefix = counts, prefix
 
     @property
     def dense(self):
@@ -525,14 +675,15 @@ def _analyse_mask(mask, b, h, lq, lk):
         return 'a mask that is not key padding'
     keep = row.reshape(row.shape[0], row.shape[3]).expand(b, lk)
     lengths = keep.sum(1, dtype=torch.int32)
-    shortest, longest, every = torch.stack([lengths.min(), lengths.max(), keep.all().int()]).tolist()
-    if shortest == 0:
+    prefix = (keep[:, 1:] <= keep[:, :-1]).all().int()
+    *counts, prefix = torch.cat([lengths, prefix[None]]).tolist()
+    if min(counts) == 0:
         return 'a mask that hides every key of a batch item'
-    if every:
+    if min(counts) == lk:
         return _KeyPadding()
     index = keep.flatten().nonzero().flatten()
     cu = F.pad(torch.cumsum(lengths, 0, dtype=torch.int32), (1, 0))
-    return _KeyPadding(index // lk, index % lk, cu, longest)
+    return _KeyPadding(index // lk, index % lk, cu, max(counts), tuple(counts), bool(prefix))
 
 
 def _mask_info(mask, b, h, lq, lk):
@@ -612,10 +763,7 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None, dropout_p=0.
     """torch.nn.functional.scaled_dot_product_attention, run by Transformer Engine fp8 (with
     [fp8_training] attention on) or FlashAttention where it can."""
     if _bypass:
-        kwargs = dict(attn_mask=attn_mask, dropout_p=dropout_p, is_causal=is_causal, scale=scale, **extra)
-        if enable_gqa:
-            kwargs['enable_gqa'] = enable_gqa
-        return _original_sdpa(query, key, value, **kwargs)
+        return _plain_sdpa(query, key, value, attn_mask, dropout_p, is_causal, scale, enable_gqa, extra)
 
     def run():
         return _flash_or_sdpa(query, key, value, attn_mask, dropout_p, is_causal, scale, enable_gqa, extra)
@@ -626,12 +774,101 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None, dropout_p=0.
     return run()
 
 
+def _plain_sdpa(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, enable_gqa=False, extra=None):
+    kwargs = dict(attn_mask=attn_mask, dropout_p=dropout_p, is_causal=is_causal, scale=scale, **(extra or {}))
+    if enable_gqa:
+        kwargs['enable_gqa'] = enable_gqa
+    return (_original_sdpa or F.scaled_dot_product_attention)(query, key, value, **kwargs)
+
+
+def _sdpa(query, key, value, attn_mask, dropout_p, is_causal, scale, enable_gqa, extra):
+    """PyTorch SDPA; with packed_attention a mask that only hides padding is replaced by the keys it keeps."""
+    if _packed is None or attn_mask is None:
+        return _plain_sdpa(query, key, value, attn_mask, dropout_p, is_causal, scale, enable_gqa, extra)
+    info = _packed_info(query, key, value, attn_mask, is_causal, extra)
+    if isinstance(info, str):
+        _packed_counts[f'as they are: {info}'] += 1
+    elif info.dense:
+        _packed_counts[MASK_DROPPED] += 1
+        attn_mask = None
+    elif dropout_p:
+        _packed_counts['as they are: attention dropout'] += 1
+    else:
+        if _packed == 'varlen' and _varlen_takes(query, key, value, scale):
+            _packed_counts[PACKED_VARLEN] += 1
+            return _packed_varlen(query, key, value, info, scale, _varlen_attn)
+        _packed_counts[PACKED_SPLIT] += 1
+        return _packed_split(query, key, value, info, scale, enable_gqa)
+    return _plain_sdpa(query, key, value, attn_mask, dropout_p, is_causal, scale, enable_gqa, extra)
+
+
+def _packed_info(q, k, v, mask, is_causal, extra):
+    if extra:
+        return f'unknown arguments {sorted(extra)}'
+    if any(type(t) is not torch.Tensor for t in (q, k, v, mask)):
+        return 'tensor subclasses'
+    if q.dim() != 4 or k.dim() != 4 or v.dim() != 4:
+        return 'inputs that are not 4-D'
+    if is_causal:
+        return 'is_causal with a mask'
+    if k.shape[0] != q.shape[0] or v.shape[0] != q.shape[0] or k.shape[2] != v.shape[2]:
+        return 'shapes that do not match'
+    if q.shape[2] == 0 or k.shape[2] == 0:
+        return 'empty inputs'
+    return _mask_info(mask, q.shape[0], q.shape[1], q.shape[2], k.shape[2])
+
+
+def _varlen_takes(q, k, v, scale):
+    dtype = _autocast_dtype(q.device.type)
+    head_dim = q.shape[3]
+    return (all(device_ok(t) for t in (q, k, v)) and q.device == k.device == v.device
+            and all((dtype or t.dtype) in (torch.float16, torch.bfloat16) for t in (q, k, v))
+            and (dtype is not None or q.dtype == k.dtype == v.dtype)
+            and q.shape[1] % k.shape[1] == 0 and k.shape[1] == v.shape[1]
+            # PyTorch does not train head dims in (192, 224] with this kernel on some GPUs (check_flash_attention_head_dim_size)
+            and head_dim == k.shape[3] == v.shape[3] and head_dim % 8 == 0 and (head_dim <= 192 or 224 < head_dim <= 256)
+            and (scale is None or scale > 0))
+
+
+def _packed_varlen(q, k, v, info, scale, function):
+    """SDPA under a key-padding mask as one variable-length call: every query row, the kept keys only."""
+    q, k, v = (t.transpose(1, 2) for t in _half(q, k, v))
+    b, lq = q.shape[:2]
+    cu_q = torch.arange(0, (b + 1) * lq, lq, dtype=torch.int32, device=q.device)
+    out = function(q.reshape(b * lq, *q.shape[2:]), k[info.batch, info.key], v[info.batch, info.key], cu_q,
+                   info.cu_seqlens_k, lq, info.max_seqlen_k, scale=scale)
+    return out.view(b, lq, *out.shape[1:]).transpose(1, 2)
+
+
+def _packed_split(q, k, v, info, scale, enable_gqa):
+    """SDPA under a key-padding mask as one call without a mask per number of kept keys."""
+    groups = {}
+    for i, n in enumerate(info.counts):
+        groups.setdefault(n, []).append(i)
+    starts = [0]
+    for n in info.counts:
+        starts.append(starts[-1] + n)
+    outputs, order = [], []
+    for n, items in groups.items():
+        rows = slice(None) if len(items) == q.shape[0] else (
+            slice(items[0], items[0] + 1) if len(items) == 1 else torch.tensor(items, device=q.device))
+        if info.prefix:
+            keys, values = k[rows][:, :, :n], v[rows][:, :, :n]
+        else:
+            picked = torch.cat([info.key[starts[i]:starts[i] + n] for i in items]).view(len(items), n)
+            batch = torch.tensor(items, device=q.device)[:, None]
+            keys, values = (t.transpose(1, 2)[batch, picked].transpose(1, 2) for t in (k, v))
+        outputs.append(_plain_sdpa(q[rows], keys, values, scale=scale, enable_gqa=enable_gqa))
+        order += items
+    out = outputs[0] if len(outputs) == 1 else torch.cat(outputs)
+    if order != sorted(order):
+        out = out[torch.tensor([order.index(i) for i in range(len(order))], device=out.device)]
+    return out
+
+
 def _flash_or_sdpa(query, key, value, attn_mask, dropout_p, is_causal, scale, enable_gqa, extra):
     if _backend == 'sdpa':
-        kwargs = dict(attn_mask=attn_mask, dropout_p=dropout_p, is_causal=is_causal, scale=scale, **extra)
-        if enable_gqa:
-            kwargs['enable_gqa'] = enable_gqa
-        return _original_sdpa(query, key, value, **kwargs)
+        return _sdpa(query, key, value, attn_mask, dropout_p, is_causal, scale, enable_gqa, extra)
     reason = _flash_reason(query, key, value, dropout_p, is_causal, enable_gqa, extra)
     if reason is None and attn_mask is not None and is_causal:
         reason = 'is_causal with a mask'
@@ -646,10 +883,7 @@ def _flash_or_sdpa(query, key, value, attn_mask, dropout_p, is_causal, scale, en
             reason = info
     if reason:
         _note(reason, query)
-        kwargs = dict(attn_mask=attn_mask, dropout_p=dropout_p, is_causal=is_causal, scale=scale, **extra)
-        if enable_gqa:
-            kwargs['enable_gqa'] = enable_gqa
-        return _original_sdpa(query, key, value, **kwargs)
+        return _sdpa(query, key, value, attn_mask, dropout_p, is_causal, scale, enable_gqa, extra)
 
     deterministic = _deterministic()
     qt, kt, vt = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)

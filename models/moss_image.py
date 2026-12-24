@@ -9,11 +9,12 @@ things in that forward shape the cut:
 
   - Every block reads its adaLN parameters from one shared Linear (shared_block_modulation). It
     runs once, in InitialLayer, and its output travels down the pipeline with the hidden states.
-  - The model evaluates each sample at its own text length: text tokens are never padded inside
-    the transformer, and the reference encodes every prompt alone for the same reason (Qwen3.5's
-    gated-delta layers are not padding invariant). The layers below keep that: samples of equal
-    text length run together, others run separately, and the padding between them only exists
-    between layers.
+  - The model evaluates each sample at its own text length: no token ever attends to padding, and
+    each sample has the positions its own length gives. The layers below keep that in one of two
+    ways. With [model] packed_attention (the default) samples of several lengths run in one call,
+    padded, with positions of their own and a mask that takes the padding out of the keys;
+    utils/attention.py packs the keys that are left. Without it samples of equal text length and
+    references run together, others separately, and the padding only exists between layers.
 
 Reference images (control_path, control_path_2, ... in a [[directory]]) follow ComfyUI's
 index_timestep_zero_isolated layout, its Text Encode MOSS-Image Edit node with edit_format = ai-toolkit:
@@ -56,7 +57,7 @@ import deepspeed.comm.comm as dist
 from tqdm import tqdm
 
 from models.base import ComfyPipeline, ModelWrapper, PreprocessMediaFile, convert_to_rgb, make_contiguous
-from utils import fp8_training
+from utils import attention, fp8_training
 from utils.adapter_merge import parse_merge_adapters, repeated_adapters
 from utils.captions import validate_caption_dropout_rate
 from utils.common import is_main_process, launcher_rank, warn_ignored
@@ -92,6 +93,9 @@ ROPE_BASE = 10000.0
 MAX_TEXT_TOKENS = 4096
 # RoPE tables LayerState keeps at least; more for a batch of many (text length, reference sizes) groups.
 ROPE_TABLES = 8
+# With [model] packed_attention samples of other lengths share a block call while its padding is at most this share of the
+# real tokens. Attention leaves the padding out, but the block's Linear layers run on it.
+MAX_PADDING = 0.25
 # [model] max_reference_images: its default is what ComfyUI's Text Encode MOSS-Image Edit takes (image_0 .. image_9);
 # above the limit the pictures alone would fill the text encoder's MAX_TEXT_TOKENS.
 COMFY_REFERENCE_IMAGES = 10
@@ -1126,7 +1130,8 @@ class LayerState:
     def __init__(self, rope, compute_dtype, fold=None, one_call_per_sample=False):
         self.rope_fn = rope
         # [zero] stage = 3 gathers a block's weights at each call, a collective: the data-parallel ranks must call it
-        # equally often, so samples run one by one there instead of in groups, whose number differs from rank to rank.
+        # equally often. The number of groups differs from rank to rank, so there the whole batch is one call
+        # ([model] packed_attention) or every sample is one of its own (without it).
         self.one_call_per_sample = one_call_per_sample
         self.compute_dtype = compute_dtype
         # fp16_fix = 'online': the factor c the residual stream is carried at (see fold_stream), else None.
@@ -1141,11 +1146,78 @@ class LayerState:
         self.reference_cache = None
         self._rope = OrderedDict()
         self._rope_tables = ROPE_TABLES
+        self._padded = OrderedDict()
+        self._padded_tables = 2
 
-    def hold_groups(self, groups):
-        """Keep the tables of a batch of `groups` groups (each has one of its own, and one for its references) from
-        layer to layer."""
-        self._rope_tables = max(ROPE_TABLES, 2 * groups)
+    def groups(self, lengths, reference_sizes, image_tokens):
+        """The _Group list one call of a block each serves; keeps their tables from layer to layer."""
+        groups = _groups(lengths, reference_sizes, image_tokens, self.one_call_per_sample, attention.packed_active())
+        self._rope_tables = max(ROPE_TABLES, 2 * len(groups))
+        self._padded_tables = max(2, len(groups))
+        return groups
+
+    def tables(self, group, height, width, device, dtype):
+        """The positions and masks of `group` (_Tables)."""
+        if group.uniform:
+            n, shapes = group.lengths[0], group.shapes[0]
+            return _Tables(self.main_rope(height, width, n, device, bool(shapes)),
+                           self.rope(0, 0, 0, device, ref_shapes=shapes) if shapes else None)
+        key = (height, width, str(device), dtype, tuple(group.lengths), tuple(group.shapes))
+        if key not in self._padded:
+            with torch.no_grad():
+                self._padded[key] = self._padded_table(group, height, width, device, dtype)
+            while len(self._padded) > self._padded_tables:
+                self._padded.popitem(last=False)
+        return self._padded[key]
+
+    def _padded_table(self, group, height, width, device, dtype):
+        """Every sample keeps the positions it has alone; those of its padding are read by nobody."""
+        memo = {}
+
+        def rope(*args):
+            if args not in memo:
+                h, w, n, offset, shapes = args
+                memo[args] = self.rope_fn(h, w, n, device, {}, shapes, offset)
+            return memo[args]
+
+        def stacked(tables):
+            total = max(t.shape[1] for t in tables)
+            return torch.cat([torch.cat((t, t[:, :1].expand(-1, total - t.shape[1], *t.shape[2:])), 1) for t in tables])
+
+        def kept(counts):
+            total = max(counts)
+            return None if min(counts) == total else (
+                torch.arange(total, device=device)[None] < torch.tensor(counts, device=device)[:, None])
+
+        def key_mask(keep):
+            # Additive: ComfyUI's sub-quadratic attention adds whatever mask it gets, so a boolean one hides nothing there.
+            if keep is None:
+                return None
+            return torch.zeros_like(keep, dtype=dtype).masked_fill_(~keep, -torch.finfo(dtype).max)[:, None, None]
+
+        hw = height * width
+        text = kept(group.lengths)
+        tokens = [_tokens(shapes) for shapes in group.shapes]
+        main = [rope(height, width, n, -n if shapes else 0, ()) for n, shapes in zip(group.lengths, group.shapes)]
+        tables = _Tables(main[0] if len(set(zip(group.lengths, map(bool, group.shapes)))) == 1 else stacked(main))
+        if text is not None:
+            tables.valid = F.pad(text, (hw, 0), value=True)
+            tables.text_mask = key_mask(text)
+        keys = tables.valid
+        if any(tokens):
+            with_references = [shapes for shapes in group.shapes if shapes]
+            ropes = [rope(0, 0, 0, 0, shapes) for shapes in with_references]
+            tables.reference_pe = ropes[0] if len(set(with_references)) == 1 else stacked(ropes)
+            tables.reference_valid = kept([n for n in tokens if n])
+            tables.reference_mask = key_mask(tables.reference_valid)
+            here = kept(tokens)
+            if here is not None or keys is not None:
+                everything = torch.ones(1, 1, dtype=torch.bool, device=device)
+                keys = torch.cat((
+                    keys if keys is not None else everything.expand(len(tokens), hw + group.length),
+                    here if here is not None else everything.expand(len(tokens), max(tokens))), 1)
+        tables.mask = key_mask(keys)
+        return tables
 
     def rope(self, height, width, text_length, device, f_offset=0, ref_shapes=()):
         key = (height, width, text_length, str(device), f_offset, ref_shapes)
@@ -2506,28 +2578,104 @@ class TeacherForward:
             free_gpu_cache()
 
 
+class _Group:
+    """Samples of a batch that share a call of each block: their indices, text lengths and reference sizes."""
+
+    def __init__(self, indices, lengths, shapes):
+        self.indices, self.lengths, self.shapes = indices, lengths, shapes
+
+    @property
+    def uniform(self):
+        """Whether the samples are of one length and have references of the same sizes: no padding, no mask."""
+        return all(key == (self.lengths[0], self.shapes[0]) for key in zip(self.lengths, self.shapes))
+
+    @property
+    def length(self):
+        return max(self.lengths)
+
+    @property
+    def with_references(self):
+        return tuple(i for i, shapes in zip(self.indices, self.shapes) if shapes)
+
+    @property
+    def reference_length(self):
+        return max(map(_tokens, self.shapes))
+
+
+class _Tables:
+    """What a group's block calls take besides the tokens. Masks and valid rows are None where nothing is padded."""
+
+    def __init__(self, pe, reference_pe=None):
+        # [1 or B, tokens, ...]: the image and text tokens; the references of the samples that have any.
+        self.pe, self.reference_pe = pe, reference_pe
+        # Additive key masks [B, 1, 1, keys]: the text refiner's, the references', and the blocks' (image, text, references).
+        self.text_mask = self.reference_mask = self.mask = None
+        # [B, tokens], True for real tokens: the image and text; the references.
+        self.valid = self.reference_valid = None
+
+
+def _without_padding(rows, valid):
+    """Padding rows are zero between the layers: the stream penalties and float16's range count on it."""
+    return rows if valid is None else rows.masked_fill(~valid[..., None], 0)
+
+
 def _regrouped(kvs, groups):
     """The keys and values of _run_references for other groups of the same samples: prompts of several lengths and their empty
     prompts, all of one length, are not grouped alike."""
-    wanted = [tuple(indices) for (_, shapes), indices in groups if shapes]
+    wanted = {group.with_references: group for group in groups if group.with_references}
     if all(indices in kvs for indices in wanted):
         return kvs
     rows = {index: kv[place:place + 1] for indices, kv in kvs.items() for place, index in enumerate(indices)}
-    return {indices: kvs[indices] if indices in kvs else torch.cat([rows[index] for index in indices]) for indices in wanted}
+
+    def fitted(kv, length):
+        # The padding of one group is not that of another; what is cut off or added are padding keys.
+        return kv[:, :, :length] if kv.shape[2] >= length else F.pad(kv, (0, 0, 0, length - kv.shape[2]))
+
+    return {indices: kvs[indices] if indices in kvs else torch.cat([fitted(rows[i], group.reference_length) for i in indices])
+            for indices, group in wanted.items()}
 
 
-def _groups(lengths, reference_sizes=None, separate=False):
-    """[((text length, sizes of the references), [sample indices])] in first-seen order. Each group runs on its own, as
-    ComfyUI runs one sample: no padding token and no attention mask reaches a block. separate: a group per sample
-    (LayerState.one_call_per_sample)."""
-    groups = OrderedDict()
+def _groups(lengths, reference_sizes=None, image_tokens=0, separate=False, packed=False):
+    """The batch as _Group's, each run in one call of a block.
+
+    Without packed: samples of the same text length and reference sizes together, in first-seen order, as ComfyUI runs one
+    sample: no padding token and no attention mask reaches a block. separate: a group per sample.
+    packed: samples of several lengths too, padded and with a key mask (utils/attention.py packs the keys), as long as the
+    padding stays within MAX_PADDING. separate: the whole batch in one group whatever its padding.
+    """
     shapes = [()] * len(lengths) if reference_sizes is None else [
         tuple((h, w) for h, w in sample if h * w) for sample in reference_sizes.tolist()]
     if separate:
-        return [(key, [i]) for i, key in enumerate(zip(lengths, shapes))]
+        if packed:
+            return [_Group(list(range(len(lengths))), list(lengths), shapes)]
+        return [_Group([i], [n], [shape]) for i, (n, shape) in enumerate(zip(lengths, shapes))]
+    alike = OrderedDict()
     for i, key in enumerate(zip(lengths, shapes)):
-        groups.setdefault(key, []).append(i)
-    return list(groups.items())
+        alike.setdefault(key, []).append(i)
+    if not packed:
+        return [_Group(indices, [n] * len(indices), [shape] * len(indices)) for (n, shape), indices in alike.items()]
+    # Neighbours in size are the ones to join.
+    order = sorted(alike, key=lambda key: (_tokens(key[1]), key[0]))
+    joined = []
+    for key in order:
+        if joined and _padding_share([*joined[-1], key], alike, image_tokens) <= MAX_PADDING:
+            joined[-1].append(key)
+        else:
+            joined.append([key])
+    groups = []
+    for keys in joined:
+        rows = sorted((i, *key) for key in keys for i in alike[key])
+        groups.append(_Group([i for i, _, _ in rows], [n for _, n, _ in rows], [shape for _, _, shape in rows]))
+    return sorted(groups, key=lambda group: group.indices[0])
+
+
+def _padding_share(keys, alike, image_tokens):
+    """Padding tokens to real tokens of a group of `keys` (text length, reference sizes)."""
+    counts = [len(alike[key]) for key in keys]
+    text, references = [n for n, _ in keys], [_tokens(shapes) for _, shapes in keys]
+    real = sum(c * (image_tokens + n + r) for c, n, r in zip(counts, text, references))
+    full = sum(counts) * (image_tokens + max(text)) + max(references) * sum(c for c, r in zip(counts, references) if r)
+    return full / real - 1
 
 
 def _tokens(shapes):
@@ -2640,19 +2788,20 @@ class InitialLayer(nn.Module):
         ref_out = []
         if references is not None:
             ref_tokens, ref_sizes = references
-            refs = self.video_embedder(ref_tokens.to(dtype))
+            real = torch.arange(ref_tokens.shape[1], device=device)[None] < ref_sizes.prod(-1).sum(1, keepdim=True)
+            refs = _without_padding(self.video_embedder(ref_tokens.to(dtype)), real)
             if fold is not None:
                 refs = refs * fold
             # References are clean images: t = 0, one modulation for the whole batch.
             ref_vec = self.time_embedding(timestep_embedding(torch.zeros(1, device=device), FREQ_DIM).to(dtype))
             ref_mod = self.shared_block_modulation(ref_vec).unflatten(-1, (6, -1))
             ref_out = [refs, ref_mod, ref_sizes]
-        groups = _groups(lengths_list, None if references is None else ref_sizes, self.state.one_call_per_sample)
-        self.state.hold_groups(len(groups))
         pieces = []
-        for (n, shapes), indices in groups:
-            pe = self.state.main_rope(height, width, n, device, bool(shapes))
-            refined = self.text_embedder(text[indices, :n], pe[:, hw:])
+        for group in self.state.groups(lengths_list, None if references is None else ref_sizes, hw):
+            tables = self.state.tables(group, height, width, device, dtype)
+            indices, valid = group.indices, None if tables.valid is None else tables.valid[:, hw:]
+            rows = _without_padding(text[indices, :group.length], valid)
+            refined = _without_padding(self.text_embedder(rows, tables.pe[:, hw:], mask=tables.text_mask), valid)
             if fold is not None:
                 refined = refined * fold
             pieces.append((indices, torch.cat((video[indices], refined), 1)))
@@ -2678,6 +2827,7 @@ class TransformerLayer(nn.Module):
         self.transformer_options = {'total_blocks': num_blocks, 'block_type': 'single', 'block_index': block_idx}
         self._writes = None
         self._gates = None
+        self._valid = None
         if state.stream is not None and state.stream.write_parts:
             # What a sublayer adds to the stream is its projection's output times its gate (ComfyUI's
             # Block.forward: gated_residual = addcmul(x, y, gate)). The projections are the modules
@@ -2690,7 +2840,7 @@ class TransformerLayer(nn.Module):
         def tap(module, inputs, output):
             if self._writes is None:
                 return
-            energy = channel_energy(output * self._gates[gate])
+            energy = channel_energy(_without_padding(output * self._gates[gate], self._valid))
             self._writes[part] = self._writes[part] + energy if part in self._writes else energy
         return tap
 
@@ -2702,7 +2852,7 @@ class TransformerLayer(nn.Module):
             gates = (*gates[:2], gates[2] * self.state.fold, *gates[3:5], gates[5] * self.state.fold)
         return gates
 
-    def _run_references(self, references, groups):
+    def _run_references(self, references, groups, tables_of):
         """(the reference stream after this block, {samples of a group: their keys and values for the main stream}).
         The references attend only to the others of their sample, as in ComfyUI's preprocess_refs. The write taps are
         off here (self._writes is None): the stream penalties read the main stream."""
@@ -2711,23 +2861,39 @@ class TransformerLayer(nn.Module):
         if cache is not None and self.block_idx in cache:
             return refs, _regrouped(cache[self.block_idx], groups)
         gates = self._gates_of(ref_mod)
-        pieces, kvs = [], {}
-        for (_, shapes), indices in groups:
-            rows = _select(refs, indices, _tokens(shapes))
-            if shapes:
-                pe = self.state.rope(0, 0, 0, refs.device, ref_shapes=shapes)
-                # A new tensor in every call: the block fills it in place and autograd follows that.
-                kvs[tuple(indices)] = kv = rows.new_empty(rows.shape[0], 2, *rows.shape[1:])
-                with fp8_training.attention_pass('references'):
-                    rows = self.block(rows, gates, pe, self.transformer_options, kv_out=kv)
-            pieces.append((indices, rows))
-        if len(pieces) == 1 and pieces[0][1].shape[1] == refs.shape[1]:
-            refs = pieces[0][1]
+        kvs, out = {}, []
+        for group in groups:
+            indices = list(group.with_references)
+            if not indices:
+                continue
+            tables = tables_of(group)
+            rows = _select(refs, indices, group.reference_length)
+            # A new tensor in every call: the block fills it in place and autograd follows that.
+            kvs[group.with_references] = kv = rows.new_empty(rows.shape[0], 2, *rows.shape[1:])
+            with fp8_training.attention_pass('references'):
+                rows = self.block(rows, gates, tables.reference_pe, self.transformer_options, kv_out=kv,
+                                  mask=tables.reference_mask)
+            out.append((indices, _without_padding(rows, tables.reference_valid)))
+        if len(out) == 1 and out[0][1].shape[:2] == refs.shape[:2]:
+            refs = out[0][1]
         else:
-            refs = _assemble(pieces, refs.shape[0], refs.shape[1])
+            done = {i for indices, _ in out for i in indices}
+            out += [([i], refs[i:i + 1]) for i in range(refs.shape[0]) if i not in done]
+            refs = _assemble(out, *refs.shape[:2])
         if cache is not None:
             cache[self.block_idx] = kvs
         return refs, kvs
+
+    def _reference_keys(self, group, kvs):
+        """The references' keys and values for each sample of `group`; zeros, which its mask hides, for one without any."""
+        indices = group.with_references
+        if not indices:
+            return None
+        kv = kvs[indices]
+        if len(indices) == len(group.indices):
+            return kv
+        rows = torch.tensor([group.indices.index(i) for i in indices], device=kv.device)
+        return kv.new_zeros(len(group.indices), *kv.shape[1:]).index_copy(0, rows, kv)
 
     def forward(self, inputs):
         hidden, mod, head, lengths, sizes, *extra = inputs
@@ -2743,11 +2909,13 @@ class TransformerLayer(nn.Module):
             height, width = sizes.tolist()
             hw = height * width
             lengths_list = lengths.tolist()
-            groups = _groups(lengths_list, None if references is None else references[-1], self.state.one_call_per_sample)
-            self.state.hold_groups(len(groups))
+            groups = self.state.groups(lengths_list, None if references is None else references[-1], hw)
+
+            def tables_of(group):
+                return self.state.tables(group, height, width, hidden.device, hidden.dtype)
         if references is not None:
             # A skipped block too: ComfyUI computes the references once, through every block.
-            refs, kvs = self._run_references(references, groups)
+            refs, kvs = self._run_references(references, groups, tables_of)
             references = (refs, *references[1:])
         if not skipped:
             # Training batches only: eval and sampling leave the vector as it is.
@@ -2756,17 +2924,19 @@ class TransformerLayer(nn.Module):
             pieces = []
             self._writes = {} if penalized else None
             try:
-                for (n, shapes), indices in groups:
-                    pe = self.state.main_rope(height, width, n, hidden.device, bool(shapes))
+                for group in groups:
+                    indices, tables = group.indices, tables_of(group)
                     self._gates = self._gates_of(mod if len(indices) == batch else mod[indices])
-                    with fp8_training.attention_pass('with references') if shapes else nullcontext():
-                        out = self.block(_select(hidden, indices, hw + n), self._gates, pe, self.transformer_options,
-                                         ref_kv=kvs[tuple(indices)] if shapes else None)
-                    pieces.append((indices, out))
+                    self._valid = tables.valid
+                    ref_kv = self._reference_keys(group, kvs)
+                    with fp8_training.attention_pass('with references') if ref_kv is not None else nullcontext():
+                        out = self.block(_select(hidden, indices, hw + group.length), self._gates, tables.pe,
+                                         self.transformer_options, ref_kv=ref_kv, mask=tables.mask)
+                    pieces.append((indices, _without_padding(out, tables.valid)))
                 writes = self._writes
             finally:
-                self._writes = self._gates = None
-            if len(groups) == 1 and hw + lengths_list[0] == total:
+                self._writes = self._gates = self._valid = None
+            if len(groups) == 1 and hw + groups[0].length == total:
                 hidden = pieces[0][1]
             else:
                 hidden = _assemble(pieces, batch, total)

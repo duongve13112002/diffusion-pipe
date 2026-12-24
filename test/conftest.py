@@ -135,6 +135,10 @@ def _fresh_warning_memory():
     """warn_ignored prints a message once per process; a test that looks for it must not depend on which test ran first."""
     utils.common._warned.clear()
     yield
+    # attention.configure() turns packed_attention on for the process: not for the tests after it.
+    attention = sys.modules.get('utils.attention')
+    if attention is not None:
+        attention._packed = attention._varlen_attn = None
 
 
 class _StubLoader(importlib.abc.Loader):

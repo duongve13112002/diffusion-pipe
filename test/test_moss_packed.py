@@ -1,0 +1,238 @@
+"""MOSS-Image with [model] packed_attention: samples of several text lengths and reference sizes in one call of a block.
+
+The reference is ComfyUI's forward, a sample at a time, as in test_moss_reference.py.
+"""
+
+import pytest
+import torch
+
+import comfy.ldm.modules.attention as comfy_attention
+import comfy.ldm.moss_image.model as comfy_model
+from models import moss_image as mi
+from test.test_moss_image import loaded_pipeline, split_run, tiny_reference
+from test.test_moss_reference import (BATCHES, CHECKPOINTS, SIZES, comfy_forward, latents_of, loss_weight, many_inputs,
+                                      reference_gradients, run_checkpointed, trainable_pipeline, with_references)
+from test.test_packed_attention import fake_varlen_attn
+from utils import attention
+
+ALL = {**BATCHES, 'text only': ([5, 9, 3], None), 'text only, one length': ([6, 6], None)}
+
+
+@pytest.fixture(params=['pytorch', 'sub_quad'])
+def packed(request, monkeypatch):
+    """With PyTorch's SDPA, which ComfyUI runs on a GPU, and with the attention it runs on a CPU, which adds its mask."""
+    monkeypatch.setattr(comfy_model, 'optimized_attention', getattr(comfy_attention, f'attention_{request.param}'))
+    monkeypatch.setattr(attention, '_packed', 'split')
+    monkeypatch.setattr(attention, '_backend', 'sdpa')
+    attention.reset_counts()
+    attention.install()
+    yield request.param
+    attention.uninstall()
+    attention.reset_counts()
+
+
+def batch_of(name):
+    lengths, sizes = ALL[name]
+    inputs = many_inputs(lengths)
+    references = [[]] * len(lengths) if sizes is None else latents_of(sizes)
+    return inputs, references, inputs if sizes is None else with_references(inputs, references)
+
+
+def copies(batch):
+    return tuple(t.clone() for t in batch)
+
+
+def count_calls(pipe):
+    calls = []
+    for block in pipe.diffusion_model.layers:
+        block.register_forward_hook(lambda m, args, kwargs, out: calls.append((args[0].shape[0], kwargs.get('kv_out') is not None,
+                                                                              kwargs['mask'] is not None)), with_kwargs=True)
+    return calls
+
+
+@pytest.mark.parametrize('inference', [False, True], ids=['training path', 'inference kernels'])
+@pytest.mark.parametrize('name', ALL)
+def test_it_matches_comfyui(packed, name, inference):
+    reference = tiny_reference()
+    pipe = loaded_pipeline(reference)
+    inputs, references, batch = batch_of(name)
+    with torch.no_grad():
+        expected = comfy_forward(reference, inputs, references, inference=inference) if ALL[name][1] else torch.cat([
+            comfy_forward(reference, [t[i:i + 1] for t in inputs], [[]], inference=inference) for i in range(len(inputs[0]))])
+        got = pipe.pipeline_model(copies(batch))
+    torch.testing.assert_close(got, expected, rtol=1e-5, atol=1e-5)
+    # Pictures of other shapes and equal areas differ in their positions only: nothing is padded.
+    counts = [sum(h * w for h, w in sample) for sample in ALL[name][1] or [[]] * len(ALL[name][0])]
+    mixed = len(set(zip(ALL[name][0], counts))) > 1
+    assert bool(attention.packed_counts().get(attention.PACKED_SPLIT)) == (packed == 'pytorch' and mixed)
+
+
+@pytest.mark.parametrize('kind', CHECKPOINTS)
+@pytest.mark.parametrize('sizes', [SIZES, None], ids=['references', 'text only'])
+def test_gradients_match_comfyui(packed, kind, sizes):
+    reference = tiny_reference()
+    pipe = trainable_pipeline(reference)
+    inputs, weight = many_inputs([5, 8]), loss_weight()
+    references = [[], []] if sizes is None else latents_of(sizes)
+    expected = reference_gradients(reference, inputs, references, weight)
+    calls = count_calls(pipe)
+    out = run_checkpointed(pipe, copies(inputs) if sizes is None else with_references(inputs, references), kind)
+    assert {(n, mask) for n, _, mask in calls} == {(2, True)}
+    (out * weight).sum().backward()
+    for name, p in pipe.diffusion_model.named_parameters():
+        torch.testing.assert_close(p.grad, expected[name], rtol=1e-3, atol=1e-5 * float(expected[name].abs().max()) + 1e-9, msg=name)
+
+
+@pytest.mark.parametrize('cut', [1, 2, 3, 4])
+def test_a_stage_cut_at_every_layer(packed, cut):
+    reference = tiny_reference()
+    pipe = trainable_pipeline(reference)
+    inputs, references, weight = many_inputs([5, 8]), latents_of(SIZES), loss_weight()
+    expected = reference_gradients(reference, inputs, references, weight)
+    split_run(pipe.to_layers(), with_references(inputs, references), cut, weight)
+    for name, p in pipe.diffusion_model.named_parameters():
+        torch.testing.assert_close(p.grad, expected[name], rtol=1e-3, atol=1e-5 * float(expected[name].abs().max()) + 1e-9, msg=name)
+
+
+def test_one_length_runs_as_before_without_a_mask(packed):
+    pipe = loaded_pipeline(tiny_reference())
+    calls = count_calls(pipe)
+    with torch.no_grad():
+        pipe.pipeline_model(copies(batch_of('one group')[2]))
+    assert set(calls) == {(2, True, False), (2, False, False)}
+    assert not attention.packed_counts()
+
+
+def test_equal_references_need_no_mask_of_their_own(packed):
+    pipe = loaded_pipeline(tiny_reference())
+    calls = count_calls(pipe)
+    with torch.no_grad():
+        pipe.pipeline_model(with_references(many_inputs([5, 6]), latents_of([[(2, 3)], [(2, 3)]])))
+    assert set(calls) == {(2, True, False), (2, False, True)}
+
+
+def test_padding_does_not_leak(packed):
+    """What sits in the padding of the text, the references and between the layers changes nothing."""
+    reference = tiny_reference()
+    pipe = loaded_pipeline(reference)
+    inputs, references = many_inputs([5, 8]), latents_of(SIZES)
+    batch = with_references(inputs, references)
+    layers = pipe.to_layers()
+    with torch.no_grad():
+        expected = pipe.pipeline_model(copies(batch))
+        x, sigma, text, mask, tokens, sizes = copies(batch)
+        text[~mask.bool()] = 1e3
+        for i, sample in enumerate(references):
+            tokens[i, sum(latent[0].numel() for latent in sample):] = 1e3
+        out = (x, sigma, text, mask, tokens, sizes)
+        for layer in layers:
+            out = layer(out)
+    torch.testing.assert_close(out, expected, rtol=1e-6, atol=1e-6)
+
+
+def test_the_rows_between_layers_are_zero_where_padded(packed):
+    pipe = loaded_pipeline(tiny_reference())
+    batch = with_references(many_inputs([5, 8]), latents_of(SIZES))
+    with torch.no_grad():
+        for layer in pipe.to_layers()[:-1]:
+            batch = layer(batch)
+            if len(batch) > 6:
+                hidden, _, _, lengths, _, refs, _, sizes = batch
+                for i in range(2):
+                    assert not hidden[i, 15 + int(lengths[i]):].any() and hidden[i, 14 + int(lengths[i])].any()
+                    n = int(sizes[i].prod(-1).sum())
+                    assert not refs[i, n:].any() and refs[i, n - 1].any()
+
+
+@pytest.mark.parametrize('lengths, sizes, expected', [
+    ([5, 8, 5], None, [[0, 1, 2]]),
+    ([5, 8, 5], [[(3, 3)], [(3, 3)], [(4, 3)]], [[0, 1, 2]]),
+    # nine times the reference tokens: padding the small ones to them would cost more than a second call
+    ([5, 5, 5], [[(2, 2)], [(6, 6)], [(2, 3)]], [[0, 2], [1]]),
+    ([5, 200], None, [[0], [1]]),
+])
+def test_how_a_batch_is_grouped(lengths, sizes, expected):
+    tensor = None if sizes is None else torch.tensor(sizes)
+    groups = mi._groups(lengths, tensor, 15, packed=True)
+    assert [g.indices for g in groups] == expected
+    for g in groups:
+        assert g.lengths == [lengths[i] for i in g.indices]
+        assert g.shapes == [() if sizes is None else tuple(sizes[i]) for i in g.indices]
+    # [zero] stage = 3: one call on every rank, whatever the padding
+    assert [g.indices for g in mi._groups(lengths, tensor, 15, separate=True, packed=True)] == [list(range(len(lengths)))]
+    assert [g.indices for g in mi._groups(lengths, tensor, 15, separate=True)] == [[i] for i in range(len(lengths))]
+
+
+def test_padding_stays_within_the_limit():
+    generator = torch.Generator().manual_seed(0)
+    for _ in range(50):
+        lengths = torch.randint(1, 300, (8,), generator=generator).tolist()
+        sizes = torch.randint(1, 30, (8, 2, 2), generator=generator)
+        groups = mi._groups(lengths, sizes, 256, packed=True)
+        assert sorted(i for g in groups for i in g.indices) == list(range(8))
+        for g in groups:
+            real = sum(256 + n + mi._tokens(s) for n, s in zip(g.lengths, g.shapes))
+            assert len(g.indices) * (256 + g.length + g.reference_length) <= real * (1 + mi.MAX_PADDING) + 1e-6
+
+
+@pytest.mark.parametrize('prompts, others', [([5, 8, 5], [4, 4, 4]), ([4, 4, 4], [5, 8, 5]), ([5, 60, 5], [8, 5, 5]),
+                                             ([8, 5, 5], [5, 60, 5])])
+@pytest.mark.parametrize('sizes', [[[(3, 5)]] * 3, [[(3, 5)], [], [(2, 2)]]], ids=['all', 'one without'])
+def test_the_kept_references_serve_prompts_of_other_lengths(packed, prompts, others, sizes):
+    reference = tiny_reference()
+    pipe = loaded_pipeline(reference)
+    references = latents_of(sizes)
+    for fresh, lengths, seed in ((True, prompts, 2), (False, others, 3), (False, prompts, 2)):
+        inputs = many_inputs(lengths, seed)
+        with torch.no_grad(), pipe.rl_branch('cond' if fresh else 'uncond', 0, fresh):
+            got = pipe.pipeline_model(with_references(inputs, references))
+        torch.testing.assert_close(got, comfy_forward(reference, inputs, references, inference=True), rtol=1e-5, atol=1e-5)
+
+
+def test_the_fold_and_skipped_blocks(packed):
+    reference = tiny_reference()
+    inputs, references = many_inputs([5, 8]), latents_of(SIZES)
+    pipe = loaded_pipeline(reference)
+    mi.fold_stream(pipe.diffusion_model, 1 / 16)
+    pipe.layer_state.fold = 1 / 16
+    pipe.layer_state.skip_layers = frozenset([1])
+    options = {'patches_replace': {'dit': {('single_block', 1): lambda args, extra: {'img': args['img']}}}}
+    with torch.no_grad():
+        got = pipe.pipeline_model(with_references(inputs, references))
+        torch.testing.assert_close(got, comfy_forward(reference, inputs, references, options), rtol=1e-4, atol=1e-4)
+
+
+def test_tables_are_computed_once_per_batch(packed):
+    pipe = loaded_pipeline(tiny_reference())
+    calls = []
+    rope = pipe.layer_state.rope_fn
+    pipe.layer_state.rope_fn = lambda *a: calls.append(a) or rope(*a)
+    with torch.no_grad():
+        pipe.pipeline_model(with_references(many_inputs([5, 8]), latents_of(SIZES)))
+    assert len(calls) == 4  # per sample: the image and text, the references
+
+
+@pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16])
+def test_the_packed_kernel_gets_every_padded_call(monkeypatch, dtype):
+    """'varlen' through a stand-in: the call ComfyUI's attention makes is one the flash kernel can take."""
+    calls = []
+    monkeypatch.setattr(comfy_model, 'optimized_attention', comfy_attention.attention_pytorch)
+    monkeypatch.setattr(attention, '_packed', 'varlen')
+    monkeypatch.setattr(attention, '_varlen_attn', fake_varlen_attn(calls))
+    monkeypatch.setattr(attention, 'device_ok', lambda t: True)
+    attention.install()
+    attention.reset_counts()
+    try:
+        pipe = loaded_pipeline(tiny_reference())
+        pipe.diffusion_model.to(dtype)
+        pipe.layer_state.compute_dtype = dtype
+        inputs, references = many_inputs([5, 8]), latents_of(SIZES)
+        with torch.no_grad():
+            pipe.pipeline_model(with_references(inputs, references))
+        n = len(pipe.diffusion_model.layers)
+        assert attention.packed_counts() == {attention.PACKED_VARLEN: 2 * n + 2}
+        assert calls[-1]['cu_k'] == [0, 15 + 5 + sum(h * w for h, w in SIZES[0]),
+                                     15 * 2 + 5 + 8 + sum(h * w for sample in SIZES for h, w in sample)]
+    finally:
+        attention.uninstall()
+        attention.reset_counts()
