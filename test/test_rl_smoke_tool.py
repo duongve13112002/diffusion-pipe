@@ -143,7 +143,10 @@ class TestRunnerProcess:
         assert fine and 3 <= len(smoke.step_lines(text)) < 100
         fine, _, reason = self.run(tmp_path, 'time.sleep(1000)\n', timeout=0.1)
         assert not fine and reason == 'stopped after 0.1 minutes (--timeout)'
-        assert not self.run(tmp_path, 'sys.exit(3)\n')[0]
+        fine, _, reason = self.run(tmp_path, 'sys.exit(3)\n')
+        assert not fine and reason == 'the run did not finish'
+        fine, _, reason = self.run(tmp_path, 'os.kill(os.getpid(), 9)\n')
+        assert not fine and 'signal 9' in reason and 'RAM' in reason
         assert self.run(tmp_path, 'print("done")\n')[0]
 
     def test_a_run_tells_how_far_it_is(self, tmp_path, monkeypatch, capsys):

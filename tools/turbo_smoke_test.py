@@ -34,7 +34,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
-from tools.rl_smoke_test import GpuMemory, main_with, step_lines, tiny_run, write_backbone  # noqa: E402
+from tools.rl_smoke_test import GpuMemory, main_with, step_lines, tell, tiny_run, write_backbone  # noqa: E402
 
 METHODS = ('dmd', 'pfm', 'piflow', 'gmflow')
 # What each one lowers, and by how much of itself in LEARNING_STEPS; dmd has no such number.
@@ -114,7 +114,7 @@ TRAINED = {'full': {}, 'lora': {'adapter': {'type': 'lora', 'rank': 8, 'dtype': 
 
 def tiny_checks(runner, folder):
     if 'pfm' in runner.args.methods:
-        print(f'{"...":>7}  {"":<22} writing the tiny networks pfm compares pictures with', flush=True)
+        tell('', 'writing the tiny networks pfm compares pictures with')
         write_networks(folder)
 
     def go(name, method, updates, *flags, **keys):

@@ -143,6 +143,11 @@ def progress_of(text):
     return 'starting: every process imports its Python packages, which takes minutes where they are on a network volume'
 
 
+def tell(name, words):
+    # In one piece: two runs go at a time.
+    print(f'{"...":>7}  {name:<22} {words}\n', end='', flush=True)
+
+
 class Runner:
     # Seconds between two words about a run that is still going.
     TELL_EVERY = 30
@@ -171,7 +176,7 @@ class Runner:
         started = told = time.monotonic()
         deadline = started + self.args.timeout * 60
         stopped = False
-        print(f'{"...":>7}  {name:<22} started; its log: {log}', flush=True)
+        tell(name, f'started; its log: {log}')
         with open(log, 'w') as out:
             process = subprocess.Popen(command, cwd=REPO, env=env, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
         self.running.add(process)
@@ -188,14 +193,18 @@ class Runner:
                     break
                 if tells:
                     told = now
-                    print(f'{"...":>7}  {name:<22} {now - started:.0f} s: {progress_of(text)}', flush=True)
+                    tell(name, f'{now - started:.0f} s: {progress_of(text)}')
                 if now > deadline:
                     self.reasons[name] = f'stopped after {self.args.timeout:g} minutes (--timeout)'
                     break
         finally:
             self.stop(process)
             self.running.discard(process)
-        return stopped or process.returncode == 0, log.read_text(errors='replace')
+        text = log.read_text(errors='replace')
+        if not stopped and re.search(r'exits with return code = -9\b', text):
+            self.reasons.setdefault(name, 'one of its processes was killed from outside (signal 9): most often the memory (RAM) limit '
+                                          'of the machine or pod')
+        return stopped or process.returncode == 0, text
 
     @staticmethod
     def stop(process):

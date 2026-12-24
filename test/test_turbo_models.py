@@ -47,6 +47,8 @@ def check(tmp_path, method, pipe, batch, null, size, references=(), run_model=ru
                **{**METHODS[method], **settings})
     assert (run.head is not None) == (method == 'gmflow')
     a_preview_is_made(run, item, batch, size, references)
+    if method == 'dmd':
+        two_prompts_are_guided_as_each_alone(run, item)
     items, loss, gradients, scalars = step(run)
     assert loss > 0 and all(torch.isfinite(torch.tensor(value)) for value in scalars.values())
     assert gradients and all(g.isfinite().all() for g in gradients.values()) and any(g.any() for g in gradients.values())
@@ -57,6 +59,34 @@ def check(tmp_path, method, pipe, batch, null, size, references=(), run_model=ru
     for item in items:
         the_gradient_is_that_of_the_picture(run, item, method)
     return run
+
+
+def two_prompts_are_guided_as_each_alone(run, item):
+    """In a micro batch of prompts of several lengths, whose empty prompts all have one."""
+    def shorter(key, value):
+        if key == 'caption':
+            return ['two dogs that sit in the rain']
+        # The text and what goes with each of its tokens; not the pictures.
+        texts = isinstance(value, list) and torch.is_tensor(value[0]) and 'latents' not in key
+        return [value[0][:-2] if len(value[0]) > 3 else value[0]] if texts else value
+
+    def both(one, other):
+        return {key: value + other[key] if isinstance(value, list) else torch.cat([value, other[key]])
+                if torch.is_tensor(value) else value for key, value in one.items()}
+    other = {**item, 'batch': {key: shorter(key, value) for key, value in item['batch'].items()}}
+    joint = {**item, 'batch': both(item['batch'], other['batch']), 'null': both(item['null'], item['null']),
+             'references': item['references'] * 2, 'names': ['a.png', 'b.png']}
+    results = []
+    with run._sampling():
+        [rows] = run._rows([joint])
+        x = rows.noise('start')
+        for these, states in ((joint, x), (item, x[:1]), (other, x[1:])):
+            [rows] = run._rows([these])
+            with run._making_inputs():
+                results.append(rows.guided(run._one, states, rows.schedule.quantiles[1], rows.schedule.shares[1], 2.0))
+    for together, *alone in zip(*results):
+        assert together.shape[0] == 2 and not torch.allclose(*alone)
+        torch.testing.assert_close(together, torch.cat(alone), rtol=1e-3, atol=1e-4)
 
 
 def saved_by(run, folder):

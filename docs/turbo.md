@@ -58,6 +58,16 @@ Without `--methods` it tries all of them. It tells the time of a step and the pe
 well; raise `--timeout` (60 minutes) if that takes longer. With several nodes, run it on one of them, then the real config with a
 small `max_steps` on all.
 
+**It seems to stand still?** Every check is a run of its own (ten or so), and each starts one Python process per GPU, which reads
+PyTorch, DeepSpeed and ComfyUI from disk again. From a network volume that alone can take minutes. The script says every 30 seconds how
+far a run is, and where its log lies. A first look with fewer runs:
+
+```bash
+python tools/turbo_smoke_test.py --num_gpus 2 --methods dmd --train lora
+```
+
+That is five runs: one of `dmd`, two for the resume and two that compare one pipeline stage with two.
+
 ## Which to choose
 
 | | `dmd` (default) | `pfm` | `piflow` |

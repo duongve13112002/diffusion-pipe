@@ -58,6 +58,16 @@ anything is saved. As many images are made at once as your `rollout_batch_size` 
 but the rollout is a small one: `--full_rollout` uses the config's own size and gives the real time. `--mock_reward` leaves its
 rewards out. The first run caches the dataset as well; raise `--timeout` (60 minutes) if that takes longer.
 
+**It seems to stand still?** Every check is a run of its own (more than twenty in all), and each starts one Python process per GPU, which reads
+PyTorch, DeepSpeed and ComfyUI from disk again. From a network volume that alone can take minutes. The script says every 30 seconds how
+far a run is, and where its log lies. A first look with fewer runs:
+
+```bash
+python tools/rl_smoke_test.py --num_gpus 1 --methods rdm --train lora
+```
+
+The two runs of a method go at the same time, so there are two processes per GPU: with many GPUs mind the memory (RAM) limit of a pod.
+
 **Several nodes.** Run the smoke test on one of them, then the real config with a small `max_steps` on all. The addresses of
 judges and reward servers are used from every node: write one that all can reach, never `127.0.0.1`.
 
