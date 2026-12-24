@@ -1449,7 +1449,8 @@ class AttentionSites:
             got = step(lambda q, k, v: self._fp8(site, 'bhsd', q, k, v, (batch, keys, cu, longest), None, None, None, None))
             mask = keep[:, None, None].to(device)
             want = step(lambda q, k, v: _plain_attention(q, k, v, mask))
-            return max(float((g - w).norm() / w.norm()) for g, w in zip(got, want))
+            # torch's maximum: Python's max() passes over a NaN that is not the first value
+            return float(torch.stack([(g - w).norm() / w.norm() for g, w in zip(got, want)]).max())
 
     @staticmethod
     def _te_layout(layout, q):

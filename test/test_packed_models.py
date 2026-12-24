@@ -12,6 +12,7 @@ from test.test_comfy_equivalence import (
     bare_pipeline, hunyuan_video_15_inputs, ideogram46_sample, ltx2_inputs, ltx2_pipeline, minimax_inputs, minimax_pipeline,
     pytorch_attention, randomize, run_layers, tiny_ernie_image, tiny_hunyuan_video_15, tiny_ideogram4, tiny_ideogram46,
     tiny_krea2, tiny_ltx2, tiny_minimax_pair, tiny_qwen_image21, tiny_z_image, training_path)  # noqa: F401 (fixtures)
+from test.test_preview_models import importable  # noqa: F401
 from test.test_packed_attention import clean, fake_varlen_attn  # noqa: F401 (fixture)
 from utils import attention
 
@@ -268,6 +269,22 @@ def test_chroma_samples_of_a_batch_do_not_see_each_others_padding():
         torch.testing.assert_close(together[i:i + 1], alone, atol=1e-5, rtol=1e-4)
 
 
+def test_chroma_carries_one_mask_row_per_sample():
+    layers, inputs, model = chroma_case([9, 3])
+    mask = layers[0](inputs)[-1]
+    assert mask.dtype == torch.bool and mask.shape[:3] == (2, 1, 1), 'not one per head and query'
+
+
+def test_qwen_image21_segments_run_the_attention_comfyui_was_asked_for(monkeypatch):
+    from models import qwen_image21
+    seen = []
+    monkeypatch.setattr(qwen_image21, 'optimized_attention', lambda q, *a, preferred_attention=None, **kw: (
+        seen.append(preferred_attention) or q.take()))
+    attn = qwen_image21.segment_attention([(0, 3, qwen_image21.CAUSAL), (3, 5, None)], {}, 0)
+    attn(*(qwen_image21.AttentionTensorContainer(torch.randn(1, 5, 2, 8)) for _ in range(3)), 2, preferred_attention='chosen')
+    assert seen == ['chosen']
+
+
 def test_qwen_image21_keeps_its_mask_for_padding_before_the_text(clean, monkeypatch):
     from models import qwen_image21
     layers, (x, t, text, mask), model = CASES['qwen_image21']([9, 6])
@@ -328,11 +345,34 @@ def test_the_anima_adapter_and_refiner_make_one_mask_for_all_their_blocks(clean,
     assert len(looked) == 1
 
 
+def test_a_compiled_block_widens_the_mask_of_an_empty_caption_too():
+    from models.llm_adapter import allow_fully_masked_rows
+    mask = (torch.arange(8)[None] < torch.tensor([[8], [5], [0]]))[:, None, None]
+    # fullgraph: the cache the other path keeps is Python state, which breaks the graph
+    widened = torch.compile(allow_fully_masked_rows, backend='eager', fullgraph=True)(mask)
+    assert widened[2].all() and torch.equal(widened[:2], mask[:2])
+
+
+def test_ideogram4_makes_its_additive_mask_per_dtype(clean):
+    from types import SimpleNamespace
+    from models import ideogram4
+    seen = []
+    offloader = SimpleNamespace(wait_for_block=lambda i: None, submit_move_blocks_forward=lambda i: None)
+    layer = ideogram4.TransformerLayer(lambda h, mask, *rest: seen.append(mask.dtype) or h, 0, offloader)
+    mask = (torch.arange(8)[None] < torch.tensor([[8], [5]]))[:, None, None]
+    for dtype in (torch.float32, torch.bfloat16):
+        with torch.autocast('cpu', enabled=False):
+            layer((torch.zeros(2, 8, 4, dtype=dtype), mask, *torch.zeros(3, 1)))
+    assert seen == [torch.float32, torch.bfloat16]
+
+
 def test_ltx_video_blocks_take_the_bias_without_copying_it():
     from models.ltx_video import encoder_attention_bias
     mask = torch.tensor([[1, 1, 0], [1, 1, 1]])
     bias = encoder_attention_bias(mask, torch.float32, 4)
     assert bias.shape == (8, 1, 3) and encoder_attention_bias(mask, torch.float32, 4) is bias
+    assert encoder_attention_bias(mask, torch.float32, 2).shape == (4, 1, 3)
+    assert encoder_attention_bias(mask, torch.bfloat16, 4).dtype == torch.bfloat16
     assert torch.equal(bias.view(2, 4, -1, 3), torch.tensor([[0, 0, -10000.0], [0, 0, 0]])[:, None, None].expand(2, 4, 1, 3))
     _, inputs, model = ltx_video_case([5, 3])
     attn = model.transformer_blocks[0].attn2
@@ -447,12 +487,9 @@ def test_a_micro_batch_drops_the_padding_of_the_others(name):
 @pytest.mark.parametrize('module, cls, places', [
     ('minimax_h3_image', 'MiniMaxH3ImagePipeline', (2, 3, 4)), ('p_h3_image', 'PH3ImagePipeline', (4, 5, 6)),
     ('hunyuan_image', 'HunyuanImagePipeline', (2, 3))])
-def test_the_captions_of_the_other_models_are_trimmed_in_place(module, cls, places):
+def test_the_captions_of_the_other_models_are_trimmed_in_place(importable, module, cls, places):
     import importlib
-    try:
-        cls = getattr(importlib.import_module(f'models.{module}'), cls)
-    except ImportError as error:
-        pytest.skip(str(error))
+    cls = getattr(importlib.import_module(f'models.{module}'), cls)
     mask = torch.arange(9)[None] < torch.tensor([[4], [2]])
     features = [torch.randn(2, 9, 6) for _ in range(7)]
     features[places[1]] = mask

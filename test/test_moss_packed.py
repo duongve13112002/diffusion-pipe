@@ -16,7 +16,7 @@ from test.test_packed_attention import fake_varlen_attn
 from utils import attention
 from utils.stream_loss import StreamLayout, parse_stream_loss
 
-ALL = {**BATCHES, 'text only': ([5, 9, 3], None), 'text only, one length': ([6, 6], None)}
+ALL = {**BATCHES, 'one length, one without any': ([6, 6], [[(2, 4)], []]), 'text only': ([5, 9, 3], None), 'text only, one length': ([6, 6], None)}
 
 
 @pytest.fixture(params=['pytorch', 'sub_quad'])
@@ -122,7 +122,7 @@ def test_padding_does_not_leak(packed):
     with torch.no_grad():
         expected = pipe.pipeline_model(copies(batch))
         x, sigma, text, mask, tokens, sizes = copies(batch)
-        text[~mask.bool()] = 1e3
+        text[~mask.bool()] = float('nan')
         for i, sample in enumerate(references):
             tokens[i, sum(latent[0].numel() for latent in sample):] = 1e3
         out = (x, sigma, text, mask, tokens, sizes)
@@ -145,7 +145,23 @@ def test_the_rows_between_layers_are_zero_where_padded(packed):
                     assert not refs[i, n:].any() and refs[i, n - 1].any()
 
 
+def test_a_sample_without_references_keeps_its_row(packed):
+    pipe = loaded_pipeline(tiny_reference())
+    batch = with_references(many_inputs([5, 5]), latents_of([[(2, 3)], []]))
+    with torch.no_grad():
+        for layer in pipe.to_layers()[:-1]:
+            batch = layer(batch)
+            if len(batch) > 6:
+                assert batch[5].shape[:2] == (2, 6) and batch[5][0].any() and not batch[5][1].any()
+
+
 @pytest.mark.parametrize('lengths, sizes, expected', [
+    # the padding of references counts for the samples that have some
+    ([5, 5, 5, 5], [[], [], [], [(10, 10)]], [[0, 1, 2, 3]]),
+    # six short samples padded for one long, where two alike would be joined
+    ([5, 5, 5, 5, 5, 5, 14], None, [[0, 1, 2, 3, 4, 5], [6]]),
+    ([5, 14], None, [[0, 1]]),
+    ([200, 5], None, [[0], [1]]),
     ([5, 8, 5], None, [[0, 1, 2]]),
     ([5, 8, 5], [[(3, 3)], [(3, 3)], [(4, 3)]], [[0, 1, 2]]),
     # nine times the reference tokens: padding the small ones to them would cost more than a second call
@@ -257,7 +273,8 @@ def test_lengths_and_sizes_are_read_once_per_batch(packed):
 
 
 @pytest.mark.parametrize('prompts, others', [([5, 8, 5], [4, 4, 4]), ([4, 4, 4], [5, 8, 5]), ([5, 60, 5], [8, 5, 5]),
-                                             ([8, 5, 5], [5, 60, 5])])
+                                             ([8, 5, 5], [5, 60, 5]), ([5, 5, 5], [60, 5, 5]),
+                                             ([60, 5, 5], [5, 5, 5])])
 @pytest.mark.parametrize('sizes', [[[(3, 5)]] * 3, [[(3, 5)], [], [(2, 2)]]], ids=['all', 'one without'])
 def test_the_kept_references_serve_prompts_of_other_lengths(packed, prompts, others, sizes):
     reference = tiny_reference()
@@ -293,6 +310,29 @@ def test_tables_are_computed_once_per_batch(packed):
     assert len(calls) == 4  # per sample: the image and text, the references
 
 
+@pytest.mark.parametrize('lengths', [[5, 6, 200, 210], [5, 6, 60, 62, 600, 620]])
+def test_every_padded_group_keeps_its_table(packed, lengths):
+    pipe = loaded_pipeline(tiny_reference())
+    built, build = [], pipe.layer_state._padded_table
+    pipe.layer_state._padded_table = lambda group, *a: built.append(group.indices) or build(group, *a)
+    with torch.no_grad():
+        pipe.pipeline_model(many_inputs(lengths))
+    assert built == [[i, i + 1] for i in range(0, len(lengths), 2)], 'once per batch, not in every block'
+
+
+def test_a_table_is_for_one_dtype(packed):
+    state = loaded_pipeline(tiny_reference()).layer_state
+    (group,) = state.groups([5, 8], None, 15)
+    for dtype in (torch.float32, torch.bfloat16):
+        assert state.tables(group, 3, 5, torch.device('cpu'), dtype).mask.dtype == dtype
+
+
+def test_without_the_key_nothing_is_padded():
+    state = loaded_pipeline(tiny_reference()).layer_state
+    assert not attention.packed_active()
+    assert [g.indices for g in state.groups([5, 8, 5], None, 15)] == [[0, 2], [1]]
+
+
 @pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16])
 def test_the_packed_kernel_gets_every_padded_call(monkeypatch, dtype):
     """'varlen' through a stand-in: the call ComfyUI's attention makes is one the flash kernel can take."""
@@ -317,6 +357,37 @@ def test_the_packed_kernel_gets_every_padded_call(monkeypatch, dtype):
     finally:
         attention.uninstall()
         attention.reset_counts()
+
+
+def test_the_stream_penalties_do_not_see_the_padding(packed, monkeypatch):
+    """stream_loss's numbers, and their gradients, are those of the batch run a length at a time."""
+    reference = tiny_reference()
+
+    def numbers():
+        pipe = trainable_pipeline(reference)
+        blocks = pipe.diffusion_model.layers
+        layout = StreamLayout(parse_stream_loss({'stream_loss': {
+            'write': {'weight': 1, 'target': 0.1, 'k': 4}, 'concentration': {'weight': 1, 'k': 4}, 'rms': {'weight': 1}}}), len(blocks))
+        pipe.layer_state.stream = layout
+        batch = with_references(many_inputs([5, 14]), latents_of([[(2, 4)], [(2, 2)]]))
+        for layer in pipe.to_layers()[:-1]:
+            if isinstance(layer, mi.TransformerLayer):
+                layer.train()
+                assert layer.batch_shared_inputs == (4, 5)
+                grouped = len(pipe.layer_state.groups([5, 14], [[(2, 4)], [(2, 2)]], 15))
+            batch = layer(batch)
+        stream = batch[5]
+        assert stream.shape == (layout.new(batch[0]).shape[0],) and stream.any()
+        stream.square().sum().backward()
+        return grouped, stream.detach(), {name: p.grad for name, p in blocks.named_parameters() if p.grad is not None}
+    together, got, grads = numbers()
+    monkeypatch.setattr(attention, '_packed', None)
+    alone, want, expected = numbers()
+    assert (together, alone) == (1, 2)
+    torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-6)
+    assert grads.keys() == expected.keys()
+    for name, grad in expected.items():
+        torch.testing.assert_close(grads[name], grad, rtol=1e-3, atol=1e-5, msg=lambda m, n=name: f'{n}: {m}')
 
 
 @pytest.mark.parametrize('stream', [False, True], ids=['plain', 'stream_loss'])

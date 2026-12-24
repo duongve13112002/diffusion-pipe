@@ -8,6 +8,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from torch.utils._python_dispatch import TorchDispatchMode
+
 from utils import attention, common
 
 REAL_SDPA = F.scaled_dot_product_attention
@@ -102,6 +104,22 @@ def test_holes_keep_the_right_keys(packed):
     check(*qkv(lq=10), holes()[:, None, None])
 
 
+def test_padding_before_the_keys(packed):
+    check(*qkv(lq=10), key_padding(16, [16, 9, 4]).flip(1)[:, None, None])
+
+
+def test_the_first_keys_are_cut_out_without_copying(clean, monkeypatch):
+    seen = []
+    monkeypatch.setattr(F, 'scaled_dot_product_attention', lambda q, k, v, **kw: seen.append((k, v)) or REAL_SDPA(q, k, v, **kw))
+    monkeypatch.setattr(attention, '_packed', 'split')
+    attention.install()
+    q, k, v = qkv()
+    F.scaled_dot_product_attention(q, k, v, attn_mask=key_padding(16, [9, 9, 9])[:, None, None])
+    assert [t.shape[2] for t in seen[0]] == [9, 9]
+    assert [t.data_ptr() for t in seen[0]] == [k.data_ptr(), v.data_ptr()]
+    attention.uninstall()
+
+
 @pytest.mark.parametrize('dtype', [torch.float32, torch.float64])
 def test_split_is_exact(clean, monkeypatch, dtype):
     monkeypatch.setattr(attention, '_packed', 'varlen')  # which these dtypes cannot run
@@ -178,12 +196,44 @@ def test_dropout_keeps_the_mask(clean, monkeypatch):
     attention.uninstall()
 
 
-@pytest.mark.parametrize('head_dim, takes', [(64, True), (192, True), (200, False), (256, True), (264, False), (60, False)])
+@pytest.mark.parametrize('head_dim, takes', [(64, True), (192, True), (200, False), (224, False), (232, True), (256, True),
+                                             (264, False), (60, False)])
 def test_head_dims_of_the_flash_kernel(clean, head_dim, takes):
     q, k, v = qkv(d=head_dim)
     assert attention._varlen_takes(q, k, v, None) == takes
     assert not attention._varlen_takes(q, k, v, 0.0)
     assert not attention._varlen_takes(*qkv(d=head_dim, dtype=torch.float32), None)
+
+
+def test_calls_the_flash_kernel_does_not_take(clean, monkeypatch):
+    q, k, v = qkv()
+    assert attention._varlen_takes(q, k, v, None)
+    assert not attention._varlen_takes(q, k.half(), v.half(), None)  # no autocast to make them one dtype
+    with torch.autocast('cpu', dtype=torch.bfloat16):
+        assert attention._varlen_takes(q, k.half(), v.float(), None)
+    assert not attention._varlen_takes(*qkv(hq=6, hk=4), None)
+    assert not attention._varlen_takes(q, k, v[:, :2], None)
+    assert not attention._varlen_takes(q, k, v[..., :24], None)
+    assert not attention._varlen_takes(q, k, v.to('meta'), None)
+    monkeypatch.setattr(attention, 'device_ok', lambda t: t is not v)
+    assert not attention._varlen_takes(q, k, v, None)
+
+
+def test_calls_that_cannot_be_packed_are_left_to_pytorch(packed):
+    class Subclass(torch.Tensor):
+        pass
+    q, k, v = (t.detach() for t in qkv())
+    mask = key_padding(16, [16, 9, 4])[:, None, None]
+    out = F.scaled_dot_product_attention(q.as_subclass(Subclass), k, v, attn_mask=mask)
+    assert torch.equal(out.as_subclass(torch.Tensor), REAL_SDPA(q, k, v, attn_mask=mask))
+    out = F.scaled_dot_product_attention(q, k[:1], v[:1], attn_mask=mask)  # one set of keys for the batch
+    assert torch.equal(out, REAL_SDPA(q, k[:1], v[:1], attn_mask=mask))
+    assert F.scaled_dot_product_attention(q[:, :, :0], k, v, attn_mask=mask).shape == (3, 4, 0, 32)
+    with pytest.raises(RuntimeError, match='is_causal'):  # PyTorch refuses both; the mask alone would hide the mistake
+        F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=True)
+    names = ' / '.join(attention.packed_counts())
+    assert all(reason in names for reason in ('subclasses', 'do not match', 'empty', 'is_causal'))
+    assert sum(attention.packed_counts().values()) == 4
 
 
 def test_autocast_decides_the_dtype(packed):
@@ -229,6 +279,18 @@ def test_calls_flash_attention_cannot_take_are_packed_too(clean, monkeypatch):
     check(*qkv(dtype=torch.float32), key_padding(16, [16, 9, 4])[:, None, None], tolerance=1e-6)
     assert attention.packed_counts() == {attention.PACKED_SPLIT: 1}
     assert attention.counts() == {'torch.float32 inputs': 1}
+
+
+def test_flash_attention_with_the_key_off_leaves_the_mask(clean, monkeypatch):
+    seen = []
+    monkeypatch.setattr(F, 'scaled_dot_product_attention', lambda *a, attn_mask=None, **k: seen.append(attn_mask) or a[0])
+    monkeypatch.setattr(attention, '_backend', 'flash3')
+    monkeypatch.setattr(attention, '_module', object())
+    attention.install()
+    mask = key_padding(16, [16, 9, 4])[:, None, None]
+    F.scaled_dot_product_attention(*qkv(dtype=torch.float32), attn_mask=mask)
+    assert seen[0] is mask and not attention.packed_counts()
+    attention.uninstall()
 
 
 def config(model_type='z_image', **model):
@@ -290,8 +352,29 @@ def test_the_startup_check_finds_a_wrong_kernel(clean, monkeypatch):
     def wrong_gradient(q, k, v, *args, **kwargs):
         return good(q, WrongGradient.apply(k), v, *args, **kwargs)
 
-    assert 'output' in attention._check_varlen(wrong_output, device='cpu')
+    def without_scale(*args, scale=None):
+        return good(*args)
+
+    def wrong_in_fp16(q, *args, **kwargs):
+        return good(q, *args, **kwargs) * (1.05 if q.dtype == torch.float16 else 1)
+
+    with torch.no_grad():  # a run that starts with a preview
+        assert attention._check_varlen(good, device='cpu') is None
+    for wrong in (wrong_output, without_scale, wrong_in_fp16):
+        assert 'output' in attention._check_varlen(wrong, device='cpu')
     assert 'key gradient' in attention._check_varlen(wrong_gradient, device='cpu')
+
+
+@pytest.mark.parametrize('check, reason', [(lambda f: 'it is off by 7%', 'it is off by 7%'), (lambda f: 1 / 0, 'ZeroDivisionError'),
+                                           (lambda f: None, None)])
+def test_what_the_startup_check_says_is_followed(clean, monkeypatch, check, reason):
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
+    monkeypatch.setattr(attention, '_check_varlen', check)
+    function, why = attention._find_varlen()
+    if reason is None:
+        assert function is attention._pytorch_flash_varlen and why is None
+    else:
+        assert function is None and reason in why
 
 
 def test_the_operator_of_this_pytorch_takes_the_arguments_used_here():
@@ -301,8 +384,20 @@ def test_the_operator_of_this_pytorch_takes_the_arguments_used_here():
                           'return_debug_mask', 'scale']
     q, k, v = (torch.randn(n, 4, 32, dtype=torch.bfloat16, device='meta', requires_grad=True) for n in (20, 14, 14))
     cu = torch.zeros(3, dtype=torch.int32, device='meta')
-    out = attention._pytorch_flash_varlen(q, k, v, cu, cu, 10, 9, scale=0.2)
+    given = []
+
+    class Record(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if '_flash_attention_forward' in str(func):
+                given.append((args[5:], kwargs))
+            return func(*args, **(kwargs or {}))
+
+    with Record():
+        out = attention._pytorch_flash_varlen(q, k, v, cu, cu, 10, 9, scale=0.2)
     assert out.shape == q.shape
+    # max_q, max_k, no dropout, not causal, no debug mask (which are the defaults, dropped or not)
+    ((positional, named),) = given
+    assert positional[:2] == (10, 9) and not any(positional[2:]) and named == {'scale': 0.2}
     assert [g.shape for g in torch.autograd.grad(out.sum(), (q, k, v))] == [q.shape, k.shape, v.shape]
 
 
@@ -314,6 +409,33 @@ def test_the_report(packed, capsys):
     attention.report()
     out = capsys.readouterr().out
     assert f'1 {attention.packed_label()}' in out and '1 as they are: a mask that is not key padding' in out
+
+
+def test_the_report_beside_flash_attention(clean, monkeypatch, capsys):
+    monkeypatch.setattr(attention, '_backend', 'flash3')
+    monkeypatch.setattr(attention, '_module', object())
+    monkeypatch.setattr(attention, '_packed', 'split')
+    attention.install()
+    F.scaled_dot_product_attention(*qkv(dtype=torch.float32), attn_mask=key_padding(16, [16, 9, 4])[:, None, None])
+    capsys.readouterr()
+    attention.report()
+    out = capsys.readouterr().out
+    assert f'came with a mask: 1 {attention.PACKED_SPLIT}' in out and 'PyTorch SDPA ran 1: 1 torch.float32 inputs' in out
+
+
+def test_comfyui_attention_that_is_not_pytorchs_is_named(clean, monkeypatch, capsys):
+    import sys
+    from types import SimpleNamespace
+
+    def attention_xformers():
+        pass
+    monkeypatch.setitem(sys.modules, 'comfy.ldm.modules.attention', SimpleNamespace(optimized_attention=attention_xformers))
+    monkeypatch.setattr(attention, '_packed', 'split')
+    attention._note_comfy_attention()
+    assert 'attention_xformers' in (out := capsys.readouterr().out) and 'packed_attention does not reach' in out
+    monkeypatch.setattr(attention, '_backend', 'flash3')
+    attention._note_comfy_attention()
+    assert 'FlashAttention-3 does not reach' in capsys.readouterr().out
 
 
 def test_the_caches_do_not_depend_on_it():

@@ -816,6 +816,77 @@ def test_padded_mxfp8_attention_that_fails_its_first_check_runs_without_fp8(te, 
     assert torch.equal(torch.get_rng_state(), state), "the check leaves the run's random numbers alone"
 
 
+class WrongGradient(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, factor):
+        ctx.factor = factor
+        return x.clone()
+
+    @staticmethod
+    def backward(ctx, grad):
+        return grad * ctx.factor, None
+
+
+def padded_mxfp8_call(lq=100, lk=100, kv_heads=2):
+    q, k = (torch.randn(2, h, n, 32, dtype=torch.bfloat16) for h, n in ((2, lq), (kv_heads, lk)))
+    with fp8_training.step_scope(training=True), in_block():
+        return F.scaled_dot_product_attention(q, k, k, enable_gqa=kv_heads != 2)
+
+
+@pytest.mark.parametrize('factor', [1.3, float('nan')])
+@pytest.mark.parametrize('where', ['output', 'q', 'k', 'v'])
+def test_the_check_of_padded_mxfp8_calls_reads_the_output_and_every_gradient(te, where, factor):
+    setup_attention(mxfp8_attention_net(blocks=1), attention_recipe='mxfp8')
+    run = te.run_attention
+
+    def off(module, recipe, q, k, v, *args, **kwargs):
+        inputs = {'q': q, 'k': k, 'v': v}
+        if where == 'output':
+            return run(module, recipe, q, k, v, *args, **kwargs) * factor
+        inputs[where] = WrongGradient.apply(inputs[where], factor)
+        return run(module, recipe, *inputs.values(), *args, **kwargs)
+    te.run_attention = off
+    padded_mxfp8_call()
+    assert fp8_training.counts()[1] == {fp8_training.MXFP8_PADDING_REASON: 1}
+
+
+def test_padded_mxfp8_calls_are_checked_per_kind_of_heads(te):
+    setup_attention(mxfp8_attention_net(blocks=1), attention_recipe='mxfp8')
+    for kv_heads in (2, 1, 2):
+        padded_mxfp8_call(kv_heads=kv_heads)
+    assert sorted(ratio for _, _, ratio in fp8_training._attention.padding_problems) == [1, 2]
+
+
+def test_running_out_of_memory_in_the_check_says_nothing_about_the_kernel(te):
+    setup_attention(mxfp8_attention_net(blocks=1), attention_recipe='mxfp8')
+
+    def out_of_memory(*args, **kwargs):
+        raise torch.OutOfMemoryError('out of memory')
+    te.run_attention = out_of_memory
+    with pytest.raises(torch.OutOfMemoryError):
+        padded_mxfp8_call()
+    assert not fp8_training._attention.padding_problems
+
+
+def test_the_check_of_padded_mxfp8_calls_runs_without_autocast(te):
+    """Under it the reference, float32 so far, would be rounded as the call it judges is."""
+    setup_attention(mxfp8_attention_net(blocks=1), attention_recipe='mxfp8')
+    seen, run = [], te.run_attention
+    te.run_attention = lambda *a, **kw: seen.append(torch.is_autocast_enabled('cpu')) or run(*a, **kw)
+    with torch.autocast('cpu', dtype=torch.bfloat16):
+        padded_mxfp8_call()
+    assert seen == [False, True], 'the check, then the call'
+
+
+@pytest.mark.parametrize('lq, lk', [(128, 100), (100, 128)])
+def test_one_length_that_is_no_multiple_is_enough_to_pad(te, lq, lk):
+    setup_attention(mxfp8_attention_net(blocks=1), attention_recipe='mxfp8')
+    padded_mxfp8_call(lq, lk)
+    call = te.attention_calls[-1]
+    assert call['mask_type'] == 'padding' and [m.shape[-1] for m in call['mask']] == [128, 128]
+    assert [int(m.sum()) for m in call['mask']] == [2 * (128 - lq), 2 * (128 - lk)]
+
+
 @pytest.mark.parametrize('mode', [torch.no_grad, torch.inference_mode])
 def test_the_first_padded_mxfp8_call_may_come_without_gradients(te, mode):
     setup_attention(mxfp8_attention_net(blocks=1), attention_recipe='mxfp8')

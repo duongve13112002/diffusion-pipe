@@ -157,6 +157,50 @@ def test_replay_of_a_sample_takes_its_integer_inputs_along(declared):
         assert 'gradient of 0.linear.weight is non-finite' in message and message.count('unavailable (') == 2
 
 
+class NeedsTheBatch(SqrtLinear):
+    def forward(self, inputs):
+        if len(inputs[0]) != 2:
+            raise AssertionError
+        return super().forward(inputs)
+
+
+def test_a_replay_error_without_a_message_is_named():
+    pipeline, check, _ = setup(NeedsTheBatch())
+    out = run(pipeline, (torch.tensor([[1.0, 2.0, 3.0], [0.0, 1.0, 1.0]]), torch.zeros(1)))
+    with pytest.raises(NonFiniteError) as error:
+        out[0].sum().backward()
+    assert str(error.value).count('unavailable (AssertionError)') == 2
+
+
+def test_a_replay_out_of_memory_is_not_tried_the_other_way():
+    pipeline, check, _ = setup(Scale())
+    run(pipeline, (torch.ones(2, 3), torch.zeros(1)))
+    check.output_grads = {0: {0: torch.ones(2, 3)}}
+    tried = []
+
+    def out_of_memory(index, kernel=None, sample=None, slice_integers=False):
+        tried.append((sample, slice_integers))
+        raise torch.cuda.OutOfMemoryError('out of memory')
+    check._replay = out_of_memory
+    assert 'out of memory' in '\n'.join(check._replay_report(0))
+    assert (0, False) in tried and not any(other_way for _, other_way in tried)
+
+
+class NeedsImageTokens(SqrtLinear):
+    def forward(self, inputs):
+        x, tokens = inputs
+        assert tokens.shape == (len(x), 2, 2)
+        return self.linear(x).abs().sqrt(), tokens
+
+
+def test_replay_of_a_sample_takes_its_integer_input_of_three_dims_along():
+    """No guess needed: a tensor of three dims with the batch in front is the samples'."""
+    pipeline, check, _ = setup(NeedsImageTokens())
+    run(pipeline, (torch.tensor([[1.0, 2.0, 3.0], [1.0, 1.0, 1.0]]), torch.zeros(2, 2, 2, dtype=torch.long)))
+    check.output_grads = {0: {0: torch.ones(2, 3)}}
+    assert check._replay(0, sample=1) == []
+
+
 class NeedsSampleMask(SqrtLinear):
     def forward(self, inputs):
         x, lengths = inputs
