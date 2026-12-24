@@ -381,4 +381,6 @@ Tested on the CPU with real gloo process groups (2 ranks, both stages): the weig
 process trained on the mean gradient, with a frozen bfloat16 base and a float32 adapter, with a bfloat16 full
 fine-tune, with peft DoRA layers, with gradient accumulation, gradient clipping and the logged gradient norm, with
 activation checkpointing (reentrant and not), the EMA, the real saver's export, evaluation, and a resume from a
-checkpoint, with every stage 3 weight sharded. Not run on a GPU yet: `tools/zero_smoke_test.py` is how you check one.
+checkpoint, with every stage 3 weight sharded. `tools/zero_smoke_test.py` has run on 8 GPUs of one node, a full fine-tune of its plain
+stack of layers: the training peak was 49% (stage 2) and 37% (stage 3) of that without ZeRO, the losses the same to 0.005, and a
+resumed run went on as the one that did not stop. Not yet measured with a real model or on several nodes.

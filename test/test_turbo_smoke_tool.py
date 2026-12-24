@@ -45,7 +45,7 @@ def test_the_checks_of_the_tiny_model(tmp_path, monkeypatch):
     monkeypatch.setattr(smoke, 'write_networks', lambda folder: None)
 
     def answers(name, flags):
-        found = lines(6, key='x0_std', fake_loss=0.3) if name.startswith('dmd') else lines(key='loss')
+        found = lines(6, key='x0_std', fake_loss=0.3) if name.startswith(('dmd', 'stages')) else lines(key='loss')
         if name == 'resume':
             found = [{**line, 'step': line['step'] + 2 * ('--resume_from_checkpoint' in flags)} for line in lines(2)]
         return name != 'pfm_lora', log(found)
@@ -54,6 +54,11 @@ def test_the_checks_of_the_tiny_model(tmp_path, monkeypatch):
     results = dict(fake.results)
     assert list(results) == ['dmd_full', 'dmd_lora', 'pfm_full', 'pfm_lora', 'resume']
     assert [name for name, problems in results.items() if problems] == ['pfm_lora']
+    # Any even number of GPUs is cut into two stages as well.
+    for gpus in (2, 3, 8):
+        fake = runner(tmp_path, answers, methods=['dmd'], train=['lora'], num_gpus=gpus)
+        smoke.tiny_checks(fake, tmp_path)
+        assert ('pipeline_stages' in dict(fake.results)) == (gpus % 2 == 0)
 
 
 @pytest.mark.parametrize('own', smoke.METHODS)

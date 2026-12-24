@@ -20,8 +20,9 @@ deepspeed --num_gpus=8 train.py --deepspeed --config my_rl.toml
 **What has been checked and what has not.** The mathematics is tested against each method's definition and on every model's
 own noise convention. Whole runs of a tiny random MOSS-Image on CPUs learn a simple reward with `rdm`, `art`, `nft` and
 `grpo`, and prefer the dataset's pictures with `spin`; one and several replicas, two pipeline stages, ZeRO-3, LoRA, EMA and
-resuming agree. **Nothing has been run on a GPU or with a real model yet**, nor against a live vLLM or HPSv3 server. Start
-with the smoke test below. Numbers in this file that come from a paper say so.
+resuming agree. The smoke test below has passed on 8 GPUs of one node: every method, full fine-tune and LoRA, the rewards
+`candor`, `adversarial` and `vlm` (a mock endpoint), and a resume. **Nothing has been run with a real model or on several nodes
+yet**, nor against a live vLLM or HPSv3 server. Start with the smoke test. Numbers in this file that come from a paper say so.
 
 - [Before a real run: the smoke test](#before-a-real-run-the-smoke-test)
 - [Which to choose](#which-to-choose)

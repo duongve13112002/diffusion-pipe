@@ -5,7 +5,7 @@ through the real train.py, on your GPUs. A few minutes. It checks that
 
   * pfm and piflow, with both of its policies, learn: what they lower falls, with a full fine-tune and with a LoRA;
   * dmd trains both of its networks, and the pictures of the few-step model stay in range;
-  * two pipeline stages give the steps of one, where there are two GPUs;
+  * two pipeline stages train as one does, on an even number of GPUs;
   * a run goes on from its checkpoint.
 
     python tools/turbo_smoke_test.py
@@ -139,12 +139,12 @@ def tiny_checks(runner, folder):
         if numbers != [3, 4]:
             problems.append(f'the resumed run trained the steps {numbers}, not [3, 4]')
     runner.report('resume', problems, text, '' if problems else 'goes on at step 3')
-    if runner.args.num_gpus == 2:
+    if runner.args.num_gpus % 2 == 0:
         one, two = [go(f'stages_{stages}', method, 2, pipeline_stages=stages) for stages in (1, 2)]
         problems = one[0] + two[0]
-        # One stage on two GPUs is two replicas: other pictures, so only that both train can be compared.
+        # One stage takes twice as many replicas: other pictures, so only that both train can be compared.
         problems += problems_of(method, one[1]) + problems_of(method, two[1])
-        runner.report('pipeline_stages', problems, two[2], '' if problems else 'two stages train as well as two replicas')
+        runner.report('pipeline_stages', problems, two[2], '' if problems else 'two stages train as well as one')
 
 
 def shortened(config, method, args, replicas, output_dir):
