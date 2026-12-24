@@ -290,3 +290,14 @@ def test_two_processes_share_the_prompts(tmp_path):
     for a, b in zip(ranks[0]['params'], ranks[1]['params']):
         torch.testing.assert_close(a, b, rtol=0, atol=0)
     assert len((tmp_path / 'out' / 'prompts.txt').read_text(encoding='utf-8').split('\n')[:-1]) == 6
+
+
+@pytest.mark.parametrize('name', ['iris_3b_turbo_lora.toml', 'iris_3b_turbo_stage1.toml'])
+def test_kernel_keys_of_the_normal_loop_are_noted_and_ignored(name):
+    config = example(name)
+    _, settings, before = iris_turbo.translate(config)
+    config['model'].update(attention='flash3', packed_attention='split', sdpa_prefer_cudnn=True)
+    _, same, notes = iris_turbo.translate(config)
+    assert same == settings
+    assert [n.split(':')[0] for n in notes if n not in before] == [
+        '[model] attention', '[model] packed_attention', '[model] sdpa_prefer_cudnn']

@@ -779,6 +779,7 @@ def test_the_memory_plan_counts_the_text_encoder_the_loader_will_read(tmp_path):
 ZERO_3_BATCHES = [  # each rank's text lengths and reference sizes, per step
     (([6, 6], None), ([5, 8], None)),
     (([6, 6], [[(2, 3)], [(2, 3)]]), ([6, 6], [[(2, 3), (2, 2)], [(4, 2)]])),
+    (([6, 6], None), ([3, 40], None)),  # two groups with packed_attention too
 ]
 
 
@@ -824,7 +825,7 @@ def _zero_3_worker_body(rank, init_file, out_dir):
     # Threshold 0: every weight is sharded, the tiny ones too.
     engine = create_engine(None, module, config, lambda params: torch.optim.SGD(list(params), lr=0.05),
                            list(module.parameters()), {**DEFAULTS, 'stage': 3, 'param_persistence_threshold': 0})
-    losses = [engine.train_batch(iter([zero_3_batch(step, rank)])).item() for step in (0, 1, 0)]
+    losses = [engine.train_batch(iter([zero_3_batch(step, rank)])).item() for step in (0, 1, 2)]
     losses.append(engine.eval_batch(iter([zero_3_batch(1, rank)])).item())
     with open(f'{out_dir}/{rank}.json', 'w') as f:
         json.dump(losses, f)
@@ -843,7 +844,7 @@ def test_zero_3_takes_ranks_whose_batches_group_differently(tmp_path):
         return zero_3_loss(out, target) / 2
 
     expected = []
-    for step in (0, 1, 0):
+    for step in (0, 1, 2):
         optimizer.zero_grad()
         losses = [loss_of(step, rank) for rank in range(2)]
         sum(losses).backward()
@@ -860,7 +861,7 @@ def test_only_zero_3_runs_the_samples_one_by_one():
     for stage, expected in ((None, False), (2, False), (3, True)):
         pipe = sampling_pipeline(tiny_reference(), {})
         pipe.config = {**pipe.config, **({'zero': {'stage': stage}} if stage else {})}
-        assert pipe.new_layer_state(pipe.diffusion_model).one_call_per_sample == expected
+        assert pipe.new_layer_state(pipe.diffusion_model).same_calls == expected
 
 
 @pytest.mark.parametrize('cache_latents', [True, False], ids=['cached latents', 'VAE on the fly'])

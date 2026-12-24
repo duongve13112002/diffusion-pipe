@@ -1364,8 +1364,8 @@ models on the CPU; nothing here has run on a GPU or with the released weights ye
 - Samples of a micro batch with other caption lengths or other reference sizes run together (`[model] packed_attention`, on by
   default, README "Batches of several caption lengths"): padded, with the padding left out of the attention, as long as it is
   at most 25% of the real tokens. With `packed_attention = false` a block runs once per caption length and set of picture sizes.
-- `[zero] stage = 3`: every GPU has to call a block equally often, so the micro batch is always one call, whatever its padding;
-  with `packed_attention = false` its samples run one by one.
+- `[zero] stage = 3`: every GPU has to call a block equally often, so for each batch the GPUs agree on the most calls any of
+  them needs to keep its padding within that; with `packed_attention = false` the samples run one by one.
 - With `reuse_metadata_cache = false`, one image directory cannot be listed both with and without its references (they
   would share one cache; the run stops and says so). The default, `true`, allows it.
 - `[fp8_training]`: `text_encoder = true` leaves the vision tower in its dtype. `attention = true` keeps separate scales for

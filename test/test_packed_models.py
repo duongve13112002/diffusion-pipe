@@ -127,7 +127,27 @@ def ltx_video_case(lengths):
     return layers, (torch.randn(b, 12, 8, generator=g), text, mask.long(), torch.rand(b, 1, generator=g), torch.rand(b, 3, 12, generator=g)), model
 
 
+def flux2_case(lengths):
+    """Klein: padding up to 512 tokens is seen, what a longer caption of the batch adds is not."""
+    from comfy.ldm.flux.model import Flux
+    from models import flux2
+    import comfy.ops
+    model = randomize(Flux(image_model='flux2', in_channels=128, out_channels=128, vec_in_dim=None, context_in_dim=24, hidden_size=64,
+                           mlp_ratio=3.0, num_heads=2, depth=2, depth_single_blocks=2, axes_dim=[8, 8, 8, 8], theta=2000,
+                           patch_size=1, qkv_bias=False, guidance_embed=False, txt_ids_dims=[3], global_modulation=True,
+                           mlp_silu_act=True, ops_bias=False, dtype=torch.float32, operations=comfy.ops.manual_cast))
+    pipe = bare_pipeline(flux2.Flux2Pipeline, model)
+    pipe.is_32b = False
+    pipe.offloader_double = pipe.offloader_single = pipe.offloader
+    g = torch.Generator().manual_seed(3)
+    conds = pipe.get_conds({'text_embeds_0': [torch.randn(max(512, n), 24, generator=g) for n in lengths],
+                            'attention_mask_0': [torch.arange(max(512, n)) < n for n in lengths]})
+    b = len(lengths)
+    return pipe.to_layers(), (torch.randn(b, 128, 4, 6, generator=g), torch.rand(b, generator=g), *conds), model
+
+
 CASES = {
+    'flux2': flux2_case,
     'ideogram4': simple('ideogram4', 'Ideogram4Pipeline', tiny_ideogram4, (128, 4, 6), 24),
     'ideogram46': ideogram46_case,
     'z_image': simple('z_image', 'ZImagePipeline', tiny_z_image, (16, 8, 12), 24),
@@ -141,8 +161,9 @@ CASES = {
     'chroma': chroma_case,
     'ltx_video': ltx_video_case,
 }
-# Z-Image pads each caption to a multiple of 32 with tokens the model sees, LTX-2 to 1024, then to multiples of 128.
-LENGTHS = {'z_image': [70, 40, 7], 'ltx2': [1030, 6, 4]}
+# Z-Image pads each caption to a multiple of 32 with tokens the model sees, LTX-2 to 1024, then to multiples of 128, Flux 2 to
+# 512.
+LENGTHS = {'z_image': [70, 40, 7], 'ltx2': [1030, 6, 4], 'flux2': [530, 520, 7]}
 
 
 def step(layers, inputs, model):
@@ -217,7 +238,8 @@ def test_a_batch_without_padding_runs_without_a_mask(clean, monkeypatch, name):
         masks.append(attn_mask) or real(q, k, v, attn_mask, *args, **kwargs)))
     got, _ = step(layers, inputs, model)
     assert masks and all(mask is None for mask in masks), attention.packed_counts()
-    assert set(attention.packed_counts()) == {attention.MASK_DROPPED}
+    # Flux 2 makes no mask for captions within 512 tokens.
+    assert set(attention.packed_counts()) == (set() if name == 'flux2' else {attention.MASK_DROPPED})
     for g, w in zip(got, want, strict=True):
         torch.testing.assert_close(g, w, atol=1e-5, rtol=1e-4)
 
@@ -302,7 +324,7 @@ def test_the_anima_adapter_and_refiner_make_one_mask_for_all_their_blocks(clean,
     assert torch.isfinite(out).all() and len(looked) <= 2 and sum(attention.packed_counts().values()) == 6
     del looked[:]
     refiner = ContextRefiner(32, 32, num_layers=3, num_heads=2)
-    refiner(torch.randn(3, 8, 32), mask)
+    refiner(torch.randn(3, 8, 32), mask.clone())
     assert len(looked) == 1
 
 
@@ -371,10 +393,148 @@ def test_token_tags_are_cut_with_their_caption(module):
     assert got.tolist() == [[1, 0, 0, 1, 1], [1, 0, 1, 1, 1]]
 
 
-def test_the_models_that_read_a_whole_caption_mask_cut_the_stored_padding():
-    """ernie_image, hunyuan_video_15 and z_image pad in prepare_inputs, which needs a loaded model to run."""
-    from pathlib import Path
-    models = Path(__file__).resolve().parent.parent / 'models'
-    for name in ('ernie_image.py', 'z_image.py'):
-        assert (models / name).read_text().count('= pad_text_rows(') == 1
-    assert (models / 'hunyuan_video_15.py').read_text().count('= pad_text_rows(') == 2
+@pytest.mark.parametrize('name, cls, latents, dim', [
+    ('ernie_image', 'ErnieImagePipeline', (32, 6, 4), 24), ('z_image', 'ZImagePipeline', (16, 8, 12), 24),
+    ('hunyuan_video_15', 'HunyuanVideo15Pipeline', (16, 2, 4, 6), 24)])
+def test_prepare_inputs_cuts_the_stored_padding(name, cls, latents, dim):
+    import importlib
+    pipe = bare_pipeline(getattr(importlib.import_module(f'models.{name}'), cls), types.SimpleNamespace(process_latent_in=lambda x: x))
+    rows, lengths = torch.randn(3, 11, dim), [4, 4, 2]
+    embeds, masks = stored_together(rows, lengths, 11, fill=7.0)
+    inputs = {'latents': torch.randn(3, *latents), 'mask': None, 'text_embeds_0': embeds, 'attention_mask_0': masks}
+    if name == 'hunyuan_video_15':
+        glyphs, glyph_masks = stored_together(torch.randn(3, 9, 1472), [5, 0, 3], 9)
+        inputs = {'latents': inputs['latents'], 'mask': None, 'text_embeds': embeds, 'attention_mask': [m.bool() for m in masks],
+                  'byt5_embeds': glyphs, 'byt5_attention_mask': [m.bool() for m in glyph_masks]}
+    features, _ = pipe.prepare_inputs(inputs)
+    assert features[2].shape == (3, 4, dim) and features[3].sum(1).tolist() == lengths
+    assert torch.equal(features[2][2, :2].float(), rows[2, :2]) and not features[2][2, 2:].any()
+    if name == 'hunyuan_video_15':
+        assert features[4].shape == (3, 5, 1472) and features[5].sum(1).tolist() == [5, 0, 3]
+        inputs['byt5_attention_mask'] = [torch.zeros(9, dtype=torch.bool)] * 3
+        assert pipe.prepare_inputs(inputs)[0][4].shape == (3, 0, 1472), 'no glyph text, no row'
+
+
+PIPELINES = {'flux2': 'Flux2Pipeline', 'ideogram4': 'Ideogram4Pipeline', 'ideogram46': 'Ideogram46Pipeline', 'z_image': 'ZImagePipeline',
+             'krea2': 'Krea2Pipeline', 'ernie_image': 'ErnieImagePipeline', 'qwen_image21': 'QwenImage21Pipeline',
+             'hunyuan_video_15': 'HunyuanVideo15Pipeline', 'ltx2': 'LTX2Pipeline', 'minimax_h3': 'MinimaxH3Pipeline',
+             'qwen_image': 'QwenImagePipeline'}
+
+
+@pytest.mark.parametrize('name', PIPELINES)
+def test_a_micro_batch_drops_the_padding_of_the_others(name):
+    """gradient_accumulation_steps: prepare_inputs pads the captions of all micro batches of a step to one length."""
+    import importlib
+    from utils.dataset import split_batch
+    layers, inputs, model = CASES[name](LENGTHS.get(name, [9, 6, 4]))
+    pipe = bare_pipeline(getattr(importlib.import_module(f'models.{name}'), PIPELINES[name]), model)
+    micro_batches = [features for features, _ in split_batch((inputs, (inputs[0],)), 3)]
+    # ComfyUI gives Ideogram 4.6 no assistant tokens, 3 of them, in an edit.
+    lengths = {'flux2': [530, 520, 512], 'ideogram46': [6, 3, 1]}.get(name) or LENGTHS.get(name, [9, 6, 4])
+    for i, features in enumerate(micro_batches):
+        want = run_layers(layers, tuple(t.clone() for t in features))
+        trimmed = pipe.trim_micro_batch(features)
+        assert len(trimmed) == len(features) and all(t.is_contiguous() for t in trimmed)
+        smaller = [a.shape != b.shape for a, b in zip(trimmed, features)]
+        assert any(smaller) == (i > 0)
+        text = {'flux2': 2, 'ltx2': 3, 'minimax_h3': 4, 'qwen_image': 1}.get(name, 2)
+        assert trimmed[text].shape[1] == lengths[i]
+        got = run_layers(layers, trimmed)
+        for g, w in zip(*(o if isinstance(o, tuple) else (o,) for o in (got, want)), strict=True):
+            torch.testing.assert_close(g, w, atol=1e-5, rtol=1e-4)
+
+
+@pytest.mark.parametrize('module, cls, places', [
+    ('minimax_h3_image', 'MiniMaxH3ImagePipeline', (2, 3, 4)), ('p_h3_image', 'PH3ImagePipeline', (4, 5, 6)),
+    ('hunyuan_image', 'HunyuanImagePipeline', (2, 3))])
+def test_the_captions_of_the_other_models_are_trimmed_in_place(module, cls, places):
+    import importlib
+    try:
+        cls = getattr(importlib.import_module(f'models.{module}'), cls)
+    except ImportError as error:
+        pytest.skip(str(error))
+    mask = torch.arange(9)[None] < torch.tensor([[4], [2]])
+    features = [torch.randn(2, 9, 6) for _ in range(7)]
+    features[places[1]] = mask
+    trimmed = cls.trim_micro_batch(cls.__new__(cls), features[:max(places) + 1] if module != 'hunyuan_image' else [
+        *features[:4], torch.randn(2, 5, 8), torch.zeros(2, 5, dtype=torch.bool)])
+    assert [t.shape[1] for t in trimmed] == ([9, 9, 4, 4, 0, 0] if module == 'hunyuan_image' else
+                                             [4 if i in places else 9 for i in range(max(places) + 1)])
+
+
+def test_the_loader_trims_each_micro_batch_for_the_model_and_its_teacher():
+    from models.krea2 import Krea2Pipeline
+    from utils.dataset import PipelineDataLoader
+    _, features, _ = CASES['krea2']([9, 6, 4, 2])
+    loader = PipelineDataLoader.__new__(PipelineDataLoader)
+    loader.model, loader.gradient_accumulation_steps = Krea2Pipeline.__new__(Krea2Pipeline), 2
+    label = (features[0],)
+    assert [f[2].shape[1] for f, _ in loader._micro_batches(features, label)] == [9, 4]
+    loader.gradient_accumulation_steps = 1
+    (whole, _), = loader._micro_batches(features, label)
+    assert whole[2].shape[1] == 9
+    import inspect
+    assert 'split_batch(' not in inspect.getsource(PipelineDataLoader._teacher_targets)
+
+
+def strong(model):
+    """Weights large enough for the text to reach the picture, which randomize()'s hardly do."""
+    generator = torch.Generator().manual_seed(1)
+    with torch.no_grad():
+        for p in model.parameters():
+            if p.ndim > 1:
+                p.copy_(1.2 * torch.randn(p.shape, generator=generator) / p.shape[-1] ** 0.5)
+    return model
+
+
+@pytest.mark.parametrize('how', [None, 'split'], ids=['off', 'packed'])
+def test_qwen_image21_text_is_causal_as_in_comfyui(clean, monkeypatch, how):
+    layers, (x, t, text, mask), model = CASES['qwen_image21']([9, 6, 1])
+    strong(model)
+    want = torch.cat([model(x[i:i + 1], t[i:i + 1], text[i:i + 1, :n]) for i, n in enumerate([9, 6, 1])])
+    if how is not None:
+        packing(monkeypatch, how)
+    assert off(run_layers(layers, (x, t, text, mask)), want) < 1e-5
+
+
+def test_chroma_layers_are_the_models_own_forward_with_one_visible_padding_token():
+    layers, inputs, model = chroma_case([9, 4])
+    strong(model)
+    img, text, mask, t, img_ids, txt_ids, guidance = inputs
+    inputs = (img, text + 1, *inputs[2:])  # what T5 leaves in the padding is not zero
+    got = run_layers(layers, tuple(a.clone() for a in inputs))
+    for i in range(2):
+        img, text, mask, t, img_ids, txt_ids, guidance = (a[i:i + 1] for a in inputs)
+        want = model(img=img, img_ids=img_ids, txt=text, txt_ids=txt_ids, txt_mask=mask, timesteps=t, guidance=guidance, attn_padding=1)
+        assert off(got[i:i + 1], want) < 1e-5
+
+
+UNSLOTH_CPU = (("x.to('cuda', non_blocking=True)", 'x'), ("device_type='cuda'", "device_type='cpu'"))
+
+
+@pytest.mark.parametrize('name', ['krea2', 'chroma', 'qwen_image'])
+@pytest.mark.parametrize('kind', ['reentrant', 'unsloth'])
+def test_a_checkpointed_stage_looks_at_its_mask_once(clean, monkeypatch, name, kind):
+    """These checkpoints hand every block detached copies of its inputs, the mask among them."""
+    import inspect
+    from torch.utils.checkpoint import checkpoint
+    from utils import unsloth_utils
+    run = lambda f, *args: checkpoint(f, *args, use_reentrant=True)  # noqa: E731
+    if kind == 'unsloth':
+        source = inspect.getsource(unsloth_utils)
+        for ours, on_cpu in UNSLOTH_CPU:
+            assert ours in source
+            source = source.replace(ours, on_cpu)
+        module = types.ModuleType('unsloth_on_cpu')
+        exec(source, module.__dict__)
+        run = module.unsloth_checkpoint
+    layers, inputs, model = CASES[name]([9, 6, 4])
+    packing(monkeypatch, 'split')
+    looked, real = [], attention._analyse_mask
+    monkeypatch.setattr(attention, '_analyse_mask', lambda *args: looked.append(1) or real(*args))
+    x = tuple(t.clone() for t in inputs)
+    for layer in layers:
+        x = (run(lambda *t, layer=layer: layer(t), *x) if isinstance(x, tuple) and any(t.requires_grad for t in x) and layer is not layers[-1]
+             else layer(x))
+    x.square().sum().backward()
+    assert len(looked) == (2 if name == 'krea2' else 1) < sum(attention.packed_counts().values())

@@ -570,7 +570,8 @@ def model_checks():
         def run():
             out = attn.to(torch.bfloat16)(x.to(torch.bfloat16), x_mask, freqs_cis)
             # Lumina's own float32 path: SDPA with the mask, keys and values repeated for GQA.
-            ref = attn.float()(x, x_mask, freqs_cis)
+            with attention.bypass():
+                ref = attn.float()(x, x_mask, freqs_cis)
             return out[x_mask], ref[x_mask]
         return run
 

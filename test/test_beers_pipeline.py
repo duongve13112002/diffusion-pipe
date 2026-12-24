@@ -591,3 +591,16 @@ def test_the_pixels_of_a_reference_an_image_lacks_are_none(ckpt, monkeypatch):
     result = pipe.get_call_vae_fn(None)(images, [[torch.rand(3, 32, 64), torch.rand(3, 64, 32)], [torch.rand(3, 32, 64), None]])
     assert result['control_latents_2'][1] is None and result['control_latents_2'][0].dtype == torch.uint8
     assert all(c.dtype == torch.uint8 for c in result['control_latents'])
+
+
+def test_a_micro_batch_drops_the_padding_of_the_others(ckpt, monkeypatch):
+    path, _ = ckpt
+    pipe = fx.make_pipeline(path, monkeypatch, text_loss=True)
+    items = gen_items(pipe, [(64, 96), (64, 96)], ['a', 'a much longer caption than the first'], [0.4, 0.9])
+    features, _ = bd.collate(items)
+    for i, item in enumerate(items):
+        padded = tuple(t[i:i + 1] for t in features)
+        trimmed = pipe.trim_micro_batch(padded)
+        assert trimmed[0].shape[1] == len(item.seq) and (trimmed[0] is padded[0]) == (i == 1)
+        for ours, alone in zip(trimmed, bd.collate([item])[0], strict=True):
+            assert torch.equal(ours, alone) and ours.is_contiguous()

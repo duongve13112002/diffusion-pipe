@@ -22,6 +22,7 @@ PATCH_SIZE = 2
 
 class Ideogram4Pipeline(ComfyPipeline):
     name = 'ideogram4'
+    padded_captions = (((2, 3), 1),)
     turbo_head = ('final_layer.linear', 'final_layer.adaln_modulation')
     turbo_head_pixels_first = True
     turbo_head_unfold = 2

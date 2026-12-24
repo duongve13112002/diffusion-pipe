@@ -221,6 +221,13 @@ class Ideogram46Pipeline(Ideogram4Pipeline):
             packed[i, :r.shape[0]] = r
         return packed, torch.tensor(grids, dtype=torch.long, device=device)
 
+    def trim_micro_batch(self, features):
+        x, t, text, mask, *references = super().trim_micro_batch(features)
+        if references:
+            tokens, grids = references
+            references = tokens[:, :int(grids.prod(-1).sum(-1).max())].contiguous(), grids
+        return (x, t, text, mask, *references)
+
     def sample_timesteps(self, bs, h, w, device, timestep_quantile=None):
         if self.model_config.get('timestep_sample_method', 'ideogram46') != 'ideogram46':
             return super().sample_timesteps(bs, h, w, device, timestep_quantile)

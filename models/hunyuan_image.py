@@ -48,6 +48,7 @@ COMFYUI_TO_ORIGINAL_LORA_MAPPING = {v: k for k, v in ORIGINAL_TO_COMFYUI_LORA_MA
 
 class HunyuanImagePipeline(BasePipeline):
     name = 'hunyuan_image'
+    padded_captions = (((2, 3), 1), ((4, 5), 0))
     turbo_head = ('final_layer.linear', 'final_layer.adaLN_modulation.1')
     turbo_head_pixels = 1
     preview_defaults = {'cfg': 3.5, 'shift': 5.0}

@@ -60,7 +60,7 @@ from models.base import ComfyPipeline, ModelWrapper, PreprocessMediaFile, conver
 from utils import attention, fp8_training
 from utils.adapter_merge import parse_merge_adapters, repeated_adapters
 from utils.captions import validate_caption_dropout_rate
-from utils.common import is_main_process, launcher_rank, warn_ignored
+from utils.common import TensorCache, is_main_process, launcher_rank, warn_ignored
 from utils.memory_partition import text_encoder_bytes, text_files_bytes
 from utils.distillation import distill_loss, distill_warnings, parse_distill_config
 from utils.model_teacher import LabelHooks
@@ -94,7 +94,7 @@ MAX_TEXT_TOKENS = 4096
 # RoPE tables LayerState keeps at least; more for a batch of many (text length, reference sizes) groups.
 ROPE_TABLES = 8
 # With [model] packed_attention samples of other lengths share a block call while its padding is at most this share of the
-# real tokens. Attention leaves the padding out, but the block's Linear layers run on it.
+# real tokens. Attention leaves the padding out of its keys, but queries and the block's Linear layers run on it.
 MAX_PADDING = 0.25
 # [model] max_reference_images: its default is what ComfyUI's Text Encode MOSS-Image Edit takes (image_0 .. image_9);
 # above the limit the pictures alone would fill the text encoder's MAX_TEXT_TOKENS.
@@ -1127,12 +1127,12 @@ class LayerState:
     rope is the model's rope method; its fp32 tables stay fp32, as in ComfyUI's forward.
     """
 
-    def __init__(self, rope, compute_dtype, fold=None, one_call_per_sample=False):
+    def __init__(self, rope, compute_dtype, fold=None, same_calls=False):
         self.rope_fn = rope
         # [zero] stage = 3 gathers a block's weights at each call, a collective: the data-parallel ranks must call it
-        # equally often. The number of groups differs from rank to rank, so there the whole batch is one call
-        # ([model] packed_attention) or every sample is one of its own (without it).
-        self.one_call_per_sample = one_call_per_sample
+        # equally often. The number of groups differs from rank to rank, so there they agree on one (agreed_calls, with
+        # [model] packed_attention) or every sample is a call of its own (without it).
+        self.same_calls = same_calls
         self.compute_dtype = compute_dtype
         # fp16_fix = 'online': the factor c the residual stream is carried at (see fold_stream), else None.
         self.fold = fold
@@ -1148,10 +1148,29 @@ class LayerState:
         self._rope_tables = ROPE_TABLES
         self._padded = OrderedDict()
         self._padded_tables = 2
+        self._numbers = TensorCache()
 
-    def groups(self, lengths, reference_sizes, image_tokens):
+    def numbers(self, tensor):
+        """The values of a tensor the layers pass on (lengths, sizes), read back from the GPU once per batch."""
+        return self._numbers.get(tensor, 'numbers', tensor.tolist)
+
+    def agreed_calls(self, lengths, reference_sizes, image_tokens, device):
+        """[zero] stage = 3 with [model] packed_attention: the calls of each block every rank makes for its batch, the most
+        any of them needs to stay within MAX_PADDING; None elsewhere. A collective, once per forward."""
+        if not self.same_calls or not attention.packed_active():
+            return None
+        calls = len(_groups(lengths, reference_sizes, image_tokens, packed=True))
+        # Each group also runs its references through the block: as many groups as there are samples with some.
+        possible = sum(any(h * w for h, w in sample) for sample in reference_sizes) if reference_sizes else len(lengths)
+        if torch.distributed.is_initialized():
+            both = torch.tensor([calls, -possible], device=device)
+            torch.distributed.all_reduce(both, torch.distributed.ReduceOp.MAX)
+            calls, possible = both[0].item(), -both[1].item()
+        return max(1, min(calls, possible))
+
+    def groups(self, lengths, reference_sizes, image_tokens, calls=None):
         """The _Group list one call of a block each serves; keeps their tables from layer to layer."""
-        groups = _groups(lengths, reference_sizes, image_tokens, self.one_call_per_sample, attention.packed_active())
+        groups = _groups(lengths, reference_sizes, image_tokens, self.same_calls, attention.packed_active(), calls)
         self._rope_tables = max(ROPE_TABLES, 2 * len(groups))
         self._padded_tables = max(2, len(groups))
         return groups
@@ -1668,7 +1687,7 @@ class MossImagePipeline(ComfyPipeline):
             self.teacher_snapshot = copy.deepcopy(self.diffusion_model)
 
     def new_layer_state(self, model):
-        return LayerState(model.rope, self.compute_dtype, self.fp16_fold, one_call_per_sample=zero_stage(self.config) == 3)
+        return LayerState(model.rope, self.compute_dtype, self.fp16_fold, same_calls=zero_stage(self.config) == 3)
 
     def resolve_teacher_adapters(self):
         """A teacher with adapters is a copy of its own, read from the transformer again as a `path` teacher is. Without
@@ -2635,19 +2654,19 @@ def _regrouped(kvs, groups):
             for indices, group in wanted.items()}
 
 
-def _groups(lengths, reference_sizes=None, image_tokens=0, separate=False, packed=False):
+def _groups(lengths, reference_sizes=None, image_tokens=0, separate=False, packed=False, calls=None):
     """The batch as _Group's, each run in one call of a block.
 
     Without packed: samples of the same text length and reference sizes together, in first-seen order, as ComfyUI runs one
     sample: no padding token and no attention mask reaches a block. separate: a group per sample.
     packed: samples of several lengths too, padded and with a key mask (utils/attention.py packs the keys), as long as the
-    padding stays within MAX_PADDING. separate: the whole batch in one group whatever its padding.
+    padding stays within MAX_PADDING. calls: this many groups, whatever their padding (LayerState.agreed_calls).
     """
     shapes = [()] * len(lengths) if reference_sizes is None else [
-        tuple((h, w) for h, w in sample if h * w) for sample in reference_sizes.tolist()]
-    if separate:
-        if packed:
-            return [_Group(list(range(len(lengths))), list(lengths), shapes)]
+        tuple((h, w) for h, w in sample if h * w) for sample in reference_sizes]
+    if calls is not None:
+        return _joined_groups(lengths, shapes, image_tokens, calls)
+    if separate and not packed:
         return [_Group([i], [n], [shape]) for i, (n, shape) in enumerate(zip(lengths, shapes))]
     alike = OrderedDict()
     for i, key in enumerate(zip(lengths, shapes)):
@@ -2667,6 +2686,27 @@ def _groups(lengths, reference_sizes=None, image_tokens=0, separate=False, packe
         rows = sorted((i, *key) for key in keys for i in alike[key])
         groups.append(_Group([i for i, _, _ in rows], [n for _, n, _ in rows], [shape for _, _, shape in rows]))
     return sorted(groups, key=lambda group: group.indices[0])
+
+
+def _joined_groups(lengths, shapes, image_tokens, calls):
+    """`calls` groups: neighbours in size joined where that adds the least padding. Each has a sample with references when
+    the batch has any."""
+    samples = sorted(range(len(lengths)), key=lambda i: (_tokens(shapes[i]), lengths[i]))
+    groups = [[i] for i in samples]
+    without = sum(not shapes[i] for i in samples)
+    if 0 < without < len(samples):
+        groups = [samples[:without + 1], *groups[without + 1:]]
+
+    def rows(group):
+        referring = [_tokens(shapes[i]) for i in group if shapes[i]]
+        return len(group) * (image_tokens + max(lengths[i] for i in group)) + len(referring) * max(referring, default=0)
+
+    while len(groups) > calls:
+        added = [rows(a + b) - rows(a) - rows(b) for a, b in zip(groups, groups[1:])]
+        place = added.index(min(added))
+        groups[place:place + 2] = [groups[place] + groups[place + 1]]
+    groups = sorted(sorted(group) for group in groups)
+    return [_Group(group, [lengths[i] for i in group], [shapes[i] for i in group]) for group in groups]
 
 
 def _padding_share(keys, alike, image_tokens):
@@ -2800,7 +2840,9 @@ class InitialLayer(nn.Module):
             ref_mod = self.shared_block_modulation(ref_vec).unflatten(-1, (6, -1))
             ref_out = [refs, ref_mod, ref_sizes]
         pieces = []
-        for group in self.state.groups(lengths_list, None if references is None else ref_sizes, hw):
+        ref_list = None if references is None else self.state.numbers(ref_sizes)
+        calls = self.state.agreed_calls(lengths_list, ref_list, hw, device)
+        for group in self.state.groups(lengths_list, ref_list, hw, calls):
             tables = self.state.tables(group, height, width, device, dtype)
             indices, valid = group.indices, None if tables.valid is None else tables.valid[:, hw:]
             rows = _without_padding(text[indices, :group.length], valid)
@@ -2809,7 +2851,8 @@ class InitialLayer(nn.Module):
                 refined = refined * fold
             pieces.append((indices, torch.cat((video[indices], refined), 1)))
         hidden = _assemble(pieces, batch, hw + max(lengths_list))
-        sizes = torch.tensor([height, width], device=device)
+        # The number of calls rides along with the sizes: the blocks, and their recomputation, make the same groups.
+        sizes = torch.tensor([height, width, *([] if calls is None else [calls])], device=device)
         # The stream penalties' numbers ride the layers to the loss (utils/stream_loss.py). Tied to
         # hidden: with a stage cut right after this layer the vector is an output of its stage, and
         # DeepSpeed backpropagates every floating output, so it needs a graph.
@@ -2914,10 +2957,10 @@ class TransformerLayer(nn.Module):
         skipped = self.block_idx in self.state.skip_layers
         kvs = {}
         if not skipped or references is not None:
-            height, width = sizes.tolist()
+            height, width, *calls = self.state.numbers(sizes)
             hw = height * width
-            lengths_list = lengths.tolist()
-            groups = self.state.groups(lengths_list, None if references is None else references[-1], hw)
+            groups = self.state.groups(self.state.numbers(lengths), None if references is None else self.state.numbers(references[-1]),
+                                       hw, *calls)
 
             def tables_of(group):
                 return self.state.tables(group, height, width, hidden.device, hidden.dtype)
@@ -2973,7 +3016,7 @@ class FinalLayer(nn.Module):
     def forward(self, inputs):
         hidden, mod, head, lengths, sizes, *extra = inputs
         extra, references = _split_references(extra, 3)
-        height, width = sizes.tolist()
+        height, width, *_ = sizes.tolist() if self.state is None else self.state.numbers(sizes)
         shift, scale = head.unsqueeze(2).unbind(1)
         x = modulated_rms_norm(hidden[:, :height * width], self.final_norm_video, scale, shift)
         x = self.final_linear_video(x)

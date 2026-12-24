@@ -730,11 +730,13 @@ def padded_mxfp8_calls():
     def dense(q, k, v):
         return attention_util.fp8_dense(*(t.transpose(1, 2) for t in (q, k, v)), None, False, no_fallback).transpose(1, 2)
 
+    close = torch.arange(200)[None] < torch.tensor([200, 90, 140])[:, None]
+
     def packed(q, k, v):
-        return attention_util.flash_unpadded(*(t.transpose(1, 2) for t in (q, k, v)), prefix,
+        return attention_util.flash_unpadded(*(t.transpose(1, 2) for t in (q, k, v)), close,
                                              fallback=no_fallback).transpose(1, 2)
     yield 'dense', dense, random(3, 4, 100, 32), random(3, 4, 200, 32), random(3, 4, 200, 32), None
-    yield 'packed', packed, random(3, 4, 200, 32), random(3, 4, 200, 32), random(3, 4, 200, 32), prefix[:, None, None]
+    yield 'packed', packed, random(3, 4, 200, 32), random(3, 4, 200, 32), random(3, 4, 200, 32), close[:, None, None]
 
 
 def no_fallback():
@@ -809,6 +811,8 @@ def test_padded_mxfp8_attention_that_fails_its_first_check_runs_without_fp8(te, 
     out = capsys.readouterr().out
     assert out.count('WARNING: padded MXFP8 attention') == 1
     assert ('no such kernel' if broken == 'raises' else '% off') in out
+    (detail,) = fp8_training._attention.padding_errors.values()
+    assert broken != 'raises' or 'no such kernel' in str(detail)
     assert torch.equal(torch.get_rng_state(), state), "the check leaves the run's random numbers alone"
 
 
@@ -2686,3 +2690,67 @@ def test_train_py_and_moss_image_hand_their_teacher_to_fp8_training():
     assert 'with fp8_training.teacher_run(), (self.adapter_off()' in moss
     teacher = open('utils/model_teacher.py').read()
     assert 'fp8_training.disabled()' not in teacher and teacher.count('fp8_training.teacher_run()') == 2
+
+
+@pytest.mark.parametrize('checkpoint', ['reentrant', 'non_reentrant'])
+def test_padded_mxfp8_attention_checks_itself_inside_a_checkpointed_block(te, checkpoint):
+    """The self-check runs in the first forward, inside the checkpoint, and not in the recomputation: what it saves for its
+    own backward must not count as saved by the block."""
+    def gradients(kind):
+        fp8_training.reset(te)
+        net = mxfp8_attention_net()
+        setup_attention(net, attention_recipe='mxfp8')
+        train_step(net, inputs(2, 100, 64), kind)
+        assert set(fp8_training.counts()[1]) == {'fp8'}
+        assert list(fp8_training._attention.padding_problems.values()) == [None]
+        attention_util.uninstall()
+        return {name: p.grad.clone() for name, p in net.named_parameters()}
+    plain, got = gradients(None), gradients(checkpoint)
+    for name, grad in plain.items():
+        torch.testing.assert_close(got[name], grad, msg=lambda m, n=name: f'{n}: {m}')
+
+
+def packed_mxfp8_call(te, lengths, dim=32):
+    """flash-attn style: one packed call of these lengths (0 for a segment without tokens)."""
+    fp8_training.reset(te)
+    setup_attention(mxfp8_attention_net(blocks=1), attention_recipe='mxfp8')
+    offsets = torch.tensor([0, *lengths]).cumsum(0, dtype=torch.int32)
+    q = torch.randn(sum(lengths), 2, dim, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(0))
+    plain = []
+
+    def fallback():
+        plain.append(1)
+        return q
+    with fp8_training.step_scope(training=True), in_block():
+        out = attention_util.fp8_varlen(q, q, q, offsets, offsets, max(lengths), max(lengths), None, False, fallback)
+    want = torch.cat([REAL_SDPA(*(q[a:b].transpose(0, 1)[None].float(),) * 3)[0].transpose(0, 1)
+                      for a, b in zip(offsets.tolist(), offsets.tolist()[1:]) if b > a])
+    attention_util.uninstall()
+    return out, want, bool(plain)
+
+
+@pytest.mark.parametrize('lengths, fp8', [([200, 0, 190, 0], True), ([256, 128], True), ([128, 64, 64], True), ([200, 100, 99], False),
+                                          ([500, 12, 480, 20], False)])
+def test_packed_mxfp8_calls_leave_out_empty_segments_and_what_padding_would_blow_up(te, lengths, fp8):
+    """HunyuanVideo packs a sample's padding as a segment of its own, empty for the longest caption. MXFP8 attention runs
+    packed calls padded, up to MXFP8_PACKED_LIMIT times their tokens."""
+    out, want, plain = packed_mxfp8_call(te, lengths)
+    assert plain == (not fp8)
+    if not fp8:
+        assert fp8_training.counts()[1] == {fp8_training.MXFP8_PACKED_REASON: 1}
+        return
+    assert (out.float() - want).norm() / want.norm() < 0.2
+    assert fp8_training.counts()[1] == {'fp8': 1}
+    hidden = te.attention_calls[-1]['mask'][0]
+    assert hidden.shape[0] == sum(n > 0 for n in lengths) and not hidden.all(-1).any(), 'no row that is all padding'
+
+
+@pytest.mark.parametrize('capability, head, te_cudnn, torch_cudnn, ok', [
+    ((10, 0), 128, 92300, 91900, True), ((10, 0), 128, 92200, 92300, False), ((10, 3), 64, None, 92300, True),
+    ((10, 0), 128, None, None, False), ((10, 0), 256, 92300, 92300, False), ((9, 0), 128, 92300, 92300, False)])
+def test_where_transformer_engine_trains_on_packed_calls(monkeypatch, capability, head, te_cudnn, torch_cudnn, ok):
+    backend = fp8_training.TransformerEngineBackend.__new__(fp8_training.TransformerEngineBackend)
+    monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda *args: capability)
+    monkeypatch.setattr(torch.backends.cudnn, 'version', lambda: torch_cudnn)
+    monkeypatch.setattr(fp8_training.TransformerEngineBackend, 'te_cudnn', staticmethod(lambda: te_cudnn))
+    assert backend.thd_ok(torch.zeros(4, 2, head)) == ok

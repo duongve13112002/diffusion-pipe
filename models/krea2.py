@@ -17,6 +17,7 @@ from comfy.ldm.flux.layers import timestep_embedding
 
 class Krea2Pipeline(ComfyPipeline):
     name = 'krea2'
+    padded_captions = (((2, 3), 1),)
     turbo_head = ('last.linear', None)
     preview_defaults = {'shift': 3.16}
     official_max_text_tokens = 546

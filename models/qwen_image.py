@@ -509,6 +509,16 @@ class QwenImagePipeline(BasePipeline):
             (target, mask),
         )
 
+    def trim_micro_batch(self, features):
+        x_t, prompt_embeds, attention_mask, t, img_shapes, txt_seq_lens, *extra = features
+        length = prompt_embeds.shape[1]
+        rows = int(attention_mask[..., :length].sum(-1).max())
+        if rows < length:
+            prompt_embeds = prompt_embeds[:, :rows].contiguous()
+            attention_mask = torch.cat([attention_mask[..., :rows], attention_mask[..., length:]], dim=-1)
+            txt_seq_lens = torch.full_like(txt_seq_lens, rows)
+        return (x_t, prompt_embeds, attention_mask, t, img_shapes, txt_seq_lens, *extra)
+
     def to_layers(self):
         transformer = self.transformer
         layers = [InitialLayer(transformer)]

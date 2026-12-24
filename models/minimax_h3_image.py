@@ -120,6 +120,7 @@ def load_vision_image(path):
 
 class MiniMaxH3ImagePipeline(MinimaxH3Pipeline):
     name = 'minimax_h3_image'
+    padded_captions = (((2, 3, 4), 1),)
     # Its output layer is a bank, one for each step.
     turbo_head = None
     # 6 with the PDD bank, one per step of its grid.

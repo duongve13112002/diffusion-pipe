@@ -275,8 +275,9 @@ dtype = 'bfloat16'
 #sdpa_prefer_cudnn = true
 # Any model: a batch whose captions (or reference images) have several lengths runs in one attention call without a mask, on
 # PyTorch's flash kernel or on what attention names. true is the default; 'split' makes one call per length inside the
-# attention; false gives PyTorch the masks, and MOSS-Image one call of a block per length. Ignored with compile = true and for
-# Cosmos. No cache depends on it. See README "Batches of several caption lengths"; tools/check_packed_attention.py times it.
+# attention; false gives PyTorch the masks, and MOSS-Image one call of a block per length (FlashAttention-3 / -4 and fp8
+# attention pack with any value). true runs the flash kernel for such batches also with sdpa_prefer_cudnn. Ignored with
+# compile = true and for Cosmos, Iris and Beers. No cache depends on it. See README "Batches of several caption lengths"; tools/check_packed_attention.py times it.
 #packed_attention = true
 # Hunyuan Video supports fp8 for the transformer when training LoRA.
 transformer_dtype = 'float8'
@@ -349,7 +350,7 @@ timestep_sample_method = 'logit_normal'
 #attention = true
 # 'delayed' (default): scales from a history of the largest values, after a bf16 calibration step. 'mxfp8': TE's
 # MXFP8 attention, B200 / GB200 / B300 with cuDNN 9.21+; head sizes in multiples of 32. Sequences are
-# padded to multiples of 128; the first padded call is checked against bf16 attention.
+# padded to multiples of 128; a small padded call is first checked against bf16 attention.
 #attention_recipe = 'delayed'
 
 [adapter]

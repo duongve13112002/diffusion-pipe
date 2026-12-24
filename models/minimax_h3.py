@@ -229,6 +229,7 @@ class PreprocessMediaFileMinimax(PreprocessMediaFile):
 
 class MinimaxH3Pipeline(ComfyPipeline):
     name = 'minimax_h3'
+    padded_captions = (((4, 5), 1),)
     turbo_head = ('final_layer.video_out', None)
     preview_defaults = {'shift': 12.0}
 

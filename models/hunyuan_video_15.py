@@ -47,6 +47,7 @@ def official_glyph_texts(prompt):
 
 class HunyuanVideo15Pipeline(ComfyPipeline):
     name = 'hunyuan_video_1.5'
+    padded_captions = (((2, 3), 1), ((4, 5), 0))
     turbo_head = ('final_layer.linear', 'final_layer.adaLN_modulation.1')
     turbo_head_pixels = 1
     preview_defaults = {'cfg': 6.0, 'shift': 7.0}
@@ -201,7 +202,7 @@ class HunyuanVideo15Pipeline(ComfyPipeline):
         text_embeds, attention_mask = pad_text_rows(text_embeds, attention_mask)
         assert text_embeds.shape[:2] == attention_mask.shape[:2]
 
-        byt5_embeds, byt5_attention_mask = pad_text_rows(byt5_embeds, byt5_attention_mask)
+        byt5_embeds, byt5_attention_mask = pad_text_rows(byt5_embeds, byt5_attention_mask, least=0)
         assert byt5_embeds.shape[:2] == byt5_attention_mask.shape[:2]
 
         bs, c, f, h, w = latents.shape

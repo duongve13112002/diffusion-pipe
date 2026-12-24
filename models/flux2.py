@@ -28,6 +28,7 @@ def flux2_scheduler_shift(steps, width, height):
 
 class Flux2Pipeline(ComfyPipeline):
     name = 'flux2'
+    padded_captions = (((2, 4), 1),)
     turbo_head = ('final_layer.linear', 'final_layer.adaLN_modulation.1')
     turbo_head_unfold = 2
     preview_guidance_key = 'preview_guidance'

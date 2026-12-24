@@ -177,3 +177,40 @@ def test_replay_reports_a_gradient_that_arrives_non_finite():
     with pytest.raises(NonFiniteError) as error:
         (out[0].sum() * float('nan')).backward()
     assert 'the gradient arriving at its outputs [0] is already non-finite' in str(error.value)
+
+
+class SharedVector(nn.Module):
+    """A second output of one row for the whole batch, whose gradient has nothing to slice."""
+
+    def __init__(self):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(4))
+
+    def forward(self, inputs):
+        x, label = inputs
+        return x * self.weight[:x.shape[1]], self.weight[None].repeat(2, 1), label
+
+
+@pytest.mark.parametrize('bad', [False, True])
+def test_replay_of_a_sample_takes_shared_outputs_whole(bad):
+    pipeline, check, _ = setup(SharedVector())
+    x, vector, _ = run(pipeline, (torch.ones(2, 3), torch.zeros(1)))
+    check.output_grads = {0: {0: torch.ones(2, 3), 1: torch.ones(2, 4)}}
+    if bad:
+        check.output_grads[0][1][1, 3] = float('nan')
+    found = check._replay(0, sample=0)
+    assert ('weight' in found) == bad
+
+
+def test_replays_that_cannot_run_are_not_counted_as_non_finite():
+    pipeline, check, _ = setup(Scale())
+    run(pipeline, (torch.ones(2, 3), torch.zeros(1)))
+    check.output_grads = {0: {0: torch.ones(2, 3)}}
+
+    def no_sample_alone(index, kernel=None, sample=None, slice_integers=False):
+        if sample is not None:
+            raise RuntimeError('needs the whole batch')
+        return []
+    check._replay = no_sample_alone
+    report = '\n'.join(check._replay_report(0))
+    assert '0 of 2 non-finite, 2 could not run' in report and 'needs the whole batch' in report

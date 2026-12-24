@@ -5838,8 +5838,14 @@ class PipelineDataLoader:
             teacher_targets = self._teacher_targets(features, label, target_list) if self.teacher is not None else ()
             label = (*broadcasted_targets, mask, *teacher_targets)
             self.num_batches_pulled += 1
-            for micro_batch in split_batch((features, label), self.gradient_accumulation_steps):
-                yield micro_batch
+            yield from self._micro_batches(features, label)
+
+    def _micro_batches(self, features, label):
+        micro_batches = split_batch((features, label), self.gradient_accumulation_steps)
+        trim = getattr(self.model, 'trim_micro_batch', None)
+        if trim is None or len(micro_batches) == 1:
+            return micro_batches
+        return [(trim(micro_features), micro_label) for micro_features, micro_label in micro_batches]
 
     def _broadcast_target(self, target):
         model_engine = self.model_engine
@@ -5878,7 +5884,7 @@ class PipelineDataLoader:
                 teacher_targets = [self._broadcast_target(t) for t in teacher_targets]
             return teacher_targets
         columns = None
-        for micro_features, _ in split_batch((features, label), self.gradient_accumulation_steps):
+        for micro_features, _ in self._micro_batches(features, label):
             outputs = self.teacher.run(micro_features)
             if len(outputs) != len(target_list):
                 raise RuntimeError(f'[teacher]: the teacher gives {len(outputs)} output tensors and the label has '

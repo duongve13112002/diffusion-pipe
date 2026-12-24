@@ -35,7 +35,7 @@ from models import beers_data as bd
 from models import beers_modeling as bm
 from models import beers_sampling
 from models import beers_sequence as bs
-from models.base import BasePipeline, PreprocessMediaFile, convert_to_rgb
+from models.base import BasePipeline, PreprocessMediaFile, convert_to_rgb, last_real
 from models.minimax_h3_image import control_key
 from utils.adapter_merge import parse_merge_adapters
 from utils.common import is_main_process, iterate_safetensors, warn_ignored
@@ -610,6 +610,15 @@ class BeersPipeline(BasePipeline):
         weight.requires_grad_('adapter' not in self.config)
         self.untied_head = weight
         return weight
+
+    def trim_micro_batch(self, features):
+        ids, position, mask, pixels, grid, times, ce, *generated = features
+        # A padding row attends to itself alone.
+        rows = max(last_real(mask[:, 0].sum(-1) > 1), 1)
+        if rows < ids.shape[1]:
+            ids, position, mask = (t.contiguous() for t in (ids[:, :rows], position[..., :rows], mask[..., :rows, :rows]))
+            ce = ce[:, :rows].contiguous()
+        return (ids, position, mask, pixels, grid, times, ce, *generated)
 
     def to_layers(self):
         from models import beers_layers

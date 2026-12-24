@@ -335,3 +335,49 @@ def test_the_gpu_check_runs(clean, tmp_path, monkeypatch, capsys):
     assert end.value.code == 0 and 'everything passed' in capsys.readouterr().out
     text = next(tmp_path.glob('*.txt')).read_text()
     assert text.count('[PASS]') == len(check.padded_calls()) and 'one SDPA call per length: ' in text
+
+
+def test_an_empty_batch_goes_through(packed):
+    q = torch.randn(0, 4, 16, 32, dtype=torch.bfloat16)
+    mask = torch.ones(0, 1, 1, 16, dtype=torch.bool)
+    assert F.scaled_dot_product_attention(q, q, q, attn_mask=mask).shape == q.shape
+
+
+def test_the_rank_that_falls_back_says_so(clean, monkeypatch, capsys):
+    monkeypatch.setattr(attention, '_packed', 'varlen')
+    monkeypatch.setattr(attention, '_find_varlen', lambda: (None, 'no such operator'))
+    monkeypatch.setattr(attention, '_is_main', lambda: False)
+    monkeypatch.setattr(torch.distributed, 'is_initialized', lambda: True)
+    monkeypatch.setattr(torch.distributed, 'get_rank', lambda: 5)
+    attention.install()
+    assert attention._packed == 'split'
+    out = capsys.readouterr().out
+    assert 'on rank 5 (' in out and 'no such operator' in out
+
+
+@pytest.mark.parametrize('model', ['iris', 'beers', 'cosmos'])
+def test_a_model_without_key_padding_ignores_the_key_with_a_warning(clean, capsys, model):
+    attention._configure_packed({'model': {'type': model}})
+    assert attention._packed is None and not capsys.readouterr().out
+    attention._configure_packed({'model': {'type': model, 'packed_attention': 'split'}})
+    assert attention._packed is None and 'packed_attention is ignored' in capsys.readouterr().out
+
+
+def test_a_value_is_kept_for_detached_copies_and_not_after_a_write():
+    cache, built = common.TensorCache(), []
+
+    def value(tensor, key='k'):
+        return cache.get(tensor, key, lambda: built.append(key) or tensor.sum().item())
+    mask = torch.ones(3, 4)
+    assert value(mask) == value(mask.detach()) == value(mask.view(3, 4)) == 12 and len(built) == 1
+    assert value(mask[:2]) == 8 and value(mask.view(4, 3)) == 12 and len(built) == 3
+    value(mask, 'other')
+    assert built[-1] == 'other'
+    mask.zero_()
+    assert value(mask) == 0 and value(mask.detach()) == 0
+    count = len(built)
+    for _ in range(20):  # the allocator hands the same memory to the next mask
+        fresh = torch.rand(3, 4)
+        assert value(fresh) == fresh.sum().item()
+        del fresh
+    assert len(built) == count + 20

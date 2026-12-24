@@ -116,6 +116,7 @@ def edit_prompt(caption):
 
 class PH3ImagePipeline(MinimaxH3Pipeline):
     name = 'p_h3_image'
+    padded_captions = (((4, 5, 6), 1),)
     preview_defaults = {'steps': 8, 'cfg': 1.0}
     preview_unused = ('guidance', 'steps', 'shift')
     is_video_vae = False

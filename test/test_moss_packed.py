@@ -14,6 +14,7 @@ from test.test_moss_reference import (BATCHES, CHECKPOINTS, SIZES, comfy_forward
                                       reference_gradients, run_checkpointed, trainable_pipeline, with_references)
 from test.test_packed_attention import fake_varlen_attn
 from utils import attention
+from utils.stream_loss import StreamLayout, parse_stream_loss
 
 ALL = {**BATCHES, 'text only': ([5, 9, 3], None), 'text only, one length': ([6, 6], None)}
 
@@ -152,15 +153,13 @@ def test_the_rows_between_layers_are_zero_where_padded(packed):
     ([5, 200], None, [[0], [1]]),
 ])
 def test_how_a_batch_is_grouped(lengths, sizes, expected):
-    tensor = None if sizes is None else torch.tensor(sizes)
-    groups = mi._groups(lengths, tensor, 15, packed=True)
+    groups = mi._groups(lengths, sizes, 15, packed=True)
     assert [g.indices for g in groups] == expected
     for g in groups:
         assert g.lengths == [lengths[i] for i in g.indices]
         assert g.shapes == [() if sizes is None else tuple(sizes[i]) for i in g.indices]
-    # [zero] stage = 3: one call on every rank, whatever the padding
-    assert [g.indices for g in mi._groups(lengths, tensor, 15, separate=True, packed=True)] == [list(range(len(lengths)))]
-    assert [g.indices for g in mi._groups(lengths, tensor, 15, separate=True)] == [[i] for i in range(len(lengths))]
+    # [zero] stage = 3 without packing: a call for each sample on every rank
+    assert [g.indices for g in mi._groups(lengths, sizes, 15, separate=True)] == [[i] for i in range(len(lengths))]
 
 
 def test_padding_stays_within_the_limit():
@@ -173,6 +172,88 @@ def test_padding_stays_within_the_limit():
         for g in groups:
             real = sum(256 + n + mi._tokens(s) for n, s in zip(g.lengths, g.shapes))
             assert len(g.indices) * (256 + g.length + g.reference_length) <= real * (1 + mi.MAX_PADDING) + 1e-6
+
+
+def padding_of(groups, image_tokens):
+    rows = [len(g.indices) * (image_tokens + g.length) + sum(map(bool, g.shapes)) * g.reference_length for g in groups]
+    return sum(rows) - sum(image_tokens + n + mi._tokens(s) for g in groups for n, s in zip(g.lengths, g.shapes))
+
+
+def test_an_agreed_number_of_groups():
+    """[zero] stage = 3: every rank makes the same number of block calls, each with references where the batch has some."""
+    generator = torch.Generator().manual_seed(0)
+    for trial in range(60):
+        lengths = torch.randint(1, 300, (6,), generator=generator).tolist()
+        sizes = None if trial % 3 == 0 else torch.randint(1, 30, (6, 2, 2), generator=generator)
+        if trial % 3 == 2:
+            sizes[torch.randperm(6, generator=generator)[:trial % 5 + 1]] = 0
+        sizes = None if sizes is None else sizes.tolist()
+        possible = 6 if sizes is None else sum(any(h * w for h, w in s) for s in sizes)
+        padding = []
+        for calls in range(1, possible + 1):
+            groups = mi._groups(lengths, sizes, 256, separate=True, packed=True, calls=calls)
+            assert len(groups) == calls and sorted(i for g in groups for i in g.indices) == list(range(6))
+            assert all(g.lengths == [lengths[i] for i in g.indices] for g in groups)
+            assert sizes is None or all(any(g.shapes) for g in groups)
+            padding.append(padding_of(groups, 256))
+        assert padding == sorted(padding, reverse=True)
+        if possible == 6:
+            assert padding[-1] == 0
+
+
+def test_neighbours_that_add_the_least_padding_share_a_call():
+    groups = mi._groups([100, 10, 104, 200, 12], None, 256, packed=True, calls=3)
+    assert [g.indices for g in groups] == [[0, 2], [1, 4], [3]]
+
+
+@pytest.mark.parametrize('theirs, calls', [((1, 3), 2), ((3, 3), 3), ((3, 2), 2), ((1, 1), 2)])
+def test_the_ranks_agree_on_the_most_calls_any_needs(monkeypatch, theirs, calls):
+    """theirs: the calls another rank needs and the most it can make. This one needs 2 of 3."""
+    state = mi.LayerState(None, torch.float32, same_calls=True)
+    batch = [10, 10, 1000], None, 16, 'cpu'
+    monkeypatch.setattr(attention, 'packed_active', lambda: True)
+    assert state.agreed_calls(*batch) == 2
+
+    def all_reduce(both, op):
+        assert op == torch.distributed.ReduceOp.MAX and both.tolist() == [2, -3]
+        both.copy_(torch.maximum(both, torch.tensor([theirs[0], -theirs[1]])))
+    monkeypatch.setattr(torch.distributed, 'is_initialized', lambda: True)
+    monkeypatch.setattr(torch.distributed, 'all_reduce', all_reduce)
+    assert state.agreed_calls(*batch) == min(calls, theirs[1])
+    monkeypatch.setattr(attention, 'packed_active', lambda: False)
+    assert state.agreed_calls(*batch) is None, 'a call per sample needs no agreement'
+    assert mi.LayerState(None, torch.float32).agreed_calls(*batch) is None
+
+
+@pytest.mark.parametrize('kind', CHECKPOINTS)
+@pytest.mark.parametrize('calls', [1, 2])
+def test_the_blocks_and_their_recomputation_make_the_agreed_calls(packed, monkeypatch, kind, calls):
+    reference = tiny_reference()
+    pipe = trainable_pipeline(reference)
+    pipe.layer_state.same_calls = True
+    agreed = []
+    monkeypatch.setattr(pipe.layer_state, 'agreed_calls', lambda *a: agreed.append(1) or calls)
+    inputs, weight, references = many_inputs([5, 8]), loss_weight(), latents_of(SIZES)
+    expected = reference_gradients(reference, inputs, references, weight)
+    seen = count_calls(pipe)
+    out = run_checkpointed(pipe, with_references(inputs, references), kind)
+    # Two calls for each group: its references, then the picture and the text.
+    forward = 2 * calls * len(pipe.diffusion_model.layers)
+    assert len(seen) == forward
+    (out * weight).sum().backward()
+    assert (len(seen) > forward) == (kind != 'none') and {n for n, *_ in seen} == {2 // calls}
+    for name, p in pipe.diffusion_model.named_parameters():
+        if name in expected:
+            torch.testing.assert_close(p.grad, expected[name], rtol=1e-3, atol=1e-5, msg=lambda m, n=name: f'{n}: {m}')
+
+
+def test_lengths_and_sizes_are_read_once_per_batch(packed):
+    pipe = loaded_pipeline(tiny_reference())
+    read, get = [], pipe.layer_state._numbers.get
+    pipe.layer_state._numbers.get = lambda tensor, key, build: get(tensor, key, lambda: read.append(tensor.shape) or build())
+    with torch.no_grad():
+        pipe.pipeline_model(with_references(many_inputs([5, 8]), latents_of(SIZES)))
+    assert len(read) == 3, 'the text lengths, the sizes of the pictures and of the references, not once per block'
 
 
 @pytest.mark.parametrize('prompts, others', [([5, 8, 5], [4, 4, 4]), ([4, 4, 4], [5, 8, 5]), ([5, 60, 5], [8, 5, 5]),
@@ -238,22 +319,31 @@ def test_the_packed_kernel_gets_every_padded_call(monkeypatch, dtype):
         attention.reset_counts()
 
 
-@pytest.mark.parametrize('layer', [0, 1, 3])
-def test_nan_check_replays_a_layer_per_sample(packed, layer):
-    """The replay slices what is per sample (the text mask, the lengths) and not the picture's size, of two entries as a
-    batch of two samples."""
+@pytest.mark.parametrize('stream', [False, True], ids=['plain', 'stream_loss'])
+@pytest.mark.parametrize('refs', [False, True], ids=['text only', 'references'])
+def test_nan_check_replays_every_layer_per_sample(packed, stream, refs):
+    """The gradients the replay takes back are those the run gave: of a layer's shared outputs (the picture's size, the
+    references' modulation, stream_loss's vector) whole, of the others the sample's."""
     from utils.nan_check import NanCheck
     pipe = trainable_pipeline(tiny_reference())
+    if stream:
+        pipe.layer_state.stream = StreamLayout(parse_stream_loss({'stream_loss': {'rms': {'weight': 0.1}}}),
+                                               len(pipe.diffusion_model.layers))
     layers = pipe.to_layers()
+    x = many_inputs([5, 8])
+    x = with_references(x, latents_of(SIZES)) if refs else x
+    inputs, outputs = {}, {}
+    for i, layer in enumerate(layers):
+        inputs[i] = tuple(t.detach() for t in x)
+        x = layer(x)
+        outputs[i] = x if isinstance(x, tuple) else (x,)
+        for t in outputs[i]:
+            if t.requires_grad:
+                t.retain_grad()
+    sum(t.square().sum() for t in outputs[i]).backward()
     check = NanCheck.__new__(NanCheck)
-    inputs = with_references(many_inputs([5, 8]), latents_of(SIZES))
-    for i in range(layer):
-        inputs = layers[i](inputs)
-    inputs = tuple(t.detach() for t in inputs)
-    out = layers[layer](inputs)
-    out = out if isinstance(out, (tuple, list)) else (out,)
-    check.layers, check.replaying = layers, False
-    check.layer_inputs = {layer: inputs}
-    check.output_grads = {layer: {0: torch.ones_like(out[0])}}
-    for sample in (None, 0, 1):
-        assert check._replay(layer, sample=sample) == []
+    check.layers, check.replaying, check.layer_inputs = layers, False, inputs
+    check.output_grads = {i: {j: t.grad for j, t in enumerate(out) if t.grad is not None} for i, out in outputs.items()}
+    for i in range(len(layers)):
+        for sample in (None, 0, 1):
+            assert check._replay(i, sample=sample) == [], (i, sample)

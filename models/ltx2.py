@@ -188,6 +188,7 @@ BasicAVTransformerBlock.forward = forward
 
 class LTX2Pipeline(ComfyPipeline):
     name = 'ltx2'
+    padded_captions = (((3, 4), 1),)
     turbo_head = ('proj_out', None)
     turbo_head_pixels = 1
     preview_defaults = {'cfg': 3.0, 'shift': 10.7}

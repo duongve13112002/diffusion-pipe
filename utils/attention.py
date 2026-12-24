@@ -15,7 +15,7 @@ DSL): Hopper and Blackwell, compiling its kernels the first time each configurat
 
 Models that call flash-attn directly (Wan, HiDream, HunyuanVideo, HunyuanImage, OmniGen2, Lumina 2) use
 flash_dense / flash_varlen / flash_unpadded below when flash_enabled(); Iris maps the key onto its
-own attn_backend. 'sdpa' (the default) changes nothing for SDPA models.
+own attn_backend. With 'sdpa' (the default) FlashAttention runs nowhere.
 
 With `[fp8_training] attention = true` (utils/fp8_training.py) the replacement is installed for
 every `attention` value and first offers each call to Transformer Engine's fp8 attention; calls it
@@ -30,7 +30,8 @@ themselves: FlashAttention-3 / -4 take them packed; where PyTorch SDPA runs, PyT
 kernel does ('varlen', PACKED_VARLEN), or, where that cannot run, one SDPA call without a mask per
 key count ('split': the samples of a batch grouped by length inside the attention call, the rest of
 the block still running the whole batch). The output is the masked call's, padded query rows
-included. Any other mask (causal, segments, biases) goes to SDPA as it is.
+included. Any other mask (causal, segments, biases) goes to SDPA as it is. The key's value is about the
+calls PyTorch SDPA runs: FlashAttention-3 / -4 and fp8 attention take padded calls packed with any.
 
 settle_sdpa_priority fixes PyTorch's SDPA kernel order before the model runs, for every
 `attention` value: PyTorch (2.9 on) changes that order the first time SDPA picks a kernel, and
@@ -43,14 +44,13 @@ backward. See docs/note/sdpa-priority-checkpoint-mismatch.md.
 import collections
 import contextlib
 import sys
-import weakref
 
 import torch
 import torch.nn.functional as F
 from torch.nn.attention import SDPBackend
 
 from utils import fp8_training
-from utils.common import warn_ignored
+from utils.common import TensorCache, on_this_rank, warn_ignored
 
 CHOICES = ('sdpa', 'flash3', 'flash4')
 LABELS = {'flash3': 'FlashAttention-3', 'flash4': 'FlashAttention-4'}
@@ -69,9 +69,10 @@ _module = None
 _original_sdpa = None
 _counts = collections.Counter()
 _reported_reasons = set()
-_mask_cache = {}
+_mask_cache = TensorCache()
 # Inside bypass(): the replacement hands every call to PyTorch SDPA, uncounted.
 _bypass = 0
+_bypass_packed = False
 # False in runs that never run the model (--cache_only, --cache_status, --metadata_only): nothing
 # then checks that a FlashAttention kernel can run here.
 _model_runs = True
@@ -131,9 +132,9 @@ def packed_attention_ignored(config):
     """Why packed_attention does nothing in this run, or None."""
     if config.get('compile', False):
         return 'compile = true traces through the attention calls, which then keep their masks'
-    if config['model']['type'] == 'cosmos':
-        return 'Cosmos runs its attention through Transformer Engine, without a mask'
-    return None
+    return {'cosmos': 'Cosmos runs its attention through Transformer Engine, without a mask',
+            'iris': "Iris's masks are not key padding",
+            'beers': "Beers's masks are causal, with the pads of an image seeing each other"}.get(config['model']['type'])
 
 
 def _backend_names(order):
@@ -387,8 +388,8 @@ def install():
         _varlen_attn, reason = _find_varlen()
         if _varlen_attn is None:
             _packed = 'split'
-            if _is_main():
-                print(f'[attention] packed_attention: {PACKED_SPLIT} is used: {reason}')
+            # On whichever rank it happens: that one is then slower than the others, which wait for it.
+            print(f'[attention] packed_attention: {PACKED_SPLIT} is used{on_this_rank()}: {reason}')
     _original_sdpa = F.scaled_dot_product_attention
     F.scaled_dot_product_attention = scaled_dot_product_attention
     if _is_main():
@@ -427,15 +428,17 @@ def uninstall():
 
 
 @contextlib.contextmanager
-def bypass():
+def bypass(packed=False):
     """PyTorch SDPA for every call made inside, as if nothing were replaced (for --nan_check's
-    replays with each SDPA kernel). The models' direct FlashAttention calls are not affected."""
-    global _bypass
-    _bypass += 1
+    replays with each SDPA kernel). The models' direct FlashAttention calls are not affected.
+    packed: with packed_attention in effect, still without the masks that only hide padding."""
+    global _bypass, _bypass_packed
+    before = _bypass_packed
+    _bypass, _bypass_packed = _bypass + 1, packed
     try:
         yield
     finally:
-        _bypass -= 1
+        _bypass, _bypass_packed = _bypass - 1, before
 
 
 def counts():
@@ -613,30 +616,29 @@ def fp8_varlen(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, 
                                causal, fallback, post=post, observe=observe)
 
 
+def _unpadded(keep):
+    """(rows of the real tokens in the flattened batch, None for all of them; the offsets of the samples; the longest one).
+    Without the samples that are all padding: some FlashAttention-3 kernels hang on a query of no tokens."""
+    lengths = keep.sum(1).tolist()
+    cu = torch.tensor([0, *(n for n in lengths if n)], device=keep.device).cumsum(0, dtype=torch.int32)
+    index = None if min(lengths, default=0) == keep.shape[1] else keep.flatten().nonzero().flatten()
+    return index, cu, max(lengths, default=0)
+
+
 def flash_unpadded(q, k, v, keep, softmax_scale=None, causal=False, deterministic=None, fallback=None):
     """Self-attention on (B, S, H, D) where `keep` (B, S) marks the real tokens of both queries and
     keys, as flash-attn 2's unpad_input / pad_input do it: padded output rows are zero. With fp8
     attention on, fallback() (or FlashAttention when it is enabled) runs the calls fp8 does not take."""
     b, s = keep.shape
-    keep = keep.bool()
-    # Remembered for the mask, so that the layers that share it wait for the GPU once.
-    info = _mask_info(keep.view(b, 1, 1, s), b, 1, s, s)
-    if isinstance(info, str) or info.dense:
-        index = keep.flatten().nonzero().flatten()
-        # Without the samples that are all padding: some FlashAttention-3 kernels hang on a query of no tokens.
-        lengths = [n for n in (keep.sum(1).tolist() if isinstance(info, str) else [s] * b) if n]
-        cu = torch.tensor([0, *lengths], device=keep.device).cumsum(0, dtype=torch.int32)
-        longest = max(lengths, default=0)
-        if not lengths:
-            return v * 0
-    else:
-        index, cu, longest = info.batch * s + info.key, info.cu_seqlens_k, info.max_seqlen_k
-    packed = q.flatten(0, 1)[index], k.flatten(0, 1)[index], v.flatten(0, 1)[index]
+    index, cu, longest = _remembered(keep, 'unpadded', lambda: _unpadded(keep.bool()))
+    if not longest:
+        return v * 0
+    packed = [t.flatten(0, 1) if index is None else t.flatten(0, 1)[index] for t in (q, k, v)]
 
     def unpack(out):
-        full = out.new_zeros((b * s, *out.shape[1:]))
-        full = full.index_copy(0, index, out)
-        return full.view(b, s, *out.shape[1:])
+        if index is not None:
+            out = out.new_zeros((b * s, *out.shape[1:])).index_copy(0, index, out)
+        return out.view(b, s, *out.shape[1:])
 
     def flash():
         return unpack(flash_varlen(*packed, cu, cu, longest, longest, softmax_scale=softmax_scale, causal=causal,
@@ -697,36 +699,18 @@ def _analyse_mask(mask, b, h, lq, lk):
     return _KeyPadding(index // lk, index % lk, cu, max(counts), tuple(counts), bool(prefix))
 
 
+def _remembered(mask, key, build):
+    """build(), kept for the life of the mask, so that the layers of a forward that share it (and their recomputation in
+    backward) wait for the GPU once."""
+    if mask.is_inference() or torch.is_inference_mode_enabled():
+        # Inference tensors keep no version counter, and what is built in inference mode cannot be saved for backward.
+        return build()
+    return _mask_cache.get(mask, key, build)
+
+
 def _mask_info(mask, b, h, lq, lk):
-    """_analyse_mask, remembered for the life of the mask so each layer of a forward (and its
-    recomputation in backward) checks a shared mask once."""
-    root = mask._base if mask._base is not None else mask
-    if torch.is_inference_mode_enabled():
-        # What it computes would be inference tensors, which a later forward with autograd cannot
-        # save for backward.
-        return _analyse_mask(mask, b, h, lq, lk)
-    try:
-        version = root._version
-    except RuntimeError:
-        # Inference tensors keep no version counter, so nothing safe to key a cache entry on.
-        return _analyse_mask(mask, b, h, lq, lk)
-    # Only writes autograd sees bump _version; the storage address also catches `mask.data = other`.
-    # Writes behind autograd's back into the same storage (mask.data[...] = ..., a collective into a
-    # persistent buffer) are not seen: build masks per forward, as the models here do.
-    key = (id(root), mask.untyped_storage().data_ptr(), mask.storage_offset(), tuple(mask.shape), mask.stride(),
-           mask.dtype, b, h, lq, lk)
-    entry = _mask_cache.get(key)
-    if entry is not None and entry[0]() is root and entry[1] == version:
-        return entry[2]
-    info = _analyse_mask(mask, b, h, lq, lk)
-    root_id = id(root)
-
-    def forget(_, root_id=root_id):
-        for k in [k for k in _mask_cache if k[0] == root_id]:
-            _mask_cache.pop(k, None)
-
-    _mask_cache[key] = (weakref.ref(root, forget), version, info)
-    return info
+    """_analyse_mask, once per mask."""
+    return _remembered(mask, (b, h, lq, lk), lambda: _analyse_mask(mask, b, h, lq, lk))
 
 
 def _note(reason, q):
@@ -760,7 +744,7 @@ def _flash_reason(q, k, v, dropout_p, is_causal, enable_gqa, extra):
     hk = k.shape[1]
     if hk != hq and not (enable_gqa and hq % hk == 0):
         return 'different numbers of query and key heads'
-    if lq == 0 or k.shape[2] == 0:
+    if 0 in (b, lq, k.shape[2]):
         return 'empty inputs'
     if is_causal and lq != k.shape[2]:
         return 'is_causal with different query and key lengths'
@@ -774,9 +758,11 @@ def _flash_reason(q, k, v, dropout_p, is_causal, enable_gqa, extra):
 def scaled_dot_product_attention(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None,
                                  enable_gqa=False, **extra):
     """torch.nn.functional.scaled_dot_product_attention, run by Transformer Engine fp8 (with
-    [fp8_training] attention on) or FlashAttention where it can."""
+    [fp8_training] attention on) or FlashAttention where it can; with packed_attention, by PyTorch without the masks that
+    only hide padding."""
     if _bypass:
-        return _plain_sdpa(query, key, value, attn_mask, dropout_p, is_causal, scale, enable_gqa, extra)
+        run = _sdpa if _bypass_packed else _plain_sdpa
+        return run(query, key, value, attn_mask, dropout_p, is_causal, scale, enable_gqa, extra)
 
     def run():
         return _flash_or_sdpa(query, key, value, attn_mask, dropout_p, is_causal, scale, enable_gqa, extra)
@@ -826,7 +812,7 @@ def _packed_info(q, k, v, mask, is_causal, extra):
         return 'is_causal with a mask'
     if k.shape[0] != q.shape[0] or v.shape[0] != q.shape[0] or k.shape[2] != v.shape[2]:
         return 'shapes that do not match'
-    if q.shape[2] == 0 or k.shape[2] == 0:
+    if 0 in (q.shape[0], q.shape[2], k.shape[2]):
         return 'empty inputs'
     return _mask_info(mask, q.shape[0], q.shape[1], q.shape[2], k.shape[2])
 

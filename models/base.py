@@ -79,13 +79,18 @@ def make_contiguous(*values):
     return tuple(x.contiguous() if torch.is_tensor(x) else x for x in values)
 
 
-def pad_text_rows(embeds, masks):
+def last_real(mask):
+    """How many rows of a mask [..., L] reach its last kept one."""
+    return (mask != 0).flatten(0, -2).any(0).nonzero().max().item() + 1 if mask.any() else 0
+
+
+def pad_text_rows(embeds, masks, least=1):
     """(embeddings [B, L, D], masks [B, L]) of captions of several lengths, padded with zeros to the longest real one.
 
     A caption cached in a batch (caching_batch_size > 1) is stored padded to the longest of that batch: what follows its
     last real token is cut off first, so a batch is no longer than its captions and one of equal lengths has no padding.
-    A caption without any real token keeps one row."""
-    lengths = [max((m != 0).nonzero().max().item() + 1 if m.any() else 0, min(1, m.shape[0])) for m in masks]
+    A batch without any real token keeps `least` rows of what it has."""
+    lengths = [max(last_real(m[None]), min(least, m.shape[0])) for m in masks]
     longest = max(lengths)
     embeds = torch.stack([F.pad(e[:n], (0, 0, 0, longest - n)) for e, n in zip(embeds, lengths)])
     masks = torch.stack([F.pad(m[:n], (0, longest - n)) for m, n in zip(masks, lengths)])
@@ -323,6 +328,10 @@ class PreprocessMediaFile:
 
 # shared functionality between BasePipeline and ComfyPipeline
 class CommonPipeline:
+    # What prepare_inputs pads to the longest caption of the batch under a mask that hides the padding, by its place in
+    # the features: ((embeddings, mask, *others with a row per token), the fewest rows to keep).
+    padded_captions = ()
+
     framerate = None
     # True for a model that encodes its captions itself during training (in its layers, when
     # cache_text_embeddings = false or always). Any other model with cache_text_embeddings =
@@ -348,6 +357,17 @@ class CommonPipeline:
     # the latents). So each model declares its own, and an empty tuple means no identity is
     # recorded and every existing cache stays valid.
     vae_config_keys = ()
+
+    def trim_micro_batch(self, features):
+        """The features of one micro batch without the padding that only the others need: prepare_inputs pads the captions
+        of all micro batches of a step (gradient_accumulation_steps) to one length."""
+        features = list(features)
+        for (embeds, mask, *others), least in self.padded_captions:
+            rows = max(last_real(features[mask]), min(least, features[mask].shape[1]))
+            if rows < features[mask].shape[1]:
+                for place in (embeds, mask, *others):
+                    features[place] = features[place][:, :rows].contiguous()
+        return tuple(features)
 
     def vae_cache_key(self):
         """Identity of the VAE, recorded in the latent cache's manifest.

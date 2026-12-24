@@ -32,8 +32,9 @@ What it checks:
      fp8 output and gradients against float32; and that activation checkpointing's recomputation
      gives the same gradients as no checkpointing;
   3b. with attention_recipe = 'mxfp8' (data-center Blackwell, cuDNN 9.21+): the same against float32 for the
-     calls TE's MXFP8 attention takes (no calibration step; padding masks and packed varlen must run
-     without fp8);
+     calls TE's MXFP8 attention takes (no calibration step; calls with padding masks, packed varlen and
+     other lengths than multiples of 128 run padded to one, their first step under activation
+     checkpointing; causal packed varlen must run without fp8);
   4. speed of the Linear GEMMs (forward + backward) in bf16 and fp8 on the shapes of the models
      this repo trains, for full fine-tuning and for frozen weights;
   5. speed of attention forward + backward: PyTorch SDPA (bf16) against TE fp8 (and TE MXFP8);
@@ -387,8 +388,12 @@ def check_attention(report, attention_recipe='delayed'):
                 sites = list(fp8_training._attention.sites.values())
                 active = bool(sites) and all(site.state == 'active' for site in sites)
                 attention_step(block, q, k, v, grad)
+                first = None
             else:
                 active = True       # per-block scales: nothing to calibrate
+                # The first call of a head layout that needs padding compares a small one with PyTorch's attention, in
+                # training inside the checkpointed block.
+                first = attention_step(block, q, k, v, grad, checkpoint=True)
             before = fp8_training.counts()[1].get('fp8', 0)
             got = attention_step(block, q, k, v, grad)
             ran_fp8 = fp8_training.counts()[1].get('fp8', 0) > before
@@ -399,7 +404,7 @@ def check_attention(report, attention_recipe='delayed'):
             again = attention_step(block, q, k, v, grad, checkpoint=True, training=False)
             ref = attention_reference(fn32, q, k, v, grad)
             errors = {name: rel_error(g, r) for name, g, r in zip(('out', 'dq', 'dk', 'dv'), got, ref)}
-            recompute = max(rel_error(a, g) for a, g in zip(again, plain))
+            recompute = max(rel_error(a, g) for a, g in zip([*again, *(first or [])], [*plain, *(got if first else [])]))
             ok = (active and ran_fp8 and errors['out'] <= ATTENTION_LIMITS['out']
                   and all(errors[n] <= ATTENTION_LIMITS['grad'] for n in ('dq', 'dk', 'dv'))
                   and recompute <= RECOMPUTE_LIMIT)
@@ -439,9 +444,12 @@ def check_attention(report, attention_recipe='delayed'):
                 line += ' -- did NOT run fp8: ' + str(fp8_training.counts()[1])
                 if refused:
                     line += '; TE: ' + refused[0].splitlines()[0][:300]
+                for problem in fp8_training._attention.padding_errors.values():
+                    line += '; the check of padded calls: ' + problem.splitlines()[0][:300]
             report.line(('PASS' if ok else 'FAIL') + line)
             report.record({'case': case, 'errors': errors, 'recompute': recompute, 'ran_fp8': ran_fp8,
-                           'counts': fp8_training.counts()[1]}, ok)
+                           'counts': fp8_training.counts()[1],
+                           'padding_errors': list(fp8_training._attention.padding_errors.values())}, ok)
         except Exception:
             report.line(f'FAIL  {case}: crashed\n' + traceback.format_exc())
             report.record({'case': case, 'crash': traceback.format_exc()}, False)

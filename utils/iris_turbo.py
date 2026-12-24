@@ -153,7 +153,9 @@ def translate(config):
         problems.append("[model] type must be 'iris': Turbo distills Iris-3B models")
     if not model.get('transformer_path'):
         problems.append('[model] transformer_path is required: the model to distill (the teacher)')
-    model_allowed = {'type', 'transformer_path', 'dtype'}
+    kernels = ('attention', 'packed_attention', 'sdpa_prefer_cudnn')
+    notes += [f"[model] {k}: Turbo distillation runs Iris's own attention" for k in kernels if k in model]
+    model_allowed = {'type', 'transformer_path', 'dtype', *kernels}
     problems += [f'[model] {k} is not supported by Turbo distillation (the teacher\'s config.yaml decides it)'
                  for k in sorted(set(model) - model_allowed)]
     if which == 'full' and 'dtype' in model:

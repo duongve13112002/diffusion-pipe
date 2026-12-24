@@ -32,14 +32,21 @@ for x in imageio.config.video_extensions:
 AUTOCAST_DTYPE = None
 
 
-class TensorCache:
-    """A value built once per (tensor object, key), for the life of the tensor.
+def on_this_rank():
+    """' on rank N (host)' of a distributed run, for a line that another rank than 0 may print."""
+    if not torch.distributed.is_initialized():
+        return ''
+    return f' on rank {torch.distributed.get_rank()} ({socket.gethostname()})'
 
-    The blocks of a pipeline stage receive the same tensor object from the layer before, so a value derived from it
-    (an additive mask) is built once per micro-batch and every block gets the same object, which lets the attention's
-    per-mask caches (utils/attention.py) hit where the model passes the mask on as it is. Under a reentrant checkpoint
-    each block gets a new view of the tensor and rebuilds it, as it would without the cache. Keyed by id with a weakref that drops the entry when the tensor dies
-    (a WeakKeyDictionary compares tensors with ==, which is elementwise)."""
+
+class TensorCache:
+    """A value built once per (tensor, key), for the life of the tensor.
+
+    The blocks of a pipeline stage receive the same mask from the layer before, so what is derived from it is built once
+    per micro-batch, and every block gets the same object. A tensor is known by the memory its values are in, as long as
+    the object first seen lives and neither was written to since: a view of it, or the detached copies a reentrant
+    checkpoint hands to each block, find the same value. Writes autograd does not see (mask.data[...] = ..., a
+    collective into a persistent buffer) go unnoticed: build masks per forward, as the models here do."""
 
     def __init__(self):
         self.entries = {}
@@ -47,17 +54,33 @@ class TensorCache:
     def __len__(self):
         return len(self.entries)
 
-    def get(self, tensor, key, build):
-        tensor_id = id(tensor)
-        entry = self.entries.get(tensor_id)
-        if entry is None or entry[0]() is not tensor:
-            def forget(ref, tensor_id=tensor_id):
-                current = self.entries.get(tensor_id)
-                if current is not None and current[0] is ref:
-                    del self.entries[tensor_id]
+    def clear(self):
+        self.entries.clear()
 
-            entry = self.entries[tensor_id] = (weakref.ref(tensor, forget), {})
-        values = entry[1]
+    @staticmethod
+    def _version(tensor):
+        try:
+            return tensor._version
+        except RuntimeError:  # an inference tensor, which has none
+            return None
+
+    def get(self, tensor, key, build):
+        root = tensor._base if tensor._base is not None else tensor
+        address = tensor.untyped_storage().data_ptr()
+        # What is built in inference mode cannot be saved for a backward: kept apart.
+        place = (address, tensor.storage_offset(), tuple(tensor.shape), tensor.stride(), tensor.dtype, tensor.device,
+                 torch.is_inference_mode_enabled())
+        version = self._version(tensor)
+        entry = self.entries.get(place)
+        first = None if entry is None else entry[0]()
+        if (first is None or first.untyped_storage().data_ptr() != address
+                or not entry[1] == version == self._version(first)):
+            def forget(ref):
+                for known in [known for known, found in self.entries.items() if found[0] is ref]:
+                    del self.entries[known]
+
+            entry = self.entries[place] = (weakref.ref(root, forget), version, {})
+        values = entry[2]
         if key not in values:
             values[key] = build()
         return values[key]

@@ -52,19 +52,22 @@ def _in_backward():
 
 
 @contextmanager
-def _sdpa_only(backend):
+def _sdpa_only(backend, packed=False):
     # With [model] attention = 'flash3' / 'flash4', the SDPA replacement would ignore sdpa_kernel
     # and run FlashAttention again; bypass it so each replay runs the PyTorch kernel it names.
     from torch.nn.attention import sdpa_kernel
     from utils import attention
-    with attention.bypass(), sdpa_kernel(backend):
+    with attention.bypass(packed), sdpa_kernel(backend):
         yield
 
 
 def _attention_kernels():
     """(name, context) for each SDPA kernel to replay with: the default choice first."""
     from utils import attention
-    default = f'default kernel ({attention.label()} where it can)' if attention.flash_enabled() else 'default kernel'
+    packed = attention.packed_active()
+    what = ([f'{attention.label()} where it can'] if attention.flash_enabled() else []) + (
+        [f'padded calls {attention.packed_label()}'] if packed else [])
+    default = f'default kernel ({", else ".join(what)})' if what else 'default kernel'
     kernels = [(default, nullcontext)]
     try:
         from torch.nn.attention import SDPBackend
@@ -72,8 +75,11 @@ def _attention_kernels():
         return kernels
     for name in ('FLASH_ATTENTION', 'CUDNN_ATTENTION', 'EFFICIENT_ATTENTION', 'MATH'):
         if hasattr(SDPBackend, name):
-            kernels.append(('PyTorch SDPA ' + name.lower().replace('_attention', '') + ' kernel',
-                            partial(_sdpa_only, getattr(SDPBackend, name))))
+            # PyTorch's flash kernel refuses any mask: it gets padded calls packed, as in the run.
+            pack = packed and name == 'FLASH_ATTENTION'
+            kernels.append(('PyTorch SDPA ' + name.lower().replace('_attention', '') + ' kernel'
+                            + (' (padded calls packed)' if pack else ''),
+                            partial(_sdpa_only, getattr(SDPBackend, name), pack)))
     return kernels
 
 
@@ -203,8 +209,6 @@ class NanCheck:
                 return t.detach().requires_grad_()
             return t
         replay_args = tuple(pick(t, i) for i, t in enumerate(args))
-        grads = {j: (g[sample:sample + 1] if sample is not None else g)
-                 for j, g in self.output_grads[index].items()}
         named = [(getattr(p, 'original_name', n), p) for n, p in layer.named_parameters() if p.requires_grad]
         named += [(f'input {i}', t) for i, t in enumerate(replay_args) if torch.is_tensor(t) and t.requires_grad]
         self.replaying = True
@@ -212,9 +216,15 @@ class NanCheck:
             with torch.enable_grad(), kernel():
                 outputs = layer(replay_args)
                 outputs = outputs if isinstance(outputs, (tuple, list)) else (outputs,)
-                # A layer may cut a sample that is alone to its own length: the rest of its gradient was padding's.
-                pairs = [(outputs[j], g[tuple(slice(n) for n in outputs[j].shape)] if sample is not None else g)
-                         for j, g in grads.items()]
+
+                def arriving(out, g):
+                    if sample is not None and out.shape != g.shape:
+                        # Not the outputs the batch shares (MOSS-Image's stream vector), which keep their shape.
+                        g = g[sample:sample + 1]
+                        # A layer may cut a sample that is alone to its own length: the rest of its gradient was padding's.
+                        g = g[tuple(slice(n) for n in out.shape)]
+                    return g
+                pairs = [(outputs[j], arriving(outputs[j], g)) for j, g in self.output_grads[index].items()]
                 found = torch.autograd.grad([o for o, _ in pairs], [t for _, t in named],
                                             [g for _, g in pairs], allow_unused=True)
         finally:
@@ -251,13 +261,15 @@ class NanCheck:
         for name, kernel in _attention_kernels():
             lines.append(f'  whole batch, {name}: {attempt(kernel)}')
         batch = next(t.shape[0] for t in self.layer_inputs[index] if torch.is_tensor(t) and t.ndim)
-        bad_samples = []
+        bad_samples, not_run = [], 0
         for sample in range(batch):
             result = attempt(nullcontext, sample)
             if result != 'finite':
                 name = self.names[sample] if self.names and len(self.names) == batch else '?'
                 bad_samples.append(f'{sample} {name}: {result}')
-        lines.append(f'  each sample alone, default kernel: {len(bad_samples)} of {batch} non-finite')
+                not_run += not result.startswith('NaN/inf')
+        lines.append(f'  each sample alone, default kernel: {len(bad_samples) - not_run} of {batch} non-finite'
+                     + (f', {not_run} could not run' if not_run else ''))
         lines += [f'    sample {line}' for line in bad_samples[:16]]
         return lines
 

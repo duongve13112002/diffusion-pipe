@@ -406,9 +406,9 @@ def test_fa3_unpadded(fa3, lengths, monkeypatch):
     b, s, h, d = 2, 12, 2, 32
     q, k, v = (make(b, s, h, d, seed=i) for i in range(3))
     keep = key_padding(b, s, lengths)
-    varlen, analysed, analyse, starts = attention.flash_varlen, [], attention._analyse_mask, []
+    varlen, analysed, analyse, starts = attention.flash_varlen, [], attention._unpadded, []
     monkeypatch.setattr(attention, 'flash_varlen', lambda q, k, v, cu, *a, **kw: starts.append(cu.tolist()) or varlen(q, k, v, cu, *a, **kw))
-    monkeypatch.setattr(attention, '_analyse_mask', lambda *a: analysed.append(1) or analyse(*a))
+    monkeypatch.setattr(attention, '_unpadded', lambda *a: analysed.append(1) or analyse(*a))
     out = attention.flash_unpadded(q, k, v, keep)
     kept = [n for n in lengths if n]
     assert starts == [[0, *(sum(kept[:i + 1]) for i in range(len(kept)))]], 'no sample of no tokens reaches the kernel'
@@ -421,6 +421,18 @@ def test_fa3_unpadded(fa3, lengths, monkeypatch):
         assert torch.all(out[item, n:] == 0) and torch.all(q.grad[item, n:] == 0) and torch.all(k.grad[item, n:] == 0)
     attention.flash_unpadded(q, k, v, keep)
     assert len(analysed) == 1, 'the layers that share a mask look at it once'
+
+
+def test_fa3_unpadded_of_whole_samples_gathers_nothing(fa3, monkeypatch):
+    q = make(2, 12, 2, 32)
+    keep = torch.ones(2, 12, dtype=torch.bool)
+    whole, _, _ = attention._unpadded(keep)
+    some, offsets, longest = attention._unpadded(key_padding(2, 12, [12, 7]))
+    assert whole is None and some.tolist() == [*range(12), *range(12, 19)] and offsets.tolist() == [0, 12, 19] and longest == 12
+    seen, varlen = [], attention.flash_varlen
+    monkeypatch.setattr(attention, 'flash_varlen', lambda *a, **kw: seen.append(a[0]._is_view()) or varlen(*a, **kw))
+    attention.flash_unpadded(q, q, q, keep)
+    assert seen == [True]
 
 
 def test_fa3_unpadded_of_nothing(fa3):
