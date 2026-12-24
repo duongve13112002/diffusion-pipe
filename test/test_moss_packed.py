@@ -217,6 +217,21 @@ def test_an_agreed_number_of_groups():
             assert padding[-1] == 0
 
 
+def test_the_padding_of_references_counts_when_calls_are_joined():
+    # by the text alone the first two samples would share a call; the pictures of the last two are alike
+    sizes = [[(1, 2)], [(5, 8)], [(6, 8)]]
+    assert [g.indices for g in mi._groups([5, 5, 14], sizes, 16, packed=True, calls=2)] == [[0], [1, 2]]
+    assert [g.indices for g in mi._groups([5, 5, 14], None, 16, packed=True, calls=2)] == [[0, 1], [2]]
+
+
+def test_no_more_calls_than_samples_with_references(monkeypatch):
+    """Every group runs its references through the block: one without any would make a call less."""
+    monkeypatch.setattr(attention, 'packed_active', lambda: True)
+    state = mi.LayerState(None, torch.float32, same_calls=True)
+    assert state.agreed_calls([10, 10, 1000], [[(0, 0)], [(2, 2)], [(0, 0)]], 16, 'cpu') == 1
+    assert state.agreed_calls([10, 10, 1000], [[(2, 2)], [(2, 2)], [(0, 0)]], 16, 'cpu') == 2
+
+
 def test_neighbours_that_add_the_least_padding_share_a_call():
     groups = mi._groups([100, 10, 104, 200, 12], None, 256, packed=True, calls=3)
     assert [g.indices for g in groups] == [[0, 2], [1, 4], [3]]

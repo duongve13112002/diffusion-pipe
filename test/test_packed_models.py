@@ -499,6 +499,18 @@ def test_the_captions_of_the_other_models_are_trimmed_in_place(importable, modul
                                              [4 if i in places else 9 for i in range(max(places) + 1)])
 
 
+def test_a_trimmed_micro_batch_is_contiguous_and_keeps_a_row_for_an_empty_caption():
+    from models.base import CommonPipeline
+    pipe = CommonPipeline.__new__(CommonPipeline)
+    pipe.padded_captions = (((0, 1), 1),)
+    text, mask = torch.randn(2, 6, 3), torch.zeros(2, 6)
+    assert [t.shape[1] for t in pipe.trim_micro_batch((text, mask))] == [1, 1]
+    mask[0, :3] = 1
+    trimmed = pipe.trim_micro_batch((text, mask))
+    assert [t.shape[1] for t in trimmed] == [3, 3]
+    assert all(t.is_contiguous() for t in trimmed), 'DeepSpeed sends them from stage to stage'
+
+
 def test_the_loader_trims_each_micro_batch_for_the_model_and_its_teacher():
     from models.krea2 import Krea2Pipeline
     from utils.dataset import PipelineDataLoader

@@ -2816,6 +2816,27 @@ def test_packed_mxfp8_calls_leave_out_empty_segments_and_what_padding_would_blow
     assert hidden.shape[0] == sum(n > 0 for n in lengths) and not hidden.all(-1).any(), 'no row that is all padding'
 
 
+def test_keys_that_padding_would_blow_up_keep_a_packed_call_from_mxfp8(te):
+    setup_attention(mxfp8_attention_net(blocks=1), attention_recipe='mxfp8')
+    q, k = torch.randn(256, 2, 32, dtype=torch.bfloat16), torch.randn(400, 2, 32, dtype=torch.bfloat16)
+    offsets_q, offsets_k = (torch.tensor(o, dtype=torch.int32) for o in ([0, 128, 256], [0, 10, 400]))
+    with fp8_training.step_scope(training=True), in_block():
+        attention_util.fp8_varlen(q, k, k, offsets_q, offsets_k, 128, 390, None, False, lambda: q)
+    assert fp8_training.counts()[1] == {fp8_training.MXFP8_PACKED_REASON: 1}
+
+
+def test_only_a_segment_without_queries_and_keys_is_left_out():
+    base, same, no_keys, first = (torch.tensor(o, dtype=torch.int32) for o in (
+        [0, 4, 4, 8], [0, 4, 4, 8], [0, 4, 6, 8], [0, 0, 4, 8]))
+    for other, kept in ((same, [[0, 4, 8]] * 2), (no_keys, [base.tolist(), no_keys.tolist()]), (first, [base.tolist(), first.tolist()]),
+                        (torch.tensor([0, 4, 4, 9], dtype=torch.int32), [[0, 4, 8], [0, 4, 9]])):
+        assert [t.tolist() for t in fp8_training._with_tokens(base, other)] == kept
+    # the same offsets of queries, less another segment
+    a, b = torch.tensor([0, 0, 4, 4], dtype=torch.int32), torch.tensor([0, 0, 2, 4], dtype=torch.int32)
+    assert [t.tolist() for t in fp8_training._with_tokens(a, a)] == [[0, 4]] * 2
+    assert [t.tolist() for t in fp8_training._with_tokens(a, b)] == [[0, 4, 4], [0, 2, 4]]
+
+
 @pytest.mark.parametrize('capability, head, te_cudnn, torch_cudnn, ok', [
     ((10, 0), 128, 92300, 91900, True), ((10, 0), 128, 92200, 92300, False), ((10, 3), 64, None, 92300, True),
     ((10, 0), 128, None, None, False), ((10, 0), 256, 92300, 92300, False), ((9, 0), 128, 92300, 92300, False)])

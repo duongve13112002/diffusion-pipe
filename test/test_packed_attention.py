@@ -271,6 +271,35 @@ def test_bypass_runs_pytorch_with_the_mask(packed):
     assert torch.equal(out, REAL_SDPA(q, k, v, attn_mask=mask)) and not attention.packed_counts()
 
 
+def test_a_bypass_that_keeps_packing_ends_with_its_block(packed):
+    mask, qkvs = key_padding(16, [16, 9, 4])[:, None, None], qkv()
+
+    def calls():
+        F.scaled_dot_product_attention(*qkvs, attn_mask=mask)
+        return sum(attention.packed_counts().values())
+    with attention.bypass():
+        with attention.bypass(packed=True):
+            assert calls() == 1
+        assert calls() == 1, 'the outer one gives PyTorch the masks again'
+    assert calls() == 2
+
+
+def test_nan_check_packs_the_calls_of_its_replay_with_the_flash_kernel_only(packed):
+    from utils.nan_check import _attention_kernels
+    mask, qkvs = key_padding(16, [16, 9, 4])[:, None, None], qkv()
+    names = []
+    for name, kernel in _attention_kernels()[1:]:
+        attention.reset_counts()
+        with kernel():
+            try:
+                F.scaled_dot_product_attention(*qkvs, attn_mask=mask)
+            except RuntimeError:  # a kernel this machine has not
+                pass
+        assert bool(attention.packed_counts()) == ('flash' in name) == ('padded calls packed' in name), name
+        names.append(name)
+    assert len(names) == 4
+
+
 def test_calls_flash_attention_cannot_take_are_packed_too(clean, monkeypatch):
     monkeypatch.setattr(attention, '_backend', 'flash3')
     monkeypatch.setattr(attention, '_module', object())
@@ -495,8 +524,16 @@ def test_a_value_is_kept_for_detached_copies_and_not_after_a_write():
     assert value(mask[:2]) == 8 and value(mask.view(4, 3)) == 12 and len(built) == 3
     value(mask, 'other')
     assert built[-1] == 'other'
+    # the same memory read another way is another tensor
+    square = torch.arange(9.).view(3, 3)
+    for view in (square, square.T, square[:1], square[1:2], square.view(torch.int32)):
+        assert cache.get(view, 'values', view.tolist) == view.tolist()
+    with torch.inference_mode():
+        assert cache.get(square, 'double', lambda: square * 2).is_inference()
+    assert not cache.get(square, 'double', lambda: square * 2).is_inference(), 'backward could not save it'
+    built = []
     mask.zero_()
-    assert value(mask) == 0 and value(mask.detach()) == 0
+    assert value(mask) == 0 and value(mask.detach()) == 0 and len(built) == 1
     count = len(built)
     for _ in range(20):  # the allocator hands the same memory to the next mask
         fresh = torch.rand(3, 4)
