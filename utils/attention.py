@@ -619,10 +619,18 @@ def flash_unpadded(q, k, v, keep, softmax_scale=None, causal=False, deterministi
     attention on, fallback() (or FlashAttention when it is enabled) runs the calls fp8 does not take."""
     b, s = keep.shape
     keep = keep.bool()
-    index = keep.flatten().nonzero().flatten()
-    lengths = keep.sum(1, dtype=torch.int32)
-    cu = F.pad(torch.cumsum(lengths, 0, dtype=torch.int32), (1, 0))
-    longest = int(lengths.max())
+    # Remembered for the mask, so that the layers that share it wait for the GPU once.
+    info = _mask_info(keep.view(b, 1, 1, s), b, 1, s, s)
+    if isinstance(info, str) or info.dense:
+        index = keep.flatten().nonzero().flatten()
+        # Without the samples that are all padding: some FlashAttention-3 kernels hang on a query of no tokens.
+        lengths = [n for n in (keep.sum(1).tolist() if isinstance(info, str) else [s] * b) if n]
+        cu = torch.tensor([0, *lengths], device=keep.device).cumsum(0, dtype=torch.int32)
+        longest = max(lengths, default=0)
+        if not lengths:
+            return v * 0
+    else:
+        index, cu, longest = info.batch * s + info.key, info.cu_seqlens_k, info.max_seqlen_k
     packed = q.flatten(0, 1)[index], k.flatten(0, 1)[index], v.flatten(0, 1)[index]
 
     def unpack(out):

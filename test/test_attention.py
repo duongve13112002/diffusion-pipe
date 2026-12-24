@@ -401,18 +401,32 @@ def test_configure(monkeypatch):
     assert attention.configure(model_config(attention='flash3')) == 'flash3' and attention._module == 'flash3'
 
 
-def test_fa3_unpadded(fa3):
+@pytest.mark.parametrize('lengths', [[12, 7], [12, 12], [5, 0], [0, 12]])
+def test_fa3_unpadded(fa3, lengths, monkeypatch):
     b, s, h, d = 2, 12, 2, 32
     q, k, v = (make(b, s, h, d, seed=i) for i in range(3))
-    keep = key_padding(b, s, [12, 7])
+    keep = key_padding(b, s, lengths)
+    varlen, analysed, analyse, starts = attention.flash_varlen, [], attention._analyse_mask, []
+    monkeypatch.setattr(attention, 'flash_varlen', lambda q, k, v, cu, *a, **kw: starts.append(cu.tolist()) or varlen(q, k, v, cu, *a, **kw))
+    monkeypatch.setattr(attention, '_analyse_mask', lambda *a: analysed.append(1) or analyse(*a))
     out = attention.flash_unpadded(q, k, v, keep)
+    kept = [n for n in lengths if n]
+    assert starts == [[0, *(sum(kept[:i + 1]) for i in range(len(kept)))]], 'no sample of no tokens reaches the kernel'
     ref = REAL_SDPA(*(t.detach().float().transpose(1, 2) for t in (q, k, v)),
                     attn_mask=keep[:, None, None, :]).transpose(1, 2)
-    ref = ref * keep[:, :, None, None]
+    ref = torch.nan_to_num(ref) * keep[:, :, None, None]
     torch.testing.assert_close(out.float(), ref, atol=3e-2, rtol=0)
-    assert torch.all(out[1, 7:] == 0)
     out.sum().backward()
-    assert torch.all(q.grad[1, 7:] == 0) and torch.all(k.grad[1, 7:] == 0)
+    for item, n in enumerate(lengths):
+        assert torch.all(out[item, n:] == 0) and torch.all(q.grad[item, n:] == 0) and torch.all(k.grad[item, n:] == 0)
+    attention.flash_unpadded(q, k, v, keep)
+    assert len(analysed) == 1, 'the layers that share a mask look at it once'
+
+
+def test_fa3_unpadded_of_nothing(fa3):
+    q = make(2, 4, 2, 32)
+    out = attention.flash_unpadded(q, q, q, torch.zeros(2, 4, dtype=torch.bool))
+    assert out.shape == q.shape and not out.any()
 
 
 def test_fa3_helpers_refuse_what_fa3_lacks(fa3):

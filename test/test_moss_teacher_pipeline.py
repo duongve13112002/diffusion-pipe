@@ -9,6 +9,7 @@ import torch.multiprocessing as mp
 
 from test.test_distillation import cfg, distilling_pipeline, label_with_sigma
 from models import moss_image as mi
+from test.packed_workers import packed_if_asked
 from test.test_moss_image import (caption_batch, forward_inputs, loaded_pipeline, on_the_fly_pipelines,  # noqa: F401
                                   reference_forward, single_process)
 
@@ -88,6 +89,11 @@ def test_the_teachers_text_layer_leaves_each_caption_for_the_students_to_take(mo
 
 
 def _worker(rank, world_size, num_stages, finished, init_file, out_dir):
+    with packed_if_asked():
+        _worker_body(rank, world_size, num_stages, finished, init_file, out_dir)
+
+
+def _worker_body(rank, world_size, num_stages, finished, init_file, out_dir):
     import os
     import deepspeed
     os.environ['LOCAL_RANK'] = str(rank)

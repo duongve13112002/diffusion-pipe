@@ -321,3 +321,17 @@ def test_the_caches_do_not_depend_on_it():
     from pathlib import Path
     source = Path(common.__file__).with_name('dataset.py').read_text()
     assert 'packed_attention' not in source and "['attention']" not in source
+
+
+def test_the_gpu_check_runs(clean, tmp_path, monkeypatch, capsys):
+    """tools/check_packed_attention.py without a GPU, less its section of tiny models, which test_packed_models.py runs."""
+    from tools import check_packed_attention as check
+    monkeypatch.setattr(check, 'models', lambda *args: None)
+    monkeypatch.setattr('sys.argv', ['check', '--cpu', '--out-dir', str(tmp_path)])
+    if torch.cuda.is_available():
+        pytest.skip('its --cpu mode is for machines without a GPU')
+    with pytest.raises(SystemExit) as end:
+        check.main()
+    assert end.value.code == 0 and 'everything passed' in capsys.readouterr().out
+    text = next(tmp_path.glob('*.txt')).read_text()
+    assert text.count('[PASS]') == len(check.padded_calls()) and 'one SDPA call per length: ' in text

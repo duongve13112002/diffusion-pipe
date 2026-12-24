@@ -21,6 +21,7 @@ from comfy_extras import nodes_moss_image
 
 import utils.dataset as dataset_util
 from models import moss_image as mi
+from test.packed_workers import packed_if_asked
 from test.test_distillation import cfg, distilling_pipeline
 from test.test_moss_image import (SAMPLE_CASES, TINY_TEXT, bare_pipeline, diffusers_dir, forward_inputs, make_pipeline,
                                   reference_loop, sampling_pipeline, tiny_reference)
@@ -478,6 +479,11 @@ def build_student(num_stages, references=False, **kwargs):
 
 
 def _worker(rank, init_file, out_dir, references):
+    with packed_if_asked():
+        _worker_body(rank, init_file, out_dir, references)
+
+
+def _worker_body(rank, init_file, out_dir, references):
     import os
 
     import deepspeed
@@ -789,6 +795,11 @@ def zero_3_loss(output, target):
 
 
 def _zero_3_worker(rank, init_file, out_dir):
+    with packed_if_asked(some=rank == 1):
+        _zero_3_worker_body(rank, init_file, out_dir)
+
+
+def _zero_3_worker_body(rank, init_file, out_dir):
     import os
 
     import deepspeed
