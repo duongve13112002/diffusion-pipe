@@ -211,3 +211,24 @@ def test_the_fp16_fold_leaves_the_output_as_it_was():
     with torch.no_grad():
         plain.pipeline_model(with_references(inputs, references))
     torch.testing.assert_close(streams[0] * 16, streams[1], rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize('prompts, others', [([5, 8, 5], [4, 4, 4]), ([4, 4, 4], [5, 8, 5]), ([5, 8, 5], [8, 5, 5])],
+                         ids=['one group after two', 'two groups after one', 'two other groups'])
+@pytest.mark.parametrize('sizes', [[[(3, 5)]] * 3, [[(3, 5)], [], [(3, 5)]]], ids=['all', 'one without'])
+def test_the_kept_references_serve_prompts_of_other_lengths(prompts, others, sizes):
+    """Guidance on a batch of several prompts ([turbo]): the empty prompts, all of one length, are not grouped as the prompts are."""
+    reference = tiny_reference()
+    pipe = loaded_pipeline(reference)
+    references, runs = latents_of(sizes), []
+    block = pipe.diffusion_model.layers[0]
+    block.register_forward_hook(lambda module, args, kwargs, out: runs.append(kwargs.get('kv_out') is not None), with_kwargs=True)
+    for fresh, lengths, seed in ((True, prompts, 2), (False, others, 3), (False, prompts, 2), (True, others, 4)):
+        inputs = many_inputs(lengths, seed)
+        # A new call has other references.
+        references = latents_of(sizes, seed) if fresh else references
+        runs.clear()
+        with torch.no_grad(), pipe.rl_branch('cond' if fresh else 'uncond', 0, fresh):
+            got = pipe.pipeline_model(with_references(inputs, references))
+        torch.testing.assert_close(got, comfy_forward(reference, inputs, references, inference=True), rtol=1e-5, atol=1e-5)
+        assert any(runs) == fresh

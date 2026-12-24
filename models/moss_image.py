@@ -2506,6 +2506,16 @@ class TeacherForward:
             free_gpu_cache()
 
 
+def _regrouped(kvs, groups):
+    """The keys and values of _run_references for other groups of the same samples: prompts of several lengths and their empty
+    prompts, all of one length, are not grouped alike."""
+    wanted = [tuple(indices) for (_, shapes), indices in groups if shapes]
+    if all(indices in kvs for indices in wanted):
+        return kvs
+    rows = {index: kv[place:place + 1] for indices, kv in kvs.items() for place, index in enumerate(indices)}
+    return {indices: kvs[indices] if indices in kvs else torch.cat([rows[index] for index in indices]) for indices in wanted}
+
+
 def _groups(lengths, reference_sizes=None, separate=False):
     """[((text length, sizes of the references), [sample indices])] in first-seen order. Each group runs on its own, as
     ComfyUI runs one sample: no padding token and no attention mask reaches a block. separate: a group per sample
@@ -2699,7 +2709,7 @@ class TransformerLayer(nn.Module):
         refs, ref_mod, _ = references
         cache = self.state.reference_cache
         if cache is not None and self.block_idx in cache:
-            return refs, cache[self.block_idx]
+            return refs, _regrouped(cache[self.block_idx], groups)
         gates = self._gates_of(ref_mod)
         pieces, kvs = [], {}
         for (_, shapes), indices in groups:
