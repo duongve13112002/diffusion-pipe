@@ -253,6 +253,8 @@ if 'fp8_training' in options and not ON_GPU:
     stand_in_for_transformer_engine()
 
 if not ON_GPU:
+    # DeepSpeed's own all-reduce between CPU processes leaves 69 MB in /dev/shm for each of them, for good.
+    deepspeed.ops.__compatible_ops__['deepspeed_shm_comm'] = False
     init_distributed = deepspeed.init_distributed
     deepspeed.init_distributed = lambda *args, **kwargs: init_distributed('gloo', auto_mpi_discovery=False)
 if poisoned_step is not None or poisoned_from is not None:
