@@ -100,8 +100,8 @@ cache_frozen_weights = true
 # (about 4096 tokens: fp8 0.36x of bf16), run bf16. true runs every call fp8, false none.
 attention = 'auto'
 #attention_min_tokens = 8192
-# On a B200 (cuDNN 9.21+) attention_recipe = 'mxfp8' uses TE's MXFP8 attention: no calibration step, sequences in
-# multiples of 128 and head sizes in multiples of 32 only. See README "FP8 training".
+# On a B200 (cuDNN 9.21+) attention_recipe = 'mxfp8' uses TE's MXFP8 attention: no calibration step, head sizes
+# in multiples of 32 only (sequences are padded to multiples of 128). See README "FP8 training".
 #attention_recipe = 'delayed'
 # More fp8: the Linear layers outside the blocks (calls of 128+ tokens), those of the text encoders that run
 # during training (the caching stays bf16), and those inside the blocks of a [teacher]. Off by default; see README

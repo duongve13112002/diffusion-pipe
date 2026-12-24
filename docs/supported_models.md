@@ -1361,8 +1361,11 @@ models on the CPU; nothing here has run on a GPU or with the released weights ye
   references in every training directory the table is ignored with a warning. If the teacher was itself trained with
   references (you continue from such a model, `path` names one, or `merge_adapters` merges a reference LoRA), set
   `references = true` in `[teacher]`: the term is then on every batch, and the teacher sees the pictures too.
-- `[zero] stage = 3` runs the samples of a micro batch one by one instead of in groups of equal text length and picture
-  sizes: every GPU has to call a block equally often. It is slower only where captions share a length.
+- Samples of a micro batch with other caption lengths or other reference sizes run together (`[model] packed_attention`, on by
+  default, README "Batches of several caption lengths"): padded, with the padding left out of the attention, as long as it is
+  at most 25% of the real tokens. With `packed_attention = false` a block runs once per caption length and set of picture sizes.
+- `[zero] stage = 3`: every GPU has to call a block equally often, so the micro batch is always one call, whatever its padding;
+  with `packed_attention = false` its samples run one by one.
 - With `reuse_metadata_cache = false`, one image directory cannot be listed both with and without its references (they
   would share one cache; the run stops and says so). The default, `true`, allows it.
 - `[fp8_training]`: `text_encoder = true` leaves the vision tower in its dtype. `attention = true` keeps separate scales for

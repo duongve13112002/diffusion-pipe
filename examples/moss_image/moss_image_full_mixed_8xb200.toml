@@ -131,7 +131,8 @@ warmup = 1000
 recipe = 'mxfp8'
 text_encoder = true
 teacher = true
-# fp8 attention stays off: the MXFP8 kernel takes sequence lengths in multiples of 128, which captions rarely give.
+# fp8 attention stays off: not measured on Blackwell yet (tools/check_fp8_training.py times it there). A batch of several
+# caption lengths runs in one call either way ([model] packed_attention, on by default), padded to 128 tokens with 'mxfp8'.
 #attention = true
 #attention_recipe = 'mxfp8'
 
