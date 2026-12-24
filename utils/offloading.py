@@ -283,7 +283,14 @@ class ModelOffloader(Offloader):
 
         return backward_hook
 
+    def finish_moves(self):
+        """Wait for the swaps still under way. A forward-only pass ends with one that no block of that pass waits for: left to
+        run, it would change the same weights as the placement below at the same time, and could overwrite one with another's."""
+        while self.futures:
+            self.futures.popitem()[1].result()
+
     def prepare_block_devices_before_forward(self):
+        self.finish_moves()
         if self.blocks_to_swap is None or self.blocks_to_swap == 0:
             for block in self.blocks:
                 block.to(self.device)

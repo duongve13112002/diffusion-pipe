@@ -6,6 +6,7 @@ the one on the GPU, and the two blocks end up sharing one set of weights.
 """
 
 import contextlib
+import threading
 import types
 
 import pytest
@@ -104,3 +105,51 @@ def test_the_weight_of_an_adapted_layer_is_copied_once(monkeypatch):
     for pair, held in zip(layers, before):
         for layer, weight in zip(pair, held):
             assert torch.equal(layer.weight, weight)
+
+
+class SlowOffloader(ModelOffloader):
+    """Swaps in the thread as on a GPU, but each one waits before it starts. It keeps what ran in which order."""
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.log, self.may_start = [], threading.Event()
+
+    def swap_weight_devices(self, to_cpu, to_gpu):
+        self.may_start.wait(0.5)
+        self.log.append('swap')
+
+
+@pytest.fixture
+def after_forward_only(monkeypatch):
+    """The offloader as evaluation, a preview or a rollout leaves it: the swaps of the last blocks are still to run."""
+    from utils import offloading
+    offloader = SlowOffloader('Block', [torch.nn.Linear(2, 2) for _ in range(4)], 4, 2, True, torch.device('cpu'), False)
+    monkeypatch.setattr(offloading, 'weights_to_device', lambda *_: offloader.log.append('place'))
+    offloader.set_forward_only(True)
+    for i in range(4):
+        offloader.wait_for_block(i)
+        offloader.submit_move_blocks_forward(i)
+    assert offloader.futures
+    return offloader
+
+
+@pytest.mark.parametrize('swapping', [True, False])
+def test_blocks_are_placed_after_the_swaps_under_way(after_forward_only, monkeypatch, swapping):
+    offloader = after_forward_only
+    if not swapping:
+        offloader.disable_block_swap()
+        monkeypatch.setattr(torch.nn.Linear, 'to', lambda *_: offloader.log.append('place'))
+    offloader.prepare_block_devices_before_forward()
+    assert offloader.log == ['swap'] * 4 + ['place'] * 4
+    assert not offloader.futures
+
+
+def test_a_swap_that_failed_is_not_passed_over(after_forward_only, monkeypatch):
+    def fail(*_):
+        raise RuntimeError('out of memory')
+    offloader = after_forward_only
+    offloader.finish_moves()
+    monkeypatch.setattr(offloader, 'swap_weight_devices', fail)
+    offloader.submit_move_blocks_forward(0)
+    with pytest.raises(RuntimeError, match='out of memory'):
+        offloader.prepare_block_devices_before_forward()
