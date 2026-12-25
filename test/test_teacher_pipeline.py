@@ -3,6 +3,7 @@ process groups on CPU. Its output on the last stage must be what the teacher's c
 the student's step must see it in the loss."""
 
 import json
+import time
 
 import pytest
 import torch
@@ -79,6 +80,12 @@ def _worker(rank, world_size, num_stages, finished, init_file, out_dir):
     # Another step with micro batches of another shape: the engine keeps no totals from the first.
     wide = [(torch.randn(3, WIDTH), (torch.randn(3, WIDTH), torch.ones(1))) for _ in range(GAS)]
     again = teacher_pipeline.attach(wide if items is not None else None)
+    # And one where the last stage is slow.
+    if engine.is_last_stage() and not finished:
+        teacher_engine.module.register_forward_pre_hook(lambda module, args: time.sleep(0.5))
+    started = time.monotonic()
+    teacher_pipeline.attach(_micro_batches() if items is not None else None)
+    result['seconds'] = time.monotonic() - started
     if engine.is_last_stage():
         result['wide'] = [tuple(label[2].shape) for _, label in again]
     if engine.is_last_stage():
@@ -126,6 +133,10 @@ def test_the_last_stage_gets_the_teachers_output_and_the_loss_uses_it(world, sta
         assert r['emptied'] == LAYERS - sizes[r['stage']]
     for r in last:
         assert r['wide'] == [[3, WIDTH]] * GAS
+    # The stages before the last are not held up by it: the student may follow the teacher.
+    slow = min(r['seconds'] for r in last)
+    assert slow >= 0.5 * GAS
+    assert all(r['seconds'] < slow - 0.25 for r in results if r['stage'] < stages - 1), [r['seconds'] for r in results]
 
 
 def test_a_finished_teacher_attaches_zeros_and_the_engine_does_not_run(tmp_path):

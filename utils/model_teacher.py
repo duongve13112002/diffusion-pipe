@@ -367,10 +367,12 @@ class TeacherPipeline:
     """The teacher as a second, forward-only pipeline engine with the student's number of stages.
 
     The teacher's layers are split over the stages like the student's, so every GPU holds 1/stages of it (with
-    one stage ModelTeacher.run in the data loader runs it on the student's GPU). Every step, before the student's train_batch, all ranks run the teacher engine over the
-    step's micro batches (a collective: every rank calls attach, in the same order on every rank); the last stage
-    then has the teacher's output of each micro batch and puts it in that micro batch's label, which is what
-    ModelTeacher.run's output joins in the loader, so the loss function is the same.
+    one stage ModelTeacher.run in the data loader runs it on the student's GPU). Every step, before the student's
+    train_batch, all ranks run the teacher engine over the step's micro batches (a collective: every rank calls attach,
+    in the same order on every rank); the last stage then has the teacher's output of each micro batch and puts it in
+    that micro batch's label, which is what
+    ModelTeacher.run's output joins in the loader, so the loss function is the same. The other stages do not wait for it:
+    after the first step a stage goes on to the student once its own part of the teacher is done.
     """
 
     def __init__(self, teacher, engine, hooks=None, protect=None):
@@ -381,6 +383,7 @@ class TeacherPipeline:
         if hasattr(self.hooks, 'bind_step'):
             self.hooks.bind_step(lambda: teacher.step)
         self.released = False
+        self.fits = False   # the teacher's outputs were found to match the labels, in the first step
 
     def attach(self, items):
         """`items`: the step's micro batches [(features, label)] on the first and last stage, None on the others.
@@ -416,8 +419,12 @@ class TeacherPipeline:
                 attached = self._attach_outputs(outputs, items)
             except Exception as e:
                 error = e
-        # The last stage alone can fail here; every rank stops with it instead of waiting in the student's step.
-        all_ok(error)
+        if not self.fits:
+            # A teacher that does not fit shows on the last stage alone, in the first step: every rank stops with it.
+            all_ok(error)
+            self.fits = True
+        elif error is not None:
+            raise error
         return attached
 
     def _attach_outputs(self, outputs, items):

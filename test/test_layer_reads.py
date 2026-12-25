@@ -2,7 +2,6 @@
 lengths, spans) is read once per batch, not once per block and again in every recomputation."""
 
 import importlib
-import inspect
 import sys
 import types
 from functools import partial
@@ -14,9 +13,10 @@ from torch.utils.checkpoint import checkpoint
 
 from test.test_comfy_equivalence import training_path  # noqa: F401 (fixture)
 from test.test_packed_attention import clean  # noqa: F401 (fixture)
-from test.test_packed_models import CASES, LENGTHS, UNSLOTH_CPU, layer_norm_of_a_copy  # noqa: F401 (fixture)
+from test.test_packed_models import CASES, LENGTHS, layer_norm_of_a_copy  # noqa: F401 (fixture)
 from test.test_preview_models import importable  # noqa: F401 (fixture)
-from utils import common, patches, unsloth_utils
+from utils import common, patches
+from utils.unsloth_utils import unsloth_checkpoint
 
 
 class NoOffloader:
@@ -139,15 +139,7 @@ class Reads(TorchFunctionMode):
 
 
 def checkpoints(kind):
-    if kind != 'unsloth':
-        return partial(checkpoint, use_reentrant=kind == 'reentrant')
-    source = inspect.getsource(unsloth_utils)
-    for ours, on_cpu in UNSLOTH_CPU:
-        assert ours in source
-        source = source.replace(ours, on_cpu)
-    module = types.ModuleType('unsloth_on_cpu')
-    exec(source, module.__dict__)
-    return module.unsloth_checkpoint
+    return unsloth_checkpoint if kind == 'unsloth' else partial(checkpoint, use_reentrant=kind == 'reentrant')
 
 
 def step(layers, inputs, run):
