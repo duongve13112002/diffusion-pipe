@@ -83,7 +83,7 @@ def encode(card, **options):
     TextEncodingOnTheFly(model)({'caption': ['a', 'b', 'c'], IS_VIDEO_KEY: [False] * 3, CONTROL_FILE_KEY: [None] * 3})
 
 
-CALLS = 3 + 3 + 1  # images, captions and the empty caption
+CALLS = 3 + 1 + 1  # images, the captions together and the empty caption
 
 
 def test_a_loaded_encoder_is_left_alone(card):
