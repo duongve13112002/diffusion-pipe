@@ -193,6 +193,9 @@ class LTX2Pipeline(ComfyPipeline):
     turbo_head_pixels = 1
     preview_defaults = {'cfg': 3.0, 'shift': 10.7}
     official_max_text_tokens = 1024
+    text_encoder_min_tokens = 1024
+    # The states of all 49 layers of Gemma 3 are kept.
+    text_batch_tokens = 2048
     checkpointable_layers = ['TransformerLayer']
     adapter_target_modules = ['BasicAVTransformerBlock']
     # TODO: first 2 and last 2 layers like in fp8 checkpoint?

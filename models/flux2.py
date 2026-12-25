@@ -33,6 +33,7 @@ class Flux2Pipeline(ComfyPipeline):
     turbo_head_unfold = 2
     preview_guidance_key = 'preview_guidance'
     official_max_text_tokens = 512
+    text_encoder_min_tokens = 512
     checkpointable_layers = ['DoubleTransformerLayer', 'SingleTransformerLayer']
     adapter_target_modules = ['DoubleStreamBlock', 'SingleStreamBlock']
     keep_in_high_precision = ['img_in', 'time_in', 'guidance_in', 'txt_in', 'final_layer', 'double_stream_modulation_img', 'double_stream_modulation_txt', 'single_stream_modulation']
