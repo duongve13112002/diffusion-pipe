@@ -325,7 +325,7 @@ pipeline_stages = 1          # ZeRO and pipeline parallelism exclude each other:
 
 [zero]
 stage = 3                    # 2 or 3
-# overlap_comm = true                  # reduce the gradients while the backward pass runs
+# overlap_comm = false                 # reduce the gradients while the backward pass runs (default: false for stage 2, true for stage 3)
 # reduce_bucket_size_mb = 200          # MB of gradients (in the communication dtype) moved by one reduction
 # allgather_bucket_size_mb = 200
 # prefetch_bucket_size_mb = 100        # stage 3: parameters fetched ahead of the layer that needs them
@@ -341,6 +341,12 @@ distillation, cached or on-the-fly text and latents, and on one GPU, several GPU
 are reduced in the dtype of the trained weights (the adapter's, or the model's for a full fine-tune), and the
 optimizer steps float32 master copies of them, so a bfloat16 full fine-tune accumulates its updates more precisely
 than the same run without ZeRO.
+
+`overlap_comm = true` with stage 2 sends a full bucket of gradients on a CUDA stream of its own while the backward pass goes on,
+instead of making the pass wait for it. The weights are the same. It takes a second buffer of `reduce_bucket_size_mb` on each GPU,
+and gains nothing with one GPU or with a LoRA whose gradients fit in one bucket. DeepSpeed switches the option off for a pipeline
+module, which every model here is, so until 2026-12-25 the default `true` did nothing in stage 2; now the default is `false`,
+what ran before, and `true` takes effect. `tools/zero_smoke_test.py --overlap` compares the two on your GPUs.
 
 `tools/zero_smoke_test.py` checks that it works on your machine in a few minutes, with random weights and no dataset:
 it trains the same small model without ZeRO and with stage 2 and 3, compares the losses and weights, resumes from a

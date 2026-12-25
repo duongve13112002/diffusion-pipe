@@ -6,12 +6,14 @@ for `[zero] stage = 2` / `3` (utils/zero_engine.py), once per stage, and checks 
   * the losses of stage 2 and 3 follow those of plain data parallelism (stage 0) from the same start;
   * the trained weights, gathered from the shards, match the stage 0 ones;
   * a checkpoint saved at the middle of the run resumes to the same loss as the run that did not stop;
-  * the peak memory of each stage next to stage 0, so you see what sharding buys.
+  * the peak memory of each stage next to stage 0, so you see what sharding buys;
+  * with --overlap, stage 2 once more with `overlap_comm = true`: the weights against those of stage 2, and the time per step.
 
     deepspeed --num_gpus 2 tools/zero_smoke_test.py                   # LoRA-like: frozen bf16 base + float32 adapter
     deepspeed --num_gpus 2 tools/zero_smoke_test.py --full            # every weight trained (full fine-tune)
     deepspeed --num_gpus 2 tools/zero_smoke_test.py --checkpointing   # with activation checkpointing, as train.py runs
     deepspeed --num_gpus 8 tools/zero_smoke_test.py --width 4096 --layers 24 --stages 2 3
+    deepspeed --num_gpus 2 tools/zero_smoke_test.py --full --width 4096 --layers 8 --stages 2 --overlap --steps 20
     deepspeed --hostfile hostfile tools/zero_smoke_test.py            # several nodes
     torchrun --nproc_per_node 2 tools/zero_smoke_test.py --cpu        # no GPU: gloo on the CPU
 
@@ -91,7 +93,7 @@ def make_optimizer(params, lr):
     return torch.optim.AdamW(list(params), lr=lr, weight_decay=0.01)
 
 
-def train(args, stage, dtype, device, resume_dir=None, save_dir=None):
+def train(args, stage, dtype, device, resume_dir=None, save_dir=None, overlap=None):
     """Steps of one stage; returns the loss of each step, the final weights (on every rank) and the peak memory."""
     from functools import partial
     from utils.pipeline import ManualPipelineModule
@@ -115,7 +117,8 @@ def train(args, stage, dtype, device, resume_dir=None, save_dir=None):
         # DeepSpeed keeps up to 1e9 parameters whole after their first use, which is more than this model has: ask for
         # two layers' worth so that stage 3 releases the rest, as it does for a model that does not fit.
         layer_mb = max(1.0, 2 * 8 * args.width ** 2 * 4 / 1024 ** 2)
-        table = {**DEFAULTS, 'stage': stage, 'max_live_parameters_mb': layer_mb, 'max_reuse_distance_mb': layer_mb}
+        table = {**DEFAULTS, 'stage': stage, 'max_live_parameters_mb': layer_mb, 'max_reuse_distance_mb': layer_mb,
+                 'overlap_comm': overlap}
     module = ManualPipelineModule(layers=build_layers(args, dtype), num_stages=1, loss_fn=loss_fn,
                                   partition_method='uniform', dynamic_shape=True, **extra)
     module.to(device)
@@ -172,7 +175,7 @@ def train(args, stage, dtype, device, resume_dir=None, save_dir=None):
                 weights[name] = p.detach().float().cpu().clone()
     peak = step_peak / gigabyte if cuda else float('nan')
     if cuda and resume_dir is None:
-        MEMORY[stage] = (leftover / gigabyte, built / gigabyte, build_peak / gigabyte)
+        MEMORY[OVERLAP if overlap else stage] = (leftover / gigabyte, built / gigabyte, build_peak / gigabyte)
     engine.destroy()
     del engine, module, trainable
     gc.collect()
@@ -180,6 +183,8 @@ def train(args, stage, dtype, device, resume_dir=None, save_dir=None):
 
 
 WATCHDOG_SECONDS = 0
+# The name of stage 2 with overlap_comm in the results.
+OVERLAP = '2 + overlap'
 # stage -> (GB left over from earlier stages, GB held after the engine was built, GB at the peak of building it)
 MEMORY = {}
 
@@ -256,6 +261,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--stages', type=int, nargs='+', default=[2, 3], choices=ZERO_STAGES,
                         help='ZeRO stages to check; stage 0 (plain data parallelism) always runs first as the reference')
+    parser.add_argument('--overlap', action='store_true',
+                        help='run stage 2 with overlap_comm = true as well. Only a model whose gradients fill several buckets of 200 MB '
+                             'gains from it: use --full and a large --width')
     parser.add_argument('--full', action='store_true', help='train every weight (default: a float32 adapter on a frozen base)')
     parser.add_argument('--width', type=int, default=1024)
     parser.add_argument('--layers', type=int, default=8)
@@ -278,6 +286,8 @@ def main():
     parser.add_argument('--local_rank', type=int, default=0)
     args = parser.parse_args()
     args.steps = max(2, args.steps)
+    if args.overlap and 2 not in args.stages:
+        parser.error('--overlap compares with stage 2: add 2 to --stages')
     global WATCHDOG_SECONDS
     WATCHDOG_SECONDS = args.watchdog
     sys.stdout.reconfigure(line_buffering=True)
@@ -336,12 +346,15 @@ def main():
                     if not ok:
                         failures.append(f'stage {stage}: the resumed run does not follow the run that did not stop')
             dist.barrier()
+        if args.overlap:
+            progress(f'stage {OVERLAP}: starting')
+            results[OVERLAP] = train(args, 2, dtype, device, overlap=True)
         if rank == 0:
             reference_losses, reference_weights, reference_peak, reference_seconds = results[0]
             print()
             print('Memory is rank 0\'s: "training peak" is the most the training steps allocated on top of what was held '
                   'before the stage, "held after build" what the engine keeps when idle.')
-            print(f'{"stage":>5} {"training peak":>16} {"held after build":>17} {"build peak":>11} {"left over":>10} '
+            print(f'{"stage":>11} {"training peak":>16} {"held after build":>17} {"build peak":>11} {"left over":>10} '
                   f'{"s/step":>8} {"max loss diff":>14} {"max weight diff":>16}')
             for stage, (losses, weights, peak, seconds) in results.items():
                 loss_diff = max(abs(a - b) / max(1.0, abs(b)) for a, b in zip(losses, reference_losses))
@@ -351,12 +364,17 @@ def main():
                 held = 'n/a' if built != built else f'{built:.2f} GB'
                 building = 'n/a' if build_peak != build_peak else f'{build_peak:.2f} GB'
                 left = 'n/a' if leftover != leftover else f'{leftover:.2f} GB'
-                print(f'{stage:>5} {memory:>16} {held:>17} {building:>11} {left:>10} {seconds:>8.2f} {loss_diff:>14.2e} '
+                print(f'{stage:>11} {memory:>16} {held:>17} {building:>11} {left:>10} {seconds:>8.2f} {loss_diff:>14.2e} '
                       f'{weight_diff:>16.2e}')
                 if stage and loss_diff > tolerance:
                     failures.append(f'stage {stage}: the losses leave stage 0\'s by {loss_diff:.2e} (> {tolerance})')
                 if stage and weight_diff > (0.1 if args.dtype == 'bfloat16' else 1e-3):
                     failures.append(f'stage {stage}: the trained weights differ from stage 0\'s by {weight_diff:.2e}')
+            if args.overlap:
+                apart = max((results[OVERLAP][1][n] - w).abs().max().item() for n, w in results[2][1].items())
+                seconds, without = results[OVERLAP][3], results[2][3]
+                print(f'overlap_comm in stage 2: the weights are {"the same" if apart == 0 else f"up to {apart:.2e} apart"}, '
+                      f'{seconds:.4f} s per step instead of {without:.4f} ({seconds / without - 1:+.1%})')
             print()
             print('OK: ZeRO works here.' if not failures else 'FAILED:\n  ' + '\n  '.join(failures))
     except BaseException:

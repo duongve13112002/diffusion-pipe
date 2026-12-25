@@ -182,10 +182,22 @@ def worker(rank, case, init_file, out_dir):
     # The way train.py builds it. Every weight is below DeepSpeed's persistence threshold unless it is 0: without that,
     # no stage 3 weight would be sharded.
     from utils.zero_engine import DEFAULTS, create_engine
-    table = {**DEFAULTS, 'stage': case['stage'], 'param_persistence_threshold': 0}
+    table = {**DEFAULTS, 'stage': case['stage'], 'param_persistence_threshold': 0, **case.get('table', {})}
     engine = create_engine(None, pipe, config, make_optimizer(case['optimizer'], case.get('mixed', False)), trainable, table)
     if case['stage'] == 3:
         assert any(not p.ds_persist for p in pipe.parameters())
+    during_backward, buffers = [], set()
+    if case['stage'] == 2:
+        reduce, epilogue = engine.optimizer.average_tensor, engine.optimizer.independent_gradient_partition_epilogue
+        in_epilogue = []
+
+        def average_tensor(tensor, dtype):
+            buffers.add(len(engine.optimizer.ipg_buckets[dtype].buffer))
+            if not in_epilogue:
+                during_backward.append(1)
+            return reduce(tensor, dtype)
+        engine.optimizer.average_tensor = average_tensor
+        engine.optimizer.independent_gradient_partition_epilogue = lambda: (in_epilogue.append(1), epilogue(), in_epilogue.clear())
     synchronized = []
     if case.get('count_synchronize'):
         deepspeed.accelerator.get_accelerator().synchronize = lambda device=None: synchronized.append(1)
@@ -236,7 +248,8 @@ def worker(rank, case, init_file, out_dir):
     for name, p in pipe.named_parameters():
         with gathered([p]):
             weights[name] = p.detach().float().tolist()
-    result = {'weights': weights, 'losses': losses, 'norms': norms, 'synchronized': len(synchronized)}
+    result = {'weights': weights, 'losses': losses, 'norms': norms, 'synchronized': len(synchronized),
+              'during_backward': len(during_backward), 'buffers': sorted(buffers)}
     if case.get('reset_optimizer') and case['stage'] == 2:
         masters = torch.cat([m.flatten() for m in engine.optimizer.single_partition_of_fp32_groups])
         params = torch.cat([p.detach().float().flatten() for p in trainable])
@@ -337,6 +350,23 @@ def test_no_step_waits_for_the_gpu_to_be_timed(tmp_path):
     assert found['as it is']['synchronized'] == 0
     assert found['with the timer']['synchronized'] == 2 * 2 * 2
     assert found['as it is']['weights'] == found['with the timer']['weights']
+
+
+@pytest.mark.parametrize('case', [{'optimizer': 'sgd'}, {'gas': 2, 'clip': 0.05}, {'mixed': True, 'gas': 2},
+                                  {'frozen_base': True, 'adapter': True, 'dtype': 'bfloat16', 'checkpointing': 'reentrant'}],
+                         ids=['sgd', 'accumulation and clipping', 'two dtypes', 'adapter with checkpointing'])
+def test_stage_2_trains_the_same_weights_with_the_reduction_during_the_backward_pass(tmp_path, case):
+    # Small buckets, so that each backward pass fills at least two.
+    found = {}
+    for overlap in (None, True):
+        (tmp_path / str(overlap)).mkdir()
+        _, found[overlap] = run(tmp_path / str(overlap), steps=4, table={'overlap_comm': overlap, 'reduce_bucket_size_mb': 0.0003},
+                                **case)
+    for without, with_it in zip(found[None], found[True]):
+        # The two buffers the overlap fills in turn are only there when DeepSpeed really runs it.
+        assert without.pop('buffers') == [1] and with_it.pop('buffers') == [2]
+        assert with_it['during_backward'] >= 4 * case.get('gas', 1)
+        assert with_it == without
 
 
 @pytest.mark.parametrize('stage', [2, 3])
