@@ -93,7 +93,7 @@ def expected(micro_batches, **kwargs):
 
 
 CASES = {f'{way}-{what}': dict(way=way, **options)
-         for way in (None, 'non-reentrant', 'reentrant')
+         for way in (None, 'non-reentrant', 'reentrant', 'unsloth')
          for what, options in {'full': {}, 'adapter': {'adapter': True}, 'tied': {'tied': True}}.items()}
 CASES['one micro batch'] = dict(way='non-reentrant', micro_batches=1)
 CASES['released'] = dict(way='non-reentrant', micro_batches=1, release=True)
@@ -110,9 +110,10 @@ def _run_case(way, micro_batches=2, release=False, deepspeed=False, **kwargs):
     from deepspeed.runtime.pipe.schedule import BackwardPass, ReduceGrads
     from optimizers.gradient_release import GradientReleaseOptimizerWrapper
     from utils.pipeline import ManualPipelineModule
+    from utils.unsloth_utils import unsloth_checkpoint
     checkpointing = {}
     if way is not None:
-        func = partial(torch.utils.checkpoint.checkpoint, use_reentrant=way == 'reentrant')
+        func = unsloth_checkpoint if way == 'unsloth' else partial(torch.utils.checkpoint.checkpoint, use_reentrant=way == 'reentrant')
         checkpointing = dict(activation_checkpoint_interval=1, activation_checkpoint_func=func, checkpointable_layers=['Joint'],
                              mark_first_stage_inputs=way != 'non-reentrant')
     layers = build(**kwargs)

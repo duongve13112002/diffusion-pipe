@@ -558,25 +558,13 @@ def test_chroma_layers_are_the_models_own_forward_with_one_visible_padding_token
         assert off(got[i:i + 1], want) < 1e-5
 
 
-UNSLOTH_CPU = (("x.to('cuda', non_blocking=True)", 'x'), ("device_type='cuda'", "device_type='cpu'"))
-
-
 @pytest.mark.parametrize('name', ['krea2', 'chroma', 'qwen_image'])
 @pytest.mark.parametrize('kind', ['reentrant', 'unsloth'])
 def test_a_checkpointed_stage_looks_at_its_mask_once(clean, monkeypatch, name, kind):
     """These checkpoints hand every block detached copies of its inputs, the mask among them."""
-    import inspect
     from torch.utils.checkpoint import checkpoint
-    from utils import unsloth_utils
-    run = lambda f, *args: checkpoint(f, *args, use_reentrant=True)  # noqa: E731
-    if kind == 'unsloth':
-        source = inspect.getsource(unsloth_utils)
-        for ours, on_cpu in UNSLOTH_CPU:
-            assert ours in source
-            source = source.replace(ours, on_cpu)
-        module = types.ModuleType('unsloth_on_cpu')
-        exec(source, module.__dict__)
-        run = module.unsloth_checkpoint
+    from utils.unsloth_utils import unsloth_checkpoint
+    run = unsloth_checkpoint if kind == 'unsloth' else lambda f, *args: checkpoint(f, *args, use_reentrant=True)
     layers, inputs, model = CASES[name]([9, 6, 4])
     packing(monkeypatch, 'split')
     looked, real = [], attention._analyse_mask

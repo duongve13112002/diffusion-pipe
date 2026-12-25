@@ -40,9 +40,14 @@ class Unsloth_Offloaded_Gradient_Checkpointer(torch.autograd.Function):
             saved_args.append(x.to('cpu', non_blocking=True) if x.numel() >= OFFLOAD_THRESHOLD else x)
             saved_indices.append(i)
 
+        # The recomputation draws the random numbers of this forward (dropout), as with PyTorch's checkpoint. A few microseconds: the
+        # state of a GPU's generator is kept on the CPU.
+        ctx.cpu_rng_state = torch.get_rng_state()
+        ctx.cuda_rng_states = {device: torch.cuda.get_rng_state(device) for device in {x.device for x in args if x.is_cuda}}
         with torch.no_grad():
             output = forward_function(*args)
         ctx.save_for_backward(*saved_args)
+        ctx.devices = [args[i].device for i in saved_indices]
         ctx.forward_function = forward_function
         ctx.saved_indices = saved_indices
         ctx.num_args = len(args)
@@ -56,13 +61,18 @@ class Unsloth_Offloaded_Gradient_Checkpointer(torch.autograd.Function):
         args = [None]*ctx.num_args
         saved_indices = ctx.saved_indices
         for i, x in enumerate(ctx.saved_tensors):
-            x = x.to('cuda', non_blocking=True).detach()
+            x = x.to(ctx.devices[i], non_blocking=True).detach()
             if torch.is_floating_point(x):
                 x.requires_grad_(True)
             args[saved_indices[i]] = x
 
-        with torch.enable_grad():
+        with torch.enable_grad(), torch.random.fork_rng(devices=list(ctx.cuda_rng_states)):
+            torch.set_rng_state(ctx.cpu_rng_state)
+            for device, state in ctx.cuda_rng_states.items():
+                torch.cuda.set_rng_state(state, device)
             outputs = ctx.forward_function(*args)
+        if isinstance(outputs, torch.Tensor):
+            outputs = (outputs,)
 
         output_tensors = []
         grad_tensors = []
