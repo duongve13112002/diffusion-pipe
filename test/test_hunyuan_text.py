@@ -1,8 +1,10 @@
 """HunyuanVideo and HunyuanVideo 1.5 encode a batch with one forward for its videos and one for its images: the templates
-of the two kinds have different lengths, and what is cut off in front of a caption belongs to its own kind."""
+of the two kinds have different lengths, and what is cut off in front of a caption belongs to its own kind. HunyuanImage's
+two encoders give each caption of a batch what it gets alone."""
 
 import sys
 import types
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -170,3 +172,55 @@ def test_hunyuan_video_15_cuts_each_kinds_own_template(comfy_encoder, template, 
     for i, wrong in enumerate(other):
         mask, wrong_mask = batch['attention_mask'][i].bool(), wrong['attention_mask'][0].bool()
         assert difference(batch['text_embeds'][i][mask], wrong['text_embeds'][0][wrong_mask]) > 1e-2
+
+
+@pytest.fixture(scope='module')
+def hunyuan_image_pipeline():
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(torch.cuda, 'current_device', lambda: 0)
+        if 'pynvml' not in sys.modules:
+            patch.setitem(sys.modules, 'pynvml', MagicMock())
+        # FlashAttention, which a CPU machine does not have, is imported with the model.
+        patch.syspath_prepend(str(Path(__file__).parent / 'fake_flash_attn'))
+        loaded = set(sys.modules)
+        # First, as in a run: models/hunyuan_image.py alone gives its stand-in to a transformers module that ComfyUI's
+        # import replaces.
+        import models.base  # noqa: F401
+        from models.hunyuan_image import HunyuanImagePipeline
+        for name in set(sys.modules) - loaded:
+            if name.startswith('flash_attn'):
+                del sys.modules[name]
+    config = transformers.Qwen2_5_VLConfig.from_pretrained('configs/qwen_image/text_encoder', local_files_only=True)
+    text, vision = config.text_config, config.vision_config
+    text.hidden_size, text.intermediate_size, text.num_hidden_layers = 64, 96, 4
+    text.num_attention_heads, text.num_key_value_heads, text.layer_types = 4, 2, text.layer_types[:4]
+    text.rope_parameters['mrope_section'] = [2, 3, 3]
+    vision.hidden_size, vision.intermediate_size, vision.depth, vision.num_heads = 64, 96, 2, 2
+    vision.out_hidden_size, vision.fullatt_block_indexes = 64, [1]
+    byt5 = transformers.T5Config.from_pretrained('configs/hunyuan_image/byt5-small', local_files_only=True)
+    byt5.d_model, byt5.d_ff, byt5.num_layers, byt5.num_heads, byt5.d_kv = 32, 64, 2, 2, 16
+    pipe = HunyuanImagePipeline.__new__(HunyuanImagePipeline)
+    pipe.tokenizer = transformers.Qwen2Tokenizer.from_pretrained('configs/qwen_image/tokenizer', local_files_only=True)
+    pipe.byt5_tokenizer = transformers.ByT5Tokenizer.from_pretrained('configs/hunyuan_image/byt5-small',
+                                                                    local_files_only=True)
+    pipe.text_encoder = randomised(transformers.Qwen2_5_VLForConditionalGeneration(config))
+    pipe.byt5_text_encoder = randomised(transformers.T5EncoderModel(byt5))
+    return pipe
+
+
+@pytest.mark.parametrize('name, key', [('text_encoder', 'text_emb'), ('byt5_text_encoder', 'byt5_emb')])
+def test_hunyuan_image_gives_a_caption_in_a_batch_what_it_gets_alone(hunyuan_image_pipeline, name, key):
+    pipe = hunyuan_image_pipeline
+    captions = ['a cat', 'a longer caption about a house, with "HELLO" written on it ' * 3, '',
+                '\u201ca sign\u201d and "another one"', 'x ' * 90]
+    fn = pipe.get_call_text_encoder_fn(getattr(pipe, name))
+    with torch.no_grad():
+        alone = [fn([c], [False])[key][0] for c in captions]
+        batch = fn(captions, [False] * len(captions))[key]
+    for got, expected in zip(batch, alone, strict=True):
+        # ByT5 gives zeros to a caption that quotes nothing.
+        assert got.shape == expected.shape and (got - expected).norm() <= 1e-5 * expected.norm()
+    # The rows are the caption's, not those of the template in front of it, which is cut off.
+    with torch.no_grad():
+        cat, dog = [fn([f'"{word}"'], [False])[key][0] for word in ('cat', 'dog')]
+    assert cat.shape == dog.shape and difference(cat[-1], dog[-1]) > 1e-2

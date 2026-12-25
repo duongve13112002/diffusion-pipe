@@ -434,3 +434,50 @@ def test_hidream_reads_the_llamas_padding():
     assert len(out) == 6 and all(torch.is_floating_point(o) for o in out)
     padding = rows[-1, 0, LENGTHS[0]:]
     assert padding.norm(dim=-1).min() > 0.1
+
+
+def tiny_qwen_vl():
+    config = transformers.Qwen2_5_VLConfig.from_pretrained('configs/qwen_image/text_encoder', local_files_only=True)
+    text, vision = config.text_config, config.vision_config
+    text.hidden_size, text.intermediate_size, text.num_hidden_layers = 64, 96, 4
+    text.num_attention_heads, text.num_key_value_heads, text.layer_types = 4, 2, text.layer_types[:4]
+    text.rope_parameters['mrope_section'] = [2, 3, 3]
+    vision.hidden_size, vision.intermediate_size, vision.depth, vision.num_heads = 64, 96, 2, 2
+    vision.out_hidden_size, vision.fullatt_block_indexes = 64, [1]
+    return randomised(transformers.Qwen2_5_VLForConditionalGeneration(config))
+
+
+@pytest.mark.parametrize('edit', [False, True], ids=['t2i', 'edit'])
+def test_qwen_image_gives_a_caption_in_a_batch_what_it_gets_alone(tmp_path, edit):
+    import diffusers
+    from PIL import Image
+
+    from models.qwen_image import QwenImagePipeline
+    tokenizer = transformers.Qwen2Tokenizer.from_pretrained('configs/qwen_image/tokenizer', local_files_only=True)
+    encoder = tiny_qwen_vl()
+    pipe = pipeline(QwenImagePipeline, diffusers.QwenImagePipeline, tokenizer=tokenizer, text_encoder=encoder,
+                    tokenizer_max_length=1024)
+    pipe.processor = transformers.Qwen2VLProcessor.from_pretrained('configs/qwen_image/processor', local_files_only=True)
+    pipe.vlm_image_size = 112
+    captions = ['a cat', 'a much longer caption about a red house by the lake ' * 3, '', 'x ' * 90]
+    files = None
+    if edit:
+        files = [str(tmp_path / f'{n}.png') for n in range(len(captions))]
+        generator = torch.Generator().manual_seed(1)
+        for n, file in enumerate(files):
+            pixels = torch.randint(0, 256, (56 * (1 + n % 2), 56 * (1 + n % 3), 3), generator=generator, dtype=torch.uint8)
+            Image.fromarray(pixels.numpy()).save(file)
+    fn = pipe.get_call_text_encoder_fn(encoder)
+
+    def rows(numbers, files=files):
+        with torch.no_grad():
+            return fn([captions[n] for n in numbers], [False] * len(numbers),
+                      files and [files[n] for n in numbers])['prompt_embeds']
+    alone = [rows([n])[0] for n in range(len(captions))]
+    for got, expected in zip(rows(range(len(captions))), alone, strict=True):
+        assert got.shape == expected.shape and (got - expected).norm() < 1e-5 * expected.norm()
+    assert (alone[1][-4:] - alone[3][-4:]).norm() > 0.1 * alone[1][-4:].norm()
+    if edit:
+        # The same caption with another caption's picture.
+        other = rows([0], files[3:])[0]
+        assert (other[-4:] - alone[0][-4:]).norm() > 0.1 * alone[0][-4:].norm()
