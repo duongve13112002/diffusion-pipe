@@ -1526,9 +1526,10 @@ All `[model]` options:
 | `repa_projector_path` | — | Initial projector weights (`.safetensors`). Without it, a `repa.*` projector stored in the base checkpoint is used, then a `repa_projector.safetensors` beside it (what a full fine-tune here saves), else a fresh one. |
 | `repa_variant`, `repa_teacher_source`, `repa_teacher_hub`, `repa_teacher`, `repa_teacher_weights`, `repa_teacher_dim`, `repa_proj_hidden_dim`, `repa_teacher_image_size`, `repa_teacher_patch_size`, `repa_teacher_match_student`, `repa_spatial_norm_gamma` | Iris `RepaConfig` defaults (DINOv2 ViT-B/14 via torch hub) | Passed through to `iris3b.repa.REPALoss`. Rank 0 downloads the teacher first, the other ranks then load it from the cache. Training stops with an error if the teacher cannot be loaded. |
 
-Top-level `dataloader_workers` (default 1) sets the training DataLoader worker count; with the
-default on-the-fly pixels, 4 or more keeps image decoding off the critical path. It is per GPU
-process: the machine runs `dataloader_workers` x GPUs workers in total.
+With the default on-the-fly pixels, a DataLoader worker decodes the images of a batch in
+`media_decode_threads` threads (top level; default: the CPUs per GPU process less one, divided by
+`dataloader_workers`, 8 at most). Top-level `dataloader_workers` (default 1) sets how many such
+workers each GPU process has; more of them help where one worker's 8 threads are too few.
 
 Starting from an Anima dataset cache: Iris keeps its own cache in `<path>/cache/iris/` (under `cache_path` when set), so its
 first run scans the dataset again (every file, image header and caption). On a very large

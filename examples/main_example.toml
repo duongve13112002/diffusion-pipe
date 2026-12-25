@@ -184,6 +184,14 @@ caching_batch_size = 1
 # metadata (default 16). On network volumes (NFS, PVC) the scan waits on every file open and
 # threads make it several times faster. On a local disk they make it slower: set 1 there.
 #metadata_read_threads = 16
+# Threads that read the cached latents and text embeddings of a batch at the same time, in each
+# dataloader worker (default 16). 1 reads one row after the other.
+#cache_read_threads = 16
+# Threads that decode and resize the pictures of a batch, in each dataloader worker, for a run that
+# reads its images while it trains ([model] cache_latents = false, Iris, Beers' conversations). The
+# default takes the CPUs per GPU process less one, divided by dataloader_workers, at most 8. 1
+# decodes one after the other. Videos are always decoded one at a time in a worker.
+#media_decode_threads = 8
 
 # With several nodes, every node caches: directories (metadata), then buckets (latents and text
 # embeddings), taken from pools the nodes share (default true). false caches everything on global
@@ -289,9 +297,10 @@ timestep_sample_method = 'logit_normal'
 # Any model: false caches no latents; the DataLoader workers decode and resize the images (and
 # control images, video, audio) and each batch is encoded by the VAE in the training process, in the
 # dtype vae_dtype names. Saves the latent cache's disk, and lets random_crop / random_flip (in the
-# dataset config) differ on every pass. Costs the VAE's memory and encoding time on every step; use
-# more dataloader_workers. latent_cache_dtype, use_cached_latents_only and Iris's cache_pixels are
-# ignored with a warning (README "Latents: cached or on the fly").
+# dataset config) differ on every pass. Costs the VAE's memory and encoding time on every step. The
+# pictures are decoded in media_decode_threads threads; for videos use more dataloader_workers.
+# latent_cache_dtype, use_cached_latents_only and Iris's cache_pixels are ignored with a warning
+# (README "Latents: cached or on the fly").
 #cache_latents = false
 # Any model, with cached text embeddings (cache_text_embeddings = true, the default): the dtype the
 # embeddings are stored in. Unset stores what the text encoder returns (usually bfloat16). Either
