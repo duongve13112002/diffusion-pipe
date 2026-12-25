@@ -164,9 +164,12 @@ save_dtype = 'bfloat16'
 #                          # the weights: a save (or its .safetensors) of this same model and adapter
 #                          # settings, else an error. Ignored when resuming from a checkpoint.
 # Batch size for caching latents and text embeddings. Increasing can lead to higher GPU utilization during caching phase but uses more memory.
-# With cache_text_embeddings = false it is also how many captions are encoded together per step, for
-# models without their own on-the-fly encoder (README "Text embeddings: cached or on the fly").
 caching_batch_size = 1
+# With cache_text_embeddings = false: the most captions one forward of a text encoder gets. Those of a step are encoded
+# together, similar lengths with each other; their embeddings equal those of captions encoded alone up to rounding, and
+# exactly with 1. Wan, Cosmos-Predict2 / Anima, Iris and SDXL encode a micro batch at once and ignore it
+# (README "Text embeddings: cached or on the fly").
+#text_encoder_batch_size = 32
 # While caching, results are written to disk by a thread of their own. This is how many MB of them
 # may wait for it before the caching process stops to let the disk catch up (default 512). Raise it
 # if a network volume writes in bursts (the progress bar shows long "saving" stretches), lower it
