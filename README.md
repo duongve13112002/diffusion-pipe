@@ -1141,8 +1141,9 @@ dataloader_pin_memory = false  # default. true: the DataLoader copies its batche
 - What is encoded on the fly (`cache_text_embeddings = false`, `cache_latents = false`) stays on the GPU. This includes the
   results of ComfyUI's text encoders and VAEs, which otherwise go through the CPU.
 - With `gradient_accumulation_steps` above 1 the inputs of all micro batches of a step are on the GPU at once. That is done only
-  when they fit in memory the run has not used so far, even at its fullest moment. The first batch of each size is prepared on
-  the CPU, because the run does not know this yet. The pixels of `cache_latents = false` follow the same rule.
+  when they fit in memory the run has not used so far, even at its fullest moment. The first batch of each size (of the picture
+  and of its references) is prepared on the CPU, because the run does not know this yet. A batch whose captions turn out too long
+  for that memory goes back to the CPU. The pixels of `cache_latents = false` follow the same rule.
 - The noise of training comes from the GPU's random numbers. An evaluation and a preview still use the CPU's, so their numbers do
   not depend on the setting.
 - `dataloader_pin_memory = true` makes the copy to the GPU faster, but pinning new memory can itself take long when batches

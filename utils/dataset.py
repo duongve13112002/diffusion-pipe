@@ -42,7 +42,7 @@ from comfy_api.latest import InputImpl
 
 from utils import startup_timing
 from utils import stop_signal
-from utils.batch_device import HostNoise, spare_memory, tensor_bytes, to_device
+from utils.batch_device import HostNoise, WaitingInputs, to_device
 from utils.broken_media import MAX_BROKEN_IN_A_ROW, BrokenMedia, read_or_find_broken
 from utils.common import all_ok, fsync_dir, is_file, is_main_process, VIDEO_EXTENSIONS, max_over_ranks, round_to_nearest_multiple, warn_ignored
 from utils.cache import Cache
@@ -348,7 +348,7 @@ from utils.layout_captions import LAYOUT_METADATA_VERSION, LayoutCaptionRewriter
 from utils import tag_balance
 from utils import table_source
 from utils.text_encoding import CONTROL_FILE_KEY, IS_VIDEO_KEY, encodes_text_in_loader
-from utils.vae_on_the_fly import AUDIO_KEY, CONTROL_KEY, PIXELS_KEY, encodes_vae_in_loader, pixels_to_uint8
+from utils.vae_on_the_fly import AUDIO_KEY, CONTROL_KEY, PIXELS_KEY, encodes_vae_in_loader, pixels_to_uint8, shapes_of
 from utils.step_timing import phase
 
 
@@ -5764,12 +5764,12 @@ def _broadcast_device():
     return 'cuda' if torch.cuda.is_available() else 'cpu'
 
 
-def _latent_shape(batch):
-    """The size of a collated batch's latents, or of the pixels they are made from; None for a batch without any."""
-    latents = batch.get('latents', batch.get(PIXELS_KEY)) if isinstance(batch, dict) else None
-    if isinstance(latents, (list, tuple)):
-        return tuple(tuple(row.shape) for row in latents)
-    return None if latents is None else tuple(latents.shape)
+def _picture_shapes(batch):
+    """The sizes of a collated batch's latents and references, or of the pixels they are made from; None for conversations."""
+    if not isinstance(batch, dict) or 'conversation' in batch:
+        return None
+    return tuple((key, shapes_of(value)) for key, value in sorted(batch.items())
+                 if key in ('latents', PIXELS_KEY, CONTROL_KEY) or key.startswith('control_latents'))
 
 
 def split_batch(batch, pieces):
@@ -5831,8 +5831,7 @@ class PipelineDataLoader:
         # The GPU the batches are prepared on (utils/batch_device.py), or None: on the CPU.
         self.device = device
         self.pin_memory = pin_memory
-        # The bytes of a step's inputs, by the size of its latents.
-        self._input_bytes = {}
+        self.waiting = WaitingInputs(device) if device is not None and gradient_accumulation_steps > 1 else None
         self.dataset = dataset
         self.model_engine = model_engine
         self.gradient_accumulation_steps = gradient_accumulation_steps
@@ -5904,7 +5903,6 @@ class PipelineDataLoader:
             self.kind, batch = next(self.data) if self.next_batch is None else self.next_batch
             self.next_batch = None
             self._ready = deque(self._prepare(batch))
-            del batch
         ret = self._ready.popleft()
         if self._ready:
             return ret
@@ -5961,8 +5959,8 @@ class PipelineDataLoader:
         # clean_end_share); eval batches are prepared with a quantile instead.
         if training and hasattr(self.model, 'set_training_epoch'):
             self.model.set_training_epoch(self.epoch)
-        size = _latent_shape(batch)
-        device = self._device_for(size)
+        pictures = None if self.waiting is None else _picture_shapes(batch)
+        device = self.device if self.waiting is None else self.waiting.place(pictures)
         on_device = {} if device is None else {'device': device}
         if self.text_encoding is not None:
             with phase('text_encoder'):
@@ -5986,25 +5984,14 @@ class PipelineDataLoader:
             mask = self._broadcast_target(mask)
         teacher_targets = self._teacher_targets(features, label, target_list) if self.teacher is not None else ()
         label = (*broadcasted_targets, mask, *teacher_targets)
-        if self.device is not None:
-            self._input_bytes[size] = max(self._input_bytes.get(size, 0), tensor_bytes((features, label)))
         engine = self.model_engine
         if engine.is_pipe_parallel and not engine.is_first_stage():
             # The last stage reads the label alone.
-            return [((torch.zeros(1),), micro_label)
-                    for _, micro_label in split_batch((features, label), self.gradient_accumulation_steps)]
-        return self._micro_batches(features, label)
-
-    def _device_for(self, size):
-        """Where to prepare a batch with latents of this size.
-
-        With gradient accumulation the inputs of all of a step's micro batches wait on the GPU while the first ones train.
-        They may only do so in memory that no step has needed: how much that is, and how much they take, is known once a
-        batch of this size was trained, so the first one is prepared on the CPU."""
-        if self.device is None or self.gradient_accumulation_steps == 1:
-            return self.device
-        known = self._input_bytes.get(size)
-        return self.device if known is not None and known <= spare_memory(self.device) else None
+            micro_batches = [((torch.zeros(1),), micro_label)
+                             for _, micro_label in split_batch((features, label), self.gradient_accumulation_steps)]
+        else:
+            micro_batches = self._micro_batches(features, label)
+        return micro_batches if self.waiting is None else self.waiting.settle(pictures, micro_batches, device)
 
     def _micro_batches(self, features, label):
         micro_batches = split_batch((features, label), self.gradient_accumulation_steps)

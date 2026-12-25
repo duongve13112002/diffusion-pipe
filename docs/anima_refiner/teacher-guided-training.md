@@ -307,12 +307,11 @@ What that buys, and it is most of the reason the feature is small:
   applied to the ground-truth one. There is no second term to remember to mask — the bug the
   2026-09-03 README entry records, where two loss functions computed terms without the mask and
   a fifth of a padded step's gradient came from padding, is not reachable here.
-- **The label keeps its shape**, `(target, mask)`. Nothing extra is broadcast from stage 0 to
-  the last stage, and no other model's label handling is touched.
-- **`prepare_inputs` runs in the main process**, not a dataloader worker
-  (`utils/dataset.py:2229`), so the teacher forward has somewhere to run. It receives CPU
-  tensors, so the teacher is moved to the training device on first use and the velocity comes
-  back to the target's device before blending.
+- **The loss still reads a label of `(target, mask)`.** The teacher's velocity travels beside them, and the
+  blend happens where the loss is computed (`AnimaLabelHooks`), so no other model's label handling is touched.
+- **`prepare_inputs` runs in the training process**, not in a dataloader worker
+  (`PipelineDataLoader._prepare` in `utils/dataset.py`), so the teacher forward has somewhere to run. Its tensors are on
+  the GPU (`prepare_inputs_on`) or on the CPU; the teacher is on the training device from its first use and takes either.
 
 The one thing this costs: the two terms cannot be logged separately, because only one target
 ever exists. λ is what is worth watching instead, and the toy simulation prints it.

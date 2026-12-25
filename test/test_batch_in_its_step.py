@@ -124,6 +124,7 @@ def test_a_resumed_run_goes_on_with_the_same_batches(steps):
     stopped = PipelineDataLoader(Batches(), ONE_GPU, 2, Model(), num_dataloader_workers=0)
     seen(stopped, 2 * steps)
     resumed = PipelineDataLoader(Batches(), ONE_GPU, 2, Model(), num_dataloader_workers=0)
+    seen(resumed, 1)  # what it has ready and read ahead is from before the checkpoint
     resumed.load_state_dict(stopped.state_dict())
     assert_same(seen(resumed, 2 * (12 - steps)), whole[2 * steps:])
 
@@ -166,7 +167,7 @@ def test_the_batch_a_nan_check_calls_the_latest_is_the_one_that_trains():
 
 
 def on_gpu(monkeypatch, spare, accumulation, model=None, **kwargs):
-    monkeypatch.setattr(dataset_util, 'spare_memory', lambda device: spare)
+    monkeypatch.setattr(batch_device, 'spare_memory', lambda device: spare)
     return PipelineDataLoader(Batches(count=9), ONE_GPU, accumulation, model or Model(), num_dataloader_workers=0,
                               device=DEVICE, **kwargs)
 
@@ -195,6 +196,71 @@ def test_with_accumulation_a_size_goes_to_the_gpu_once_its_bytes_are_known_to_fi
     assert places[:3] == ['cpu'] * 3
     assert places[3:] == ['meta' if i % 3 in fits else 'cpu' for i in range(3, len(places))]
     assert_same(got, seen(PipelineDataLoader(Batches(count=9), ONE_GPU, 2, Model(), num_dataloader_workers=0), 16))
+
+
+class Card:
+    """A GPU of 1000 bytes on which training a batch takes `step` bytes beside the inputs that wait."""
+
+    def __init__(self, monkeypatch, rows, step, conversations=False):
+        self.peak, self.step, self.places = 0, step, []
+        monkeypatch.setattr(torch.cuda, 'mem_get_info', lambda device: (0, 1000))
+        monkeypatch.setattr(torch.cuda, 'memory_reserved', lambda device: 1000)
+        monkeypatch.setattr(torch.cuda, 'max_memory_allocated', lambda device: self.peak)
+
+        class Data(torch.utils.data.Dataset):
+            def __len__(self):
+                return len(rows)
+
+            def __getitem__(self, i):
+                size, references, caption = rows[i]
+                kind = {'conversation': ['hello']} if conversations else {}
+                return {'latents': torch.ones(4, size), 'control_latents': [torch.ones(references)] * 4 if references else None,
+                        'prompt_embeds': torch.ones(4, caption), 'mask': None, **kind}
+
+        class Inputs:
+            def prepare_inputs(self, batch, timestep_quantile=None):
+                references = batch['control_latents'] or []
+                return (batch['latents'], batch['prompt_embeds'], *([torch.stack(references)] if references else [])), \
+                    (batch['latents'][:, :0], None)
+        self.loader = PipelineDataLoader(Data(), ONE_GPU, 4, Inputs(), num_dataloader_workers=0, device=DEVICE)
+
+    def train(self, steps):
+        with FakeGPU():
+            for _ in range(steps):
+                batch = [next(self.loader) for _ in range(4)]
+                on_gpu = isinstance(batch[0][0][0], OnGPU)
+                self.places.append('G' if on_gpu else 'c')
+                self.peak = max(self.peak, self.step + (batch_device.tensor_bytes(batch) * 3 // 4 if on_gpu else 0))
+        assert self.peak <= 1000
+        return ''.join(self.places)
+
+
+@pytest.mark.parametrize('step, places', [(1000 - 64, 'cGGGGGGG'), (1000 - 63, 'cccccccc'), (500, 'cGGGGGGG')])
+def test_inputs_that_fit_stay_on_the_gpu_though_they_raise_the_peak(monkeypatch, step, places):
+    # 4 rows of 3 + 1 numbers: 64 bytes, of which 48 wait and leave less than 64 unused at the fullest moment.
+    assert Card(monkeypatch, [(3, 0, 1)] * 9, step).train(8) == places
+
+
+def test_other_sizes_go_to_the_gpu_too_once_the_first_waits_there(monkeypatch):
+    assert Card(monkeypatch, [(3, 0, 1), (4, 0, 1)] * 5, 1000 - 80).train(8) == 'ccGGGGGG'
+
+
+def test_a_batch_with_references_is_another_size(monkeypatch):
+    # Beside its references a batch is 64 bytes, with them 384: room for 100, then for 400.
+    rows = [(3, 0, 1), (3, 20, 1)] * 5
+    assert Card(monkeypatch, rows, 900).train(8) == 'ccGcGcGc'
+    assert Card(monkeypatch, rows, 600).train(8) == 'ccGGGGGG'
+
+
+def test_a_long_caption_sends_its_own_batch_to_the_cpu_and_no_other(monkeypatch):
+    rows = [(3, 0, 1), (3, 0, 1), (3, 0, 40), (3, 0, 1), (3, 0, 1), (3, 0, 1)]
+    # After the long one the next is prepared on the CPU, as nothing says it is short.
+    assert Card(monkeypatch, rows, 900).train(6) == 'cGccGG'
+
+
+def test_conversations_wait_on_the_gpu_up_to_the_largest_that_trained(monkeypatch):
+    rows = [(3, 0, 5), (3, 0, 5), (3, 0, 4), (3, 0, 6), (3, 0, 6), (3, 0, 5)]
+    assert Card(monkeypatch, rows, 500, conversations=True).train(6) == 'cGGcGG'
 
 
 def test_the_encoders_are_told_where_the_batch_goes(monkeypatch):
@@ -243,6 +309,21 @@ def test_a_target_with_gaps_is_sent_whole(monkeypatch):
     assert not target.is_contiguous()
     loader._broadcast_target(target)
     assert sent[0].is_contiguous() and torch.equal(sent[0], target)
+
+
+@pytest.mark.parametrize('masked', [False, True])
+def test_a_drawn_mask_is_sent_where_there_is_one(monkeypatch, masked):
+    class Drawing(Model):
+        draws_the_mask = True
+
+        def prepare_inputs(self, batch, timestep_quantile=None):
+            features, (target, _) = super().prepare_inputs(batch, timestep_quantile)
+            return features, (target, torch.ones(4) if masked else None)
+    loader = PipelineDataLoader(Batches(), ONE_GPU, 1, Drawing(), num_dataloader_workers=0)
+    sent = []
+    monkeypatch.setattr(loader, '_broadcast_target', lambda target: sent.append(target.shape) or target)
+    _, (_, mask) = next(loader)
+    assert sent == [(4, 3), (4,)][:1 + masked] and mask.numel() == 4 * masked
 
 
 def alive(refs):

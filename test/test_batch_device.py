@@ -196,7 +196,9 @@ def test_the_last_stage_is_sent_rows_of_the_cpu(monkeypatch):
     assert isinstance(kept, OnGPU) and isinstance(latents, OnGPU)
     rows, encoded = sent
     assert not any(isinstance(t, OnGPU) for t in (rows['embeds'], *rows['lengths'], encoded['latents']))
-    assert torch.equal(rows['embeds'], held(kept)) and torch.equal(encoded['latents'], held(latents))
+    # Of the embeddings the last stage needs the sizes alone.
+    assert rows['embeds'].shape == kept.shape and rows['embeds'].isnan().all()
+    assert torch.equal(encoded['latents'], held(latents))
 
 
 def writes_into_its_input(x):

@@ -85,8 +85,8 @@ def _control_from_uint8(control, device=None):
     return [_control_from_uint8(c, device) for c in control]
 
 
-def _shapes(value):
-    return tuple(value.shape) if torch.is_tensor(value) else tuple(map(_shapes, value)) if value is not None else None
+def shapes_of(value):
+    return tuple(value.shape) if torch.is_tensor(value) else tuple(map(shapes_of, value)) if value is not None else None
 
 
 class VaeOnTheFly:
@@ -197,7 +197,7 @@ class VaeOnTheFly:
         size included."""
         if device is None:
             return None
-        shapes = _shapes(pixels), _shapes(control)
+        shapes = shapes_of(pixels), shapes_of(control)
         if shapes not in self.encoded_shapes:
             self.encoded_shapes.add(shapes)
             return None

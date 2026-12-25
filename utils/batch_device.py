@@ -69,6 +69,36 @@ def spare_memory(device):
     return free + torch.cuda.memory_reserved(device) - torch.cuda.max_memory_allocated(device)
 
 
+class WaitingInputs:
+    """Where a step with gradient accumulation has its inputs: those of all of its micro batches wait while the first ones
+    train, on the GPU only in memory that no step has needed. How much that is, and how much they take, is known once a batch
+    with pictures of the same sizes was trained, so the first one is prepared on the CPU."""
+
+    def __init__(self, device):
+        self.device = device
+        self.trained = {}  # the bytes of the last batch with these pictures; of the largest one without pictures (None)
+        self.peak = self.needed = self.waiting = self.room = 0
+
+    def place(self, pictures):
+        """The device to prepare a batch with pictures of these sizes on; None: the CPU."""
+        peak = torch.cuda.max_memory_allocated(self.device)
+        if peak > self.peak:
+            # Set by the last step, whose own inputs waited in it.
+            self.peak, self.needed = peak, max(self.needed, peak - self.waiting)
+        self.room = spare_memory(self.device) + peak - self.needed
+        return self.device if self.trained.get(pictures, self.room + 1) <= self.room else None
+
+    def settle(self, pictures, micro_batches, device):
+        """The prepared micro batches, on the CPU when they turn out too large: captions and conversations have any length."""
+        size = tensor_bytes(micro_batches)
+        largest = self.trained.get(pictures, 0)
+        if device is not None and size > (self.room if pictures is not None else min(self.room, largest)):
+            micro_batches, device = to_device(micro_batches, 'cpu'), None
+        self.waiting = 0 if device is None else size - size // len(micro_batches)
+        self.trained[pictures] = size if pictures is not None else max(size, largest)
+        return micro_batches
+
+
 def drain(items):
     """Takes the items out of the list one after the other, each when it is asked for."""
     while items:
