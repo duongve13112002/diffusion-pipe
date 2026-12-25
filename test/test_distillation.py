@@ -446,12 +446,10 @@ def test_the_adapter_switch_restores_every_flag():
     assert [p.requires_grad for p in params] == before
 
 
-def test_the_teacher_reads_the_embeddings_the_text_layer_encodes_on_the_fly(monkeypatch):
-    """cache_text_embeddings = false: the batch carries token ids, TextEncoderLayer encodes them, and the
-    teacher gets the same embeddings the student does (the student starts equal to it)."""
+def test_the_teacher_reads_the_embeddings_encoded_on_the_fly(monkeypatch):
+    """cache_text_embeddings = false: the teacher gets the embeddings the student does (which starts equal to it)."""
     _, _, (cached, on_the_fly) = on_the_fly_pipelines(monkeypatch)
     inputs, _ = caption_batch(on_the_fly)
-    assert not torch.is_floating_point(inputs[2])
     with torch.no_grad():
         expected = on_the_fly.pipeline_model(tuple(t.clone() for t in inputs))
     on_the_fly.distill = cfg(loss_weight=1.0)

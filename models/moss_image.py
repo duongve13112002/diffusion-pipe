@@ -56,18 +56,20 @@ import torch.nn.functional as F
 import deepspeed.comm.comm as dist
 from tqdm import tqdm
 
-from models.base import ComfyPipeline, ModelWrapper, PreprocessMediaFile, convert_to_rgb, make_contiguous
+from models.base import (ComfyPipeline, ModelWrapper, PreprocessMediaFile, RowsOfAnyLength, convert_to_rgb, make_contiguous,
+                         prompt_length)
 from utils import attention, fp8_training
 from utils.adapter_merge import parse_merge_adapters, repeated_adapters
 from utils.captions import validate_caption_dropout_rate
 from utils.common import TensorCache, is_main_process, launcher_rank, warn_ignored
-from utils.memory_partition import text_encoder_bytes, text_files_bytes
+from utils.memory_partition import text_files_bytes
 from utils.distillation import distill_loss, distill_warnings, parse_distill_config
 from utils.model_teacher import LabelHooks
 from utils.offloading import ModelOffloader
 from utils.placement import DEFAULT_PLACEMENT, data_rank_of_rank, stage_of_rank
 from utils.stream_loss import StreamLayout, StreamMetrics, channel_energy, check_width, parse_stream_loss
 from utils.table_source import open_media
+from utils.text_encoding import CaptionGroups
 from utils.zero_engine import zero_stage
 import comfy.latent_formats
 import comfy.lora
@@ -83,7 +85,7 @@ import comfy.utils
 import comfy.ldm.moss_image.model
 from comfy.ldm.flux.layers import timestep_embedding
 from comfy.ldm.moss_image.model import modulated_rms_norm
-from comfy.text_encoders import qwen35, qwen_vl
+from comfy.text_encoders import qwen35
 
 
 NUM_TRAIN_TIMESTEPS = 1000
@@ -744,20 +746,13 @@ class MossImageTokenizer(comfy.sd1_clip.SD1Tokenizer):
             row[i] = ({'type': 'image', 'data': picture, 'original_type': 'image'}, *row[i][1:])
         length, kept = 0, []
         for item in row:
-            length += vision_tokens(item[0]['data']) if isinstance(item[0], dict) else 1
+            length += prompt_length([item])
             # REFERENCE_IMAGE_LIMIT pictures fit, and they come first: the cut only takes text.
             if length <= MAX_TEXT_TOKENS:
                 kept.append(item)
         self.last_untruncated_length = length
         tokens['qwen35_9b'] = [kept]
         return tokens
-
-
-def vision_tokens(picture):
-    """How many tokens Qwen3.5's vision tower makes of a [1, H, W, 3] picture: one per 32 x 32 pixels of the size
-    ComfyUI resizes it to."""
-    height, width = qwen_vl.smart_resize(picture.shape[1], picture.shape[2], 32, 3136, 12845056)
-    return height * width // 32 ** 2
 
 
 def load_rgb(path):
@@ -876,8 +871,14 @@ class Qwen35WithVision(qwen35.Qwen35):
         # caption after it carries.
         self.visual.fp8_keep_dtype = True
 
+    def forward(self, x, attention_mask=None, freqs_cis=None, **kwargs):
+        # ComfyUI's forward makes the positions of one prompt's pictures; RowsOfAnyLength brings those of every row.
+        if freqs_cis is None:
+            return super().forward(x, attention_mask, **kwargs)
+        return self.model(x, attention_mask, freqs_cis=freqs_cis, **kwargs)
 
-class MossImageClipModel(comfy.sd1_clip.SDClipModel):
+
+class MossImageClipModel(RowsOfAnyLength, comfy.sd1_clip.SDClipModel):
     def __init__(self, device='cpu', dtype=None, model_options={}, model_class=Qwen35TextOnly):
         super().__init__(
             device=device, dtype=dtype, layer='last', textmodel_json_config={'lm_head': False},
@@ -1272,14 +1273,11 @@ def fold_stream(model, c):
 
 
 class MossImagePipeline(ComfyPipeline):
-    encodes_text_on_the_fly = True
     name = 'moss_image'
+    text_encoder_picture_tokens = VISION_PIXELS // 32 ** 2
     turbo_head = ('final_linear_video', None)
     turbo_head_unfold = 2
     checkpointable_layers = ['InitialLayer', 'TransformerLayer']
-    # The on-the-fly text encoder is not a pipeline layer's submodule and ComfyUI moves it itself,
-    # so block swap's no-op PipelineModule.to does not strand it on the CPU.
-    block_swap_supports_uncached_text_embeddings = True
     # TextEncoderLayer (no parameters) was put in front of the layers after the first MOSS-Image
     # checkpoints were saved; train.py loads those one layer shifted.
     checkpoint_layers_added_in_front = 1
@@ -1339,7 +1337,6 @@ class MossImagePipeline(ComfyPipeline):
                 print(f'WARNING: {message}')
         self.training_step = 1
         self.cache_text_embeddings = self.model_config['cache_text_embeddings']
-        self.tokenizer = None
         self.overflow_warned = set()
         self.learning_rates = LearningRates(self.model_config, config.get('optimizer', {}))
         if self.learning_rates.active and 'force_constant_lr' in config:
@@ -1405,15 +1402,12 @@ class MossImagePipeline(ComfyPipeline):
         return partial(reference_sizing, self.max_reference_tokens)
 
     def prepare_for_datasets(self, dataset_configs):
-        """Told the run's dataset configs (training and eval) by train.py, before anything reads them. With reference
-        images and captions encoded during training, the captions of every batch are encoded where the batch is
-        loaded (utils/text_encoding.py), as other models do: pictures cannot travel to TextEncoderLayer as token ids can."""
+        """Told the run's dataset configs (training and eval) by train.py, before anything reads them."""
         self.has_references = any('control_path' in directory for config in dataset_configs
                                   for directory in config.get('directory', []))
         # [rl] compares an image with what the model makes of the pictures alone.
         self.drops_reference_captions = 'rl' in self.config or 'turbo' in self.config or any(
             reference_caption_dropout(config, self.config.get('uncond_fraction', 0)) > 0 for config in dataset_configs)
-        self.encodes_text_on_the_fly = not self.has_references
         if not self.has_references and not self.sample_references():
             for key in ('max_reference_images', 'max_reference_tokens'):
                 if key in self.model_config:
@@ -1434,10 +1428,6 @@ class MossImagePipeline(ComfyPipeline):
             self.distill = None
         if self.has_references and is_main_process():
             print('MOSS-Image: training with reference images; the text encoder is loaded with its vision tower')
-
-    def layer_encodes_text(self):
-        """Whether TextEncoderLayer, the first pipeline layer, encodes the captions."""
-        return not self.cache_text_embeddings and not self.has_references
 
     def sample_references(self):
         return self.model_config.get('sample_reference_images', [])
@@ -1668,15 +1658,6 @@ class MossImagePipeline(ComfyPipeline):
             if self.distill is not None:
                 names += ['distill_loss', 'distill_lambda']
             self.stream_metrics = StreamMetrics(names)
-        if self.layer_encodes_text() and self.on_first_stage():
-            # Read now, before DeepSpeed starts, by the ranks whose first layer encodes: in the
-            # first step the other stages would wait on the read, and a failed read would leave
-            # them waiting instead of failing with it.
-            te = self.text_encoders[0]
-            te.load_model_if_needed()
-            # Straight onto the GPU, freeing its copy in RAM while the transformer is still there
-            # too (eight ranks per node each hold both otherwise).
-            comfy.model_management.load_models_gpu([te.patcher], force_full_load=True)
         # The starting model of a full fine-tune's [teacher], taken here: to_layers() runs after fp8_training has
         # swapped the student's Linears and attention for fp8 ones, which a later copy would carry along.
         # With several pipeline stages the teacher pipeline builds its layers on every rank (adapter or not: its
@@ -1738,19 +1719,7 @@ class MossImagePipeline(ComfyPipeline):
         self.teacher_snapshot = None
         model.requires_grad_(False).eval()
         state = self.teacher_layer_state = self.new_layer_state(model)
-        text_encoder = self.text_encoders[0] if self.layer_encodes_text() else None
-        share = self.caption_share()
-        layer = TextEncoderLayer(text_encoder, self.dtype, self.text_dim, state, share=share, publishes=share is not None)
-        return [layer, *teacher_chain(model, state)]
-
-    def caption_share(self):
-        """The captions' embeddings the teacher's text layer leaves for the student's (see TextEncoderLayer); None
-        without the teacher pipeline."""
-        if not self.teacher_in_pipeline():
-            return None
-        if getattr(self, '_caption_share', None) is None:
-            self._caption_share = {}
-        return self._caption_share
+        return [TextEncoderLayer(state), *teacher_chain(model, state)]
 
     def on_first_stage(self):
         """Whether this rank is on the first pipeline stage (DeepSpeed numbers ranks stage-major)."""
@@ -1775,53 +1744,45 @@ class MossImagePipeline(ComfyPipeline):
             return result
         return fn
 
-    def first_stage_extra_bytes(self):
-        # TextEncoderLayer holds the ComfyUI encoder in a list, and only the first stage's rank loaded it.
-        return text_encoder_bytes(self.text_encoders[0]) if self.layer_encodes_text() else 0
-
     def text_encoder_file_bytes(self):
         return text_files_bytes(self.text_encoder_path)
 
-    def fp8_text_encoders(self):
-        # The wrapper: ComfyUI loads the encoder at the first caption (TextEncoderLayer.encode converts it then).
-        return [('text_encoder', self.text_encoders[0])] if self.layer_encodes_text() else []
-
     def get_text_encoders(self):
-        # None to cache nor to run on the captions of a batch: the dataset then hands the batch its captions,
-        # which run through the encoder in TextEncoderLayer.
-        return [] if self.layer_encodes_text() else self.text_encoders
+        return self.text_encoders
 
     def get_call_text_encoder_fn(self, text_encoder):
+        groups = CaptionGroups()
+        # During training the encoder stays on the GPU (see encode_tokens).
+        resident = not self.cache_text_embeddings
+
+        def encode(captions, pictures):
+            """Trimmed to the real tokens; get_conds pads a batch back."""
+            prompts = [self.tokenize(caption, text_encoder.tokenizer, images) for caption, images in zip(captions, pictures)]
+            return groups.run(lambda group: encode_tokens(text_encoder, [prompts[i] for i in group], self.dtype, self.text_dim,
+                                                          resident),
+                              [prompt_length(prompt['qwen35_9b'][0]) for prompt in prompts])
+
         @torch.inference_mode()
         def fn(captions, is_video, control_file=None):
             """control_file: for each caption its reference images' path, or a list of them; None without any."""
-            # During training the encoder stays on the GPU (see encode_tokens).
-            resident = not self.cache_text_embeddings
             if resident:
                 load_fully(text_encoder)
             pictures = [()] * len(captions) if control_file is None else [
                 [load_vision_picture(path) for path in ([paths] if isinstance(paths, str) else paths or [])]
                 for paths in control_file]
-            # Trimmed to the real tokens; get_conds pads a batch back.
-            result = {'prompt_embeds': [self.encode_prompt(text_encoder, caption, images, resident)
-                                        for caption, images in zip(captions, pictures)]}
+            result = {'prompt_embeds': encode(captions, pictures)}
             if control_file is not None and self.cache_text_embeddings and self.drops_reference_captions:
                 # What a dropped caption leaves: the pictures alone, so one per row (utils/dataset.py picks it).
-                result['empty_prompt_embeds'] = [self.encode_prompt(text_encoder, '', images) for images in pictures]
+                result['empty_prompt_embeds'] = encode([''] * len(captions), pictures)
             return result
         return fn
 
-    def encode_prompt(self, text_encoder, caption, images=(), resident=False):
-        return encode_tokens(text_encoder, self.tokenize(caption, text_encoder.tokenizer, images), self.dtype, self.text_dim,
-                             resident=resident)
+    def encode_prompt(self, text_encoder, caption, images=()):
+        return encode_tokens(text_encoder, [self.tokenize(caption, text_encoder.tokenizer, images)], self.dtype, self.text_dim)[0]
 
-    def tokenize(self, caption, tokenizer=None, images=()):
+    def tokenize(self, caption, tokenizer, images=()):
         """The caption's tokens as ComfyUI's text encoder takes them, after its pictures, cut at MAX_TEXT_TOKENS
         (on_caption_overflow says what else happens then)."""
-        if tokenizer is None:
-            if self.tokenizer is None:
-                self.tokenizer = MossImageTokenizer()
-            tokenizer = self.tokenizer
         tokens = tokenizer.tokenize_with_weights(caption, images=images)
         if tokenizer.last_untruncated_length > MAX_TEXT_TOKENS:
             message = (f'Caption is {tokenizer.last_untruncated_length} tokens with the chat template, '
@@ -1829,10 +1790,8 @@ class MossImagePipeline(ComfyPipeline):
             if self.on_caption_overflow == 'error':
                 raise ValueError(message)
             # Once per caption: on the fly, a caption comes back every epoch.
-            # On the fly, the first and the last pipeline stage both tokenize each batch.
             digest = hashlib.sha1(caption.encode()).digest()
-            if (self.on_caption_overflow == 'warn' and digest not in self.overflow_warned
-                    and (not self.layer_encodes_text() or self.on_first_stage())):
+            if self.on_caption_overflow == 'warn' and digest not in self.overflow_warned:
                 self.overflow_warned.add(digest)
                 print(f'WARNING: {message}')
         return tokens
@@ -1899,12 +1858,7 @@ class MossImagePipeline(ComfyPipeline):
     def prepare_inputs(self, inputs, timestep_quantile=None):
         latents = inputs['latents'].float()
         mask = inputs['mask']
-        if 'prompt_embeds' in inputs:
-            text, text_mask = self.get_conds(inputs)
-        else:
-            # Strings cannot cross pipeline stages: the token ids travel instead, with each
-            # caption's length, and TextEncoderLayer encodes them.
-            text, text_mask = token_batch([self.tokenize(caption) for caption in inputs['caption']])
+        text, text_mask = self.get_conds(inputs)
         bs, _, h, w = latents.shape
         if mask is not None:
             mask = mask.unsqueeze(1)
@@ -2044,12 +1998,7 @@ class MossImagePipeline(ComfyPipeline):
     def to_layers(self):
         model = self.diffusion_model
         state = self.layer_state
-        # The text encoder layer is there either way (see TextEncoderLayer), a pass-through when
-        # embeddings are cached.
-        text_encoder = self.text_encoders[0] if self.layer_encodes_text() else None
-        layers = [TextEncoderLayer(text_encoder, self.dtype, self.text_dim, state, self.build_teacher(),
-                                   share=self.caption_share()),
-                  InitialLayer(model, state)]
+        layers = [TextEncoderLayer(state, self.build_teacher()), InitialLayer(model, state)]
         for i, block in enumerate(model.layers):
             layers.append(TransformerLayer(block, i, self.offloader, state, len(model.layers)))
         layers.append(FinalLayer(model, state))
@@ -2226,7 +2175,6 @@ class MossImagePipeline(ComfyPipeline):
                 'negative_prompt': self.sample_setting('sample_negative_prompt')}
 
     def preview_text_encoders(self, references):
-        # Its prompts are encoded at start-up also when the first layer encodes the captions of the batches.
         if references and not self.has_references:
             # The training data has no pictures, so the encoder it was given has no vision tower.
             return [ModelWrapper(lambda: load_text_encoder(self.text_encoder_path, vision=True))]
@@ -2332,15 +2280,16 @@ class MossImagePipeline(ComfyPipeline):
         return x
 
 
-def encode_tokens(text_encoder, tokens, dtype, text_dim=TEXT_DIM, resident=False):
-    """One prompt's embedding: [tokens, text_dim] in dtype.
+def encode_tokens(text_encoder, prompts, dtype, text_dim=TEXT_DIM, resident=False):
+    """The embeddings of prompts (their tokens, see MossImagePipeline.tokenize) in one forward: [tokens, text_dim] in dtype
+    for each, what it gives alone up to rounding (RowsOfAnyLength; padding on the left would change them, as Qwen3.5's
+    gated-delta layers carry what they saw of it to the caption).
 
-    One prompt per forward and no padding, as the reference does: Qwen3.5's gated-delta layers
-    would see the pad tokens of a padded batch. resident: the encoder is already fully on its
-    device, so ComfyUI's loader is skipped. Its memory manager runs on every call otherwise, which
-    empties the CUDA cache and synchronizes the device, and may offload part of the encoder; the
-    computation is encode_from_tokens's either way.
+    resident: the encoder is already fully on its device, so ComfyUI's loader is skipped. Its memory manager runs on
+    every call otherwise, which empties the CUDA cache and synchronizes the device, and may offload part of the encoder;
+    the computation is encode_from_tokens's either way.
     """
+    tokens = {'qwen35_9b': [prompt['qwen35_9b'][0] for prompt in prompts]}
     if resident:
         model = text_encoder.cond_stage_model
         model.reset_clip_options()
@@ -2349,17 +2298,16 @@ def encode_tokens(text_encoder, tokens, dtype, text_dim=TEXT_DIM, resident=False
         device = text_encoder.patcher.load_device
         model.set_clip_options({'execution_device': device})
         with comfy.model_management.cuda_device_context(device):
-            out = model.encode_token_weights(tokens)
-        out = {'cond': out[0], **(out[2] if len(out) > 2 else {})}
+            cond, _, extra = model.encode_token_weights(tokens)
+        out = {'cond': cond, **extra}
     else:
         out = text_encoder.encode_from_tokens(tokens, return_dict=True)
-    cond = out['cond']
-    mask = out.get('attention_mask')
-    if mask is not None and not bool(mask.bool().all()):
-        raise RuntimeError('The text encoder padded a single prompt; expected an all-ones mask')
-    if cond.shape[0] != 1 or cond.shape[-1] != text_dim:
-        raise RuntimeError(f'Expected one [1, L, {text_dim}] text embedding, got {tuple(cond.shape)}')
-    return cond[0].to(dtype)
+    cond, lengths = out['cond'], out['row_lengths']
+    if not all(bool(mask[:n].all()) for mask, n in zip(out['attention_mask'], lengths)):
+        raise RuntimeError('The text encoder took part of a prompt for padding')
+    if cond.shape[0] != len(prompts) or cond.shape[-1] != text_dim:
+        raise RuntimeError(f'Expected [{len(prompts)}, L, {text_dim}] text embeddings, got {tuple(cond.shape)}')
+    return [row[:n].to(dtype, copy=True) for row, n in zip(cond, lengths)]
 
 
 def load_fully(text_encoder):
@@ -2375,112 +2323,26 @@ def fully_loaded(patcher):
             and patcher.current_loaded_device() == patcher.load_device)
 
 
-def token_batch(token_lists):
-    """(ids, lengths): the prompts' token ids right-padded into one long tensor, and their counts."""
-    rows = []
-    for tokens in token_lists:
-        (row,) = tokens['qwen35_9b']
-        ids = []
-        for token, weight in row:
-            if not isinstance(token, int) or weight != 1.0:
-                raise ValueError('MOSS-Image takes plain token ids (no embeddings or weights) on the fly')
-            ids.append(token)
-        rows.append(ids)
-    ids = torch.zeros((len(rows), max(len(r) for r in rows)), dtype=torch.long)
-    for i, r in enumerate(rows):
-        ids[i, :len(r)] = torch.tensor(r, dtype=torch.long)
-    return ids, torch.tensor([len(r) for r in rows], dtype=torch.long)
-
-
-# Eval embeddings kept between eval passes (train.py evaluates the same captions once per timestep
-# quantile), on the CPU, up to this many bytes.
-EVAL_CACHE_BYTES = 2 << 30
-SHARED_CAPTIONS = 1024
-
-
 class TextEncoderLayer(nn.Module):
-    """Captions encoded during training (cache_text_embeddings = false): token ids and lengths
-    in, the same right-padded embeddings and mask as cached ones (get_conds) out. Embeddings
-    (cached ones, or the --test_sample preview's) pass through.
+    """The first layer: passes the text embeddings through, and runs the teacher of [teacher] (TeacherForward), the frozen
+    starting model's velocity for the batch, which rides the pipeline after the embeddings to the loss. Here, and not in
+    InitialLayer, because this layer is never activation-checkpointed: the teacher forward runs once per micro-batch
+    instead of again in backward. Training batches only; eval and sampling leave it out.
 
-    The first layer whether embeddings are cached or not: DeepSpeed saves and loads each layer by
-    its index, so the layout must not depend on the setting, or a resume after changing it would
-    load every block's weights into the next block.
-
-    The encoder is ComfyUI's, frozen, held in a list so it is not this layer's submodule: it
-    stays out of DeepSpeed's checkpoints and parameter counts, and ComfyUI moves it to the GPU.
-    Not checkpointable: recomputing a 9B forward to save its output would be a bad trade.
-
-    It also runs the teacher of [teacher] (TeacherForward): the frozen starting model's velocity for the
-    batch, which rides the pipeline after the embeddings to the loss. Here, and not in InitialLayer,
-    because this layer is never activation-checkpointed: the teacher forward runs once per
-    micro-batch instead of again in backward. Training batches only; eval and sampling leave it out.
+    It encoded the captions once, whence its name. DeepSpeed saves and loads each layer by its index, so without it a
+    checkpoint would load every block's weights into the next block.
     """
 
-    def __init__(self, text_encoder, dtype, text_dim=TEXT_DIM, state=None, teacher=None, share=None,
-                 publishes=False):
+    def __init__(self, state, teacher=None):
         super().__init__()
-        self.text_encoder = [] if text_encoder is None else [text_encoder]
-        # Held in a list, like the encoder: its weights are not this layer's parameters, so they stay out
-        # of DeepSpeed's checkpoints, parameter counts and the optimizer.
+        # Held in a list: its weights are not this layer's parameters, so they stay out of DeepSpeed's checkpoints,
+        # parameter counts and the optimizer.
         self.teacher = [] if teacher is None else [teacher]
         self.state = state
-        self.dtype = dtype
-        self.text_dim = text_dim
-        self.eval_cache = {}
-        self.eval_cache_bytes = 0
-        # With the teacher pipeline the teacher's text layer (publishes) and the student's read one dict, so a caption
-        # is encoded once per step: the teacher runs first and leaves its embedding, the student takes it.
-        self.share = share
-        self.publishes = publishes
-
-    def encode(self, ids, lengths, device):
-        if not self.text_encoder:
-            raise RuntimeError('Got token ids but MOSS-Image caches its text embeddings (no text encoder is loaded)')
-        (te,) = self.text_encoder
-        te.load_model_if_needed()
-        fp8_training.prepare_text_encoder(te, 'text_encoder', self.dtype)
-        load_fully(te)
-        training = torch.is_grad_enabled()
-        if training and self.eval_cache:
-            self.eval_cache.clear()
-            self.eval_cache_bytes = 0
-        # The teacher layer runs without grad on training captions: its caption embeddings are not an eval cache.
-        use_eval_cache = not training and not self.publishes
-        embeds = []
-        with torch.no_grad(), torch.autocast(device.type, enabled=False):
-            for row, n in zip(ids.tolist(), lengths):
-                key = tuple(row[:n])
-                embed = self.eval_cache.get(key) if use_eval_cache else None
-                if embed is None and self.share is not None:
-                    embed = self.share.pop(key, None) if training else self.share.get(key)
-                if embed is None:
-                    tokens = {'qwen35_9b': [[(token, 1.0) for token in key]]}
-                    embed = encode_tokens(te, tokens, self.dtype, self.text_dim, resident=True)
-                    size = embed.numel() * embed.element_size()
-                    if use_eval_cache and self.eval_cache_bytes + size <= EVAL_CACHE_BYTES:
-                        self.eval_cache[key] = embed.cpu()
-                        self.eval_cache_bytes += size
-                if self.publishes:
-                    if len(self.share) >= SHARED_CAPTIONS:
-                        self.share.clear()
-                    self.share[key] = embed
-                embeds.append(embed.to(device))
-        return embeds
 
     @torch.compiler.disable
     def forward(self, inputs):
-        x, sigma, ids, lengths, *references = inputs
-        if torch.is_floating_point(ids):
-            text, mask = ids, lengths
-        else:
-            lengths = lengths.tolist()
-            embeds = self.encode(ids, lengths, x.device)
-            text = embeds[0].new_zeros((len(embeds), max(lengths), self.text_dim))
-            mask = torch.zeros((len(embeds), max(lengths)), dtype=torch.bool, device=x.device)
-            for i, e in enumerate(embeds):
-                text[i, :e.shape[0]] = e
-                mask[i, :e.shape[0]] = True
+        x, sigma, text, mask, *references = inputs
         outputs = make_contiguous(x, sigma, text, mask)
         # A batch with reference images only with [teacher] references: the released model knows nothing of them, so it
         # has nothing to say about their targets (prepare_inputs leaves the noise level out of such a label as well).

@@ -84,18 +84,12 @@ def test_text_encoder_bytes_of_a_module_a_loaded_comfy_encoder_and_an_unloaded_o
 def test_the_models_say_how_much_text_encoder_the_first_stage_holds():
     from models.base import BasePipeline
     from models.iris import IrisPipeline
-    from models.moss_image import MossImagePipeline
     encoder = torch.nn.Linear(4, 4, bias=False)
     # The loader's encoders are the plan's business (loader_encoders), not a model hook.
     assert BasePipeline.first_stage_extra_bytes(types.SimpleNamespace()) == 0
     iris = types.SimpleNamespace(cache_text_embeddings=False, text_encoder=types.SimpleNamespace(decoder=encoder))
     assert IrisPipeline.first_stage_extra_bytes(iris) == 64
     assert IrisPipeline.first_stage_extra_bytes(types.SimpleNamespace(cache_text_embeddings=True, text_encoder=None)) == 0
-    comfy = types.SimpleNamespace(_model=types.SimpleNamespace(patcher=types.SimpleNamespace(model_size=lambda: 99)))
-    assert MossImagePipeline.first_stage_extra_bytes(
-        types.SimpleNamespace(layer_encodes_text=lambda: True, text_encoders=[comfy])) == 99
-    assert MossImagePipeline.first_stage_extra_bytes(
-        types.SimpleNamespace(layer_encodes_text=lambda: False, text_encoders=[comfy])) == 0
 
 
 def test_a_quantized_tensor_weighs_its_real_storage_not_its_logical_size():
