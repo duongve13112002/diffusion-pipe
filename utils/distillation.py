@@ -162,7 +162,7 @@ def elementwise_loss(output, target, config):
 def distill_loss(output, teacher, sigma, mask, step, distill, config):
     """lambda * L(output, teacher), averaged over every element like the data loss.
 
-    Returns (term, mean lambda). `teacher` is detached; `sigma` has one value per sample and `mask`
+    Returns (term, mean lambda, L(output, teacher) without lambda). `teacher` is detached; `sigma` has one value per sample and `mask`
     is the data loss's (empty for none).
     """
     with torch.autocast('cuda', enabled=False):
@@ -177,4 +177,4 @@ def distill_loss(output, teacher, sigma, mask, step, distill, config):
         if mask.numel() > 0:
             loss = loss * mask.to(output.device, torch.float32)
         lam_b = lam.reshape(-1, *([1] * (loss.ndim - 1)))
-        return (loss * lam_b).mean(), lam.mean()
+        return (loss * lam_b).mean(), lam.mean(), loss.detach().mean()

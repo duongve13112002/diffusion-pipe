@@ -17,6 +17,8 @@ Models supported: SDXL, Flux, LTX-Video, HunyuanVideo (t2v), Cosmos, Lumina Imag
 
 ## Recent changes
 
+- 2026-12-25
+  - The step log says what the loss is made of with a `[teacher]`, for every model: `flow_loss` (toward the data), `teacher_loss` (toward the teacher), `distill_loss` (that times lambda) and `distill_lambda`; before, only MOSS-Image logged any of it. It also splits `step_time` into `batch_time`, `teacher_time` and `train_time`, and DeepSpeed's `steps: ... iter time ... samples/sec` line, which timed only the last of them and so gave a second, higher speed, is gone. See [Step metrics](#step-metrics).
 - 2026-12-24
   - `[model] packed_attention` (default `true`), for every model: a batch whose captions (and reference images) have several lengths runs in one attention call without a mask, on PyTorch's flash kernel, FlashAttention-3 / -4 or fp8 attention, and masks that hide nothing are dropped. MOSS-Image no longer runs one call per caption length. `'split'` and `false` are the fallbacks. No cache is made again. Not timed on a GPU yet: `tools/check_packed_attention.py`. See [Batches of several caption lengths](#batches-of-several-caption-lengths-packed-attention).
   - `[fp8_training] attention_recipe = 'mxfp8'` now also takes calls with a padding mask, packed calls and sequence lengths that are no multiple of 128: they are padded to one. A small one is first compared with PyTorch's attention on the GPU; when it is off by more than 15%, those calls run without fp8, as before, and a warning says so.
@@ -563,11 +565,17 @@ Every `logging_steps` steps Tensorboard (and wandb) get, besides `train/loss`, t
 - `train/loss_avg_reference` and `train/loss_avg_no_reference`: the same average for the steps with reference (control)
   images and for those without, each over its own last `loss_average_steps` steps. Only in a run that has both. The two
   losses are not on one level, so `train/loss_avg` also moves with the mix of the steps.
-- `train/step_time` and `train/samples_per_sec`: the wall-clock seconds of the whole step (reading the batches, the
-  `[teacher]`'s forward, the student's step) and the samples per second they make. DeepSpeed's own `steps: ... iter
-  time (s) ... samples/sec` line times only `train_batch`: with a `[teacher]` on a pipeline it leaves the teacher's
-  forward out, and with a MOSS-Image teacher it also leaves out the captions' text encoder pass, which the student
-  reuses from the teacher's. When the teacher ends, `iter time` therefore goes up while `step_time` goes down.
+- `train/step_time` and `train/samples_per_sec`: the wall-clock seconds of the whole step and the samples per second they
+  make. `train/batch_time`, `train/teacher_time` and `train/train_time` are its parts: getting the batches (reading them and
+  whatever is encoded and prepared with them in the loader: captions, images, the `[teacher]` with one pipeline stage), the
+  `[teacher]`'s forward with `pipeline_stages` above 1 (a MOSS-Image teacher encodes the captions in it, which the student
+  reuses), and the student's forward, backward and optimizer step. With `[rl]` and `[turbo]` the first is `train/make_time`: the
+  rollout with its rewards. They are rank 0's clock: GPU work that nobody waits for before the student starts counts in `train_time`.
+- `train/flow_loss`, `train/teacher_loss`, `train/distill_loss`, `train/distill_lambda`, with a `[teacher]`, for every model: the
+  student's loss toward the data, its loss toward the teacher (how far the two are apart), that times lambda, and lambda.
+  `train/loss` is `flow_loss + distill_loss`. anima_refiner's stock-Anima teacher mixes the two targets instead: it has
+  `flow_loss`, `teacher_loss` and `teacher_lambda`, and `train/loss` is the loss toward the mixed target. Once lambda has
+  decayed to 0 the teacher no longer runs and `teacher_loss` ends.
 - `train/grad_norm`: the norm of the whole model's gradient before clipping, over every pipeline stage. This is
   the number `gradient_clipping` is compared with.
 - `train/grad_clipped`: 1 on the steps that were clipped, 0 otherwise (with `gradient_clipping` above 0), so

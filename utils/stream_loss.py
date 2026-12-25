@@ -264,9 +264,13 @@ class StreamMetrics:
         row = torch.cat([row, row.new_tensor([float(name in values) for name in self.names])])
         self.sums = row if self.sums is None else self.sums + row.to(self.sums.device)
 
+    def drop(self):
+        """The step is not logged: start the next one."""
+        self.sums = None
+
     def reduce(self):
         """{'train/<name>': mean} for the step so far, and start the next one. A collective when
-        torch.distributed is up: every rank calls it on every step."""
+        torch.distributed is up: every rank calls it on the steps that are logged."""
         totals, self.sums = self.sums, None
         if dist.is_available() and dist.is_initialized():
             device = torch.device('cuda', torch.cuda.current_device()) if torch.cuda.is_available() else 'cpu'

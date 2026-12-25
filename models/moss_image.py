@@ -1666,7 +1666,7 @@ class MossImagePipeline(ComfyPipeline):
             # Every rank builds it: the reduction in get_extra_log_scalars is a collective.
             names = self.layer_state.stream.metric_names() if self.stream_spec is not None else ['flow_loss']
             if self.distill is not None:
-                names += ['distill_loss', 'distill_lambda']
+                names += ['teacher_loss', 'distill_loss', 'distill_lambda']
             self.stream_metrics = StreamMetrics(names)
         if self.layer_encodes_text() and self.on_first_stage():
             # Read now, before DeepSpeed starts, by the ranks whose first layer encodes: in the
@@ -1987,23 +1987,27 @@ class MossImagePipeline(ComfyPipeline):
                 if self.distill is None or sigma is None:
                     raise RuntimeError('The teacher velocity reached the loss, but [teacher] is off or the label has '
                                        'no noise level')
-                term, mean_lambda = distill_loss(output, teacher, sigma, mask, self.training_step, self.distill,
-                                                 self.config)
+                term, mean_lambda, distance = distill_loss(output, teacher, sigma, mask, self.training_step,
+                                                           self.distill, self.config)
                 # A zero-weight link to the teacher tensor: the stage that receives it from an earlier one
                 # sends a gradient back for every floating input, and the loss otherwise only reads a
                 # detached copy.
                 total = total + term + teacher.reshape(-1)[:0].sum().to(term.dtype)
-                values.update({'distill_loss': term, 'distill_lambda': mean_lambda})
+                values.update({'teacher_loss': distance, 'distill_loss': term, 'distill_lambda': mean_lambda})
             if self.stream_metrics is not None:
                 self.stream_metrics.record(values)
             return total
         return loss_fn
 
+    def drop_extra_log_scalars(self):
+        if self.stream_metrics is not None:
+            self.stream_metrics.drop()
+
     def get_extra_log_scalars(self):
         """The stream penalty numbers of the step (utils/stream_loss.py): train/flow_loss and
         train/stream_penalty (train/loss is their sum), each term unweighted, the write shares and
-        target, the stream RMS. train.py calls this on every rank each step; the reduction inside is
-        a collective every rank joins."""
+        target, the stream RMS. train.py calls this on every rank on each step it logs; the
+        reduction inside is a collective every rank joins."""
         if self.stream_metrics is None:
             return {}
         return self.stream_metrics.reduce()

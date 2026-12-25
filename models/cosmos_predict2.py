@@ -40,6 +40,7 @@ from models.teacher_guidance import (
 )
 from utils.common import load_state_dict, AUTOCAST_DTYPE, is_main_process, iterate_safetensors, all_ok, serialized_per_node
 from utils.offloading import ModelOffloader
+from utils.stream_loss import StreamMetrics
 from utils.text_encoding import free_text_encoder_off_first_stage
 from models.wan.vae2_1 import WanVAE_, decode_wan_latents
 
@@ -544,6 +545,8 @@ class CosmosPredict2Pipeline(BasePipeline):
         # constant 0 otherwise, which is what tools and tests that never train want.
         self._step_source = None
         self._last_teacher_lambda = None
+        # Every rank has it: averaging it is a collective.
+        self.teacher_metrics = StreamMetrics(['flow_loss', 'teacher_loss']) if self.teacher_cfg.enabled else None
         self._teacher_decay_announced = False
 
     def text_encoder_cache_key(self, i):
@@ -1220,8 +1223,8 @@ class CosmosPredict2Pipeline(BasePipeline):
 
         # Teacher guidance mixes the ground-truth target toward what a frozen stock Anima
         # predicts for the same latent, timestep and caption. For squared error, mixing the two
-        # losses is the same as mixing the two targets, so this happens here: the label keeps its
-        # shape, the loss function is untouched, and nothing extra travels through the pipeline.
+        # losses is the same as mixing the two targets, so this happens here. The label also carries
+        # the two it was mixed from, for the log alone.
         #
         # Skipped entirely during eval (timestep_quantile is set). Eval must stay on the pure
         # ground-truth loss, or the metric moves as the decay schedule runs and a change in the
@@ -1237,7 +1240,8 @@ class CosmosPredict2Pipeline(BasePipeline):
                 # With several stages the teacher runs in its own pipeline (model_teacher.TeacherPipeline) and the
                 # last stage mixes its velocity into the target (AnimaLabelHooks). The label carries what that
                 # needs: t, and the teacher's own tokens of the same captions (the loader sends them to the last
-                # stage with the target); the teacher pipeline replaces it with (mixed target, mask).
+                # stage with the target); the teacher pipeline replaces it with (mixed target, target,
+                # velocity, mask).
                 return ((noisy_latents, t, *prompt_embeds_or_batch_encoding),
                         (target, t, *self.teacher.tokenize(captions), mask))
             if float(lam.max()) > 0:
@@ -1245,7 +1249,9 @@ class CosmosPredict2Pipeline(BasePipeline):
                 device = self.teacher.device
                 teacher_v = self.teacher.velocity(
                     noisy_latents.to(device), t.to(device), captions)
-                target = blend_target(target, teacher_v.to(target.device), lam)
+                teacher_v = teacher_v.to(target.device, target.dtype)
+                return ((noisy_latents, t, *prompt_embeds_or_batch_encoding),
+                        (blend_target(target, teacher_v, lam), target, teacher_v, mask))
             elif not self._teacher_decay_announced:
                 self._teacher_decay_announced = True
                 if should_announce():
@@ -1269,11 +1275,18 @@ class CosmosPredict2Pipeline(BasePipeline):
 
         teacher_lambda is the batch mean of lambda. It is the one number that says whether the
         teacher is still doing anything -- a startup line proves only that it loaded, and says
-        nothing about a decay schedule that zeroed out an hour into the run.
+        nothing about a decay schedule that zeroed out an hour into the run. flow_loss and
+        teacher_loss are the distances to the data and to the teacher, without lambda. A collective.
         """
-        if self._last_teacher_lambda is None:
+        if self.teacher_metrics is None:
             return {}
-        return {'train/teacher_lambda': self._last_teacher_lambda}
+        losses = self.teacher_metrics.reduce()
+        return losses if self._last_teacher_lambda is None else {**losses, 'train/teacher_lambda': self._last_teacher_lambda}
+
+    def drop_extra_log_scalars(self):
+        """In place of the above on a step that is not logged."""
+        if self.teacher_metrics is not None:
+            self.teacher_metrics.drop()
 
     def _ensure_teacher_device(self):
         """Move the teacher to the training device once, on first use.
@@ -1501,8 +1514,7 @@ class CosmosPredict2Pipeline(BasePipeline):
         return param_groups
 
     def get_loss_fn(self):
-        def loss_fn(output, label):
-            target, mask = label
+        def distance(output, target, mask):
             with torch.autocast('cuda', enabled=False):
                 output = output.to(torch.float32)
                 target = target.to(output.device, torch.float32)
@@ -1552,6 +1564,17 @@ class CosmosPredict2Pipeline(BasePipeline):
                             break
                     loss = sum(terms) / total_weight
 
+            return loss
+
+        def loss_fn(output, label):
+            # (target, mask), or with the stock-Anima [teacher] (mixed target, target, teacher's velocity, mask).
+            target, *mixed_from, mask = label
+            loss = distance(output, target, mask)
+            if self.teacher_metrics is not None and torch.is_grad_enabled():
+                # Without the two (lambda has decayed to 0) the target is the data.
+                with torch.no_grad():
+                    self.teacher_metrics.record({name: distance(output, t, mask) for name, t in
+                                                 zip(('flow_loss', 'teacher_loss'), mixed_from or [target])})
             return loss
         return loss_fn
 

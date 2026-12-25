@@ -81,6 +81,26 @@ def test_a_mixed_run_with_a_teacher_and_a_broken_picture_trains_and_resumes(tmp_
     assert {'epoch1', 'epoch2'} <= {p.name for p in run.iterdir()}
 
 
+@pytest.mark.parametrize('generic', [False, True], ids=['moss', 'other models'])
+@pytest.mark.parametrize('stages', [1, 2])
+def test_the_log_shows_the_loss_toward_the_teacher_and_the_parts_of_the_step(tmp_path, generic, stages):
+    options = {'teacher': {'loss_weight': 0.5}, 'generic_teacher': generic, 'data': 'plain', 'pipeline_stages': stages,
+               'steps_per_print': 2, 'logging_steps': 2}
+    text = launch(tmp_path / 'run', options, ranks=2)[0]
+    lines = steps(text)
+    assert [line['step'] for line in lines] == [2, 4][:len(lines)] and lines
+    for line in lines:
+        assert line['distill_lambda'] == 0.5
+        assert line['distill_loss'] == pytest.approx(0.5 * line['teacher_loss'], rel=2e-3)
+        assert line['loss'] == pytest.approx(line['flow_loss'] + line['distill_loss'], rel=2e-3)
+        assert line['teacher_loss'] > 0
+        parts = ['batch_time', 'train_time'] + ['teacher_time'] * (stages > 1)
+        assert ('teacher_time' in line) == (stages > 1)
+        assert 0.5 * line['step_time'] < sum(line[part] for part in parts) <= 1.001 * line['step_time']
+    # One speed, that of the whole step; DeepSpeed's line for the learning rates stays.
+    assert 'iter time' not in text and len(re.findall(r'step=\d+, skipped=0, lr=\[', text)) == len(lines)
+
+
 @pytest.mark.parametrize('stage', [2, 3])
 def test_a_step_that_deepspeed_leaves_out_is_not_in_the_averages(tmp_path, stage):
     text = launch(tmp_path / 'run', {'zero': {'stage': stage}, 'poisoned_step': 1}, ranks=2)[0]

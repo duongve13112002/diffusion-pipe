@@ -35,6 +35,8 @@ poisoned_step = options.pop('poisoned_step', None)
 poisoned_from = options.pop('poisoned_from', None)
 # [steps before it, rank]: a [turbo] run whose forwards for that step give NaN on one rank, or whose rows raise there.
 nan_forwards, broken_rows = options.pop('nan_forwards', None), options.pop('broken_rows', None)
+# [teacher] as every model but MOSS-Image has it.
+generic_teacher = options.pop('generic_teacher', False)
 rank = int(os.environ['RANK'])
 
 
@@ -290,6 +292,11 @@ if broken_rows is not None:
             raise RuntimeError('these rows are broken')
         return as_rows(self, *args)
     TurboRun._as_rows = broken
+if generic_teacher:
+    from utils import model_teacher
+    parse = model_teacher.parse_model_teacher_config
+    model_teacher.parse_model_teacher_config = lambda config: parse({**config, 'model': {**config['model'], 'type': 'other'}})
+    moss_image.parse_distill_config = lambda config: None
 # An adapter's first weights are drawn at random.
 torch.manual_seed(0)
 sys.argv = ['train.py', '--deepspeed', '--config', str(root / 'config.toml'), *flags]

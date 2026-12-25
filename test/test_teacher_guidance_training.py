@@ -21,6 +21,7 @@ nothing on this branch has been run on a GPU.
 
 import pytest
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 pytest.importorskip('models.cosmos_predict2')
@@ -40,6 +41,7 @@ from test.test_teacher_guidance import (  # noqa: E402
     build_dit,
     build_teacher_guide,
 )
+from utils.stream_loss import StreamMetrics  # noqa: E402
 
 CAP_FEAT_DIM = 32
 CROSSATTN_DIM = 64
@@ -113,6 +115,7 @@ def build_pipeline(teacher=None, cfg=None, step=0, shift=None):
     # missing attribute there would mean __init__ had not run, which is worth an exception
     # rather than a quietly empty log.
     pipe._last_teacher_lambda = None
+    pipe.teacher_metrics = StreamMetrics(['flow_loss', 'teacher_loss']) if teacher is not None else None
     pipe._teacher_decay_announced = False
     return pipe
 
@@ -144,24 +147,41 @@ def build_student_and_teacher(num_blocks=2, seed=0):
 class TestPrepareInputs:
     """The real method, with a real teacher attached."""
 
-    def test_the_label_keeps_its_shape(self):
-        """The blend happens in the target, so nothing extra travels through the pipeline."""
+    def test_the_label_carries_the_mix_and_what_it_was_mixed_from(self):
+        """The loss trains on the mix alone and reports its distance to the data and to the teacher."""
         student, student_llm, guide = build_student_and_teacher()
-        pipe = build_pipeline(teacher=guide)
+        pipe = build_pipeline(teacher=guide, cfg=teacher_cfg(shape='constant', loss_weight=0.25))
         _, label = pipe.prepare_inputs(toy_batch())
-        assert len(label) == 2, (
-            'the label must stay (target, mask): mixing squared losses equals mixing targets, '
-            'which is what lets get_loss_fn and the pipeline plumbing stay untouched'
-        )
+        mixed, target, teacher, _ = label
+        mask = torch.tensor([])      # the dataset's for none
+        label = (mixed, target, teacher, mask)
+        torch.testing.assert_close(mixed, 0.75 * target + 0.25 * teacher)
+        output = torch.randn_like(mixed).requires_grad_()
+        pipe.multiscale_loss_weight = None
+        loss_fn = pipe.get_loss_fn()
+        loss = loss_fn(output, label)
+        torch.testing.assert_close(loss, loss_fn(output, (mixed, mask)))
+        gradient, = torch.autograd.grad(loss, output)
+        torch.testing.assert_close(gradient, 2 * (output - mixed).detach() / output.numel())
+        pipe.teacher_metrics.drop()
+        loss_fn(output, label)
+        scalars = pipe.get_extra_log_scalars()
+        assert scalars['train/flow_loss'] == pytest.approx(F.mse_loss(output, target).item(), rel=1e-5)
+        assert scalars['train/teacher_loss'] == pytest.approx(F.mse_loss(output, teacher).item(), rel=1e-5)
+        loss_fn(output, label)
+        pipe.drop_extra_log_scalars()
+        with torch.no_grad():
+            loss_fn(output, (target, mask))
+        assert set(pipe.get_extra_log_scalars()) == {'train/teacher_lambda'}
 
     def test_the_target_moves_when_the_teacher_is_on(self):
         batch = toy_batch()
         student, student_llm, guide = build_student_and_teacher()
 
         torch.manual_seed(7)
-        _, (with_teacher, _) = build_pipeline(teacher=guide).prepare_inputs(batch)
+        _, (with_teacher, *_) = build_pipeline(teacher=guide).prepare_inputs(batch)
         torch.manual_seed(7)
-        _, (without, _) = build_pipeline(teacher=None).prepare_inputs(batch)
+        _, (without, *_) = build_pipeline(teacher=None).prepare_inputs(batch)
 
         assert not torch.allclose(with_teacher, without)
 
@@ -175,10 +195,10 @@ class TestPrepareInputs:
         student, student_llm, guide = build_student_and_teacher()
 
         torch.manual_seed(7)
-        _, (evaluated, _) = build_pipeline(teacher=guide).prepare_inputs(
+        _, (evaluated, *_) = build_pipeline(teacher=guide).prepare_inputs(
             batch, timestep_quantile=0.5)
         torch.manual_seed(7)
-        _, (plain, _) = build_pipeline(teacher=None).prepare_inputs(batch, timestep_quantile=0.5)
+        _, (plain, *_) = build_pipeline(teacher=None).prepare_inputs(batch, timestep_quantile=0.5)
 
         assert torch.allclose(evaluated, plain)
 
@@ -188,9 +208,9 @@ class TestPrepareInputs:
         cfg = teacher_cfg(decay='linear', decay_steps=100)
 
         torch.manual_seed(7)
-        _, (decayed, _) = build_pipeline(teacher=guide, cfg=cfg, step=100).prepare_inputs(batch)
+        _, (decayed, *_) = build_pipeline(teacher=guide, cfg=cfg, step=100).prepare_inputs(batch)
         torch.manual_seed(7)
-        _, (plain, _) = build_pipeline(teacher=None).prepare_inputs(batch)
+        _, (plain, *_) = build_pipeline(teacher=None).prepare_inputs(batch)
 
         assert torch.allclose(decayed, plain), (
             'once lambda reaches zero the run must be bit-identical to ground-truth training'
@@ -249,7 +269,7 @@ def train(steps=60, lr=3e-3, teacher=None, cfg=None, seed=0, freeze_dit=True, re
     for step in range(steps):
         pipe = build_pipeline(teacher=guide, cfg=cfg, step=step)
         torch.manual_seed(1000 + step)  # same noise and timesteps across compared runs
-        features, (target, _) = pipe.prepare_inputs(batch)
+        features, (target, *_) = pipe.prepare_inputs(batch)
         output = run_layers(layers, features)
         loss = nn.functional.mse_loss(output.float(), target.float())
 
@@ -284,7 +304,7 @@ def evaluate_ground_truth(student, student_llm, seed=0, quantiles=(0.1, 0.3, 0.5
     with torch.no_grad():
         for quantile in quantiles:
             torch.manual_seed(4242)
-            features, (target, _) = pipe.prepare_inputs(batch, timestep_quantile=quantile)
+            features, (target, *_) = pipe.prepare_inputs(batch, timestep_quantile=quantile)
             output = run_layers(layers, features)
             total += nn.functional.mse_loss(output.float(), target.float()).item()
     return total / len(quantiles)
