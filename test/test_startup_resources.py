@@ -50,6 +50,22 @@ def test_each_gpu_process_gets_its_share(tmp_path, host_cpus, restore_threads):
     assert torch.get_num_threads() == 4 and os.environ['OMP_NUM_THREADS'] == '4'
 
 
+@pytest.mark.parametrize('own,parents,limit,expected', [
+    (224, 224, None, 28),  # not bound: eight processes share all of them
+    (28, 224, None, 28),   # each process bound to its own 28
+    (112, 224, None, 28),  # four processes bound to each half
+    (28, 28, None, 3),     # a container of 28 CPUs
+    (28, 224, 64, 8),      # bound, in a container with a limit on the time
+    (28, None, None, 3)])  # the parent cannot be read
+def test_cpus_that_the_launcher_has_divided_are_not_divided_again(own, parents, limit, expected, tmp_path, monkeypatch):
+    def affinity(pid):
+        if pid and parents is None:
+            raise ProcessLookupError
+        return set(range(parents if pid else own))
+    monkeypatch.setattr(os, 'sched_getaffinity', affinity, raising=False)
+    assert common.cpus_per_process(8, cgroup(tmp_path, limit and f'{limit}00000 100000')) == expected
+
+
 def test_never_below_one_thread(tmp_path, host_cpus, restore_threads):
     assert common.limit_cpu_threads(8, cgroup(tmp_path, '200000 100000')) == 1
 

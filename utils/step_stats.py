@@ -63,7 +63,7 @@ class StepStats:
         groups, room = {}, {}
         for i, tensor in enumerate(tensors):
             size = 4 * tensor.numel()
-            if size > room.get(tensor.device, 0):
+            if size > room.get(tensor.device, -1):
                 groups.setdefault(tensor.device, []).append([])
                 room[tensor.device] = GROUP_BYTES
             groups[tensor.device][-1].append(i)

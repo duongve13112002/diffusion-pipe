@@ -590,6 +590,21 @@ def test_hunyuan_video_15_official_prompt_template():
     assert te.calls[-1]['qwen25_7b'][0] != tokens['qwen25_7b'][0]
 
 
+def test_hunyuan_video_15_names_the_caches_that_were_made_wrong(monkeypatch, capsys):
+    from models import hunyuan_video_15
+    from models.base import ComfyPipeline
+    cls = hunyuan_video_15.HunyuanVideo15Pipeline
+
+    def load(self, config, *args, **kwargs):
+        self.model_config = config['model']
+    monkeypatch.setattr(ComfyPipeline, '__init__', load)
+    monkeypatch.setattr(cls, 'refuse_unsupported_checkpoint', lambda self: None)
+    monkeypatch.setattr(hunyuan_video_15, 'is_main_process', lambda: True)
+    for template, batch, said in (('official', 4, True), ('official', 1, False), ('comfyui', 4, False)):
+        cls({'model': {'prompt_template': template}, 'caching_batch_size': batch})
+        assert ('build it again once with --regenerate_cache' in capsys.readouterr().out) is said
+
+
 def test_hunyuan_video_15_official_byt5_is_cut_at_256_tokens():
     _, te, fn = hunyuan_video_15_text_pipeline({'prompt_template': 'official'})
     out = fn(['a sign that says "' + 'x' * 400 + '"'], [False])

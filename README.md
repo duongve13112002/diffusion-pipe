@@ -618,7 +618,8 @@ step 200 time, ms per step over the last 100: data 3.1  text_encoder 41  forward
 and Tensorboard and wandb get the same numbers as `time/<phase>`. `log_step_timing = 0` turns it off. The numbers are rank 0's, in
 milliseconds per step (all micro batches together); where another GPU needs more than 1.2 times as long, its time stands behind them.
 With `pipeline_stages` above 1, `teacher`, `make`, `forward` and `backward` are this stage's part, and the parts of all stages together
-stand behind them (`teacher 900 (all 8 stages 7200)`, `time/teacher_all_stages`). The stages work one after the other, so with one micro batch per step that is what the phase adds to it.
+stand behind them (`teacher 900 (all 8 stages 7200)`, `time/teacher_all_stages`). That is the work of the phase, not what it adds to the step: the stages overlap, each on another micro batch, or the student's
+first stages already on the `forward` while the `teacher` is in the last ones.
 The first two steps, evals, previews and saves are left out. The phases add up to the time of the step:
 
 | Phase | What it holds |

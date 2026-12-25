@@ -46,6 +46,11 @@ def test_what_the_key_does_not_apply_to_is_named(capsys):
     assert capsys.readouterr().out == ''
     assert config(0.5, **released) == 1
     assert 'activation_checkpointing_fraction is ignored with [optimizer] gradient_release' in capsys.readouterr().out
+    for fraction in ({}, {'activation_checkpointing_fraction': 0.5}):
+        made = {'activation_checkpointing': False, **fraction, **released}
+        apply_checkpointing_fraction_defaults(made)
+        assert made['activation_checkpointing'] is True and made['activation_checkpointing_fraction'] == 1
+    assert 'activation_checkpointing = false is ignored with [optimizer] gradient_release' in capsys.readouterr().out
 
 
 def test_train_py_checks_the_key_after_zero_and_hands_it_to_the_module():

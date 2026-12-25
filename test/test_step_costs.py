@@ -109,6 +109,7 @@ def test_the_groups_are_small_and_on_one_device(monkeypatch):
     monkeypatch.setattr(step_stats, 'GROUP_BYTES', 4 * 100)
     tensors = [torch.empty(n, device=device) for n, device in
                [(60, 'cpu'), (30, 'meta'), (30, 'cpu'), (30, 'cpu'), (500, 'cpu'), (80, 'meta'), (10, 'cpu'), (90, 'cpu')]]
+    assert step_stats.StepStats._groups([torch.empty(0), torch.ones(2)]) == [[0, 1]]
     groups = step_stats.StepStats._groups(tensors)
     assert sorted(i for group in groups for i in group) == list(range(8))
     assert sorted(groups) == [[0, 2], [1], [3], [4], [5], [6, 7]]

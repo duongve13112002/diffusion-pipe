@@ -444,6 +444,20 @@ def usable_cpu_count(cgroup_root=Path('/sys/fs/cgroup')):
     return count
 
 
+def cpus_per_process(local_world_size, cgroup_root=Path('/sys/fs/cgroup')):
+    """This GPU process's share of the CPUs. A launcher that binds each process to its own ones (srun, deepspeed
+    --bind_cores_to_rank) has divided them already: then the launcher, the parent, may run on more than this process."""
+    own = usable_cpu_count(cgroup_root)
+    try:
+        together = len(os.sched_getaffinity(os.getppid()))
+    except (AttributeError, OSError):
+        together = own
+    quota = _cgroup_cpu_quota(cgroup_root)
+    if quota is not None:
+        together = min(together, int(quota))
+    return max(1, min(own, max(own, together) // max(1, local_world_size)))
+
+
 def limit_cpu_threads(local_world_size, cgroup_root=Path('/sys/fs/cgroup')):
     """Give each of the GPU processes on this machine its share of the CPUs.
 
@@ -454,7 +468,7 @@ def limit_cpu_threads(local_world_size, cgroup_root=Path('/sys/fs/cgroup')):
     the user is left alone. Returns the thread count set, or None."""
     if os.environ.get('OMP_NUM_THREADS'):
         return None
-    threads = max(1, usable_cpu_count(cgroup_root) // max(1, local_world_size))
+    threads = cpus_per_process(local_world_size, cgroup_root)
     torch.set_num_threads(threads)
     # Inherited by the processes started later (dataset map workers, dataloader workers).
     os.environ['OMP_NUM_THREADS'] = str(threads)

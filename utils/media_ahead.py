@@ -7,17 +7,16 @@ import inspect
 from PIL import Image
 
 from utils.cache_rows import in_threads
-from utils.common import usable_cpu_count
+from utils.common import cpus_per_process
 
 # Threads that decode the pictures of a batch, the calling one included. Config: media_decode_threads.
 MEDIA_DECODE_THREADS = 1
 
 
-def default_decode_threads(dataloader_workers, local_world_size, cpus=None):
+def default_decode_threads(dataloader_workers, local_world_size):
     """What a dataloader worker can use when every process of this machine has as many, one CPU kept for each training
     process."""
-    cpus = usable_cpu_count() if cpus is None else cpus
-    return max(1, min(8, (cpus // local_world_size - 1) // max(1, dataloader_workers)))
+    return max(1, min(8, (cpus_per_process(local_world_size) - 1) // max(1, dataloader_workers)))
 
 
 def decode_ahead(decode, items):

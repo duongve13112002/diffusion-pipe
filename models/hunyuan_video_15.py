@@ -9,7 +9,7 @@ from torch import nn
 import torch.nn.functional as F
 
 from models.base import ComfyPipeline, make_contiguous, pad_text_rows, PreprocessMediaFile
-from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift
+from utils.common import AUTOCAST_DTYPE, get_lin_function, is_main_process, time_shift
 from utils.offloading import ModelOffloader
 import comfy.ldm.common_dit
 from comfy.ldm.flux.layers import timestep_embedding
@@ -63,6 +63,9 @@ class HunyuanVideo15Pipeline(ComfyPipeline):
             raise ValueError(f"[model] prompt_template must be 'comfyui' or 'official', got {prompt_template!r}")
         super().__init__(config, *args, **kwargs)
         self.refuse_unsupported_checkpoint()
+        if self.official_prompt_template() and config.get('caching_batch_size', 1) > 1 and is_main_process():
+            print("With prompt_template = 'official', a text embedding cache of a directory with both images and videos that was made "
+                  'before 2026-12-25 with caching_batch_size > 1 holds wrong embeddings: build it again once with --regenerate_cache.')
         self.latent_format = comfy.latent_formats.HunyuanVideo15()
         self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), debug=False)
 

@@ -713,7 +713,8 @@ class LoraDistiller:
     def require_finite(self, value, label):
         finite = torch.isfinite(value.detach()).all().to(dtype=torch.int32, device=self.device)
         if self.world > 1:
-            torch.distributed.all_reduce(finite, op=torch.distributed.ReduceOp.MIN)
+            with phase('other_gpus'):
+                torch.distributed.all_reduce(finite, op=torch.distributed.ReduceOp.MIN)
         with step_timing.host_wait():
             finite = finite.item()
         if not finite:
@@ -992,7 +993,8 @@ class LoraDistiller:
             names = sorted(metrics)
             values = torch.stack([torch.as_tensor(metrics[k], device=self.device).float() for k in names])
             if self.world > 1:
-                torch.distributed.all_reduce(values)
+                with phase('other_gpus'):
+                    torch.distributed.all_reduce(values)
                 values /= self.world
             step = self.step
             step_timing.step_done()

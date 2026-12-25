@@ -21,14 +21,16 @@ def apply_checkpointing_fraction_defaults(config):
     if isinstance(fraction, bool) or not isinstance(fraction, (int, float)) or not 0 <= fraction <= 1:
         raise ValueError(f'{CHECKPOINTING_FRACTION} must be a number from 0 (no layer is checkpointed) to 1 (all of them are), got '
                          f'{fraction!r}')
-    if given and not config['activation_checkpointing']:
-        warn_ignored(f'{CHECKPOINTING_FRACTION} is ignored: activation_checkpointing is off, so no layer is checkpointed.')
-    elif (fraction < 1 and config['pipeline_stages'] > 1 and config.get('gradient_accumulation_steps', 1) > 1
-          and config.get('optimizer', {}).get('gradient_release')):
+    checkpointing = config['activation_checkpointing']
+    if ((fraction < 1 or not checkpointing) and config['pipeline_stages'] > 1 and config.get('gradient_accumulation_steps', 1) > 1
+            and config.get('optimizer', {}).get('gradient_release')):
         config[CHECKPOINTING_FRACTION] = 1.0
-        warn_ignored(f'{CHECKPOINTING_FRACTION} is ignored with [optimizer] gradient_release when several micro batches are in the '
-                     'pipeline at once: weights are stepped between them, and a layer that is not checkpointed still needs the ones '
-                     'its forward used. Every layer is checkpointed.')
+        config['activation_checkpointing'] = checkpointing or True
+        warn_ignored(f'{CHECKPOINTING_FRACTION if checkpointing else "activation_checkpointing = false"} is ignored with [optimizer] '
+                     'gradient_release when several micro batches are in the pipeline at once: weights are stepped between them, and '
+                     'a layer that is not checkpointed still needs the ones its forward used. Every layer is checkpointed.')
+    elif given and not checkpointing:
+        warn_ignored(f'{CHECKPOINTING_FRACTION} is ignored: activation_checkpointing is off, so no layer is checkpointed.')
 
 
 # PipelineModule partition_method doesn't support uneven partitioning

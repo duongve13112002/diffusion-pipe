@@ -10,6 +10,7 @@ import signal
 import sqlite3
 import threading
 import time
+import types
 from collections import Counter
 
 import pytest
@@ -400,15 +401,33 @@ def test_the_row_of_the_empty_caption_is_read_once_and_not_shared(tmp_path):
 
 @pytest.mark.parametrize('cpus, ranks, workers, expected', [(1, 1, 1, 1), (4, 1, 1, 3), (64, 8, 1, 7), (64, 8, 4, 1),
                                                            (64, 8, 0, 7), (128, 1, 1, 8), (4, 8, 1, 1)])
-def test_default_of_media_decode_threads(cpus, ranks, workers, expected):
-    assert media_ahead.default_decode_threads(workers, ranks, cpus) == expected
+def test_default_of_media_decode_threads(cpus, ranks, workers, expected, monkeypatch):
+    monkeypatch.setattr(media_ahead, 'cpus_per_process', lambda processes: max(1, cpus // processes))
+    assert media_ahead.default_decode_threads(workers, ranks) == expected
+
+
+class ThreadCounts(torch.utils.data.Dataset):
+    def __len__(self):
+        return 1
+
+    def __getitem__(self, i):
+        return {'counts': torch.tensor([cache_rows.CACHE_READ_THREADS, media_ahead.MEDIA_DECODE_THREADS])}
+
+
+def test_a_dataloader_worker_that_is_not_forked_has_the_thread_counts_too(monkeypatch):
+    monkeypatch.setattr(cache_rows, 'CACHE_READ_THREADS', 5)
+    monkeypatch.setattr(media_ahead, 'MEDIA_DECODE_THREADS', 3)
+    loader = types.SimpleNamespace(dataset=ThreadCounts(), pin_memory=False, num_dataloader_workers=1)
+    dataset_util.PipelineDataLoader._create_dataloader(loader)
+    loader.dataloader.multiprocessing_context = 'spawn'
+    assert [batch['counts'].tolist() for batch in loader.dataloader] == [[5, 3]]
 
 
 def test_the_thread_keys(monkeypatch):
     for module, name in ((cache_rows, 'CACHE_READ_THREADS'), (media_ahead, 'MEDIA_DECODE_THREADS'),
                          (dataset_util, 'METADATA_READ_THREADS')):
         monkeypatch.setattr(module, name, getattr(module, name))
-    monkeypatch.setattr(media_ahead, 'usable_cpu_count', lambda: 32)
+    monkeypatch.setattr(media_ahead, 'cpus_per_process', lambda processes: 32 // processes)
 
     def counts(**config):
         dataset_util.set_thread_counts(config, 4)

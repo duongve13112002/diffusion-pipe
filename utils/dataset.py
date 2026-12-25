@@ -20,6 +20,7 @@ import threading
 import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from inspect import signature
 import sys
 sys.path.insert(0, os.path.join(os.path.abspath(os.path.dirname(__file__)), '../submodules/ComfyUI'))
@@ -113,6 +114,13 @@ def set_thread_counts(config, local_world_size):
     cache_rows.CACHE_READ_THREADS = threads('cache_read_threads', cache_rows.CACHE_READ_THREADS)
     media_ahead.MEDIA_DECODE_THREADS = threads('media_decode_threads', media_ahead.default_decode_threads(
         config.get('dataloader_workers', 1), local_world_size))
+
+
+def _start_dataloader_worker(read_threads, decode_threads, worker_id):
+    """worker_init_fn. A worker that is not forked (Python 3.14 starts a server for them) imports the modules anew, with the
+    defaults of the thread counts."""
+    cache_rows.CACHE_READ_THREADS, media_ahead.MEDIA_DECODE_THREADS = read_threads, decode_threads
+    stop_signal.let_worker_finish(worker_id)
 
 
 _read_pool = None
@@ -5933,7 +5941,8 @@ class PipelineDataLoader:
             num_workers=self.num_dataloader_workers,
             persistent_workers=(self.num_dataloader_workers > 0),
             prefetch_factor=2 if self.num_dataloader_workers > 0 else None,
-            worker_init_fn=stop_signal.let_worker_finish,
+            worker_init_fn=partial(_start_dataloader_worker, cache_rows.CACHE_READ_THREADS,
+                                   media_ahead.MEDIA_DECODE_THREADS),
         )
 
     def _batches(self):
