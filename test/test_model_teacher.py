@@ -1347,7 +1347,7 @@ def test_wan_encodes_text_in_eval_mode_so_the_teacher_and_the_student_see_the_sa
     import re
     from pathlib import Path
     source = (Path(__file__).resolve().parent.parent / 'models' / 'wan' / 'wan.py').read_text()
-    assert re.search(r'self\.text_encoder\.eval\(\)\s+with torch\.no_grad\(\):\s+context = self\.text_encoder\(', source)
+    assert re.search(r'self\.text_encoder\.eval\(\)\s+with phase\(.text_encoder.\), torch\.no_grad\(\):\s+context = self\.text_encoder\(', source)
 
 
 def test_decay_steps_without_a_decay_is_ignored_with_a_warning(capsys):
