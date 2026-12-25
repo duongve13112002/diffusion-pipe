@@ -21,7 +21,7 @@ from hi_diffusers import HiDreamImagePipeline, HiDreamImageTransformer2DModel
 from hi_diffusers.schedulers.fm_solvers_unipc import FlowUniPCMultistepScheduler
 from hi_diffusers.models.moe import MoEGate
 from hi_diffusers.models import attention_processor as hidream_attention_processor
-from utils import attention as attention_util
+from utils import attention as attention_util, kept_text
 
 try:
     import flash_attn as flash_attn_2
@@ -403,15 +403,14 @@ class LlamaLayer(nn.Module):
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
         hidden_states, img_ids, timesteps, pooled_embeds, t5_prompt_embeds, llama_input_ids, llama_attention_mask = inputs
-        with torch.no_grad():
-            outputs = self.llama_model(
-                llama_input_ids,
-                attention_mask=llama_attention_mask,
-                output_hidden_states=True,
-            )
 
-        llama3_prompt_embeds = outputs.hidden_states[1:]
-        llama3_prompt_embeds = torch.stack(llama3_prompt_embeds, dim=0).detach()
+        def encode(ids, mask):
+            outputs = self.llama_model(ids, attention_mask=mask, output_hidden_states=True)
+            return torch.stack(outputs.hidden_states[1:], dim=0).transpose(0, 1)    # the batch first
+
+        # The model reads the padding too, so every row is kept whole.
+        llama3_prompt_embeds = kept_text.encode(self.llama_model, llama_input_ids, llama_attention_mask, encode,
+                                                zero_padded=False).transpose(0, 1)
         result = make_contiguous(hidden_states, img_ids, timesteps, pooled_embeds, t5_prompt_embeds, llama3_prompt_embeds)
         for item in result:
             if torch.is_floating_point(item):

@@ -26,7 +26,7 @@ from transformers import T5TokenizerFast, T5EncoderModel, AutoTokenizer, AutoMod
 from accelerate import init_empty_weights
 from accelerate.utils import set_module_tensor_to_device
 
-from models.base import BasePipeline, PreprocessMediaFile, make_contiguous
+from models.base import BasePipeline, PreprocessMediaFile, longest_real, make_contiguous, zero_rows_after
 from models.cosmos_predict2_modeling import MiniTrainDIT
 from models.text_refiner import extract_refiner_state_dict
 from models.teacher_guidance import (
@@ -38,6 +38,7 @@ from models.teacher_guidance import (
     teacher_warnings,
     validate_teacher_config,
 )
+from utils import kept_text
 from utils.common import load_state_dict, AUTOCAST_DTYPE, is_main_process, iterate_safetensors, all_ok, serialized_per_node
 from utils.offloading import ModelOffloader
 from utils.stream_loss import StreamMetrics
@@ -234,8 +235,10 @@ def normalise_hidden_layer(hidden_layer):
 
 
 def _compute_text_embeddings(text_encoder, input_ids, attn_mask, hidden_layer=None):
-    input_ids = input_ids.to(text_encoder.device)
-    attn_mask = attn_mask.to(text_encoder.device)
+    full_length = input_ids.shape[1]
+    length = longest_real(attn_mask)
+    input_ids = input_ids[:, :length].to(text_encoder.device)
+    attn_mask = attn_mask[:, :length].to(text_encoder.device)
 
     if hidden_layer is None:
         outputs = text_encoder(input_ids=input_ids, attention_mask=attn_mask)
@@ -250,7 +253,7 @@ def _compute_text_embeddings(text_encoder, input_ids, attn_mask, hidden_layer=No
 
     encoded_text[~attn_mask.bool()] = 0
 
-    return encoded_text
+    return zero_rows_after(encoded_text, full_length)
 
 
 # Shipped with the repo so a bare Qwen3.5-2B-Base safetensors file works with no extra downloads.
@@ -1619,15 +1622,16 @@ class InitialLayer(nn.Module):
             else:
                 crossattn_emb, attn_mask, t5_input_ids, t5_attn_mask = prompt_embeds_or_batch_encoding
         else:
-            with torch.no_grad():
-                if self.use_context_refiner:
-                    input_ids, attn_mask = prompt_embeds_or_batch_encoding
-                else:
-                    input_ids, attn_mask, t5_input_ids, t5_attn_mask = prompt_embeds_or_batch_encoding
-                crossattn_emb = _compute_text_embeddings(
-                    self.text_encoder, input_ids, attn_mask,
-                    hidden_layer=self.llm_hidden_layer,
-                )
+            if self.use_context_refiner:
+                input_ids, attn_mask = prompt_embeds_or_batch_encoding
+            else:
+                input_ids, attn_mask, t5_input_ids, t5_attn_mask = prompt_embeds_or_batch_encoding
+            # Frozen, so never in train mode: DeepSpeed's train() would turn a T5's dropout on.
+            if self.text_encoder.training:
+                self.text_encoder.eval()
+            crossattn_emb = kept_text.encode(
+                self.text_encoder, input_ids, attn_mask,
+                lambda ids, mask: _compute_text_embeddings(self.text_encoder, ids, mask, hidden_layer=self.llm_hidden_layer))
 
         padding_mask = torch.zeros(x_B_C_T_H_W.shape[0], 1, x_B_C_T_H_W.shape[3], x_B_C_T_H_W.shape[4], dtype=x_B_C_T_H_W.dtype, device=x_B_C_T_H_W.device)
         x_B_T_H_W_D, rope_emb_L_1_1_D, extra_pos_emb_B_T_H_W_D_or_T_H_W_B_D = self.model[0].prepare_embedded_sequence(

@@ -403,36 +403,37 @@ class HunyuanVideoPipeline(BasePipeline):
             raise RuntimeError()
         def fn(caption, is_video):
             # args are lists
-            prompt_embeds, prompt_attention_masks = [], []
-            # need to use a loop because is_video might be different for each one
-            for caption, is_video in zip(caption, is_video):
-                if is_video:
-                    # This is tricky. The text encoder will crop off the prompt correctly based on the data_type, but the offical code only sets the max
-                    # length (which needs to be set accordingly to the prompt) once. So we have to do it here each time.
-                    if text_encoder_idx == 1:
-                        text_encoder.max_length = self.max_text_length_video
-                    data_type = 'video'
-                else:
-                    if text_encoder_idx == 1:
-                        text_encoder.max_length = self.max_text_length_image
-                    data_type = 'image'
+            # The LLM's template, and so its maximum length and the rows cut off in front, belong to the kind: one
+            # forward for the videos and one for the images. CLIP has no template.
+            if text_encoder_idx == 1:
+                kinds = [[i for i, video in enumerate(is_video) if bool(video) == kind] for kind in (True, False)]
+            else:
+                kinds = [list(range(len(caption)))]
+            prompt_embeds, prompt_attention_masks = [None] * len(caption), [None] * len(caption)
+            for rows in kinds:
+                if not rows:
+                    continue
+                video = is_video[rows[0]]
+                if text_encoder_idx == 1:
+                    # The official code sets the maximum length once, for one kind.
+                    text_encoder.max_length = self.max_text_length_video if video else self.max_text_length_image
                 (
-                    prompt_embed,
-                    negative_prompt_embed,
-                    prompt_mask,
-                    negative_prompt_mask,
+                    embeds,
+                    negative_prompt_embeds,
+                    masks,
+                    negative_prompt_masks,
                 ) = self.encode_prompt(
-                    caption,
+                    [caption[i] for i in rows],
                     device=next(text_encoder.parameters()).device,
                     num_videos_per_prompt=1,
                     do_classifier_free_guidance=False,
                     text_encoder=text_encoder,
-                    data_type=data_type,
+                    data_type='video' if video else 'image',
                 )
-                prompt_embeds.append(prompt_embed)
-                prompt_attention_masks.append(prompt_mask)
-            prompt_embeds = torch.cat(prompt_embeds)
-            prompt_attention_masks = torch.cat(prompt_attention_masks)
+                for i, embed, mask in zip(rows, embeds, masks):
+                    prompt_embeds[i], prompt_attention_masks[i] = embed, mask
+            prompt_embeds = torch.stack(prompt_embeds)
+            prompt_attention_masks = torch.stack(prompt_attention_masks)
             if text_encoder_idx == 1:
                 return {'prompt_embeds_1': prompt_embeds, 'prompt_attention_mask_1': prompt_attention_masks}
             elif text_encoder_idx == 2:

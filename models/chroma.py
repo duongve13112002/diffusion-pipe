@@ -13,7 +13,7 @@ from safetensors.torch import save_file
 from accelerate import init_empty_weights
 import peft
 
-from models.base import BasePipeline, make_contiguous
+from models.base import BasePipeline, longest_real, make_contiguous, zero_rows_after
 from utils.common import AUTOCAST_DTYPE, load_state_dict
 from utils.offloading import ModelOffloader
 from src.models.chroma.model import Chroma, chroma_params, modify_mask_to_attend_padding
@@ -225,7 +225,10 @@ class ChromaPipeline(BasePipeline):
                     f" {max_sequence_length} tokens: {removed_text}"
                 )
             device = text_encoder.device
-            prompt_embeds = self.text_encoder_2(text_input_ids.to(device), text_inputs.attention_mask.to(device), output_hidden_states=False)[0]
+            # The transformer also reads the first padding token's row (modify_mask_to_attend_padding).
+            length = longest_real(text_inputs.attention_mask, extra=1)
+            prompt_embeds = self.text_encoder_2(text_input_ids[:, :length].to(device), text_inputs.attention_mask[:, :length].to(device), output_hidden_states=False)[0]
+            prompt_embeds = zero_rows_after(prompt_embeds, max_sequence_length)
             return {'t5_embed': prompt_embeds, 't5_attention_mask': text_inputs.attention_mask}
         return fn
 

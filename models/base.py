@@ -87,6 +87,20 @@ def last_real(mask):
     return (mask != 0).flatten(0, -2).any(0).nonzero().max().item() + 1 if mask.any() else 0
 
 
+def longest_real(mask, extra=0):
+    """How many tokens of a right padded batch an encoder has to run on: up to the longest caption's last real one
+    (and `extra` more), rounded up to 8. With the mask, the tokens after it change no row before them. One read from
+    the GPU when the mask is there."""
+    length = mask.shape[-1]
+    last = int(((mask != 0) * torch.arange(1, length + 1, device=mask.device)).max())
+    return min(max(-(-(last + extra) // 8), 1) * 8, length)
+
+
+def zero_rows_after(rows, length):
+    """Encoded captions [B, n, ...] with zero rows up to the tokenizer's fixed `length`."""
+    return F.pad(rows, (0, 0) * (rows.ndim - 2) + (0, length - rows.shape[1]))
+
+
 def pad_text_rows(embeds, masks, least=1):
     """(embeddings [B, L, D], masks [B, L]) of captions of several lengths, padded with zeros to the longest real one.
 

@@ -12,7 +12,7 @@ import safetensors
 from accelerate import init_empty_weights
 from accelerate.utils import set_module_tensor_to_device
 
-from models.base import BasePipeline, PreprocessMediaFile, make_contiguous
+from models.base import BasePipeline, PreprocessMediaFile, longest_real, make_contiguous, zero_rows_after
 from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, get_t_distribution, slice_t_distribution, sample_t, load_state_dict
 from utils.offloading import ModelOffloader
 from utils.text_encoding import free_text_encoder_off_first_stage
@@ -24,7 +24,7 @@ from .model import (
 )
 from .clip import CLIPModel
 from .attention import FLASH_ATTN_2_AVAILABLE
-from utils import attention as attention_util
+from utils import attention as attention_util, kept_text
 from . import configs as wan_configs
 
 KEEP_IN_HIGH_PRECISION = ['norm', 'bias', 'patch_embedding', 'text_embedding', 'time_embedding', 'time_projection', 'head', 'modulation']
@@ -434,7 +434,7 @@ class WanPipeline(BasePipeline):
             mask = mask.to(p.device)
             seq_lens = mask.gt(0).sum(dim=1).long()
             with torch.autocast(device_type=p.device.type, dtype=p.dtype):
-                text_embeddings = text_encoder(ids, mask)
+                text_embeddings = encode_text(text_encoder, ids, mask)
                 return {'text_embeddings': text_embeddings, 'seq_lens': seq_lens}
         return fn
 
@@ -520,6 +520,11 @@ class WanPipeline(BasePipeline):
         self.offloader.prepare_block_devices_before_forward()
 
 
+def encode_text(text_encoder, ids, mask):
+    length = longest_real(mask)
+    return zero_rows_after(text_encoder(ids[:, :length], mask[:, :length]), ids.shape[1])
+
+
 class InitialLayer(nn.Module):
     def __init__(self, model, text_encoder):
         super().__init__()
@@ -554,8 +559,8 @@ class InitialLayer(nn.Module):
             # Frozen, so never in train mode: DeepSpeed's train() would turn its dropout on (the cached embeddings
             # are made in eval), and the student and a [teacher], which share this module, would draw different masks.
             self.text_encoder.eval()
-            with torch.no_grad():
-                context = self.text_encoder(text_embeddings_or_ids, seq_lens_or_text_mask)
+            context = kept_text.encode(self.text_encoder, text_embeddings_or_ids, seq_lens_or_text_mask,
+                                       lambda ids, mask: encode_text(self.text_encoder, ids, mask))
             context.requires_grad_(True)
             text_seq_lens = seq_lens_or_text_mask.gt(0).sum(dim=1).long()
         else:
