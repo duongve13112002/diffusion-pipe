@@ -667,6 +667,31 @@ def test_the_states_of_a_rollout_are_gone_when_the_next_one_is_made(tmp_path):
     assert states and not any(state() is not None for state in states)
 
 
+@pytest.mark.parametrize('block_swap', [False, True])
+@pytest.mark.parametrize('method', ['rdm', 'art', 'nft', 'grpo', 'spin'])
+def test_a_rollout_leaves_nothing_to_the_garbage_collector(tmp_path, monkeypatch, method, block_swap):
+    """The collection around its forwards is there for block swap alone."""
+    collected = []
+    monkeypatch.setattr('utils.rollout.empty_cuda_cache', lambda: collected.append(1))
+    run = made(tmp_path, method)
+    run.block_swap = block_swap
+
+    def alive():
+        return sum(type(o) is torch.Tensor for o in gc.get_objects())
+    train(run, run.plan.updates)
+    collected.clear()
+    gc.collect()
+    gc.disable()
+    try:
+        train(run, 3 * run.plan.updates)
+        left = alive()
+        gc.collect()
+        assert left == alive()
+    finally:
+        gc.enable()
+    assert bool(collected) == block_swap
+
+
 @pytest.fixture(autouse=True)
 def seen_items(monkeypatch):
     real = rl_run.RLRun._items

@@ -186,6 +186,10 @@ def worker(rank, case, init_file, out_dir):
     engine = create_engine(None, pipe, config, make_optimizer(case['optimizer'], case.get('mixed', False)), trainable, table)
     if case['stage'] == 3:
         assert any(not p.ds_persist for p in pipe.parameters())
+    synchronized = []
+    if case.get('count_synchronize'):
+        deepspeed.accelerator.get_accelerator().synchronize = lambda device=None: synchronized.append(1)
+        engine.tput_timer.config.enabled |= case['count_synchronize'] == 'with the timer'
     ema = None
     if case.get('ema'):
         from utils.ema import GatheredParameterEMA, ParameterEMA
@@ -232,7 +236,7 @@ def worker(rank, case, init_file, out_dir):
     for name, p in pipe.named_parameters():
         with gathered([p]):
             weights[name] = p.detach().float().tolist()
-    result = {'weights': weights, 'losses': losses, 'norms': norms}
+    result = {'weights': weights, 'losses': losses, 'norms': norms, 'synchronized': len(synchronized)}
     if case.get('reset_optimizer') and case['stage'] == 2:
         masters = torch.cat([m.flatten() for m in engine.optimizer.single_partition_of_fp32_groups])
         params = torch.cat([p.detach().float().flatten() for p in trainable])
@@ -321,6 +325,18 @@ def test_every_rank_trains_the_weights_one_process_trains_on_the_mean_gradient(t
     for result in results:
         assert_same_weights(result['weights'], expected, atol=1e-5)
     assert results[0]['losses'] == pytest.approx(results[1]['losses'])
+
+
+def test_no_step_waits_for_the_gpu_to_be_timed(tmp_path):
+    """DeepSpeed's samples/sec timer synchronizes the device twice per micro batch from its third step on."""
+    found = {}
+    for timer in ('as it is', 'with the timer'):
+        (tmp_path / timer).mkdir()
+        _, results = run(tmp_path / timer, gas=2, steps=4, count_synchronize=timer)
+        found[timer] = results[0]
+    assert found['as it is']['synchronized'] == 0
+    assert found['with the timer']['synchronized'] == 2 * 2 * 2
+    assert found['as it is']['weights'] == found['with the timer']['weights']
 
 
 @pytest.mark.parametrize('stage', [2, 3])

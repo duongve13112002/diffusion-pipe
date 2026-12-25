@@ -2,6 +2,7 @@
 the same thing worked out by hand. test_turbo_run.py has whole runs of train.py."""
 
 import contextlib
+import gc
 import json
 import types
 
@@ -604,6 +605,56 @@ def test_a_resumed_run_goes_on_to_the_very_same_weights(tmp_path, method):
     assert again.updates == 2 and again.count == half.count
     torch.testing.assert_close([step(again)[1] for _ in range(2)], lines[2:], **close)
     torch.testing.assert_close(list(pipe.net.parameters()), list(whole.net.parameters()), **close)
+
+
+def tensors_alive():
+    return sum(type(o) is torch.Tensor for o in gc.get_objects())
+
+
+@pytest.mark.parametrize('method', METHODS)
+def test_the_tensors_of_a_step_go_without_the_garbage_collector(tmp_path, monkeypatch, method):
+    """The collection around the forwards of a rollout is left out without block swap: nothing may need it."""
+    collected = []
+    monkeypatch.setattr('utils.rollout.empty_cuda_cache', lambda: collected.append(1))
+    run = method_run(tmp_path, method)
+    step(run)
+    gc.collect()
+    gc.disable()
+    try:
+        alive = []
+        for _ in range(4):
+            step(run)
+            alive.append(tensors_alive())
+        gc.collect()
+        assert alive == [tensors_alive()] * 4
+    finally:
+        gc.enable()
+    assert not collected
+
+
+def test_tensors_in_a_circle_are_seen_by_the_count():
+    gc.collect()
+    gc.disable()
+    try:
+        before = tensors_alive()
+        circle = [torch.zeros(1)]
+        circle.append(circle)
+        del circle
+        assert tensors_alive() == before + 1
+    finally:
+        gc.enable()
+        gc.collect()
+
+
+@pytest.mark.parametrize('method, passes', [('dmd', 3), ('pfm', 1), ('piflow', 2), ('gmflow', 2)])
+def test_block_swap_keeps_the_room_it_needs_around_a_rollout(tmp_path, monkeypatch, method, passes):
+    collected = []
+    monkeypatch.setattr('utils.rollout.empty_cuda_cache', lambda: collected.append(1))
+    run = method_run(tmp_path, method)
+    step(run)
+    run.block_swap = True
+    step(run)
+    assert len(collected) == 2 * passes
 
 
 def test_sigterm_in_the_middle_of_a_dmd_step_trains_the_auxiliary_network_once(tmp_path, monkeypatch):

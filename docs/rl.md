@@ -367,7 +367,8 @@ know and prose are left out, and an image with fewer than `min_tags` known tags 
 ### hpsv3 and http
 
 Scores from a server of its own. HPSv3 (human preference), EditReward and EditScore (editing: was the instruction followed,
-was the rest kept) need other package versions than the trainer, so `tools/reward_server.py` runs in *their* environment:
+was the rest kept) need other package versions than the trainer, so `tools/reward_server.py` runs in *their* environment, on a GPU
+of its own (the trainer does not give back the memory it has used once):
 
 ```bash
 CUDA_VISIBLE_DEVICES=7 python tools/reward_server.py --backend hpsv3 --port 9000

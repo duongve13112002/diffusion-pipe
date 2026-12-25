@@ -364,7 +364,8 @@ def create_engine(args, module, ds_config, optimizer, parameters, table=None):
     The communication dtype and the checks on the trained parameters are those of the parameters the built optimizer
     holds: get_param_groups freezes the groups with a learning rate of 0 after `parameters` was taken."""
     from deepspeed.runtime.config import DeepSpeedConfig
-    ds_config = {**ds_config}
+    # DeepSpeed's samples/sec line, which waits for the GPU twice per micro batch; train/samples_per_sec costs nothing.
+    ds_config = {**ds_config, 'timers': {'throughput': {'enabled': False}}}
     stage = ds_config.get('zero_optimization', {}).get('stage', 0)
     dtype_name = ds_config.setdefault('communication_data_type', communication_data_type(parameters))
     if table is not None:

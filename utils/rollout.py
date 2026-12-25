@@ -62,7 +62,7 @@ class WeightCopy:
 
 
 class Rollouts(StageForwards, Decoding):
-    """Needs self.model, self.disable_block_swap and _attach(). A subclass says what the layers and the loss get for an item:
+    """Needs self.model, self.block_swap, self.disable_block_swap and _attach(). A subclass says what the layers and the loss get for an item:
     _features(*item) and _label(*item)."""
 
     def _branch(self, branch, step, fresh):
@@ -118,7 +118,10 @@ class Rollouts(StageForwards, Decoding):
         """Forwards outside a training step, with these weights (None: the model's). Nothing in here changes the training."""
         module = self.engine.module
         was_training = module.training
-        empty_cuda_cache()
+        # The blocks that come back to the GPU need what the pass before left in the allocator's cache. Without block swap that
+        # memory is used again as it is: a collection costs a third of a second, and there are up to six per optimizer step.
+        if self.block_swap:
+            empty_cuda_cache()
         self.model.prepare_block_swap_inference(disable_block_swap=self.disable_block_swap)
         try:
             with torch.no_grad(), isolate_rng(), sampling_noise_levels(self.model):
@@ -127,7 +130,8 @@ class Rollouts(StageForwards, Decoding):
                     yield
         finally:
             module.train(was_training)
-            empty_cuda_cache()
+            if self.block_swap:
+                empty_cuda_cache()
             self.model.prepare_block_swap_training()
 
     @contextlib.contextmanager
