@@ -176,12 +176,26 @@ def _relay_replicas_worker(rank, world, stages, placement_name, init_file, out_d
     replica = engine.grid.get_data_parallel_rank()
     batches = [{'caption': [chr(97 + replica) * 3, chr(100 + replica) * 3], IS_VIDEO_KEY: [False, False],
                 CONTROL_FILE_KEY: [None, None]} for _ in range(2)]
-    model = Model(cache_text_embeddings=False)
-    result = {'stage': engine.stage_id, 'replica': replica, 'rows': [], 'targets': []}
+
+    class Masked(Model):
+        def get_call_text_encoder_fn(self, text_encoder):
+            fn = super().get_call_text_encoder_fn(text_encoder)
+            if text_encoder.number != 1:
+                return fn
+
+            def with_mask(*args):
+                out = fn(*args)
+                return {**out, 'mask': out['emb1'][:, :, 0]}
+            return with_mask
+
+    model = Masked(cache_text_embeddings=False)
+    result = {'stage': engine.stage_id, 'replica': replica, 'rows': [], 'targets': [], 'embeddings': []}
 
     class Prepared:
         def prepare_inputs(self, batch, timestep_quantile=None):
-            result['rows'].append(batch['emb1'].float().tolist())
+            # Of the embeddings the last stage gets the shape alone.
+            result['rows'].append(batch['mask'].float().tolist())
+            result['embeddings'].append([list(batch['emb1'].shape), bool(batch['emb1'].isnan().all())])
             return (batch['emb1'],), (torch.full((2,), float(replica)), None)
 
     loader = dataset_util.PipelineDataLoader(batches, engine, 1, Prepared(), num_dataloader_workers=0,
@@ -205,6 +219,7 @@ def test_the_relay_pairs_each_replicas_first_and_last_stage_under_either_placeme
         last = next(r for r in results if r['replica'] == replica and r['stage'] == 1)
         assert first['calls'] > 0 and last['calls'] == 0
         assert len(first['rows']) == 2 and last['rows'] == first['rows']
+        assert first['embeddings'] == [[[2, 3, 2], False]] * 2 and last['embeddings'] == [[[2, 3, 2], True]] * 2
         assert last['targets'] == first['targets'] == [[float(replica)] * 2] * 2
     # the replicas really had different captions, so a crossed pair would have shown
     assert next(r for r in results if r['replica'] == 0 and r['stage'] == 0)['rows'] != \

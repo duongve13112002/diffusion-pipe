@@ -18,6 +18,7 @@ from test.test_comfy_equivalence import training_path  # noqa: F401 (fixture)
 from test.test_packed_attention import clean  # noqa: F401 (fixture)
 from test.test_packed_models import CASES, LENGTHS, layer_norm_of_a_copy  # noqa: F401 (fixture)
 from test.test_preview_models import importable  # noqa: F401 (fixture)
+from tools.training_speed_models import MODELS, build_net, flash_attn_importable
 from utils import common, patches
 from utils.unsloth_utils import unsloth_checkpoint
 
@@ -139,7 +140,8 @@ class Reads(TorchFunctionMode):
         masks = [i for i in indices if torch.is_tensor(i) and i.dtype == torch.bool]
         if name in self.NAMES or ends or masks:
             frame = sys._getframe(1)
-            if 'fake_flash_attn' not in frame.f_code.co_filename:
+            # sizes_tensor reads a tensor that is on the CPU on a GPU too.
+            if 'fake_flash_attn' not in frame.f_code.co_filename and frame.f_code.co_name != 'sizes_tensor':
                 self.seen.append(f'{name} {frame.f_code.co_filename}:{frame.f_lineno}')
         return func(*args, **(kwargs or {}))
 
@@ -207,6 +209,28 @@ def test_the_last_layer_waits_for_nothing(clean, importable, monkeypatch, name):
         with reads if layer is layers[-1] else contextlib.nullcontext():
             x = layer(x)
     assert not reads.seen
+
+
+# What the blocks and the last layer read that no first layer knows: the lengths of the captions, how many tokens of a Beers batch
+# have a text loss, and how many tokens each expert of HiDream gets, in each of the blocks.
+LENGTHS_READ = {'moss_image': 2, 'hunyuan_image': 2, 'beers': 1, 'hidream': 6, 'flux': 1, **{name: 1 for name in MODELS if name.startswith('wan')}}
+
+
+# HunyuanVideo is in BUILD, for OmniGen2 see with_flash_attn.
+@pytest.mark.parametrize('name', [name for name in MODELS if name not in ('hunyuan_video', 'omnigen2')])
+def test_no_block_nor_last_layer_of_any_model_reads_the_sizes_back(clean, importable, name):
+    """The networks of tools/check_training_speed.py, one of every model that train.py has."""
+    with flash_attn_importable():
+        net = build_net(name)
+        for module in net.modules():
+            module.train()
+        reads, x = Reads(), net.inputs
+        first = next((i for i, layer in enumerate(net.layers) if net.kind_of(layer) is not None), 1)
+        with torch.no_grad():
+            for i, layer in enumerate(net.layers):
+                with reads if i >= first else contextlib.nullcontext():
+                    x = layer(x)
+    assert len(reads.seen) == LENGTHS_READ.get(name, 0), reads.seen
 
 
 def with_flash_attn(name, monkeypatch, lengths):

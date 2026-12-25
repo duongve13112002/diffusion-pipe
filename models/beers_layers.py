@@ -162,15 +162,16 @@ class FinalLayer(nn.Module):
         x, position, mask, ce, gen_idx, gen_hw, patch_feats, t_low, t_high = inputs
         x = self.norm(x)
         batch = x.shape[0]
+        selected = ce != -100
+        # In one go: each read from the GPU waits until it is through with the blocks.
+        count = selected.sum()
+        h, w, some_text = torch.stack([*gen_hw[0], count]).tolist()
         if gen_idx.shape[1] > 0:
             tokens = torch.gather(x, 1, gen_idx[..., None].expand(-1, -1, x.shape[-1]))
-            h, w = (int(v) for v in gen_hw[0])
             pred = self.model[0].predict_pixels(tokens, patch_feats, t_low, t_high, (h, w))
         else:
             pred = x.new_zeros(batch, 0, 768)
-        selected = ce != -100
-        count = selected.sum()
-        if int(count) > 0:
+        if some_text:
             ce_sum = chunked_cross_entropy(x[selected], self.lm_head_weight, ce[selected], self.ce_chunk)
         else:
             # Still in the graph: a batch whose answers were all cut away (or a batch of images) has a loss that is a

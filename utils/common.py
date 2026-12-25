@@ -102,7 +102,8 @@ def sizes_tensor(values, device, dtype=None):
     GPU they need no read at all."""
     tensor = torch.tensor(values, device=device, dtype=dtype)
     if not torch.compiler.is_compiling():
-        _numbers.get(tensor, 'numbers', torch.tensor(values, device='cpu', dtype=dtype).tolist)
+        known = torch.tensor(values, device='cpu', dtype=dtype).tolist()
+        _numbers.get(tensor, 'numbers', lambda: known)
     return tensor
 
 

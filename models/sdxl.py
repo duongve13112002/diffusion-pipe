@@ -14,7 +14,7 @@ from safetensors.torch import save_file
 
 from models.base import BasePipeline, make_contiguous
 from utils.dora import DORA_SCALE, check_init_matches, has_dora_scale, kohya_module_name, saved_key
-from utils.common import AUTOCAST_DTYPE, is_main_process, numbers
+from utils.common import AUTOCAST_DTYPE, is_main_process, numbers, sizes_tensor
 from utils.step_timing import phase
 from utils.text_encoding import free_text_encoder_off_first_stage
 
@@ -819,7 +819,7 @@ class InitialLayer(nn.Module):
                 # Forward upsample size to force interpolation output size.
                 forward_upsample_size = True
                 break
-        forward_upsample_size = torch.tensor(forward_upsample_size).to(sample.device)
+        forward_upsample_size = sizes_tensor(forward_upsample_size, sample.device)
 
         # prompt_embeds_list = []
         # for text_input_ids, text_encoder in [(input_ids, self.text_encoder), (input_ids_2, self.text_encoder_2)]:
