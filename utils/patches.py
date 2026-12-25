@@ -1,4 +1,5 @@
 from typing import Optional
+import inspect
 import sys
 import os.path
 from functools import reduce
@@ -171,6 +172,47 @@ def _pipeline_backward_prologue_per_tensor(self, grad):
     if grad is not None and getattr(self, '_scale_wrt_gas', True) and self.is_last_stage():
         return grad / self.gradient_accumulation_steps()
     return grad
+
+
+class StageOutputs:
+    """The floating outputs of a pipeline stage, with the .backward() of one tensor: a single backward pass from all of them."""
+
+    def __init__(self, tensors):
+        self.tensors = tensors
+
+    def backward(self, gradient):
+        assert len(self.tensors) == len(gradient)
+        torch.autograd.backward(self.tensors, list(gradient))
+
+
+def single_backward_pass(exec_backward_pass):
+    """DeepSpeed's _exec_backward_pass with one backward pass per micro batch. On every stage but the last it runs one per floating
+    output, which walks the layers behind several outputs again for each: a checkpointed block is recomputed every time, and
+    [optimizer] gradient_release steps a weight on each part of its gradient. The method runs `outputs.backward(gradient=...)` when the
+    stage's output is not a tuple, and that is what it is given here; everything around the backward stays DeepSpeed's."""
+    def _exec_backward_pass(self, buffer_id):
+        outputs = self.pipe_buffers['outputs'][buffer_id]
+        # With slices (tensor parallelism, not used in this repo) the outputs are put together inside the method.
+        if not self.is_last_stage() and isinstance(outputs, tuple) and not self.is_pipe_partitioned:
+            self.pipe_buffers['outputs'][buffer_id] = StageOutputs([t for t in outputs if t.is_floating_point()])
+        exec_backward_pass(self, buffer_id)
+    _exec_backward_pass.deepspeed_original = exec_backward_pass
+    return _exec_backward_pass
+
+
+def patch_stage_backward():
+    backward_pass = PipelineEngine._exec_backward_pass
+    if hasattr(backward_pass, 'deepspeed_original'):
+        return
+    source = inspect.getsource(backward_pass)
+    if 'out.backward(gradient=grad, retain_graph=' in source and 'outputs.backward(gradient=grad_tensors)' in source:
+        PipelineEngine._exec_backward_pass = single_backward_pass(backward_pass)
+        # The engine looks its instructions up here.
+        PipelineEngine._INSTRUCTION_MAP[BackwardPass] = PipelineEngine._exec_backward_pass
+    elif 'torch.autograd.backward(' not in source:
+        print(f'WARNING: DeepSpeed {deepspeed.__version__} runs the backward pass of a pipeline stage in a way this trainer does not '
+              'know. With pipeline_stages > 1 it may recompute checkpointed blocks several times per micro batch (slower), and '
+              '[optimizer] gradient_release may step a weight more than once per micro batch.')
 
 
 def _allocate_or_extend_buffers(self, idx, shape, dtype):
@@ -542,6 +584,9 @@ def apply_patches():
     # DeepSpeed 0.19.9 and newer do this themselves (PipelineEngine defines its own), and no longer have _scale_wrt_gas.
     if '_backward_prologue_per_tensor' not in vars(PipelineEngine):
         PipelineEngine._backward_prologue_per_tensor = _pipeline_backward_prologue_per_tensor
+
+    # With pipeline_stages > 1, one backward pass per micro batch on every stage.
+    patch_stage_backward()
 
     # Efficiently send Tensors across Queues and Pipes when using the third-party multiprocess library.
     reduction.init_reductions()

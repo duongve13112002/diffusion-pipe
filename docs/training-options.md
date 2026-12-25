@@ -307,6 +307,12 @@ With a reentrant checkpoint (`reentrant_activation_checkpointing = true`, or `ac
 its outputs a graph only when an input requires grad, and DeepSpeed's own marking does not run because this repo hands
 the checkpointing options to the module instead of the DeepSpeed config.
 
+The backward runs once per micro batch, from all of a stage's floating outputs together. DeepSpeed 0.19.9 runs it once per
+output on every stage but the last, which recomputes a checkpointed block for each output that leads to it (3 to 19 runs of a
+block instead of 2, by the model and the kind of checkpoint) and makes `[optimizer] gradient_release` step a weight on each part
+of its gradient. `utils/patches.py` (`single_backward_pass`) replaces that loop, and prints a warning instead when an installed
+DeepSpeed does it in a way it does not know. `test/test_stage_backward.py` checks it.
+
 `test/test_pipeline_stage_grads.py` pins the first rule for the models that needed it and the tie itself;
 `test/test_pipeline_engine.py` runs the second in real DeepSpeed process groups (a dropped tensor, a tensor the last stage
 ignores).
