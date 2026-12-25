@@ -488,6 +488,28 @@ def test_the_gpu_check_runs(clean, tmp_path, monkeypatch, capsys):
     assert text.count('[PASS]') == len(check.padded_calls()) and 'one SDPA call per length: ' in text
 
 
+@pytest.mark.parametrize('joint, grad, copied', [(True, True, True), (False, True, False), (True, False, False)])
+def test_packed_queries_keep_no_more_than_themselves(joint, grad, copied):
+    """One Linear for q, k and v: the queries are a view of its output, which the backward would keep whole beside the copies of
+    the kept keys and values."""
+    b, n, heads, head_dim = 2, 6, 4, 8
+    made = torch.randn(b, n, 3 if joint else 1, heads, head_dim, requires_grad=True) * 1
+    q = made[:, :, 0].transpose(1, 2)
+    info = attention._analyse_mask(key_padding(n, [6, 3]), b, heads, n, n)
+    given = []
+
+    def kernel(q, k, v, *args, **kwargs):
+        given.append(q)
+        return q * 1
+    with torch.set_grad_enabled(grad):
+        out = attention._packed_varlen(q, q * 1, q * 1, info, None, kernel)
+    queries, = given
+    assert (queries.untyped_storage().data_ptr() != made.untyped_storage().data_ptr()) == copied
+    assert torch.equal(out, q)
+    if copied:
+        assert queries.untyped_storage().nbytes() == queries.nbytes
+
+
 def test_an_empty_batch_goes_through(packed):
     q = torch.randn(0, 4, 16, 32, dtype=torch.bfloat16)
     mask = torch.ones(0, 1, 1, 16, dtype=torch.bool)

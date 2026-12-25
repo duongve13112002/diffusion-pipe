@@ -151,11 +151,10 @@ def environment(report):
     info['import flash_attn_3.flash_attn_interface (3)'] = try_import('flash_attn_3.flash_attn_interface')
     info['import flash_attn.cute (4)'] = try_import('flash_attn.cute', 'flash_attn_varlen_func')
     try:
-        info['diffusion-pipe commit'] = subprocess.run(['git', 'rev-parse', '--short', 'HEAD'], cwd=ROOT,
-                                                       capture_output=True, text=True).stdout.strip()
-        dirty = subprocess.run(['git', 'status', '--short', '--untracked-files=no'], cwd=ROOT,
-                               capture_output=True, text=True).stdout.strip()
-        info['diffusion-pipe local changes'] = dirty.replace('\n', '; ') or 'none'
+        commit = subprocess.run(['git', 'rev-parse', '--short', 'HEAD'], cwd=ROOT, capture_output=True, text=True).stdout.strip()
+        info['diffusion-pipe commit'] = commit or 'unknown (not a git checkout, or git refuses to read it)'
+        dirty = subprocess.run(['git', 'status', '--short', '--untracked-files=no'], cwd=ROOT, capture_output=True, text=True)
+        info['diffusion-pipe local changes'] = 'unknown' if dirty.returncode else dirty.stdout.strip().replace('\n', '; ') or 'none'
     except Exception as error:
         info['diffusion-pipe commit'] = repr(error)
     for key, value in info.items():

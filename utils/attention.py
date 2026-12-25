@@ -829,12 +829,23 @@ def _varlen_takes(q, k, v, scale):
             and (scale is None or scale > 0))
 
 
+def _packed_queries(q):
+    """(batch, tokens, heads, head_dim) queries as (batch * tokens, heads, head_dim), for a call whose keys and values are copies.
+
+    The queries are kept for the backward. Where one Linear makes q, k and v they are a view of its output, and would keep all
+    three alive beside the copies: a copy of the queries lets go of them."""
+    packed = q.reshape(q.shape[0] * q.shape[1], *q.shape[2:])
+    if torch.is_grad_enabled() and packed.requires_grad and packed.untyped_storage().nbytes() > 1.5 * packed.nbytes:
+        packed = packed.clone(memory_format=torch.contiguous_format)
+    return packed
+
+
 def _packed_varlen(q, k, v, info, scale, function):
     """SDPA under a key-padding mask as one variable-length call: every query row, the kept keys only."""
     q, k, v = (t.transpose(1, 2) for t in _half(q, k, v))
     b, lq = q.shape[:2]
     cu_q = torch.arange(0, (b + 1) * lq, lq, dtype=torch.int32, device=q.device)
-    out = function(q.reshape(b * lq, *q.shape[2:]), k[info.batch, info.key], v[info.batch, info.key], cu_q,
+    out = function(_packed_queries(q), k[info.batch, info.key], v[info.batch, info.key], cu_q,
                    info.cu_seqlens_k, lq, info.max_seqlen_k, scale=scale)
     return out.view(b, lq, *out.shape[1:]).transpose(1, 2)
 
@@ -893,6 +904,6 @@ def _flash_or_sdpa(query, key, value, attn_mask, dropout_p, is_causal, scale, en
     _counts[FLASH_PADDED] += 1
     b, lq = qt.shape[:2]
     cu_q = torch.arange(0, (b + 1) * lq, lq, dtype=torch.int32, device=q.device)
-    out = _varlen(qt.reshape(b * lq, *qt.shape[2:]), kt[info.batch, info.key], vt[info.batch, info.key], cu_q,
+    out = _varlen(_packed_queries(qt), kt[info.batch, info.key], vt[info.batch, info.key], cu_q,
                   info.cu_seqlens_k, lq, info.max_seqlen_k, scale, False, (-1, -1), deterministic)
     return out.view(b, lq, *out.shape[1:]).transpose(1, 2)
