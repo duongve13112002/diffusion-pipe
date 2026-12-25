@@ -158,7 +158,8 @@ class ModelTeacher:
         if self.layers is None:
             raise RuntimeError('This rank holds no teacher layers (with several pipeline stages the teacher runs in the '
                                'TeacherPipeline, not here)')
-        x = tuple(t.to(self.device) if torch.is_tensor(t) and self.device is not None else t for t in features)
+        # Always a copy: the student's own inputs are on the same GPU, and a layer may write into its input.
+        x = tuple(t.to(self.device, copy=True) if torch.is_tensor(t) and self.device is not None else t for t in features)
         # The student's fp8 attention sites count the calls of its own blocks: the teacher's attention is plain bf16,
         # and so are its Linear layers unless [fp8_training] teacher = true converted them.
         with fp8_training.teacher_run(), kept_text.for_student():

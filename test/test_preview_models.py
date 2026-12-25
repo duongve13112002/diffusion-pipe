@@ -242,6 +242,8 @@ def importable(monkeypatch):
     monkeypatch.setattr(torch.cuda, 'current_device', lambda: 0)
     if 'pynvml' not in sys.modules:
         monkeypatch.setitem(sys.modules, 'pynvml', MagicMock())
+    # Its imports load transformers a second time: what is set on the first one is lost.
+    import models.base  # noqa: F401
     import transformers
     if not hasattr(transformers, 'AutoModelForVision2Seq'):
         monkeypatch.setattr(transformers, 'AutoModelForVision2Seq', None, raising=False)

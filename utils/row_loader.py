@@ -5,6 +5,7 @@ import torch
 
 from utils.common import warn_ignored
 from utils.dataset import PipelineDataLoader
+from utils.step_timing import phase
 from utils.text_encoding import CONTROL_FILE_KEY, IS_VIDEO_KEY, _batched
 
 # What the dataset adds to a row (SizeBucketDataset.for_rl): the files of its reference images, and what the text encoders
@@ -60,7 +61,7 @@ class RowLoader(PipelineDataLoader):
 
     def _pull_batches_from_dataloader(self):
         keeps_references = getattr(self.model, 'keeps_references_on_caption_dropout', False)
-        for batch in self.dataloader:
+        for batch in self._batches():
             index = self.num_batches_pulled
             size = tuple(int(n) for n in self.dataset.batch_size_bucket(index)[-3:])
             files = batch.pop(FILES_KEY)
@@ -70,12 +71,14 @@ class RowLoader(PipelineDataLoader):
             empty = {'caption': [''] * rows}
             if self.text_encoding is not None:
                 files_shown = list(batch[CONTROL_FILE_KEY]) if keeps_references else [None] * rows
-                batch = self.text_encoding(batch)
-                empty.update(self._dropped(files_shown))
+                with phase('text_encoder'):
+                    batch = self.text_encoding(batch)
+                    empty.update(self._dropped(files_shown))
             elif nulls[0] is not None:
                 empty.update({key: _batched([null[key] for null in nulls]) for key in nulls[0]})
             if self.vae_encoding is not None:
-                batch = self.vae_encoding(batch)
+                with phase('vae'):
+                    batch = self.vae_encoding(batch)
             batch = self.model.rl_row(batch)
             if (mask := batch.get('mask')) is not None and not self.keeps_masks:
                 # batch_fill_strategy = 'fill' weighs whole rows with it: the repeated ones are prompts like the others here.
@@ -84,8 +87,12 @@ class RowLoader(PipelineDataLoader):
                 batch['mask'] = None
             batch.setdefault('mask', None)
             self.num_batches_pulled += 1
-            yield self._item({'batch': batch, 'null': {**batch, **empty}, 'size': size, 'references': files, 'names': names,
-                              'edits': self.dataset.batch_kind(index) == 'reference'})
+            yield None, self._item({'batch': batch, 'null': {**batch, **empty}, 'size': size, 'references': files,
+                                    'names': names, 'edits': self.dataset.batch_kind(index) == 'reference'})
+
+    def _prepare(self, item):
+        # The run makes its own noise levels and labels from the item.
+        return [item]
 
     def _item(self, item):
         return item
@@ -118,7 +125,6 @@ class RowLoader(PipelineDataLoader):
         state = self._marked
         self.release()
         self.iter_called = False
-        self.next_micro_batch = None
         self.load_state_dict(state)
 
     def state_dict(self):

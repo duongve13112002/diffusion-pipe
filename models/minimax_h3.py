@@ -473,7 +473,7 @@ class MinimaxH3Pipeline(ComfyPipeline):
                 if audio_shape is None:
                     audio_shape = a.shape
                     # float32 whatever the cache holds (latent_cache_dtype): the noise is added to these.
-                    audio_latents = torch.empty((bs, *audio_shape[1:]), dtype=torch.float32, device=device)
+                    audio_latents = torch.zeros((bs, *audio_shape[1:]), dtype=torch.float32, device=device)
                 assert a.shape == audio_shape
                 audio_latents[i, ...] = a
                 valid_audio.append(True)

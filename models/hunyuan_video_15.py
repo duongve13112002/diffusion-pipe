@@ -176,16 +176,17 @@ class HunyuanVideo15Pipeline(ComfyPipeline):
                 attention_mask = extra['attention_mask'].to(torch.bool)
             else:
                 # ComfyUI code removes attention_mask if it's all 1s
-                attention_mask = torch.ones((bs, text_embeds.shape[1]), dtype=torch.bool)
+                attention_mask = torch.ones((bs, text_embeds.shape[1]), dtype=torch.bool, device=text_embeds.device)
 
             if 'conditioning_byt5small' in extra:
                 raw_byt5_embeds = extra['conditioning_byt5small']
-                byt5_embeds = torch.zeros((bs, raw_byt5_embeds.shape[1], 1472), dtype=raw_byt5_embeds.dtype)
+                byt5_embeds = torch.zeros((bs, raw_byt5_embeds.shape[1], 1472), dtype=raw_byt5_embeds.dtype,
+                                           device=text_embeds.device)
             else:
-                byt5_embeds = torch.zeros((bs, 0, 1472), dtype=text_embeds.dtype)
+                byt5_embeds = torch.zeros((bs, 0, 1472), dtype=text_embeds.dtype, device=text_embeds.device)
                 assert sum(byt5_lengths) == 0
 
-            byt5_attention_mask = torch.zeros((bs, max(byt5_lengths)), dtype=torch.bool)
+            byt5_attention_mask = torch.zeros((bs, max(byt5_lengths)), dtype=torch.bool, device=text_embeds.device)
             idx = 0
             for i, length in enumerate(byt5_lengths):
                 if length > 0:

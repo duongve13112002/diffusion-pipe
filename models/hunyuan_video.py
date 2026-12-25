@@ -1,6 +1,7 @@
 from pathlib import Path
 import sys
 import argparse
+import functools
 import json
 import os.path
 sys.path.insert(0, os.path.join(os.path.abspath(os.path.dirname(__file__)), '../submodules/HunyuanVideo'))
@@ -54,6 +55,8 @@ hunyuan_attention.flash_attn_varlen_func = _varlen_attention
 TYPE_TO_PRECISION = {v: k for k, v in PRECISION_TO_TYPE.items()}
 
 
+# Computing the table takes the CPU 150 ms for 129 frames of 720p. Few, because that one is 120 MB.
+@functools.lru_cache(maxsize=4)
 def get_rotary_pos_embed(transformer, video_length, height, width):
     target_ndim = 3
     ndim = 5 - 2
@@ -495,8 +498,8 @@ class HunyuanVideoPipeline(BasePipeline):
         freqs_cos, freqs_sin = get_rotary_pos_embed(
             self.transformer, video_length, video_height, video_width
         )
-        freqs_cos = freqs_cos.expand(bs, -1, -1)
-        freqs_sin = freqs_sin.expand(bs, -1, -1)
+        freqs_cos = freqs_cos.to(latents.device).expand(bs, -1, -1)
+        freqs_sin = freqs_sin.to(latents.device).expand(bs, -1, -1)
 
         # timestep input to model needs to be in range [0, 1000]
         t = t * 1000

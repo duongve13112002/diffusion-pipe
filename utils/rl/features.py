@@ -58,7 +58,7 @@ class ModelFeatures:
         self._places = {}
 
     def _through(self, features, stop):
-        x = tuple(f.to(self.device) for f in features)
+        x = tuple(f.to(self.device, copy=True) for f in features)
         with self.model.rl_branch('cond', 0, True), fp8_training.step_scope(training=False):
             for function in self.layers[:stop]:
                 x = function(x)

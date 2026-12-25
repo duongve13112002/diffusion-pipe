@@ -18,6 +18,7 @@ import torch
 import torch.distributed as torch_dist
 from torch import nn
 
+from utils.batch_device import comfy_results_on, to_device
 from utils.broken_media import read_or_find_broken
 from utils.comfy_loader import resident_models
 from utils.common import all_ok, warn_ignored
@@ -135,6 +136,15 @@ def _row_to_cpu(value):
         return value.to('cpu', copy=True)
     if isinstance(value, (list, tuple)):
         return [_row_to_cpu(x) for x in value]
+    return value
+
+
+def _row_own(value):
+    # A copy where the value is, for a batch that is prepared there.
+    if torch.is_tensor(value):
+        return value.clone()
+    if isinstance(value, (list, tuple)):
+        return [_row_own(x) for x in value]
     return value
 
 
@@ -281,7 +291,8 @@ class TextEncodingOnTheFly:
         return rows
 
     @torch.no_grad()
-    def __call__(self, batch, evaluating=False):
+    def __call__(self, batch, evaluating=False, device=None):
+        """device: the GPU the batch will be prepared on, where the rows then stay; None gives them on the CPU."""
         if not evaluating and self.eval_cache:
             self.eval_cache.clear()
             self.eval_cache_bytes = 0
@@ -297,13 +308,14 @@ class TextEncodingOnTheFly:
             batch.update(self._received())
             return batch
         try:
-            rows = (self._encode_eval if evaluating else self._encode)(captions, is_video, control_files)
+            rows = (self._encode_eval(captions, is_video, control_files) if evaluating else
+                    self._encode(captions, is_video, control_files, device))
         except Exception as e:  # noqa: BLE001
             self._send_error(e)
             raise
         encoded = {key: _batched([row[key] for row in rows]) for key in rows[0]}
         if self.relay is not None:
-            self._send(encoded)
+            self._send(to_device(encoded, 'cpu'))
         batch.update(encoded)
         return batch
 
@@ -314,15 +326,16 @@ class TextEncodingOnTheFly:
         # Template and a third of the bytes: prose has fewer tokens, JSON and Chinese about as many.
         return max(64 + len(caption.encode()) // 3, getattr(self.model, 'text_encoder_min_tokens', 0)) + pictures
 
-    def _encode(self, captions, is_video, control_files):
+    def _encode(self, captions, is_video, control_files, device=None):
         """One dict per caption, holding each text encoder's results for it. Equal captions share theirs."""
         keys = [repr(row) for row in zip(captions, is_video, control_files or [None] * len(captions))]
         first = {key: i for i, key in reversed(list(enumerate(keys)))}
         distinct = sorted(first.values())
         lengths = [self._tokens(captions[i], control_files and control_files[i]) for i in distinct]
         rows = {i: {} for i in distinct}
+        copy_row = _row_to_cpu if device is None else _row_own
         # Caching runs with no autocast; the training step may have one active.
-        with torch.autocast('cuda', enabled=False), resident_models():
+        with torch.autocast('cuda', enabled=False), resident_models(), comfy_results_on(device):
             for call_fn, takes_control_file in zip(self.call_fns, self.takes_control_file):
                 def encode(group):
                     group = [distinct[i] for i in group]
@@ -333,7 +346,7 @@ class TextEncodingOnTheFly:
                         files = [(None, str(file)) for row in args[2] or ()
                                  for file in ([row] if isinstance(row, (str, Path)) else row or ())]
                     result = read_or_find_broken(lambda: call_fn(*args), files)
-                    return [{key: _row_to_cpu(value[n]) for key, value in result.items()} for n in range(len(group))]
+                    return [{key: copy_row(value[n]) for key, value in result.items()} for n in range(len(group))]
 
                 for i, encoded in zip(distinct, self.groups.run(encode, lengths)):
                     rows[i].update(encoded)

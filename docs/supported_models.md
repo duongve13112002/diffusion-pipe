@@ -1531,7 +1531,8 @@ All `[model]` options:
 With the default on-the-fly pixels, a DataLoader worker decodes the images of a batch in
 `media_decode_threads` threads (top level; default: the CPUs per GPU process less one, divided by
 `dataloader_workers`, 8 at most). Top-level `dataloader_workers` (default 1) sets how many such
-workers each GPU process has; more of them help where one worker's 8 threads are too few.
+workers each GPU process has; more of them help where one worker's 8 threads are too few. The noise and
+the padded captions are made on the GPU ([README](../README.md#where-a-batch-is-prepared)), not by the workers.
 
 Starting from an Anima dataset cache: Iris keeps its own cache in `<path>/cache/iris/` (under `cache_path` when set), so its
 first run scans the dataset again (every file, image header and caption). On a very large

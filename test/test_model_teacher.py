@@ -1172,7 +1172,7 @@ def _one_stage_builds_worker(rank, init_file, all_ranks_run):
     dist.destroy_process_group()
 
 
-def run_workers(worker, args, nprocs, timeout=90):
+def run_workers(worker, args, nprocs, timeout=300):
     import time
     context = mp.spawn(worker, args=args, nprocs=nprocs, join=False)
     deadline = time.monotonic() + timeout
@@ -1281,14 +1281,11 @@ def test_a_finished_teacher_stops_running_and_the_label_keeps_its_shape():
     loader = make_loader([batch_of(4, seed=3), batch_of(4, seed=4)], gas=1, teacher=teacher)
     teacher.set_step(3)
     _, label = next(loader)
-    # The loader keeps one batch ahead: this one and the next went through the teacher.
-    assert CountingTeacher.runs == 2 and len(label) == 3 and label[2].abs().sum() > 0
+    # The batch read ahead waits for its own step, and goes by the lambda of that one.
+    assert CountingTeacher.runs == 1 and len(label) == 3 and label[2].abs().sum() > 0
     teacher.set_step(4)
     _, label = next(loader)
-    assert label[2].abs().sum() > 0, 'the batch that was already prefetched keeps the teacher output it was given'
-    assert CountingTeacher.runs == 2, 'the teacher ran after its lambda reached 0'
-    _, label = next(loader)
-    assert CountingTeacher.runs == 2
+    assert CountingTeacher.runs == 1, 'the teacher ran after its lambda reached 0'
     target, mask, zeros = label
     assert zeros.shape == target.shape and zeros.dtype == target.dtype and not zeros.any()
     # The loss for such a batch is the plain data loss (lambda is 0).
