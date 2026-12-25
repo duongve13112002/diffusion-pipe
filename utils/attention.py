@@ -630,6 +630,24 @@ def unpadded(keep):
     return _remembered(keep, 'unpadded', lambda: _unpadded(keep.bool()))
 
 
+def pack_self_attention(q, k, v, mask, length, *_):
+    """What _upad_input of Lumina 2 and OmniGen2 returns for the self-attention of (B, S, H, D) with a mask (B, S). Theirs
+    waits for the GPU twice in every block; here once per mask, and a batch without padding is not gathered at all."""
+    assert length == k.shape[1] == mask.shape[1]
+    index, cu, longest = unpadded(mask)
+    if not longest:   # the reference images of a batch without any
+        cu = cu.new_zeros(len(mask) + 1)
+    packed = [t.flatten(0, 1) if index is None else t.flatten(0, 1)[index] for t in (q, k, v)]
+    return *packed, index, (cu, cu), (longest, longest)
+
+
+def pad_packed(out, index, batch, length):
+    """flash-attn's pad_input, for the index of pack_self_attention."""
+    if index is not None:
+        out = out.new_zeros((batch * length, *out.shape[1:])).index_copy(0, index, out)
+    return out.view(batch, length, *out.shape[1:])
+
+
 def flash_unpadded(q, k, v, keep, softmax_scale=None, causal=False, deterministic=None, fallback=None):
     """Self-attention on (B, S, H, D) where `keep` (B, S) marks the real tokens of both queries and
     keys, as flash-attn 2's unpad_input / pad_input do it: padded output rows are zero. With fp8
@@ -641,9 +659,7 @@ def flash_unpadded(q, k, v, keep, softmax_scale=None, causal=False, deterministi
     packed = [t.flatten(0, 1) if index is None else t.flatten(0, 1)[index] for t in (q, k, v)]
 
     def unpack(out):
-        if index is not None:
-            out = out.new_zeros((b * s, *out.shape[1:])).index_copy(0, index, out)
-        return out.view(b, s, *out.shape[1:])
+        return pad_packed(out, index, b, s)
 
     def flash():
         return unpack(flash_varlen(*packed, cu, cu, longest, longest, softmax_scale=softmax_scale, causal=causal,

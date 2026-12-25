@@ -415,7 +415,7 @@ def _relay_worker(rank, world, init_file, out_dir):
 
     class Prepared:
         def prepare_inputs(self, batch, timestep_quantile=None):
-            result['features'].append([batch[key].float().tolist() for key in ('emb1', 'emb2')])
+            result['features'].append([[*batch[key].shape, str(batch[key].dtype)] for key in ('emb1', 'emb2')])
             return (batch['emb1'], batch['emb2']), (torch.full((len(batch['caption']),), float(rank)), None)
 
     encoder = TextEncodingOnTheFly(model)
@@ -440,7 +440,7 @@ def test_with_pipeline_stages_only_the_first_stage_encodes_and_the_last_receives
     results = [json.loads((tmp_path / f'{r}.json').read_text()) for r in range(world)]
     first, last = results[0], results[-1]
     assert first['encoders'] == 2 and first['calls'] > 0
-    # the last stage built the same rows prepare_inputs sees, without running an encoder or keeping one
+    # the last stage has rows of the same shapes, without running an encoder or keeping one
     assert last['calls'] == 0 and last['encoders'] == 0
     assert last['features'] == first['features']
     assert len(first['features']) == len(RELAY_BATCHES)

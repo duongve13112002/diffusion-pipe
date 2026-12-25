@@ -19,7 +19,7 @@ from utils.text_encoding import free_text_encoder_off_first_stage
 from utils.offloading import ModelOffloader
 from hi_diffusers import HiDreamImagePipeline, HiDreamImageTransformer2DModel
 from hi_diffusers.schedulers.fm_solvers_unipc import FlowUniPCMultistepScheduler
-from hi_diffusers.models.moe import MoEGate
+from hi_diffusers.models.moe import MOEFeedForwardSwiGLU, MoEGate
 from hi_diffusers.models import attention_processor as hidream_attention_processor
 from utils import attention as attention_util, kept_text
 
@@ -54,6 +54,25 @@ def _hidream_attention(query, key, value):
 
 
 hidream_attention_processor.attention = _hidream_attention
+
+
+def _moe_forward(self, x, original=MOEFeedForwardSwiGLU.forward):
+    """MOEFeedForwardSwiGLU.forward in training, which looks up the tokens of each expert with a mask, twice: eight waits for
+    the GPU per block with four experts. Here the tokens are sorted by expert, and their counts are read once."""
+    if not self.training or torch.compiler.is_compiling():
+        return original(self, x)
+    chosen, weight, _ = self.gate(x)
+    chosen = chosen.view(-1)
+    tokens = x.view(-1, x.shape[-1]).repeat_interleave(self.num_activated_experts, dim=0)
+    counts = (chosen[:, None] == torch.arange(len(self.experts), device=x.device)).sum(0).tolist()
+    y = torch.empty_like(tokens)
+    for expert, rows in zip(self.experts, chosen.argsort(stable=True).split(counts)):
+        y[rows] = expert(tokens[rows]).to(x.dtype)
+    y = (y.view(*weight.shape, -1) * weight.unsqueeze(-1)).sum(dim=1)
+    return y.view(x.shape).to(x.dtype) + self.shared_experts(x)
+
+
+MOEFeedForwardSwiGLU.forward = _moe_forward
 
 
 KEEP_IN_HIGH_PRECISION = ['norm', 'bias', 't_embedder', 'p_embedder', 'x_embedder', 'final_layer', 'gate']

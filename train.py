@@ -735,8 +735,6 @@ if __name__ == '__main__':
             batch_fill_defaults={'fill_rotate_per_epoch': False},
             batch_fill_overrides=batch_fill_overrides)
         dataset_manager.register(eval_data_map[name])
-    if 'media_decode_threads' in config and not any(data.decodes_media for data in (train_data, *eval_data_map.values())):
-        warn_ignored('media_decode_threads is ignored: the latents are cached, so no picture is decoded while training.')
 
     previews = None
     if preview.KEY in config and not (args.cache_only or args.cache_status or args.metadata_only or args.dump_dataset
@@ -1392,6 +1390,10 @@ if __name__ == '__main__':
             config['eval_gradient_accumulation_steps'],
             eval_image_micro_batch_size_per_gpu,
         )
+    ignored = [data.ignored_read_keys() for data in (train_data, *eval_data_map.values())]
+    for key in ('cache_read_threads', 'media_decode_threads'):
+        if key in config and all(key in reasons for reasons in ignored):
+            warn_ignored(f'{key} is ignored: {ignored[0][key]}.')
 
     # Might be useful because we set things in fp16 / bf16 without explicitly enabling Deepspeed fp16 mode.
     # Unsure if really needed. The trained weights are the adapter's when there is one: an fp32

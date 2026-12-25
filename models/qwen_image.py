@@ -436,10 +436,6 @@ class QwenImagePipeline(BasePipeline):
             [torch.cat([u, u.new_zeros(max_seq_len - u.size(0))]) for u in attn_mask_list]
         )
 
-        max_text_len = prompt_embeds_mask.sum(dim=1).max().item()
-        prompt_embeds = prompt_embeds[:, :max_text_len, :]
-        prompt_embeds_mask = prompt_embeds_mask[:, :max_text_len]
-
         bs, channels, num_frames, h, w = latents.shape
 
         num_channels_latents = self.transformer.config.in_channels // 4
@@ -497,7 +493,7 @@ class QwenImagePipeline(BasePipeline):
             extra = tuple()
 
         img_shapes = torch.tensor([img_shapes], dtype=torch.int32, device=device).repeat((bs, 1, 1))
-        txt_seq_lens = torch.tensor([max_text_len], dtype=torch.int32, device=device).repeat((bs,))
+        txt_seq_lens = torch.tensor([max_seq_len], dtype=torch.int32, device=device).repeat((bs,))
         img_attention_mask = torch.ones((bs, x_t.shape[1]), dtype=torch.bool, device=device)
         attention_mask = torch.cat([prompt_embeds_mask, img_attention_mask], dim=1)
         # Make broadcastable with attention weights, which are [bs, num_heads, query_len, key_value_len]

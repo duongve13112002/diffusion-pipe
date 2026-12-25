@@ -1058,7 +1058,7 @@ The encoders inside the model's own first layer (Wan, Iris, Cosmos-Predict2 / An
 they have just encoded, in host memory (at most 2 GB for each process), so they run once for a caption where they ran for every forward:
 over the steps and guidance branches of a preview or of an `[rl]` / `[turbo]` rollout and the training on it, over the noise
 levels of an eval, and for the student after the `[teacher]`. Ordinary training keeps nothing: its first step after a
-preview or an eval drops what they left. MOSS-Image has a store of its own for this.
+preview or an eval drops what they left.
 Switching between `true` and `false` keeps the latent caches; the text embedding cache is only
 written and read with `true`.
 

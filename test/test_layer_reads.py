@@ -2,6 +2,8 @@
 lengths, spans) is read once per batch, not once per block and again in every recomputation."""
 
 import importlib
+import importlib.util
+import re
 import sys
 import types
 from functools import partial
@@ -134,7 +136,8 @@ class Reads(TorchFunctionMode):
         masks = [i for i in indices if torch.is_tensor(i) and i.dtype == torch.bool]
         if name in self.NAMES or ends or masks:
             frame = sys._getframe(1)
-            self.seen.append(f'{name} {frame.f_code.co_filename}:{frame.f_lineno}')
+            if 'fake_flash_attn' not in frame.f_code.co_filename:
+                self.seen.append(f'{name} {frame.f_code.co_filename}:{frame.f_lineno}')
         return func(*args, **(kwargs or {}))
 
 
@@ -142,8 +145,8 @@ def checkpoints(kind):
     return unsloth_checkpoint if kind == 'unsloth' else partial(checkpoint, use_reentrant=kind == 'reentrant')
 
 
-def step(layers, inputs, run):
-    """(outputs, gradients, reads of the blocks) of a step whose blocks run in checkpoints."""
+def step(layers, inputs, run, everywhere=False):
+    """(outputs, gradients, reads of the blocks or of all layers) of a step whose blocks run in checkpoints."""
     blocks = [i for i, layer in enumerate(layers) if any(name in type(layer).__name__ for name in ('Transformer', 'Block'))]
     assert len(blocks) >= 2
     parameters = [p for layer in layers if isinstance(layer, torch.nn.Module) for p in layer.parameters()]
@@ -158,7 +161,7 @@ def step(layers, inputs, run):
             return layer(args)
 
     for i, layer in enumerate(layers):
-        x = run(partial(block, layer), *x) if i in blocks else layer(x)
+        x = run(partial(block, layer), *x) if i in blocks else block(layer, *x) if everywhere else layer(x)
     x = [t for t in (x if isinstance(x, (tuple, list)) else (x,)) if t.numel()]
     sum((t.float() * noise(*t.shape)).sum() for t in x).backward()
     return x, [p.grad for p in parameters], reads.seen, len(blocks)
@@ -182,6 +185,75 @@ def test_the_blocks_read_a_batch_once(clean, importable, monkeypatch, name, kind
     if name in READ:
         assert len(every_time) >= 2 * blocks, 'what the blocks would read without it'
     for a, b in zip([*out, *grads], [*want, *want_grads]):
+        assert (a is None and b is None) or torch.equal(a, b)
+    assert sum(g is not None and bool(g.any()) for g in grads) > len(grads) // 3
+
+
+def with_flash_attn(name, monkeypatch, lengths):
+    """(layers, inputs, a function that gives the submodule's own code back) of Lumina 2, OmniGen2 and HiDream as they run
+    where flash-attn is installed, which the stand-in is here."""
+    from flash_attn import flash_attn_varlen_func
+    from flash_attn.bert_padding import index_first_axis, pad_input, unpad_input
+    from tools import training_speed_models as made
+    module = importlib.import_module(f'models.{name}')
+    if name == 'omnigen2':
+        code, cls, method = module.omnigen2_attention_processor, 'OmniGen2AttnProcessorFlash2Varlen', '_upad_input'
+        monkeypatch.setattr(code, 'flash_attn_varlen_func', flash_attn_varlen_func, raising=False)
+        monkeypatch.setattr(code, 'pad_input', pad_input, raising=False)
+        monkeypatch.setattr(getattr(code, cls), method, None)
+        module.count_once()
+        # The refiner of the reference images runs without any too, on no tokens, which the stand-in cannot.
+        monkeypatch.setattr(module, '_flash_attn_2_varlen', lambda q, *args, **kwargs: (
+            flash_attn_varlen_func(q, *args, **kwargs) if len(q) else q))
+    elif name == 'lumina_2':
+        code, cls, method = module.lumina_2_model, 'JointAttention', '_upad_input'
+    else:
+        code, cls, method = importlib.import_module('hi_diffusers.models.moe'), 'MOEFeedForwardSwiGLU', 'forward'
+
+    def as_written():
+        spec = importlib.util.spec_from_file_location(code.__name__ + '_as_written', code.__file__)
+        fresh = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fresh)
+        vars(fresh).update(index_first_axis=index_first_axis, unpad_input=unpad_input)
+        monkeypatch.setattr(getattr(code, cls), method, getattr(getattr(fresh, cls), method))
+        if name != 'hidream':
+            monkeypatch.setattr(code, 'pad_input', pad_input)
+
+    monkeypatch.setattr(made.Build, 'lengths', lambda self, real=200, tiny=None: lengths)
+    pipe, model, batch, _ = getattr(made, name)(made.Build(dtype=torch.bfloat16), [])
+    if name == 'omnigen2':
+        for part in model.modules():
+            if hasattr(part, 'processor'):
+                part.processor = getattr(code, cls)()
+    model.train()
+    return pipe.to_layers(), pipe.prepare_inputs(batch)[0], as_written
+
+
+@pytest.mark.parametrize('kind', ['non-reentrant', 'reentrant'])
+@pytest.mark.parametrize('lengths', [[9, 5], [16, 16]], ids=['padded', 'full'])
+@pytest.mark.parametrize('name', ['lumina_2', 'omnigen2', 'hidream'])
+def test_the_blocks_of_the_flash_attn_models_wait_less_and_give_the_same(clean, importable, monkeypatch, name, lengths, kind):
+    layers, inputs, as_written = with_flash_attn(name, monkeypatch, lengths)
+
+    def run():
+        with torch.autocast('cpu', torch.bfloat16):   # the layers' own, for cuda, does nothing here
+            out, grads, seen, blocks = step(layers, inputs, checkpoints(kind), everywhere=name != 'hidream')
+        if name != 'hidream':   # those that pack the attention
+            seen = [read for read in seen if re.search(r'/(attention|attention_processor|model)\.py:', read)]
+        return out, grads, seen, blocks
+
+    out, grads, seen, blocks = run()
+    if name == 'hidream':
+        # Its experts get other tokens in every block: one read in each, and one in its recomputation.
+        assert len(seen) == 2 * blocks, seen
+    else:
+        # The masks of the caption, the picture and (OmniGen2) both or the reference images: the lengths, and what is padded.
+        assert 2 <= len(seen) <= 6, seen
+    as_written()
+    want, want_grads, every_time, _ = run()
+    assert len(every_time) >= (4 * blocks if name == 'hidream' else 4), every_time
+    assert len(every_time) > len(seen), (every_time, seen)
+    for a, b in zip([*out, *grads], [*want, *want_grads], strict=True):
         assert (a is None and b is None) or torch.equal(a, b)
     assert sum(g is not None and bool(g.any()) for g in grads) > len(grads) // 3
 

@@ -283,8 +283,6 @@ def resolve_table_directory(directory_config, dataset_config):
             directory_config[f'control_path_{number}'] = f'{location}#control_{number}'
     if table_source.table_file(source.files[0]).has_column(source.column(table_source.MASK_COLUMN)):
         directory_config['mask_path'] = f'{location}#mask'
-    limit = directory_config.get('table_max_read_memory_mb', dataset_config.get('table_max_read_memory_mb'))
-    source.check_read_memory(limit)
     directory_config['_table_identity'] = source.identity()
     directory_config['_table_resolved'] = True
 
@@ -2593,6 +2591,10 @@ class DirectoryDataset:
         self.on_the_fly_media = on_the_fly_media
         self.caches_text_embeddings = caches_text_embeddings
         self.dataset_config = dataset_config
+        read_limit = directory_config.get('table_max_read_memory_mb', dataset_config.get('table_max_read_memory_mb'))
+        if self.is_table and read_limit is not None:
+            table_source.TableSource(directory_config['path'], directory_config.get('table_columns', {})).check_read_memory(
+                read_limit, 1 if on_the_fly_media is None else media_ahead.MEDIA_DECODE_THREADS)
         if not skip_dataset_validation:
             self.validate()
         self.model_name = model_name
@@ -4269,8 +4271,7 @@ class Dataset:
             # [model] cache_latents = false: the workers decode and resize, utils/vae_on_the_fly.py encodes.
             on_the_fly_media = (self.model.get_preprocess_media_file_fn(), None)
 
-        # Whether pictures or videos are decoded while training.
-        self.decodes_media = on_the_fly_media is not None or any('conversations' in d for d in dataset_config['directory'])
+        self.decodes_media = on_the_fly_media is not None
 
         # cache_text_embeddings = false on a model that cannot encode its captions itself.
         encode_text_in_loader = encodes_text_in_loader(model)
@@ -4325,6 +4326,20 @@ class Dataset:
             raise ValueError('max_ar_crop at the top level of the dataset config applies to no [[directory]]: each '
                              'one has enable_ar_bucket off, ar_buckets, size_buckets, or its own num_ar_buckets or '
                              'max_ar_crop')
+
+    def ignored_read_keys(self):
+        """{key: why} for those of cache_read_threads and media_decode_threads that this dataset, its metadata read, has
+        nothing to do with."""
+        ignored = {}
+        buckets = [bucket for directory in self.directory_datasets for bucket in directory.get_size_bucket_datasets()]
+        if self.decodes_media and not any(directory.caches_text_embeddings for directory in self.directory_datasets):
+            ignored['cache_read_threads'] = 'neither the latents nor the text embeddings are cached'
+        if not self.conversation_sources:
+            if not self.decodes_media:
+                ignored['media_decode_threads'] = 'the latents are cached, so no picture is decoded while training'
+            elif not any(bucket.size_bucket[-1] == 1 for bucket in buckets):
+                ignored['media_decode_threads'] = 'videos are decoded one at a time; dataloader_workers decodes several'
+        return ignored
 
     def _check_allow_missing_controls(self, directory_config, extras):
         """allow_missing_controls lets an image lack its file in control_path_2, ...: it is trained with the references it

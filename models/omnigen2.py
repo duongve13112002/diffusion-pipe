@@ -42,8 +42,15 @@ def _varlen_attention(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seq
                                      causal, run)
 
 
-if _flash_attn_2_varlen is not None:
+def count_once():
     omnigen2_attention_processor.flash_attn_varlen_func = _varlen_attention
+    omnigen2_attention_processor.OmniGen2AttnProcessorFlash2Varlen._upad_input = (
+        lambda self, *args: attention_util.pack_self_attention(*args))
+    omnigen2_attention_processor.pad_input = attention_util.pad_packed
+
+
+if _flash_attn_2_varlen is not None:
+    count_once()
 
 
 def get_lin_function(

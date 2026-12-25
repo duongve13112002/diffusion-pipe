@@ -344,6 +344,11 @@ class HunyuanVideoPipeline(BasePipeline):
     def __getattr__(self, name):
         return getattr(self.diffusers_pipeline, name)
 
+    @property
+    def text_encoder_min_tokens(self):
+        # The LLM runs every caption at the padded length.
+        return max(self.max_text_length_video, self.max_text_length_image)
+
     def get_vae(self):
         return self.vae
 

@@ -424,6 +424,7 @@ class TeacherPipeline:
             all_ok(error)
             self.fits = True
         elif error is not None:
+            # Alone, like an error in the student's own forward: the launcher then ends the other ranks.
             raise error
         return attached
 

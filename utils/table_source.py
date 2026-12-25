@@ -564,27 +564,29 @@ class TableSource:
         names = [self.column(c) for c in (*MEDIA_COLUMNS, MASK_COLUMN, *CONTROL_COLUMNS)]
         return [name for name in names if first.has_column(name)]
 
-    def check_read_memory(self, limit_mb):
-        """Stop before training when reading a row of a file holds more than limit_mb (None: no check)."""
+    def check_read_memory(self, limit_mb, threads=1):
+        """Stop before training when a process that reads rows with so many threads holds more than limit_mb (None: no check)."""
         if limit_mb is None:
             return
         if not isinstance(limit_mb, (int, float)) or isinstance(limit_mb, bool) or limit_mb <= 0:
             raise ValueError(f'table_max_read_memory_mb must be a positive number or left out, got {limit_mb!r}')
-        needed, worst = self.read_memory_bytes()
+        needed, worst = self.read_memory_bytes(threads)
         if needed > limit_mb * 1024 * 1024:
             where = f' (the largest is row group {worst[1]} of {worst[0]})' if worst else ''
+            more = f', one more for each of the other media_decode_threads (of {threads})' if threads > 1 else ''
             raise RuntimeError(
                 f'{self.location}: reading the table holds about {needed / 2**20:.0f} MB in each data loader process, '
                 f'over table_max_read_memory_mb = {limit_mb}: {ROW_GROUP_CACHE + 1} decoded row groups of each media '
-                f'column{where} and the footers of up to {MAX_OPEN_FILES} open files. A Parquet reader decodes a '
+                f'column{where}{more} and the footers of up to {MAX_OPEN_FILES} open files. A Parquet reader decodes a '
                 'whole row group to take one row out of it. Rewrite the table with smaller row groups '
                 '(tools/folder_to_table.py --rechunk), convert it to Arrow, or raise the limit.')
 
-    def read_memory_bytes(self):
+    def read_memory_bytes(self, threads=1):
         """(bytes, (file, row group) of the largest chunk or None): what one process holds at most to read
         rows of this table. The decoded-chunk LRU keeps ROW_GROUP_CACHE chunks of each media column over
         all files, plus the one being decoded, and up to MAX_OPEN_FILES files stay open, each with its
-        footer. Each further thread reading another file at the same moment adds one chunk more."""
+        footer. Each further thread adds the chunk it decodes, of a column
+        of pictures (videos are read one at a time); the threads take turns on one file."""
         columns = self.media_columns_present()
         largest, footers, worst = {}, [], (0, None)
         for file in self.files:
@@ -596,6 +598,8 @@ class TableSource:
                     worst = (size, (file, unit))
         footers.sort(reverse=True)
         needed = sum(footers[:MAX_OPEN_FILES]) + (ROW_GROUP_CACHE + 1) * sum(largest.values())
+        pictures = [size for column, size in largest.items() if column != self.column('video')]
+        needed += (min(threads, len(self.files)) - 1) * max(pictures, default=0)
         return needed, worst[1]
 
     def control_columns(self):

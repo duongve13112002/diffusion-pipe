@@ -187,6 +187,28 @@ def test_a_forward_of_a_preview_gets_the_same_inputs_on_the_gpu(build, monkeypat
         assert gpu.copies_back == gpu.draws == 0 and gpu.bytes_there > 0, what
 
 
+@every_model
+def test_the_last_stage_makes_the_same_label_without_the_embeddings(build, monkeypatch, importable):  # noqa: F811
+    from utils.text_encoding import label_rows
+    left_out = 0
+    for what, pipe, batch in cases(build, monkeypatch):
+        media = {key: value for key, value in batch.items() if 'latents' in key or key == 'mask'}
+        for quantile in (None, 0.3):
+            made = []
+            for given in (batch, {**label_rows(batch), **media}):
+                torch.manual_seed(5)
+                random.seed(5)
+                features, label = pipe.prepare_inputs(dict(given), timestep_quantile=quantile)
+                made.append((features, label, torch.rand(3)))
+            (features, label, drawn), (bare, same, as_many) = made
+            assert_same(same, label)
+            assert torch.equal(drawn, as_many), what
+            assert [None if t is None else t.shape for t in bare] == [None if t is None else t.shape for t in features], what
+            left_out += sum(t is not None and bool(t.is_floating_point() and t.isnan().any()) for t in bare)
+    # SDXL encodes its captions in the first layer.
+    assert left_out or build.__name__.startswith('sdxl')
+
+
 class Toy:
     """A prepare_inputs with one mistake or another."""
 

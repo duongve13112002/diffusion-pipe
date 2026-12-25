@@ -326,7 +326,16 @@ def test_what_the_cpu_waits_for_is_counted_wherever_it_waits():
         assert NonFiniteGuard.is_finite(None)
     with host_wait():
         CLOCK.spend(2)
+    with suspended(), host_wait():  # a read in a save is no part of the step
+        CLOCK.spend(7)
     assert report()['host_wait'] == 52
+
+
+def test_the_note_on_the_second_forward_is_for_runs_that_have_one():
+    def notes(**config):
+        return [note for note in step_timing.reading_notes(config) if 'second forward' in note]
+    assert notes(activation_checkpointing=True) and notes(activation_checkpointing=True, activation_checkpointing_fraction=0.5)
+    assert notes(activation_checkpointing=True, activation_checkpointing_fraction=0) == notes() == []
 
 
 def test_the_reports_come_soon_and_then_every_so_many_steps(capsys):

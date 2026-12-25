@@ -169,7 +169,7 @@ def reading_notes(config):
     """What the phases of this run hold besides their name."""
     optimizer = config.get('optimizer', {})
     notes = []
-    if config.get('activation_checkpointing'):
+    if config.get('activation_checkpointing') and config.get('activation_checkpointing_fraction', 1.0) > 0:
         notes.append('backward includes the second forward of activation_checkpointing.')
     if 'zero' in config:
         notes.append('With [zero] the gradients are averaged over the GPUs in backward and optimizer; reduce is the loss alone.')
@@ -217,7 +217,7 @@ def host_wait():
     try:
         yield
     finally:
-        if _timeline is not None:
+        if _timeline is not None and not _timeline.suspended:
             _timeline.host_wait += (time.perf_counter() - started) * 1e3
 
 
