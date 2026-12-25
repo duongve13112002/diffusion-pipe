@@ -319,6 +319,7 @@ def test_ctrl_c_still_ends_with_the_result(tmp_path, monkeypatch, without_the_se
     monkeypatch.setattr(speed, 'gradients', gradients)
     monkeypatch.setattr(speed, 'real_size', lambda *args: pytest.fail('went on'))
     monkeypatch.setattr(sys, 'argv', ['x', '--cpu', '--out-dir', str(tmp_path)])
+    monkeypatch.setattr(os, '_exit', sys.exit)      # it does not wait for what CUDA and NCCL do at the end
     filters, level = warnings.filters[:], logging.getLogger().level
     try:
         with pytest.raises(SystemExit) as stop:
@@ -496,22 +497,37 @@ def blocks_of_a_whole_one(name):
     return [[len(built), full] for built, full in net.blocks]
 
 
+def alive():
+    gc.collect()
+    return sum(o.nbytes for o in gc.get_objects() if isinstance(o, torch.Tensor))
+
+
+def left_by_a_model(name):
+    """How many more bytes are alive after the second model than after the first, when neither is used any more."""
+    def run():
+        net = models.build_net(name)
+        speed.forward_backward(speed.pipeline_module(net, 'true', 1.0), net.inputs)
+    run()
+    before = alive()
+    run()
+    return alive() - before
+
+
 def left_by_each_step(name):
     """How many more bytes are alive after the third and the fourth step of the model than after the one before."""
     net = models.build_net(name)
-    module, alive = speed.pipeline_module(net, 'true', 1.0), []
+    module, found = speed.pipeline_module(net, 'true', 1.0), []
     for _ in range(4):
         speed.forward_backward(module, net.inputs)
         for p in net.parameters().values():
             p.grad = None
-        gc.collect()
-        alive.append(sum(o.nbytes for o in gc.get_objects() if isinstance(o, torch.Tensor)))
-    return [alive[2] - alive[1], alive[3] - alive[2]]
+        found.append(alive())
+    return [found[2] - found[1], found[3] - found[2]]
 
 
 def made_elsewhere(name):
     """The parameters that are not on the device the model was asked for on."""
-    model = models.MODELS[name][0](models.Build(device='meta'), [])[1]
+    model = models.MODELS[name][0](models.Build(device='meta'), [])[1] if name in models.MODELS else models.build_encoder(name, device='meta').module
     return [n for n, p in model.named_parameters() if p.device.type != 'meta']
 
 
@@ -547,7 +563,8 @@ def child(folder):
     report = speed.run(args)
     results = {'txt': report.txt_path, 'json': report.json_path, 'failures': len(report.failures), 'sabotage': sabotage(),
                'memory': {name: predicted_and_measured(name) for name in ('moss_image', 'flux')}, 'billions': {name: billions(name) for name in KNOWN},
-               'left': {name: left_by_each_step(name) for name in models.MODELS}, 'elsewhere': {name: made_elsewhere(name) for name in models.MODELS},
+               'left': {name: left_by_each_step(name) for name in models.MODELS}, 'elsewhere': {name: made_elsewhere(name) for name in [*models.MODELS, *models.ENCODERS]},
+               'left by a model': {name: left_by_a_model(name) for name in models.MODELS},
                'whole': {name: blocks_of_a_whole_one(name) for name in models.MODELS}, 'experts': experts_without_gradient(), 'context': {name: encoder_reads_its_context(name) for name in models.ENCODERS}}
     (folder / 'results.json').write_text(json.dumps(results))
 
@@ -612,8 +629,13 @@ def test_a_training_step_of_no_model_leaves_memory_behind(results):
     assert results['left'] == {name: [0, 0] for name in models.MODELS}
 
 
+def test_a_model_that_is_not_used_any_more_is_gone(results):
+    # diffusers keeps the 0.5 MiB of Qwen-Image's rotary tables; a network that stays is more.
+    assert not {name: left for name, left in results['left by a model'].items() if left >= 2 ** 20}
+
+
 def test_every_model_is_made_on_the_device_it_was_asked_for_on(results):
-    assert results['elsewhere'] == {name: [] for name in models.MODELS}
+    assert results['elsewhere'] == {name: [] for name in [*models.MODELS, *models.ENCODERS]}
 
 
 def test_every_model_can_run_with_all_of_its_blocks(results):

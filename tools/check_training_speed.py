@@ -756,11 +756,22 @@ def check_encoder(report, name, args, device):
             ms, _ = versus(report, f'{name}, 4 captions of {encoder.length} tokens again', {
                 'encoded again': lambda: encoder.encode(few_ids, few_mask), 'copied from host memory': look}, repeats, device,
                 [('copied from host memory', 'encoded again')])
+
+            def twice():
+                encoder.encode(few_ids, few_mask)
+                encoder.encode(few_ids, few_mask)
+
+            def kept_once():
+                first()
+                look()
+            both, _ = versus(report, f'{name}, 4 captions of {encoder.length} tokens for a teacher and its student', {
+                'encoded twice': twice, 'kept in between': kept_once}, repeats, device, [('kept in between', 'encoded twice')])
             extra = (statistics.median(new['encode and keep']) - statistics.median(new['encode'])) * 1e3
             size = sum(row.tensor.nbytes for row in encoder.module._kept_text.free.values()) / 4 / 2 ** 20
-            entry['kept'] = {**ms, 'keeping': extra, 'MiB per caption': size}
+            entry['kept'] = {**ms, **both, 'keeping': extra, 'MiB per caption': size}
             report.line(f'    kept rows, 4 captions of {encoder.length} tokens, {size:.1f} MiB each: '
-                        + ', '.join(f'{k} {v:.1f} ms' for k, v in ms.items()) + f'; keeping them costs {extra:.1f} ms once')
+                        + ', '.join(f'{k} {v:.1f} ms' for k, v in ms.items()) + f'; keeping them costs {extra:.1f} ms once; for a teacher and its student: '
+                        + ', '.join(f'{k} {v:.1f} ms' for k, v in both.items()))
     if name.startswith('Qwen3.5-9B'):
         entry['delta rule'] = delta_rule(report, encoder, ids, mask, repeats, device)
     report.record(entry)
@@ -1246,7 +1257,10 @@ def run(args):
 
 def main():
     report = run(parse_args())
-    sys.exit(130 if report.stopped else 1 if report.failures else 0)
+    # The report is written. Taking down CUDA and NCCL the usual way has kept a finished run from ending for minutes.
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(130 if report.stopped else 1 if report.failures else 0)
 
 
 if __name__ == '__main__':

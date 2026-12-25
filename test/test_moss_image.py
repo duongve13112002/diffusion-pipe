@@ -24,7 +24,7 @@ from comfy.ldm.moss_image.model import MOSSImage
 from models import moss_image as mi
 from models.base import RowsOfAnyLength
 from utils import vae_dtype as vd
-from utils.text_encoding import CONTROL_FILE_KEY, IS_VIDEO_KEY, TextEncodingOnTheFly, encodes_text_in_loader
+from utils.text_encoding import CONTROL_FILE_KEY, FORWARD_TOKENS, IS_VIDEO_KEY, ForwardCost, TextEncodingOnTheFly, encodes_text_in_loader
 
 TEXT_DIM = 48
 TINY = dict(dim=64, ffn_dim=96, num_heads=2, num_layers=3, text_dim=TEXT_DIM, latent_channels=128)
@@ -308,6 +308,8 @@ class CountingEncoder:
 def on_the_fly_pipelines(monkeypatch):
     """(cached, on the fly): the same tiny DiT and tiny Qwen3.5, one encoding while caching, the
     other during training. ComfyUI's loader is recorded and still runs."""
+    # The first batches are cut in different ways to measure the encoder: here always the same way, to count its forwards.
+    monkeypatch.setattr(ForwardCost, 'guesses', (FORWARD_TOKENS,))
     clip = tiny_comfy_text_encoder(mi.qwen35_comfy_layout(mi.qwen35_vlm_layout(tiny_hf_text_encoder().state_dict())))
     comfy.model_management.unload_all_models()
     loads = []

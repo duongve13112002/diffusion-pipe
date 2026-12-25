@@ -176,7 +176,7 @@ def check_comfy_loader(device):
 
     def encode():
         # What a step leaves in the cache.
-        blocks = [torch.empty(64 << 20, device=device) for _ in range(max(1, int(mm.get_free_memory(device) * 0.4) >> 26))]
+        blocks = [torch.empty(64 << 20, dtype=torch.uint8, device=device) for _ in range(max(1, int(mm.get_free_memory(device) * 0.4) >> 26))]
         del blocks
         mm.load_models_gpu([patcher], memory_required=1 << 28)
     try:

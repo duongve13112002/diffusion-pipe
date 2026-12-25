@@ -119,8 +119,12 @@ class Build:
 
     def comfy(self, cls, **kwargs):
         import comfy.ops
-        with torch.device(self.device):   # for the layers that ComfyUI makes without a device
-            model = cls(**kwargs, dtype=self.dtype, device=self.device, operations=comfy.ops.manual_cast)
+        return self.on_the_device(lambda: cls(**kwargs, dtype=self.dtype, device=self.device, operations=comfy.ops.manual_cast))
+
+    def on_the_device(self, make):
+        """The network with random weights, with those layers too that ComfyUI makes without a device."""
+        with torch.device(self.device):
+            model = make()
         return self.randomize(model)
 
     def randomize(self, model):
@@ -1086,7 +1090,7 @@ def comfy_encoder(module_name, cls_name, small, **settings):
         if getattr(config, 'layer_types', None):
             more['layer_types'] = config.layer_types[:layers or full]
         dims = {**dims, 'num_hidden_layers': min(layers or full, full), **more}
-        module = build.randomize(cls(dims, build.dtype, build.device, comfy.ops.manual_cast)).eval().requires_grad_(False)
+        module = build.on_the_device(lambda: cls(dims, build.dtype, build.device, comfy.ops.manual_cast)).eval().requires_grad_(False)
 
         def encode(ids, mask):
             # As the pipelines call it: ComfyUI computes in float32, the autocast around it brings that to bf16.
