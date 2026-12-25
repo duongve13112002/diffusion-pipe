@@ -1604,7 +1604,8 @@ class InitialLayer(nn.Module):
             else:
                 input_ids, attn_mask, t5_input_ids, t5_attn_mask = prompt_embeds_or_batch_encoding
             # Frozen, so never in train mode: DeepSpeed's train() would turn a T5's dropout on.
-            self.text_encoder.eval()
+            if self.text_encoder.training:
+                self.text_encoder.eval()
             crossattn_emb = kept_text.encode(
                 self.text_encoder, input_ids, attn_mask,
                 lambda ids, mask: _compute_text_embeddings(self.text_encoder, ids, mask, hidden_layer=self.llm_hidden_layer))

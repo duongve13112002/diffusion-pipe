@@ -162,6 +162,21 @@ def test_the_student_takes_what_the_teacher_encoded(layer, accumulation):
     assert layer.text_encoder.ran[-1] == 2
 
 
+def test_a_captions_last_use_drops_it(layer):
+    teach(layer, 'twice', 'twice')
+    teach(layer, 'twice', 'a cat')
+    teach(layer, 'a dog')
+    held = lambda: sorted(row.uses for row in kept_by(layer).counted.values())
+    assert held() == [1, 1, 3]
+    train(layer, 'twice', 'twice')
+    assert held() == [1, 1, 1]
+    train(layer, 'twice', 'a cat')
+    assert held() == [1]
+    # The student should train on what the teacher saw. If it does not, nothing stays either.
+    train(layer, 'another')
+    assert held() == [] and layer.text_encoder.ran == [1, 1, 1, 1]
+
+
 def test_an_eval_between_the_teacher_and_the_student_changes_nothing(layer):
     teach(layer, 'a cat')
     sample(layer, 'a cat')
@@ -178,6 +193,7 @@ def test_the_rows_of_another_precision_are_not_taken(layer, monkeypatch):
         # A bf16 teacher in front of a student whose encoder runs in fp8.
         teach(layer, 'a cat')
         teach(layer, 'a dog')
+    assert kept_by(layer).nbytes() == 0
     train(layer, 'a cat')
     train(layer, 'a dog')
     assert ran == [1] * 4 and kept_by(layer).nbytes() == 0
@@ -227,7 +243,7 @@ def test_teachers_forwards_are_marked(layer):
     teacher.layers, teacher.device, teacher.select = [First(layer.text_encoder)], None, lambda x: [x]
     teacher.run(batch)
     train(layer, 'a cat', 'a dog')
-    assert layer.text_encoder.ran == [2]
+    assert layer.text_encoder.ran == [2] and kept_by(layer).nbytes() == 0
 
     class Engine:
         total_loss = total_additional_losses = None

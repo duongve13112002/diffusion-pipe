@@ -17,9 +17,9 @@ from models.base import longest_real, zero_rows_after
 
 transformers.logging.set_verbosity_error()
 
-CAPTIONS = ['w3 w4', 'w5 ' * 21 + 'w9', '', 'w7 w8 w11 w12 w13 w14 w15']
-# With the end token of the tokenizer below.
-LENGTHS = [3, 23, 1, 8]
+CAPTIONS = ['w3 w4', 'w5 ' * 22 + 'w9', '', 'w7 w8 w11 w12 w13 w14 w15']
+# With the end token of the tokenizer below. The longest is a multiple of 8: rounding up adds no row for it.
+LENGTHS = [3, 24, 1, 8]
 SMALL = dict(hidden_size=32, intermediate_size=64, num_hidden_layers=3, num_attention_heads=4, vocab_size=100)
 DECODER = dict(SMALL, num_key_value_heads=2, head_dim=8)
 
@@ -337,7 +337,7 @@ def test_ltx2_runs_on_the_longest_caption_and_the_connector_reads_the_same_rows(
     captions = [c for c in CAPTIONS]
     out = pipe.get_call_text_encoder_fn(encoder)(captions, [False] * 4)
     full = models.base.ComfyPipeline.get_call_text_encoder_fn(pipe, encoder)(captions, [False] * 4)
-    assert encoder.seen == [[23] * 4, [1024] * 4] and encoder.words.min_length == 1024
+    assert encoder.seen == [[24] * 4, [1024] * 4] and encoder.words.min_length == 1024
     rows, mask = out['text_embeds_0'], out['attention_mask_0'].bool()
     full_rows, full_mask = full['text_embeds_0'], full['attention_mask_0'].bool()
     assert mask.sum(1).tolist() == full_mask.sum(1).tolist() == LENGTHS
