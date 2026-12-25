@@ -224,6 +224,35 @@ def test_the_captions_of_a_step_go_through_an_encoder_together(size, groups):
             assert batch[f'emb{number}'][i][:len(caption), 0].tolist() == [ord(ch) for ch in caption]
 
 
+def test_a_model_says_how_many_tokens_and_how_long_a_caption_at_least_is():
+    for settings, forwards in [({}, 1), ({'text_batch_tokens': 200}, 2), ({'text_encoder_min_tokens': 4096}, 2)]:
+        model = Model(cache_text_embeddings=False)
+        vars(model).update(settings)
+        encoder = TextEncodingOnTheFly(model)
+        encoder(on_the_fly_batch(['first']))
+        model.calls.clear()
+        encoder(on_the_fly_batch(['a', 'b', 'c', 'd']))
+        assert len([call for call in model.calls if call[0] == 2]) == forwards
+
+
+def test_the_autocast_of_the_training_does_not_reach_the_encoders(monkeypatch):
+    model = Model(cache_text_embeddings=False)
+    seen, encode = [], model.get_call_text_encoder_fn
+
+    def watched(text_encoder):
+        run = encode(text_encoder)
+        return lambda *args: seen.append(torch.is_autocast_enabled('cuda')) or run(*args)
+    monkeypatch.setattr(model, 'get_call_text_encoder_fn', watched)
+    encoder = TextEncodingOnTheFly(model)
+    torch.set_autocast_enabled('cuda', True)  # torch.autocast itself does nothing without a GPU
+    try:
+        encoder(on_the_fly_batch(['a']))
+        assert torch.is_autocast_enabled('cuda')
+    finally:
+        torch.set_autocast_enabled('cuda', False)
+    assert seen and not any(seen)
+
+
 def test_equal_captions_are_encoded_once():
     model = Model(cache_text_embeddings=False, control=True)
     encoder = TextEncodingOnTheFly(model)

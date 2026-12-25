@@ -151,6 +151,22 @@ def test_a_finished_teacher_attaches_zeros_and_the_engine_does_not_run(tmp_path)
     assert [r['alive'] for r in results] == [0, 0]
 
 
+def test_an_output_that_stops_fitting_later_is_an_error_as_well(monkeypatch):
+    from types import SimpleNamespace
+    from utils import model_teacher
+    outputs = [torch.zeros(2, 4)]
+    engine = SimpleNamespace(is_last_stage=lambda: True, reset_activation_shape=lambda: None, module=None,
+                             eval_batch=lambda *args, **kwargs: list(outputs))
+    teacher = SimpleNamespace(finished=lambda: False, select=lambda out: (out,))
+    monkeypatch.setattr(model_teacher, '_release_engine_buffers', lambda engine: None)
+    pipeline = model_teacher.TeacherPipeline(teacher, engine)
+    items = [((torch.zeros(2, 4),), (torch.zeros(2, 4), torch.ones(1)))]
+    assert len(pipeline.attach(items)[0][1]) == 3 and pipeline.fits
+    outputs.append(torch.zeros(2, 4))
+    with pytest.raises(RuntimeError, match='2 outputs for 1 micro batches'):
+        pipeline.attach(items)
+
+
 def test_release_foreign_weights_frees_payloads_a_hidden_reference_keeps():
     import gc
     import weakref

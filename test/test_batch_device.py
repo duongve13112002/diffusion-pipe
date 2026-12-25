@@ -54,6 +54,16 @@ def test_pinning_that_cannot_help_is_ignored_with_a_warning(keys, device, worker
     assert why in said and bool(said) is bool(why) and ('dataloader_pin_memory is ignored' in said) is bool(why)
 
 
+def test_previews_and_rollouts_prepare_their_inputs_where_the_layers_are(monkeypatch):
+    from utils import preview
+    monkeypatch.setattr(preview, 'input_device', lambda engine, config: (engine.device, config))
+    run = preview.StageForwards()
+    run.model = types.SimpleNamespace(config={'prepare_inputs_on': 'gpu'})
+    grid = types.SimpleNamespace(get_data_parallel_rank=lambda: 0, get_data_parallel_world_size=lambda: 1)
+    run._attach(types.SimpleNamespace(device=DEVICE, grid=grid, num_stages=1), torch.nn.Linear(1, 1))
+    assert run.model.layer_inputs_device == (DEVICE, run.model.config)
+
+
 def test_a_batch_is_moved_whole_and_in_its_own_dtypes():
     batch = {'latents': torch.randn(2, 3), 'mask': None, 'caption': ['a', 'b'], 'count': 3, 'path': (None, 'x.png'),
              'pixels': torch.zeros(2, dtype=torch.uint8), 'rows': [torch.randn(2).to(torch.float16), None, [torch.ones(1)]]}
