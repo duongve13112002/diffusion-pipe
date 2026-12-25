@@ -314,6 +314,14 @@ def encoder_reads_its_context(name):
     return float((a - b).norm() / a.norm())
 
 
+def experts_without_gradient():
+    net = models.build_net('hidream')
+    params = net.parameters()
+    for p in params.values():
+        p.requires_grad_(True)
+    return [name for name in params.keys() - speed.gradients_of(net, 'true', 1.0)[0].keys() if 'LlamaLayer' not in name]
+
+
 KNOWN = ['flux', 'qwen_image', 'wan t2v 14B', 'sdxl', 'hidream', 'cosmos_predict2 2B', 'z_image', 'chroma']
 
 
@@ -323,7 +331,7 @@ def child(folder):
     report = speed.run(args)
     results = {'txt': report.txt_path, 'json': report.json_path, 'failures': len(report.failures), 'sabotage': sabotage(),
                'memory': {name: predicted_and_measured(name) for name in ('moss_image', 'flux')}, 'billions': {name: billions(name) for name in KNOWN},
-               'context': {name: encoder_reads_its_context(name) for name in models.ENCODERS}}
+               'experts': experts_without_gradient(), 'context': {name: encoder_reads_its_context(name) for name in models.ENCODERS}}
     (folder / 'results.json').write_text(json.dumps(results))
 
 
@@ -366,6 +374,11 @@ def test_what_is_broken_is_reported(results):
     assert found['inputs'] == [[], []]
     assert ['with the same noise' in failure for failure in found['a batch changed on its way'][0]] == [True]
     assert any('"on the GPU"' in entry for entry in found['a slow way to the GPU'][1]) and found['a slow way to the GPU'][0] == []
+
+
+def test_hidreams_experts_are_trained(results):
+    # In eval mode they run without autograd.
+    assert results['experts'] == []
 
 
 def test_blocks_add_up_to_the_whole_model(results):

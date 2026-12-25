@@ -57,7 +57,7 @@ class Net:
         self.blocks = [(list(built), full) for built, full in blocks]
         self.layers = pipe.to_layers()
         for module in self.modules():
-            module.eval()
+            module.train()   # none has dropout; HiDream's experts get no gradient otherwise
 
     def modules(self):
         return [layer for layer in self.layers if isinstance(layer, nn.Module)]

@@ -231,8 +231,6 @@ def test_no_block_nor_last_layer_of_any_model_reads_the_sizes_back(clean, import
         net = build_net(name)
         if name == 'omnigen2':
             refine_no_references(monkeypatch)
-        for module in net.modules():
-            module.train()
         reads, x = Reads(), net.inputs
         first = next((i for i, layer in enumerate(net.layers) if net.kind_of(layer) is not None), 1)
         with torch.no_grad():
