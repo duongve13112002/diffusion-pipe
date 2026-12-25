@@ -1,6 +1,8 @@
 """train.py startup: a CPU share per GPU process, and an unwritable output_dir caught up front."""
 
 import os
+import subprocess
+import sys
 
 import pytest
 import torch
@@ -56,6 +58,7 @@ def test_each_gpu_process_gets_its_share(tmp_path, host_cpus, restore_threads):
     (112, 224, None, 28),  # four processes bound to each half
     (28, 28, None, 3),     # a container of 28 CPUs
     (28, 224, 64, 8),      # bound, in a container with a limit on the time
+    (224, 1, None, 28),    # a launcher bound to one CPU itself
     (28, None, None, 3)])  # the parent cannot be read
 def test_cpus_that_the_launcher_has_divided_are_not_divided_again(own, parents, limit, expected, tmp_path, monkeypatch):
     def affinity(pid):
@@ -63,7 +66,36 @@ def test_cpus_that_the_launcher_has_divided_are_not_divided_again(own, parents, 
             raise ProcessLookupError
         return set(range(parents if pid else own))
     monkeypatch.setattr(os, 'sched_getaffinity', affinity, raising=False)
+    monkeypatch.setattr(common, '_processes_on', lambda cpus: 8 * len(cpus) // 224)
     assert common.cpus_per_process(8, cgroup(tmp_path, limit and f'{limit}00000 100000')) == expected
+
+
+BOUND = """
+import os, sys, time
+from pathlib import Path
+from utils import common
+os.sched_setaffinity(0, eval(sys.argv[1]))
+Path(sys.argv[2], str(os.getpid())).touch()
+while len(os.listdir(sys.argv[2])) < 2:
+    time.sleep(0.05)
+print('SHARE', common.cpus_per_process(2, Path('/none')), flush=True)
+sys.stdin.read()
+"""
+
+
+@pytest.mark.skipif(len(os.sched_getaffinity(0)) < 4, reason='needs four CPUs')
+@pytest.mark.parametrize('apart', [True, False])
+def test_processes_bound_to_the_same_few_cpus_share_them(tmp_path, apart):
+    """What a cluster does that gives a job a part of the node: the launcher sees all of it."""
+    cpus = sorted(os.sched_getaffinity(0))[:4]
+    sets = [set(cpus[:2]), set(cpus[2:] if apart else cpus[:2])]
+    processes = [subprocess.Popen([sys.executable, '-c', BOUND, str(own), str(tmp_path)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+                 for own in sets]
+    try:
+        assert [int(next(line for line in process.stdout if line.startswith('SHARE')).split()[1]) for process in processes] == ([2, 2] if apart else [1, 1])
+    finally:
+        for process in processes:
+            process.communicate('')
 
 
 def test_never_below_one_thread(tmp_path, host_cpus, restore_threads):

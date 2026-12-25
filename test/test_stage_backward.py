@@ -1,6 +1,7 @@
 """One backward pass per micro batch on every pipeline stage (utils/patches.py single_backward_pass), in a real two-stage DeepSpeed
 engine (gloo, CPU). Blocks with two streams, so that the first stage has several floating outputs that lead to the same blocks."""
 
+import contextlib
 import inspect
 import os
 import types
@@ -100,13 +101,14 @@ CASES |= {f'{way}-part of the blocks': dict(way=way, fraction=0.5) for way in ('
 CASES['one micro batch'] = dict(way='non-reentrant', micro_batches=1)
 CASES['released'] = dict(way='non-reentrant', micro_batches=1, release=True)
 CASES['released, two micro batches'] = dict(way='reentrant', release=True)
+CASES['released, AdamW'] = dict(way='non-reentrant', micro_batches=3, release=True, klass=torch.optim.AdamW)
 # Controls: DeepSpeed's own method.
 CASES['DeepSpeed'] = dict(way='non-reentrant', deepspeed=True)
 CASES['DeepSpeed, reentrant'] = dict(way='reentrant', deepspeed=True)
 CASES['DeepSpeed, released'] = dict(way='non-reentrant', micro_batches=1, release=True, deepspeed=True)
 
 
-def _run_case(way, micro_batches=2, release=False, deepspeed=False, fraction=1.0, **kwargs):
+def _run_case(way, micro_batches=2, release=False, deepspeed=False, fraction=1.0, klass=torch.optim.SGD, **kwargs):
     import deepspeed as ds
     from deepspeed.runtime.pipe.engine import PipelineEngine
     from deepspeed.runtime.pipe.schedule import BackwardPass, ReduceGrads
@@ -120,12 +122,12 @@ def _run_case(way, micro_batches=2, release=False, deepspeed=False, fraction=1.0
                              mark_first_stage_inputs=way != 'non-reentrant', checkpoint_fraction=fraction)
     layers = build(**kwargs)
     pipe = ManualPipelineModule(layers=layers, num_stages=2, loss_fn=loss_fn, partition_method='manual', manual_partition_split=[CUT],
-                                dynamic_shape=True, **checkpointing)
+                                dynamic_shape=True, keep_used_weights=release and micro_batches > 1, **checkpointing)
     mine = {name: p for name, p in parameters(layers).items() if (int(name[0]) >= CUT) == pipe.stage_id}
     steps = {name: 0 for name in mine}
     if release:
         # As train.py does for [optimizer] gradient_release.
-        optimizers = {name: torch.optim.SGD([p], lr=LR) for name, p in mine.items()}
+        optimizers = {name: klass([p], lr=LR, foreach=False) for name, p in mine.items()}
 
         def step(_, name):
             steps[name] += 1
@@ -189,7 +191,7 @@ def off(name, got):
     return max(float((got[k] - w).abs().max()) for k, w in want.items())
 
 
-@pytest.mark.parametrize('name', [name for name in CASES if not name.startswith('DeepSpeed') and name != 'released, two micro batches'])
+@pytest.mark.parametrize('name', [name for name in CASES if not name.startswith('DeepSpeed') and not name.startswith('released, ')])
 def test_the_step_is_that_of_one_process_and_a_block_is_recomputed_once(results, name):
     assert off(name, results[name]['weights']) < 1e-6
     case = CASES[name]
@@ -206,9 +208,46 @@ def test_deepspeeds_own_method_recomputes_a_block_once_per_output(results):
 def test_gradient_release_steps_a_weight_once_per_micro_batch(results):
     assert set(results['released']['steps'].values()) == {1}
     assert set(results['released, two micro batches']['steps'].values()) == {2}
+    # AdamW writes to its weights in a way that autograd sees; the first layer has no checkpoint.
+    assert set(results['released, AdamW']['steps'].values()) == {3}
     # DeepSpeed's own method steps on the part of the gradient that came from one output, and goes on with the changed weight.
     assert max(results['DeepSpeed, released']['steps'].values()) > 1
     assert off('DeepSpeed, released', results['DeepSpeed, released']['weights']) > 1e-4
+
+
+def test_a_backward_finds_the_weights_its_forward_used():
+    from utils.pipeline import used_weights_kept
+    x = torch.randn(3, WIDTH, requires_grad=True, generator=torch.Generator().manual_seed(0))
+
+    def gradient(step, keep=True):
+        torch.manual_seed(0)
+        layer, x.grad = nn.Linear(WIDTH, WIDTH), None
+        with used_weights_kept(layer) if keep else contextlib.nullcontext():
+            out = layer(x)
+        with torch.no_grad():
+            step(layer.weight)
+        out.square().sum().backward()
+        return x.grad
+    want = gradient(lambda weight: None, keep=False)
+    assert torch.equal(gradient(lambda weight: weight.mul_(2)), want)
+    assert torch.equal(gradient(lambda weight: weight.data.mul_(2)), want)
+    # Without the copy: the wrong gradient, or autograd's error.
+    assert not torch.equal(gradient(lambda weight: weight.data.mul_(2), keep=False), want)
+    with pytest.raises(RuntimeError, match='modified by an inplace operation'):
+        gradient(lambda weight: weight.mul_(2), keep=False)
+
+
+def test_only_trained_weights_are_copied():
+    from utils.pipeline import used_weights_kept
+    layer = nn.Linear(WIDTH, WIDTH)
+    frozen = nn.Linear(WIDTH, WIDTH).requires_grad_(False)
+    x = torch.randn(3, WIDTH, requires_grad=True)
+    with used_weights_kept(nn.ModuleList([layer, frozen])):
+        out = frozen(layer(x))
+    nodes = [out.grad_fn, *(edge[0] for edge in out.grad_fn.next_functions if edge[0])]
+    places = {t.data_ptr() for node in nodes for name in dir(node) if name.startswith('_saved_mat')
+              for t in [getattr(node, name)] if torch.is_tensor(t)}
+    assert frozen.weight.data_ptr() in places and layer.weight.data_ptr() not in places
 
 
 @pytest.fixture

@@ -336,8 +336,9 @@ Two more things to know:
   it less with `partition_extra_first_stage_gb`.
 - With `[optimizer] gradient_release`, `pipeline_stages > 1` and `gradient_accumulation_steps > 1` this key and
   `activation_checkpointing = false` are ignored with a warning, and every checkpointable layer is checkpointed: weights are stepped while
-  other micro batches are in the pipeline, and a layer that is not checkpointed still needs
-  the ones its forward used (AdamW's backward stops with "modified by an inplace operation"). One micro batch per step is fine.
+  other micro batches are in the pipeline, and a layer that is not checkpointed still needs the ones its forward used. The first and the
+  last layer of a model, which no key checkpoints, keep a copy of the weights they train for each micro batch in the pipeline. One micro
+  batch per step needs neither.
 
 ## Writing a model's layers for `pipeline_stages > 1`
 

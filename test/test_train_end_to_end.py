@@ -336,3 +336,13 @@ def test_blocks_without_a_checkpoint_beside_a_teachers_pipeline_make_the_same_st
     assert len(runs[0]) > 2 and all(line['teacher_loss'] > 0 for line in runs[0][1:])
     for key in ('loss', 'teacher_loss', 'grad_norm'):
         assert [line[key] for line in runs[0]] == pytest.approx([line[key] for line in runs[1]], rel=1e-3), key
+
+
+def test_weights_stepped_between_the_micro_batches_of_a_pipeline_train_to_the_end(tmp_path):
+    """[optimizer] gradient_release on a full fine-tune: AdamW steps the first layer too, which nothing checkpoints."""
+    options = {'data': 'plain', 'pipeline_stages': 2, 'gradient_accumulation_steps': 2, 'activation_checkpointing_fraction': 0.5,
+               'optimizer': {'type': 'adamw', 'lr': 1e-3, 'gradient_release': True}, 'eval_before_first_step': False}
+    texts = launch(tmp_path / 'run', options, ranks=2)
+    assert 'activation_checkpointing_fraction is ignored with [optimizer] gradient_release' in texts[0]
+    lines = steps(texts[0])
+    assert lines and all(line['loss'] == line['loss'] for line in lines)

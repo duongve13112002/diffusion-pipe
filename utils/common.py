@@ -1,4 +1,4 @@
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 import errno
 import gc
 import time
@@ -454,18 +454,33 @@ def usable_cpu_count(cgroup_root=Path('/sys/fs/cgroup')):
     return count
 
 
+def _processes_on(cpus):
+    """How many processes of this one's launcher run on these CPUs, this one included."""
+    import psutil
+    count = 0
+    try:
+        for process in psutil.Process(os.getppid()).children():
+            with suppress(OSError):
+                count += os.sched_getaffinity(process.pid) == cpus
+    except psutil.Error:
+        pass
+    return max(1, count)
+
+
 def cpus_per_process(local_world_size, cgroup_root=Path('/sys/fs/cgroup')):
     """This GPU process's share of the CPUs. A launcher that binds each process to its own ones (srun, deepspeed
-    --bind_cores_to_rank) has divided them already: then the launcher, the parent, may run on more than this process."""
-    own = usable_cpu_count(cgroup_root)
+    --bind_cores_to_rank) has divided them already: then the launcher, the parent, may run on more than this process, and
+    only its processes on the same CPUs share them."""
+    own = together = usable_cpu_count(cgroup_root)
     try:
-        together = len(os.sched_getaffinity(os.getppid()))
+        together = max(own, len(os.sched_getaffinity(os.getppid())))
+        own //= min(max(1, local_world_size), _processes_on(os.sched_getaffinity(0)))
     except (AttributeError, OSError):
-        together = own
+        pass
     quota = _cgroup_cpu_quota(cgroup_root)
     if quota is not None:
         together = min(together, int(quota))
-    return max(1, min(own, max(own, together) // max(1, local_world_size)))
+    return max(1, min(own, together // max(1, local_world_size)))
 
 
 def limit_cpu_threads(local_world_size, cgroup_root=Path('/sys/fs/cgroup')):

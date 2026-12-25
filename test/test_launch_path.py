@@ -110,6 +110,16 @@ def test_the_loaders_get_the_device_and_the_teachers_batches_are_handed_over(tra
     assert 'iterator = hand_over(items)' in source[attached:attached + 200]
 
 
+def test_the_pipeline_keeps_used_weights_only_where_they_are_stepped_in_between(train):
+    source = inspect.getsource(train)
+    [call] = [part[:600] for part in source.split('pipeline_model = ManualPipelineModule(')[1:]]
+    assert 'keep_used_weights=steps_between_micro_batches(config),' in call
+    release = {'pipeline_stages': 2, 'gradient_accumulation_steps': 2, 'optimizer': {'gradient_release': True}}
+    assert train.steps_between_micro_batches(release) is True
+    for other in ({'pipeline_stages': 1}, {'gradient_accumulation_steps': 1}, {'optimizer': {}}):
+        assert train.steps_between_micro_batches({**release, **other}) is False
+
+
 def test_the_loop_does_not_start_on_a_finished_checkpoint(train):
     source = inspect.getsource(train).split("if __name__ == '__main__':", 1)[1]
     assert 'already_complete = training_is_complete(epoch, step, config)' in source

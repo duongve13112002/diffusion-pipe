@@ -1,3 +1,4 @@
+import contextlib
 import math
 
 import torch
@@ -22,8 +23,7 @@ def apply_checkpointing_fraction_defaults(config):
         raise ValueError(f'{CHECKPOINTING_FRACTION} must be a number from 0 (no layer is checkpointed) to 1 (all of them are), got '
                          f'{fraction!r}')
     checkpointing = config['activation_checkpointing']
-    if ((fraction < 1 or not checkpointing) and config['pipeline_stages'] > 1 and config.get('gradient_accumulation_steps', 1) > 1
-            and config.get('optimizer', {}).get('gradient_release')):
+    if (fraction < 1 or not checkpointing) and steps_between_micro_batches(config):
         config[CHECKPOINTING_FRACTION] = 1.0
         config['activation_checkpointing'] = checkpointing or True
         warn_ignored(f'{CHECKPOINTING_FRACTION if checkpointing else "activation_checkpointing = false"} is ignored with [optimizer] '
@@ -33,13 +33,32 @@ def apply_checkpointing_fraction_defaults(config):
         warn_ignored(f'{CHECKPOINTING_FRACTION} is ignored: activation_checkpointing is off, so no layer is checkpointed.')
 
 
+def steps_between_micro_batches(config):
+    """Whether weights are stepped while other micro batches, which used them, still wait for their backward."""
+    return bool(config['pipeline_stages'] > 1 and config.get('gradient_accumulation_steps', 1) > 1
+                and config.get('optimizer', {}).get('gradient_release'))
+
+
+@contextlib.contextmanager
+def used_weights_kept(module):
+    """What autograd saves of the trained weights of the module is a copy, so that its backward finds the ones the forward used
+    after they were stepped. A checkpointed layer saves none here; the first and the last layer of a model are never checkpointed."""
+    trained = {p.untyped_storage().data_ptr() for p in module.parameters() if p.requires_grad and p.numel()}
+
+    def pack(saved):
+        return saved.clone() if saved.numel() and saved.untyped_storage().data_ptr() in trained else saved
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda saved: saved):
+        yield
+
+
 # PipelineModule partition_method doesn't support uneven partitioning
 # This allow for loading more layers into selected GPU
 # For example if you have 2 gpus - one with 16GB and other with 24GB normal partitioning would throw OOM
 # With this implementation you can set partition_split in config so that less layers is loaded onto 16GB GPU
 class ManualPipelineModule(PipelineModule):
     def __init__(self, *args, manual_partition_split=None, mark_first_stage_inputs=False,
-                 placement=DEFAULT_PLACEMENT, checkpoint_fraction=1.0, **kwargs):
+                 placement=DEFAULT_PLACEMENT, checkpoint_fraction=1.0, keep_used_weights=False, **kwargs):
+        self.keep_used_weights = keep_used_weights
         self.checkpoint_fraction = checkpoint_fraction
         self.manual_partition_split = manual_partition_split
         self.mark_first_stage_inputs = mark_first_stage_inputs
@@ -82,7 +101,8 @@ class ManualPipelineModule(PipelineModule):
             for t in received:
                 if torch.is_tensor(t) and torch.is_floating_point(t) and t.is_leaf and not t.requires_grad:
                     t.requires_grad_(True)
-        out = tie_unused(super().forward(forward_input), *received)
+        with used_weights_kept(self) if self.keep_used_weights and torch.is_grad_enabled() else contextlib.nullcontext():
+            out = tie_unused(super().forward(forward_input), *received)
         if torch.is_grad_enabled() and isinstance(out, tuple) and not self.is_last_stage():
             # The next stage sends a gradient back for every floating tensor, and this one runs backward from it: a tensor
             # that nothing trained is in (what a LoRA's frozen embedders make of a constant) would have no graph for that.

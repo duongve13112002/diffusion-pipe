@@ -39,7 +39,7 @@ from utils.text_encoding import check_text_encoder_batch_size, text_encoding_for
 from utils.vae_on_the_fly import VaeOnTheFly, encodes_vae_in_loader
 from utils.patches import apply_patches
 from utils.unsloth_utils import unsloth_checkpoint
-from utils.pipeline import ManualPipelineModule, apply_checkpointing_fraction_defaults
+from utils.pipeline import ManualPipelineModule, apply_checkpointing_fraction_defaults, steps_between_micro_batches
 from utils import memory_partition
 from utils.placement import DEFAULT_PLACEMENT, check_placement, stage_of_rank, straddling_note
 from utils.placement import local_world_size as gpus_per_node
@@ -1069,6 +1069,7 @@ if __name__ == '__main__':
         manual_partition_split=student_split,
         loss_fn=loss_fn,
         dynamic_shape=True,
+        keep_used_weights=steps_between_micro_batches(config),
         **additional_pipeline_module_kwargs
     )
     model.pipeline_model = pipeline_model
