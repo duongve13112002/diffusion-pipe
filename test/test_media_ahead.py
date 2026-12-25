@@ -189,6 +189,28 @@ def test_the_batches_do_not_depend_on_the_threads(tmp_path, monkeypatch, kind):
         assert results[1][0][0][CONTROL_KEY][0].dtype == torch.uint8
 
 
+@pytest.mark.parametrize('module', [None, 'p_h3_image', 'ideogram46'])
+def test_a_random_crop_cuts_the_first_reference_as_its_target(tmp_path, monkeypatch, module):
+    images = make_images(tmp_path / 'images', 8, size=48)
+    make_controls(tmp_path / 'controls', 8, seed=0)
+    for file in images.glob('*.png'):
+        (tmp_path / 'controls' / file.name).write_bytes(file.read_bytes())
+    model = Model(cache_latents=False, control=True)
+    if module:
+        loader = importlib.import_module(f'models.{module}').ImagePreprocess({})
+        model.get_preprocess_media_file_fn = lambda: loader
+    with_threads(monkeypatch, 4)
+    crops = set()
+    for random_crop in (False, True):
+        batch = on_the_fly(model, dataset_config(images, control_path=str(tmp_path / 'controls'),
+                                                 random_crop=random_crop))[0]
+        for pixels, control in zip(batch[PIXELS_KEY], batch[CONTROL_KEY], strict=True):
+            [control] = control if module else [control]
+            assert control.dtype == torch.uint8 and torch.equal(control, pixels)
+            crops.add((random_crop, pixels.numpy().tobytes()))
+    assert len(crops) == 8
+
+
 @pytest.mark.parametrize('broken, limit', [((), 16), ((2, 5), 16), ((0, 1, 2, 3, 4, 5, 6), 16), ((1, 4), 1), (range(9), 16)])
 def test_a_broken_picture_is_replaced_as_without_threads(tmp_path, monkeypatch, capsys, broken, limit):
     images = make_images(tmp_path / 'images', 9)
