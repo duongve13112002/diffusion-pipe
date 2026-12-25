@@ -362,11 +362,11 @@ class InitialLayer(nn.Module):
         device = x.device
 
         # Official code sets up these inputs in prepare_data_batch.
-        fps = torch.tensor([FRAMERATE] * 1, dtype=dtype, device=device)
+        fps = torch.tensor([FRAMERATE] * x.shape[0], dtype=dtype, device=device)
         height = x.shape[-2] * self.spatial_compression_factor
         width = x.shape[-1] * self.spatial_compression_factor
-        image_size = torch.tensor([[height, width, height, width]] * 1, dtype=dtype, device=device)
-        padding_mask = torch.zeros((1, 1, height, width), dtype=dtype, device=device)
+        image_size = torch.tensor([[height, width, height, width]] * x.shape[0], dtype=dtype, device=device)
+        padding_mask = torch.zeros((x.shape[0], 1, height, width), dtype=dtype, device=device)
 
         # x_B_T_H_W_D, rope_emb_L_1_1_D, extra_pos_emb_B_T_H_W_D_or_T_H_W_B_D = self.prepare_embedded_sequence(
         #     x,
