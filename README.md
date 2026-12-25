@@ -1150,8 +1150,8 @@ dataloader_pin_memory = false  # default. true: the DataLoader copies its batche
 - `dataloader_pin_memory = true` makes the copy to the GPU faster, but pinning new memory can itself take long when batches
   have many sizes. Measure it before you keep it: `python tools/check_training_speed.py --only inputs` shows on your GPU
   what a step waits less and what the DataLoader works more, and for each model the time of `prepare_inputs_on = 'cpu'` and
-  `'gpu'`. It is for the training DataLoader with `dataloader_workers` of 1 or more. With 0 workers, with `prepare_inputs_on
-  = 'cpu'`, without a GPU, and with `[rl]` or `[turbo]` it is ignored with a warning.
+  `'gpu'`. It is for the training DataLoader with `dataloader_workers` of 1 or more. With 0 workers, with
+  `prepare_inputs_on = 'cpu'`, without a GPU, and with `[rl]` or `[turbo]` it is ignored with a warning.
 
 ### Checking a dataset for broken files
 ```bash
