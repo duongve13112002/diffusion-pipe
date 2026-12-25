@@ -111,6 +111,21 @@ def test_blocks_without_a_checkpoint_beside_checkpointed_ones_are_swapped(plain,
         offloader.prepare_block_devices_before_forward()
 
 
+@pytest.mark.parametrize('mode', ['none', 'not reentrant'])
+@pytest.mark.parametrize('blocks_to_swap', [1, 3, 4])
+def test_blocks_that_train_nothing_are_swapped_back_too(blocks_to_swap, mode):
+    """[adapter] exclude_modules can leave the first blocks out: they have a backward only when their inputs need a gradient."""
+    pipe, layers = swapping_pipeline(6, blocks_to_swap)
+    for p in pipe.diffusion_model.parameters():
+        p.requires_grad_(False)
+    for block in pipe.diffusion_model.layers[3:]:
+        block.requires_grad_(True)
+    start = list(pipe.offloader.on_gpu)
+    for _ in range(2):
+        assert len(step(pipe, layers, [5, 9], mode, plain=2)) == blocks_to_swap
+        assert pipe.offloader.on_gpu == start
+
+
 def test_the_weight_of_an_adapted_layer_is_copied_once(monkeypatch):
     """peft's layer and its base_layer both give it."""
     import peft

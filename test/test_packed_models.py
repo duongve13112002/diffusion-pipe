@@ -558,6 +558,17 @@ def test_chroma_layers_are_the_models_own_forward_with_one_visible_padding_token
         assert off(got[i:i + 1], want) < 1e-5
 
 
+@pytest.mark.parametrize('name', CASES)
+def test_every_block_has_a_backward_when_nothing_is_trained(clean, name):
+    """blocks_to_swap needs it: a block comes back in the backward hook of the one after it."""
+    layers, inputs, model = CASES[name](LENGTHS.get(name, [9, 6, 4]))
+    model.requires_grad_(False)
+    x = layers[0](tuple(t.clone().detach() if torch.is_tensor(t) else t for t in inputs))
+    for layer in layers[1:]:
+        x = layer(x)
+        assert (x if torch.is_tensor(x) else x[0]).grad_fn is not None
+
+
 @pytest.mark.parametrize('name', ['krea2', 'chroma', 'qwen_image'])
 @pytest.mark.parametrize('kind', ['reentrant', 'unsloth'])
 def test_a_checkpointed_stage_looks_at_its_mask_once(clean, monkeypatch, name, kind):
