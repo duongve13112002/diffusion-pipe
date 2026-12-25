@@ -209,6 +209,9 @@ def test_options_that_look_at_a_whole_tensor_are_turned_off_with_a_warning(capfd
                                    'use_gc': False}
     out = capfd.readouterr().out
     assert 'percentile_clipping is ignored' in out and 'max_unorm is ignored' in out and 'use_gc is ignored' in out
+    config = base(optimizer={'type': 'adamw8bitkahan', 'lr': 1e-4, 'stabilize': True})
+    apply_zero_config_defaults(config)
+    assert config['optimizer']['stabilize'] is False and 'stabilize is ignored' in capfd.readouterr().out
     config = base(optimizer={'type': 'adamw8bit', 'lr': 1e-4, 'percentile_clipping': 100})
     apply_zero_config_defaults(config)
     assert 'percentile_clipping' not in capfd.readouterr().out

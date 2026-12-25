@@ -45,7 +45,7 @@ ELEMENTWISE_OPTIMIZERS = ('adamw', 'adamw_optimi', 'sgd', 'adamw8bit', 'adamw8bi
 
 # Options of the optimizers above that look at a whole tensor (clipping to a percentile of its gradient norms,
 # its update norm, gradient centralization and normalisation): off under ZeRO, with a warning.
-PER_TENSOR_OPTIMIZER_OPTIONS = {'percentile_clipping': 100, 'max_unorm': 0.0, 'use_gc': False, 'adanorm': False}
+PER_TENSOR_OPTIMIZER_OPTIONS = {'percentile_clipping': 100, 'max_unorm': 0.0, 'use_gc': False, 'adanorm': False, 'stabilize': False}
 
 
 def is_partitioned(p):
