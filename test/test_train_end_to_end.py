@@ -332,6 +332,7 @@ def test_blocks_without_a_checkpoint_beside_a_teachers_pipeline_make_the_same_st
         # Of the four blocks the first stage has one, whose half is rounded up.
         assert 'recomputes' not in texts[0]
         assert ('stage 1 recomputes 2 of its 3 checkpointable layers' in texts[1]) == bool(part)
-    assert len(runs[0]) > 2 and all(line['teacher_loss'] > 0 for line in runs[0])
+    # In the first step the student is still the teacher.
+    assert len(runs[0]) > 2 and all(line['teacher_loss'] > 0 for line in runs[0][1:])
     for key in ('loss', 'teacher_loss', 'grad_norm'):
         assert [line[key] for line in runs[0]] == pytest.approx([line[key] for line in runs[1]], rel=1e-3), key
