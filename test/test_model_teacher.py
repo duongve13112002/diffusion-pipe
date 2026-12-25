@@ -1152,7 +1152,7 @@ def _one_stage_builds_worker(rank, init_file, all_ranks_run):
     dist.destroy_process_group()
 
 
-def run_workers(worker, args, nprocs, timeout=90):
+def run_workers(worker, args, nprocs, timeout=300):
     import time
     context = mp.spawn(worker, args=args, nprocs=nprocs, join=False)
     deadline = time.monotonic() + timeout

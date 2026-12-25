@@ -177,18 +177,18 @@ def _relay_replicas_worker(rank, world, stages, placement_name, init_file, out_d
     batches = [{'caption': [chr(97 + replica) * 3, chr(100 + replica) * 3], IS_VIDEO_KEY: [False, False],
                 CONTROL_FILE_KEY: [None, None]} for _ in range(2)]
     model = Model(cache_text_embeddings=False)
+    result = {'stage': engine.stage_id, 'replica': replica, 'rows': [], 'targets': []}
 
     class Prepared:
         def prepare_inputs(self, batch, timestep_quantile=None):
+            result['rows'].append(batch['emb1'].float().tolist())
             return (batch['emb1'],), (torch.full((2,), float(replica)), None)
 
     loader = dataset_util.PipelineDataLoader(batches, engine, 1, Prepared(), num_dataloader_workers=0,
                                              text_encoding=TextEncodingOnTheFly(model))
-    result = {'stage': engine.stage_id, 'replica': replica, 'calls': len(model.calls), 'features': [], 'targets': []}
     if engine.is_first_stage() or engine.is_last_stage():
         for _ in batches:
-            features, label = next(loader)
-            result['features'].append(features[0].float().tolist())
+            _, label = next(loader)
             result['targets'].append(label[0].tolist())
     result['calls'] = len(model.calls)
     import json
@@ -204,11 +204,11 @@ def test_the_relay_pairs_each_replicas_first_and_last_stage_under_either_placeme
         first = next(r for r in results if r['replica'] == replica and r['stage'] == 0)
         last = next(r for r in results if r['replica'] == replica and r['stage'] == 1)
         assert first['calls'] > 0 and last['calls'] == 0
-        assert first['features'] and last['features'] == first['features']
+        assert len(first['rows']) == 2 and last['rows'] == first['rows']
         assert last['targets'] == first['targets'] == [[float(replica)] * 2] * 2
     # the replicas really had different captions, so a crossed pair would have shown
-    assert next(r for r in results if r['replica'] == 0 and r['stage'] == 0)['features'] != \
-        next(r for r in results if r['replica'] == 1 and r['stage'] == 0)['features']
+    assert next(r for r in results if r['replica'] == 0 and r['stage'] == 0)['rows'] != \
+        next(r for r in results if r['replica'] == 1 and r['stage'] == 0)['rows']
 
 
 def _overwritten_imports(source):
