@@ -1091,8 +1091,8 @@ class IrisPipeline(BasePipeline):
         self._repa_loss_sum[1] += 1
 
     def get_extra_log_scalars(self):
-        """train/repa_loss: the mean REPA loss of the step. train.py calls this on every rank each
-        step, so the reduction below is a collective every rank joins."""
+        """train/repa_loss: the mean REPA loss of the step. train.py calls this on every rank on each step
+        it logs, so the reduction below is a collective every rank joins."""
         if self.repa_weight <= 0:
             return {}
         totals = self._repa_loss_sum
@@ -1102,9 +1102,14 @@ class IrisPipeline(BasePipeline):
             totals = (torch.zeros(2, dtype=torch.float64, device=device) if totals is None
                       else totals.to(device))
             torch.distributed.all_reduce(totals)
-        if totals is None or totals[1] == 0:
+        if totals is None:
             return {}
-        return {'train/repa_loss': float(totals[0] / totals[1])}
+        total, count = totals.tolist()
+        return {'train/repa_loss': total / count} if count else {}
+
+    def drop_extra_log_scalars(self):
+        """In place of the above on a step that is not logged."""
+        self._repa_loss_sum = None
 
     # ---- block swap ------------------------------------------------------------------------------
 

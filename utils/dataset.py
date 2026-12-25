@@ -41,7 +41,7 @@ from comfy_api.latest import InputImpl
 from utils import startup_timing
 from utils import stop_signal
 from utils.broken_media import MAX_BROKEN_IN_A_ROW, BrokenMedia, read_or_find_broken
-from utils.common import all_ok, fsync_dir, is_file, is_main_process, VIDEO_EXTENSIONS, round_to_nearest_multiple, warn_ignored
+from utils.common import all_ok, fsync_dir, is_file, is_main_process, VIDEO_EXTENSIONS, max_over_ranks, round_to_nearest_multiple, warn_ignored
 from utils.cache import Cache
 from utils.embedding_dtype import check_text_embedding_dtype, encode_results
 from utils.cache_profiles import (align_legacy_metadata, IndexedTextEmbeddingDataset, RowsByImage, open_prefix_cache,
@@ -5917,13 +5917,7 @@ class PipelineDataLoader:
     # to know the epoch, so we synchronize the epoch so the processes that don't use the dataloader
     # know the current epoch.
     def sync_epoch(self):
-        process_group = dist.get_world_group()
-        result = [None] * dist.get_world_size(process_group)
-        torch.distributed.all_gather_object(result, self.epoch, group=process_group)
-        max_epoch = -1
-        for epoch in result:
-            max_epoch = max(epoch, max_epoch)
-        self.epoch = max_epoch
+        (self.epoch,) = max_over_ranks([self.epoch])
 
     def state_dict(self):
         return {

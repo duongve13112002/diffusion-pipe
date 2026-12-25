@@ -260,9 +260,27 @@ def clip_grad_norm_(parameters, max_norm, norm_type=2, mpu=None, total_norm=None
     clip_coef = max_norm / (total_norm + 1e-6)
     tmp_tensor = torch.tensor([1.0], device=clip_coef.device)
     clip_coef = torch.min(tmp_tensor, clip_coef)
+    # One call for all the float32 ones. Lower precision stays with one call each, which multiplies by the float32 factor: the
+    # common call may round the factor to their dtype first.
+    full = [p.grad.data for p in parameters if p.grad.dtype == torch.float32]
+    if full:
+        torch._foreach_mul_(full, clip_coef.squeeze())
     for p in parameters:
-        p.grad.data.mul_(clip_coef)
+        if p.grad.dtype != torch.float32:
+            p.grad.data.mul_(clip_coef)
     return total_norm
+
+
+def norms_of(tensors, norm_type=2.0):
+    """The float32 norm of each tensor, in few GPU calls and without a float32 copy of it."""
+    alike = {}
+    for i, tensor in enumerate(tensors):
+        alike.setdefault((tensor.device, tensor.dtype), []).append(i)
+    norms = [None] * len(tensors)
+    for positions in alike.values():
+        for i, norm in zip(positions, torch._foreach_norm([tensors[i] for i in positions], norm_type, dtype=torch.float32)):
+            norms[i] = norm
+    return norms
 
 
 def grad_norm(parameters, norm_type=2, mpu=None):
@@ -279,10 +297,7 @@ def grad_norm(parameters, norm_type=2, mpu=None):
         if mpu is not None:
             dist.all_reduce(total_norm, op=dist.ReduceOp.MAX, group=mpu.get_model_parallel_group())
     else:
-        total_norm = 0
-        for p in parameters:
-            if counts_in_norm(p, mpu):
-                all_norms.append(p.grad.data.detach().float().norm(norm_type))
+        all_norms = norms_of([p.grad.detach() for p in parameters if counts_in_norm(p, mpu)], norm_type)
         if len(all_norms) > 0:
             total_norm = torch.stack(all_norms).square().sum().float()
         else:
@@ -304,6 +319,26 @@ def grad_norm(parameters, norm_type=2, mpu=None):
     if len(parameters) > 0:
         total_norm = total_norm.to(parameters[0].device)
     return total_norm
+
+
+_reduce_non_expert_gradients = deepspeed.runtime.engine.DeepSpeedEngine._reduce_non_expert_gradients
+
+
+def _reduce_gradients(self, grads, elements_per_buffer):
+    """DeepSpeed copies every gradient into one buffer, averages that over the data-parallel ranks and copies it back. With one
+    such rank all this does is to round the gradients to the dtype it sends them in, where that is the narrower one."""
+    if self.dp_world_size != 1 or self.gradient_predivide_factor() != 1.0 or not all(torch.is_tensor(g) for g in grads):
+        return _reduce_non_expert_gradients(self, grads, elements_per_buffer)
+    sent_as = self.communication_data_type
+    for g in grads:
+        if torch.promote_types(g.dtype, sent_as) != sent_as:
+            g.copy_(g.to(sent_as))
+
+
+def _allreduce_and_copy(self, small_bucket, dp_group, dp_world_size=None):
+    # As DeepSpeed's, with one call for the copies back.
+    reduced = self.allreduce_bucket(small_bucket, dp_group, dp_world_size)
+    torch._foreach_copy_(small_bucket, self.unflatten(reduced, small_bucket))
 
 
 def _clip_fp32_gradients(self):
@@ -545,6 +580,8 @@ def apply_patches():
     # Don't fail if there are no trainable parameters on a stage.
     deepspeed.runtime.engine.DeepSpeedEngine.clip_fp32_gradients = _clip_fp32_gradients
     deepspeed.runtime.engine.DeepSpeedEngine._take_model_step = _take_model_step_measured
+    deepspeed.runtime.engine.DeepSpeedEngine._reduce_non_expert_gradients = _reduce_gradients
+    deepspeed.runtime.engine.DeepSpeedEngine.allreduce_and_copy = _allreduce_and_copy
 
     # Fix pipeline_stages > 2 hanging before the first step (#511): the pooled recv buffers must be
     # reallocated when the requested dtype differs, otherwise int64 tensors in the inter-stage tuple

@@ -1996,11 +1996,15 @@ class MossImagePipeline(ComfyPipeline):
             return total
         return loss_fn
 
+    def drop_extra_log_scalars(self):
+        if self.stream_metrics is not None:
+            self.stream_metrics.drop()
+
     def get_extra_log_scalars(self):
         """The stream penalty numbers of the step (utils/stream_loss.py): train/flow_loss and
         train/stream_penalty (train/loss is their sum), each term unweighted, the write shares and
-        target, the stream RMS. train.py calls this on every rank each step; the reduction inside is
-        a collective every rank joins."""
+        target, the stream RMS. train.py calls this on every rank on each step it logs; the
+        reduction inside is a collective every rank joins."""
         if self.stream_metrics is None:
             return {}
         return self.stream_metrics.reduce()

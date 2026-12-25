@@ -128,6 +128,17 @@ def is_main_process():
     return get_rank() == 0
 
 
+def max_over_ranks(values):
+    """The largest of each of these whole numbers over all ranks, a list. A collective."""
+    distributed = torch.distributed
+    if not distributed.is_available() or not distributed.is_initialized() or distributed.get_world_size() == 1:
+        return [int(value) for value in values]
+    device = torch.device('cuda', torch.cuda.current_device()) if distributed.get_backend() == 'nccl' else 'cpu'
+    values = torch.tensor([int(value) for value in values], dtype=torch.int64, device=device)
+    distributed.all_reduce(values, op=distributed.ReduceOp.MAX)
+    return values.tolist()
+
+
 _warned = set()
 
 

@@ -261,6 +261,11 @@ def test_loss_is_the_flow_loss_plus_the_weighted_penalty():
     assert set(scalars) == {f'train/{n}' for n in layout.metric_names()}
     # reduce() starts the next step afresh
     assert pipe.get_extra_log_scalars() == {}
+    # So does a step that is not logged.
+    loss_fn(tuple(3 * o for o in output), label)
+    pipe.drop_extra_log_scalars()
+    loss_fn(output, label)
+    assert pipe.get_extra_log_scalars() == pytest.approx(scalars)
 
 
 def test_step_reaches_the_hinge():

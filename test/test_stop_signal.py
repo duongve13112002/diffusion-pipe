@@ -11,6 +11,7 @@ import types
 from pathlib import Path
 
 import pytest
+import torch
 import torch.multiprocessing as mp
 
 from utils import saver as saver_util
@@ -104,8 +105,8 @@ def test_a_checkpoint_just_written_is_not_written_again(installed, monkeypatch):
     assert stop.value.code == 143 and calls == ['checkpoint 7', 'flushed']
 
 
-def alone(monkeypatch, signal_file=(False, None)):
-    monkeypatch.setattr(saver_util, 'manual_save_signal', lambda root: signal_file)
+def alone(monkeypatch, signal_file=0):
+    monkeypatch.setattr(saver_util, 'take_signal_file', lambda root: signal_file)
     monkeypatch.setattr(saver_util, 'is_main_process', lambda: True)
     monkeypatch.setattr(saver_util, 'prune_all_checkpoint_kinds', lambda *args: None)
     monkeypatch.setattr(saver_util.torch.distributed, 'barrier', lambda: None)
@@ -173,9 +174,9 @@ def test_a_resumed_run_stopped_before_its_first_step_does_not_write_its_checkpoi
 @pytest.mark.parametrize('asked', ['SIGTERM', 'save_quit', 'the clock'])
 def test_the_last_step_of_max_steps_is_left_to_the_end_of_the_run(asked, installed, monkeypatch):
     """A checkpoint without the final model would be resumed as a finished run, and the model never saved."""
-    alone(monkeypatch, (asked == 'save_quit', 0 if asked == 'save_quit' else None))
+    alone(monkeypatch, 2 if asked == 'save_quit' else 0)
     if asked == 'the clock':
-        monkeypatch.setattr(saver_util, 'need_to_checkpoint', lambda *args: True)
+        monkeypatch.setattr(saver_util, 'minutes_checkpoint_due', lambda *args: True)
     calls = []
     s = make_saver(calls, max_steps=10, save_every_n_steps=5)
     if asked == 'SIGTERM':
@@ -183,6 +184,102 @@ def test_the_last_step_of_max_steps_is_left_to_the_end_of_the_run(asked, install
     assert s.process_step(10, 0) == (False, True) and calls == ['step10']
     del s.config['save_every_n_steps']
     assert s.process_step(10, 0) == (False, False)
+
+
+def test_a_file_is_looked_for_once_a_second_and_kept_until_the_step_acts_on_it(installed, monkeypatch, tmp_path):
+    alone(monkeypatch)
+    monkeypatch.undo()
+    monkeypatch.setattr(saver_util, 'is_main_process', lambda: True)
+    monkeypatch.setattr(saver_util, 'prune_all_checkpoint_kinds', lambda *args: None)
+    now = [100.0]
+    monkeypatch.setattr(saver_util.time, 'monotonic', lambda: now[0])
+    calls, looks = [], []
+    take = saver_util.take_signal_file
+    monkeypatch.setattr(saver_util, 'take_signal_file', lambda root: looks.append(now[0]) or take(root))
+    s = make_saver(calls)
+    s.save_root = tmp_path
+    s.agree()
+    (tmp_path / 'save').touch()
+    now[0] += 0.5
+    s.agree()
+    assert s.process_step(1, 0) == (False, False) and looks == [100.0]
+    now[0] += 0.5
+    s.agree()
+    # An eval, after which the ranks ask each other again; the file is gone from the disk by now.
+    assert not list(tmp_path.iterdir())
+    now[0] += 5
+    s.ask_again()
+    assert s.process_step(2, 0) == (True, False) and calls == ['checkpoint 2'] and looks == [100.0, 101.0, 106.0]
+    assert s.process_step(3, 0) == (False, False)
+
+
+def test_the_clock_of_the_minutes_starts_again_with_a_checkpoint(installed, monkeypatch):
+    alone(monkeypatch)
+    now = [0.0]
+    monkeypatch.setattr(saver_util, 'last_checkpoint_time', None)
+    monkeypatch.setattr(saver_util.time, 'time', lambda: now[0])
+    calls = []
+    s = make_saver(calls, epochs=9, checkpoint_every_n_minutes=10, checkpoint_every_n_epochs=1)
+    due = []
+    for step in range(1, 41):
+        now[0] += 61
+        if step == 15:
+            # The end of an epoch writes one as well, and the clock starts from there.
+            s.train_dataloader.epoch = 2
+            s.process_epoch(1, step, 0)
+        s.agree()
+        if s.process_step(step, 0)[0]:
+            due.append(step)
+    # Due at more than ten minutes from the first look, from 11 and from 15 on.
+    assert calls == [f'checkpoint {step}' for step in (11, 15, 25, 35)] and due == [11, 25, 35]
+
+
+def test_a_signal_during_an_eval_counts_for_this_step(installed, monkeypatch):
+    alone(monkeypatch)
+    calls = []
+    s = make_saver(calls)
+    s.agree()
+    assert not s.is_terminated()
+    os.kill(os.getpid(), signal.SIGTERM)
+    # Every rank has the same answer until they ask each other again.
+    assert not s.is_terminated()
+    s.ask_again()
+    with pytest.raises(SystemExit):
+        s.process_step(5, 0)
+    assert calls == ['checkpoint 5', 'flushed']
+
+
+def _agreement(rank, init_file, out_dir):
+    import deepspeed
+    deepspeed.init_distributed('gloo', auto_mpi_discovery=False, init_method=f'file://{init_file}', rank=rank, world_size=3,
+                               verbose=False)
+    s = make_saver([])
+    # Each rank its own view of the volume: only rank 0 looks.
+    s.save_root = Path(out_dir) / f'view{rank}'
+    s.save_root.mkdir()
+    s.config['checkpoint_every_n_minutes'] = 1
+    saver_util.last_checkpoint_time = 0 if rank == 0 else time.time()
+    if rank == 0:
+        (s.save_root / 'save_restart').touch()
+    elif rank == 1:
+        (s.save_root / 'save').touch()
+    # Only the first and the last stage read batches.
+    s.train_dataloader.epoch = 1 if rank == 1 else 4
+    reduced = []
+    all_reduce = torch.distributed.all_reduce
+    torch.distributed.all_reduce = lambda *args, **kwargs: reduced.append(1) or all_reduce(*args, **kwargs)
+    stop_signal.install()
+    if rank == 2:
+        os.kill(os.getpid(), signal.SIGTERM)
+    s.agree()
+    with open(f'{out_dir}/{rank}.json', 'w') as f:
+        json.dump([s.train_dataloader.epoch, s.is_terminated(), s.signal_file, s.minutes_due, len(reduced)], f)
+
+
+def test_one_collective_tells_every_rank_what_any_of_them_knows(tmp_path):
+    mp.spawn(_agreement, args=(str(tmp_path / 'init'), str(tmp_path)), nprocs=3)
+    for rank in range(3):
+        assert json.loads((tmp_path / f'{rank}.json').read_text()) == [4, True, 3, True, 1]
 
 
 def test_whether_the_final_model_is_there(tmp_path, monkeypatch):
@@ -221,7 +318,7 @@ def test_a_signal_during_previews_saves_the_step_they_belong_to(installed, monke
 
 @pytest.mark.parametrize('code', [0, 143])
 def test_the_signal_files_quit_with_their_code(monkeypatch, code):
-    alone(monkeypatch, (True, code))
+    alone(monkeypatch, {0: 2, 143: 3}[code])
     calls = []
     with pytest.raises(SystemExit) as stop:
         make_saver(calls).process_step(3, 0)

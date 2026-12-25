@@ -1764,7 +1764,7 @@ if __name__ == '__main__':
                 ema.update(step)
         with phase('after_step'):
             maker_scalars = maker.after_step() if maker is not None else {}
-        train_dataloader.sync_epoch()
+        saver.agree()
         step_seconds = time.monotonic() - step_started
 
         # Before process_epoch, whose checkpoint must not carry the finished epoch's losses into
@@ -1778,8 +1778,10 @@ if __name__ == '__main__':
         x_axis = examples if config['x_axis_examples'] else step
 
         # Models may expose extra per-step scalars. Reached through getattr so a model that
-        # defines nothing logs nothing and is untouched by this.
-        extra_scalars = {**getattr(model, 'get_extra_log_scalars', lambda: {})(), **maker_scalars}
+        # defines nothing logs nothing and is untouched by this. Some average them over the ranks,
+        # which takes a collective and waits for the GPU: only on the steps that show them.
+        extra_scalars = getattr(model, 'get_extra_log_scalars' if logged_step else 'drop_extra_log_scalars', lambda: None)() or {}
+        extra_scalars = {**extra_scalars, **maker_scalars}
         if nonfinite_guard is not None:
             extra_scalars = {**extra_scalars, **nonfinite_guard.log_scalars()}
         if loss_scaler is not None:
@@ -1823,8 +1825,9 @@ if __name__ == '__main__':
 
         eval_due = ((config['eval_every_n_steps'] and step % config['eval_every_n_steps'] == 0)
                     or utils.saver.last_due(config['eval_every_n_epochs'], finished_epochs) is not None)
-        if eval_due and not stop_signal.requested():
+        if eval_due and not saver.is_terminated():
             evaluate(model, model_engine, eval_dataloaders, tb_writer, x_axis, config['eval_gradient_accumulation_steps'], disable_block_swap_for_eval)
+            saver.ask_again()
 
         if finished_epoch:
             if is_main_process():
