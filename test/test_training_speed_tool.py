@@ -1,12 +1,18 @@
 """tools/check_training_speed.py: that it runs, and what it takes for right, wrong and slower."""
 
 import contextlib
+import itertools
 import json
+import logging
 import os
+import random
 import re
+import shutil
 import subprocess
 import sys
 import time
+import types
+import warnings
 from functools import partial
 from pathlib import Path
 
@@ -25,7 +31,8 @@ class Lines:
     """A report without files."""
 
     def __init__(self):
-        self.lines, self.failures, self.slower, self.advice, self.entries, self.saved, self.pinning = [], [], [], [], [], [], []
+        self.lines, self.failures, self.slower, self.unclear, self.advice = [], [], [], [], []
+        self.entries, self.saved, self.pinning = [], [], []
 
     def line(self, text=''):
         self.lines.append(text)
@@ -54,6 +61,59 @@ class TestSlower:
         assert not speed.is_slower([1.1, 1.0, 1.15], [1.0, 1.02, 0.9])      # one run was as fast
         assert not speed.is_slower([1.01, 1.02, 1.01], [1.0, 1.0, 1.0])     # less than 3%
         assert not speed.is_slower([0.5, 0.6], [1.0, 1.1])
+
+    def test_chance_is_that_of_every_order_of_the_runs(self):
+        draw = random.Random(0)
+        for few, many in ((1, 1), (2, 3), (3, 6), (4, 4), (5, 2)):
+            for _ in range(5):
+                values = [draw.randrange(1000) / 1000 for _ in range(few + many)]
+                values = [v + i * 1e-6 for i, v in enumerate(values)]     # no two alike
+
+                def above(way):
+                    rest = [v for i, v in enumerate(values) if i not in way]
+                    return sum(values[i] > v for i in way for v in rest)
+                orders = [above(way) for way in itertools.combinations(range(few + many), few)]
+                expected = sum(n >= above(range(few)) for n in orders) / len(orders)
+                assert speed.chance(values[:few], values[few:]) == pytest.approx(expected)
+        # Two runs alike count half: 1.5 above of 2 is as rare as 2 above.
+        assert speed.chance([1.0], [1.0, 0.5]) == speed.chance([2.0], [1.0, 0.5]) == pytest.approx(1 / 3)
+        assert speed.chance([1.0, 1.0], [1.0, 1.0]) == pytest.approx(4 / 6)
+
+    def test_slower_on_a_noisy_volume(self):
+        draw = random.Random(0)
+
+        def listed(factor, noise, runs=300):
+            slower = unclear = 0
+            for _ in range(runs):
+                way = [factor * max(draw.gauss(1, noise), 0.2) for _ in range(8)]
+                control = [max(draw.gauss(1, noise), 0.2) for _ in range(16)]
+                now = speed.is_slower(way, control, 0.01)
+                slower, unclear = slower + now, unclear + (not now and speed.not_clear(way, control))
+            return slower / runs, unclear / runs
+        assert listed(1, 0.25)[0] < 0.03 and listed(1, 0.05)[0] < 0.03
+        assert listed(2, 0.25)[0] > 0.97 and listed(1.1, 0.05)[0] > 0.9
+        assert sum(listed(1.5, 0.25)) > 0.97
+
+    def test_what_varies_too_much_to_say_is_listed_as_such(self):
+        times = {'control': itertools.cycle([0.001, 0.012, 0.004]), 'new': itertools.cycle([0.012, 0.001, 0.009])}
+        report = Lines()
+        speed.versus(report, 'sleep', {k: lambda t=t: time.sleep(next(t)) for k, t in times.items()}, 3, CPU, [('new', 'control')])
+        assert report.slower == [] and len(report.unclear) == 1 and 'runs of' in report.unclear[0]
+
+    def test_reads_that_vary_too_much_to_say_are_listed_as_such(self, monkeypatch):
+        # 5 of the 8 runs of the threads are above all of the control: by chance about 1 time in 6.
+        times = {'one by one': [1, 1.01, 1.02, 1.03, 1.04, 1.05, 1.06, 1.07], 'one by one, again': [1, 1.01, 1.02, 1.03, 1.04, 1.05, 1.06, 1.07],
+                 '16 threads': [1.3, 0.8, 1.3, 1.3, 0.8, 1.3, 0.8, 1.3]}
+        clock = [0.0]
+
+        def read(name, batch):
+            clock[0] += times[name].pop(0)
+        chance = speed.chance(times['16 threads'], times['one by one'] * 2)
+        monkeypatch.setattr(speed.time, 'perf_counter', lambda: clock[0])
+        report = Lines()
+        speed.read_in_turns(report, 'rows', {name: partial(read, name) for name in times}, list(range(100)), 4, 8, '16 threads')
+        assert 0.01 < chance < 0.5
+        assert report.slower == [] and len(report.unclear) == 1 and report.unclear[0].startswith('rows: "16 threads (the default)" 1300.00 ms')
 
     def test_a_slow_way_is_listed_and_a_fast_one_not(self):
         report = Lines()
@@ -198,10 +258,96 @@ def test_arguments(tmp_path, capsys):
     new = tmp_path / 'new'
     assert speed.parse_args(['--cpu', '--data-dir', str(new)]).parts[-1] == 'data'
     for wrong, message in ((['--data-dir', str(tmp_path)], 'exists: name a new folder'), (['--only', 'data'], 'needs --data-dir'),
-                           (['--models', 'nothing'], 'nothing has that name')):
+                           (['--data-dir', str(tmp_path / 'typo' / 'new')], 'there is no folder'),
+                           (['--models', 'nothing'], 'nothing has the name nothing'), (['--models', 'moss', 'wann'], 'nothing has the name wann.')):
         with pytest.raises(SystemExit):
             speed.parse_args(['--cpu', *wrong])
         assert message in capsys.readouterr().err
+
+
+def test_a_disk_without_room_is_refused_before_anything_runs(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
+    usage, free = shutil.disk_usage(tmp_path), []
+    monkeypatch.setattr(shutil, 'disk_usage', lambda path: free.append(path) or usage._replace(free=5 * speed.GIB))
+    with pytest.raises(SystemExit):
+        speed.parse_args(['--data-dir', str(tmp_path / 'new')])
+    assert '5.0 GiB are free there, 6 GiB are needed' in capsys.readouterr().err and free == [str(tmp_path)]
+    monkeypatch.setattr(shutil, 'disk_usage', lambda path: usage._replace(free=7 * speed.GIB))
+    assert speed.parse_args(['--data-dir', str(tmp_path / 'new')]).data_dir
+
+
+@pytest.mark.parametrize('error', [OSError(28, 'No space left on device'), KeyboardInterrupt()])
+def test_the_data_part_deletes_what_it_wrote_whatever_happens(tmp_path, monkeypatch, error):
+    def full(report, args, folder, *rest):
+        (folder / 'shard').write_bytes(b'x' * 100)
+        raise error
+    monkeypatch.setattr(speed, 'cached_rows', full)
+    monkeypatch.setattr(speed, 'pictures', full)
+    monkeypatch.setattr(Lines, 'section', Lines.line, raising=False)
+    report, stops = Lines(), isinstance(error, KeyboardInterrupt)
+    with pytest.raises(KeyboardInterrupt) if stops else contextlib.nullcontext():
+        speed.data(report, types.SimpleNamespace(data_dir=str(tmp_path / 'new')), CPU)
+    assert list(tmp_path.iterdir()) == [] and 'is deleted again' in report.lines[-1]
+    assert len(report.failures) == (0 if stops else 3)
+
+
+@pytest.fixture
+def without_the_setup(monkeypatch):
+    from utils import attention
+    monkeypatch.setattr(speed, 'environment', lambda report: report.section('1. Environment'))
+    monkeypatch.setattr(models, 'as_in_training', lambda device: None)
+    monkeypatch.setattr(speed, 'one_rank', lambda folder, device: None)
+    for name in ('settle_sdpa_priority', 'configure', 'install'):
+        monkeypatch.setattr(attention, name, lambda *args: None)
+
+
+def test_ctrl_c_still_ends_with_the_result(tmp_path, monkeypatch, without_the_setup):
+    def gradients(report, args, device):
+        report.section('2. Gradients')
+        report.record({'measured': 1})
+        report.slower.append('something slow')
+        report.unclear.append('something noisy')
+        raise KeyboardInterrupt
+    monkeypatch.setattr(speed, 'gradients', gradients)
+    monkeypatch.setattr(speed, 'real_size', lambda *args: pytest.fail('went on'))
+    monkeypatch.setattr(sys, 'argv', ['x', '--cpu', '--out-dir', str(tmp_path)])
+    filters, level = warnings.filters[:], logging.getLogger().level
+    try:
+        with pytest.raises(SystemExit) as stop:
+            speed.main()
+    finally:
+        warnings.filters[:] = filters
+        logging.getLogger().setLevel(level)
+    assert stop.value.code == 130
+    lines, found = next(tmp_path.glob('*.txt')).read_text(), json.loads(next(tmp_path.glob('*.json')).read_text())
+    assert 'stopped by Ctrl-C in part gradients' in lines and 'SLOWER than its control: 1\n  something slow' in lines
+    assert 'NOT CLEAR, slower in the median but the runs vary: 1\n  something noisy' in lines and found['unclear'] == ['something noisy']
+    assert found['sections']['2. Gradients'] == [{'measured': 1}] and found['slower'] == ['something slow']
+
+
+def test_inputs_that_do_not_fit_are_said_to_be_so(monkeypatch):
+    class Pipe:
+        def prepare_inputs(self, batch):
+            return (batch['latents'],), (None,)
+    monkeypatch.setattr(models, 'build_batch', lambda name, rows, real: (Pipe(), {'latents': torch.randn(10)}, 'its size'))
+    timed = speed.timed
+    monkeypatch.setattr(speed, 'timed', lambda ways, *rest: timed({k: v for k, v in ways.items() if k != 'on the GPU'}, *rest)[:1] + (['on the GPU'],))
+    report = Lines()
+    speed.guarded(report, 'x', lambda: speed.check_inputs(report, 'x', Quick, CPU))
+    assert report.failures == [] and 'out of memory' in report.lines[-1]
+
+
+def test_captions_that_do_not_fit_leave_the_rest_of_an_encoder_measured(monkeypatch):
+    from utils import kept_text
+
+    def full(*args, **kwargs):
+        raise torch.OutOfMemoryError('full')
+    monkeypatch.setattr(kept_text, 'encode', full)
+    name = next(name for name in models.ENCODERS if models.build_encoder(name).kept)
+    report = Lines()
+    speed.check_encoder_without_gradients(report, name, Quick, CPU)
+    assert report.failures == [] and any('kept rows' in line and 'out of memory' in line for line in report.lines)
+    assert '16 captions' in report.entries[-1] and 'kept' not in report.entries[-1]
 
 
 # What follows runs in a process of its own: the tool sets up ComfyUI, the attention and torch as a training run does, for good.
@@ -359,7 +505,7 @@ def test_the_whole_script_runs_without_a_gpu(results):
     assert [entry['model'] for entry in prepared] == ['anima_refiner', 'moss_image', 'iris']
     assert all(entry['apart'] == 0 and entry['raw bytes'] and entry['input bytes'] for entry in prepared)
     assert "prepare_inputs_on = 'gpu' instead of" in text and 'dataloader_pin_memory = true, per batch' in text
-    assert 'can be deleted' in text and 'the docs' in text and 'delta rule' in text and 'copied from host memory' in text
+    assert 'is deleted again' in text and not (Path(results['txt']).parent / 'data').exists() and 'the docs' in text and 'delta rule' in text and 'copied from host memory' in text
 
 
 def test_what_is_broken_is_reported(results):

@@ -1,7 +1,7 @@
 """All-in-one check of what makes training fast, for every model type, on one GPU: run it, send back the report.
 
     python tools/check_training_speed.py                                  # everything but the data, under 15 minutes
-    python tools/check_training_speed.py --data-dir /volume/new_folder    # the data too: writes about 3 GB there
+    python tools/check_training_speed.py --data-dir /volume/new_folder    # the data too: about 3 GB there, for a while
     python tools/check_training_speed.py --quick                          # fewer repeats, no model at its full depth
     python tools/check_training_speed.py --only real --models moss wan    # some parts, some models
 
@@ -20,8 +20,10 @@ What it measures, always next to a control:
              prepared on the GPU (prepare_inputs_on), and what dataloader_pin_memory saves and costs. Control: the CPU's way twice;
   data       (with --data-dir) cached rows and pictures read by 1 to 16 threads. Control: one after the other, twice.
 
-"SLOWER" means every run of the new way took longer than every run of its control, by 3% or more, and so again when repeated. The report
-ends with a list of these. Exit status 1 when a check failed. --cpu only tries the script itself, on tiny networks.
+"SLOWER" means that the new way took 3% longer or more in the median, and that chance rarely puts so many of its runs above those of its
+control (1 time in 20, and so again when repeated; the data is measured once, there 1 in 100; part "step" compares two means, twice). "NOT
+CLEAR" means 10% or more in the median while the runs vary too much to say. The report ends with a list of both, after Ctrl-C too. Exit
+status 1 when a check failed, 130 after Ctrl-C. --cpu only tries the script itself, on tiny networks.
 """
 
 import argparse
@@ -33,6 +35,7 @@ import logging
 import math
 import os
 import random
+import shutil
 import statistics
 import sys
 import tempfile
@@ -64,6 +67,8 @@ PARTS = ('gradients', 'real', 'text', 'step', 'inputs', 'data')
 FRACTIONS = (1.0, 0.5, 0.0)
 # Bytes a run needs besides the transformer and its activations: the CUDA context, fragmentation, latents.
 SPARE = 2 * GIB
+# On the disk of --data-dir: what the data part writes, and as much again as a margin.
+DATA_NEEDS = 6 * GIB
 # docs/training-options.md: MOSS-Image on an A100 40 GB. (latent size, batch): {fraction: (ms, GiB)}
 MOSS_ON_A100 = {
     ((16, 16), 4): {1.0: (559, 20.1), 0.5: (493, 26.8), 0.0: (431, 33.8)},
@@ -76,7 +81,7 @@ CAPTIONS = [20, 105, 33, 250, 47, 24, 180, 64, 40, 215, 28, 88, 150, 55, 75, 125
 class SpeedReport(Report):
     def __init__(self, out_dir):
         super().__init__(out_dir, prefix='training_speed_check')
-        self.slower, self.advice, self.saved, self.pinning = [], [], [], []
+        self.slower, self.unclear, self.advice, self.saved, self.pinning = [], [], [], [], []
 
     def section(self, title):
         # What is measured so far is on disk, whatever happens to the rest.
@@ -121,8 +126,40 @@ def timed(ways, repeats, device):
     return {name: found for name, found in seconds.items() if name not in too_big}, too_big
 
 
-def is_slower(way, control):
-    return min(way) > max(control) and statistics.median(way) > 1.03 * statistics.median(control)
+def chance(way, control):
+    """How often chance alone, with no difference between the two, puts the runs of `way` as far above those of `control`."""
+    above = sum((a > b) + (a == b) / 2 for a in way for b in control)
+    # ways[k][u]: in how many orders of the runs k of them are of `way` and stand above u runs of the control.
+    ways = [[1]] + [[0]] * len(way)
+    for seen in range(len(way) + len(control)):
+        for k in range(min(len(way), seen + 1), 0, -1):
+            stands_above = seen - (k - 1)
+            if stands_above > len(control):
+                continue
+            more = [0] * stands_above + ways[k - 1]
+            old = ways[k] + [0] * (len(more) - len(ways[k]))
+            ways[k] = [a + (more[u] if u < len(more) else 0) for u, a in enumerate(old)]
+    counts = ways[len(way)]
+    return sum(n for u, n in enumerate(counts) if u >= above) / sum(counts)
+
+
+def is_slower(way, control, by_chance=0.05):
+    apart = min(way) > max(control) or chance(way, control) <= by_chance
+    return apart and statistics.median(way) > 1.03 * statistics.median(control)
+
+
+def compared(what, name, way, control_name, control):
+    """A line for the lists at the end, of seconds."""
+    new, old = statistics.median(way) * 1e3, statistics.median(control) * 1e3
+    return f'{what}: "{name}" {new:.2f} ms, "{control_name}" {old:.2f} ms ({new / old - 1:+.0%})'
+
+
+def not_clear(way, control):
+    return statistics.median(way) >= 1.1 * statistics.median(control)
+
+
+def runs_vary(way, control):
+    return (f'; runs of {min(way) * 1e3:.2f} to {max(way) * 1e3:.2f} ms against {min(control) * 1e3:.2f} to {max(control) * 1e3:.2f}')
 
 
 def versus(report, what, ways, repeats, device, judged):
@@ -130,15 +167,22 @@ def versus(report, what, ways, repeats, device, judged):
     same control a second time: its runs count too."""
     seconds, too_big = timed(ways, repeats, device)
 
-    def slower(found, name, control):
-        both = found.get(control, []) + found.get(f'{control}, again', [])
-        return name in found and control in found and is_slower(found[name], both)
+    def runs(found, name, control):
+        return found[name], found[control] + found.get(f'{control}, again', [])
     for name, control in judged:
-        if slower(seconds, name, control):
+        if name not in seconds or control not in seconds:
+            continue
+        slower = is_slower(*runs(seconds, name, control))
+        if slower or not_clear(*runs(seconds, name, control)):
             again, _ = timed({n: run for n, run in ways.items() if n in (name, control, f'{control}, again')}, 2 * repeats, device)
-            if slower(again, name, control):
-                new, old = (statistics.median(again[n]) * 1e3 for n in (name, control))
-                report.slower.append(f'{what}: "{name}" {new:.2f} ms, "{control}" {old:.2f} ms ({new / old - 1:+.0%})')
+            if name not in again or control not in again:
+                continue
+            way, old = runs(again, name, control)
+            line = compared(what, name, way, control, old)
+            if slower and is_slower(way, old):
+                report.slower.append(line)
+            elif not_clear(way, old):
+                report.unclear.append(line + runs_vary(way, old))
     return {name: statistics.median(found) * 1e3 for name, found in seconds.items()}, too_big
 
 
@@ -676,15 +720,18 @@ def check_encoder(report, name, args, device):
         def first():
             encoder.module.__dict__.pop('_kept_text', None)
             look()
-        new, _ = timed({'encode': lambda: encoder.encode(few_ids, few_mask), 'encode and keep': first}, repeats, device)
-        ms, _ = versus(report, f'{name}, 4 captions of {encoder.length} tokens again', {
-            'encoded again': lambda: encoder.encode(few_ids, few_mask), 'copied from host memory': look}, repeats, device,
-            [('copied from host memory', 'encoded again')])
-        extra = (statistics.median(new['encode and keep']) - statistics.median(new['encode'])) * 1e3
-        size = sum(row.tensor.nbytes for row in encoder.module._kept_text.free.values()) / 4 / 2 ** 20
-        entry['kept'] = {**ms, 'keeping': extra, 'MiB per caption': size}
-        report.line(f'    kept rows, 4 captions of {encoder.length} tokens, {size:.1f} MiB each: ' + ', '.join(f'{k} {v:.1f} ms' for k, v in ms.items())
-                    + f'; keeping them costs {extra:.1f} ms once')
+        new, too_big = timed({'encode': lambda: encoder.encode(few_ids, few_mask), 'encode and keep': first}, repeats, device)
+        if too_big:
+            report.line(f'    kept rows: 4 captions of {encoder.length} tokens are out of memory')
+        else:
+            ms, _ = versus(report, f'{name}, 4 captions of {encoder.length} tokens again', {
+                'encoded again': lambda: encoder.encode(few_ids, few_mask), 'copied from host memory': look}, repeats, device,
+                [('copied from host memory', 'encoded again')])
+            extra = (statistics.median(new['encode and keep']) - statistics.median(new['encode'])) * 1e3
+            size = sum(row.tensor.nbytes for row in encoder.module._kept_text.free.values()) / 4 / 2 ** 20
+            entry['kept'] = {**ms, 'keeping': extra, 'MiB per caption': size}
+            report.line(f'    kept rows, 4 captions of {encoder.length} tokens, {size:.1f} MiB each: '
+                        + ', '.join(f'{k} {v:.1f} ms' for k, v in ms.items()) + f'; keeping them costs {extra:.1f} ms once')
     if name.startswith('Qwen3.5-9B'):
         entry['delta rule'] = delta_rule(report, encoder, ids, mask, repeats, device)
     report.record(entry)
@@ -708,11 +755,13 @@ def delta_rule(report, encoder, ids, mask, repeats, device):
 
     def with_solve():
         return encoder.encode(ids[:, :40], mask[:, :40])
-    ms, _ = versus(report, 'Qwen3.5 delta rule, 16 captions of 40 tokens', {'loop': with_loop, 'solve': with_solve}, repeats, device, [('solve', 'loop')])
+    ms, too_big = versus(report, 'Qwen3.5 delta rule, 16 captions of 40 tokens', {'loop': with_loop, 'solve': with_solve}, repeats, device,
+                         [('solve', 'loop')])
     q = torch.randn(2, 130, 4, 32, device=device), torch.randn(2, 130, 4, 32, device=device), torch.randn(2, 130, 4, 32, device=device)
     g, beta = -torch.rand(2, 130, 4, device=device), torch.rand(2, 130, 4, device=device)
     off = row_error(comfyui_delta_rule(*q, g, beta)[0], loop(*q, g, beta)[0])
-    report.line(f'    delta rule, 16 captions of 40 tokens: loop {ms["loop"]:.1f} ms, solve {ms["solve"]:.1f} ms; results {off:.0e} apart')
+    report.line('    delta rule, 16 captions of 40 tokens: ' + ', '.join(f'{k} {v:.1f} ms' for k, v in ms.items())
+                + ''.join(f', {k} out of memory' for k in too_big) + f'; results {off:.0e} apart')
     if not off < 1e-3:
         report.fail(f'the delta rule without the loop is {off:.1e} off')
     return {**ms, 'error': off}
@@ -829,10 +878,12 @@ def check_inputs(report, name, args, device):
         on_gpu()
         extra = max(memory.peak() - before - took, 0)
     ready = pinned(raw, device)
-    ms, _ = versus(report, f'{name}, inputs of a batch of 4', {
+    ms, too_big = versus(report, f'{name}, inputs of a batch of 4', {
         'on the CPU': on_cpu, 'on the CPU, again': on_cpu, 'on the GPU': on_gpu, 'copy': lambda: to_device(raw, device),
         'copy of pinned memory': lambda: to_device(ready, device)}, repeats, device, [('on the GPU', 'on the CPU'), ('copy of pinned memory', 'copy')])
     del ready
+    if too_big:
+        raise torch.OutOfMemoryError(', '.join(too_big))
     fresh = []
     for _ in range(repeats):
         give_back_pinned_memory(device)
@@ -926,10 +977,12 @@ def read_in_turns(report, what, ways, items, batch, rounds, default):
         ' (some more than once: the later reads may come from memory)' if at > len(items) else ''))
     for name, found in seconds.items():
         report.line(f'    {name:16} median {statistics.median(found) * 1e3:8.1f} ms, best {min(found) * 1e3:8.1f} ms')
-    control = seconds['one by one'] + seconds['one by one, again']
-    if is_slower(seconds[default], control):
-        report.slower.append(f'{what}: "{default}" (the default) {statistics.median(seconds[default]) * 1e3:.1f} ms, one by one '
-                             f'{statistics.median(control) * 1e3:.1f} ms')
+    way, control = seconds[default], seconds['one by one'] + seconds['one by one, again']
+    line = compared(what, f'{default} (the default)', way, 'one by one', control)
+    if is_slower(way, control, 0.01):
+        report.slower.append(line)
+    elif not_clear(way, control):
+        report.unclear.append(line + runs_vary(way, control))
     report.record({'data': what, 'ms': {name: [s * 1e3 for s in found] for name, found in seconds.items()}})
 
 
@@ -1023,12 +1076,15 @@ def pictures(report, args, folder):
 def data(report, args, device):
     report.section('7. Data: cached rows and pictures')
     folder = Path(args.data_dir)
-    folder.mkdir(parents=True)
-    guarded(report, 'cached rows, float', lambda: cached_rows(report, args, folder, 'float latents + bf16 text', None))
-    guarded(report, 'cached rows, int8_rot', lambda: cached_rows(report, args, folder, 'int8_rot latents + text', torch.int8))
-    guarded(report, 'pictures', lambda: pictures(report, args, folder))
-    size = sum(f.stat().st_size for f in folder.rglob('*') if f.is_file())
-    report.line(f'  {folder} holds {size / GIB:.2f} GiB and can be deleted.')
+    folder.mkdir()
+    try:
+        guarded(report, 'cached rows, float', lambda: cached_rows(report, args, folder, 'float latents + bf16 text', None))
+        guarded(report, 'cached rows, int8_rot', lambda: cached_rows(report, args, folder, 'int8_rot latents + text', torch.int8))
+        guarded(report, 'pictures', lambda: pictures(report, args, folder))
+    finally:
+        # Made above, so nothing but this check's own files is in it.
+        shutil.rmtree(folder, ignore_errors=True)
+        report.line(f'  {folder} could not be deleted: delete it by hand' if folder.exists() else f'  {folder} is deleted again')
 
 
 def summary(report):
@@ -1040,11 +1096,15 @@ def summary(report):
     report.line('SLOWER than its control: nothing' if not report.slower else f'SLOWER than its control: {len(report.slower)}')
     for entry in report.slower:
         report.line(f'  {entry}')
+    if report.unclear:
+        report.line(f'NOT CLEAR, slower in the median but the runs vary: {len(report.unclear)}')
+        for entry in report.unclear:
+            report.line(f'  {entry}')
     if report.advice:
         report.line('activation_checkpointing_fraction, per model (from 1.0 down; one sample at the size of part 3; largest bucket decides):')
         for entry in report.advice:
             report.line(f'  {entry}')
-        report.line(f'  "fits" leaves {SPARE / GIB:.0f} GiB free and counts neither text encoder nor VAE nor optimizer state.')
+        report.line(f'  "fits" means the whole card, leaves {SPARE / GIB:.0f} GiB free and counts neither text encoder nor VAE nor optimizer state.')
     if report.saved:
         (least, one), (most, other) = min(report.saved), max(report.saved)
         report.line(f"prepare_inputs_on = 'gpu' instead of 'cpu' saves {least:.1f} ms ({one}) to {most:.1f} ms ({other}) for a batch of 4")
@@ -1052,14 +1112,16 @@ def summary(report):
         report.line('dataloader_pin_memory = true, per batch of part 6. Worth it when the step waits less and the DataLoader still keeps ahead of it:')
         for entry in report.pinning:
             report.line(f'  {entry}')
-    report.results.update(slower=report.slower, advice=report.advice, pinning=report.pinning)
+    report.results.update(slower=report.slower, unclear=report.unclear, advice=report.advice, pinning=report.pinning)
     report.line(f'report: {report.txt_path}')
+
+
+def plain(words):
+    return ''.join(c for c in words.lower() if c.isalnum())
 
 
 def chosen(names, wanted):
     """The names that contain one of the wanted words, whatever the case and the signs between the letters."""
-    def plain(words):
-        return ''.join(c for c in words.lower() if c.isalnum())
     return [name for name in names if not wanted or any(plain(word) in plain(name) for word in wanted)]
 
 
@@ -1068,22 +1130,31 @@ def parse_args(argv=None):
     parser.add_argument('--out-dir', default='.')
     parser.add_argument('--only', nargs='+', choices=PARTS, help='these parts')
     parser.add_argument('--models', nargs='+', metavar='NAME', help='only models and text encoders with one of these words in their name')
-    parser.add_argument('--data-dir', help='a new folder on the volume to measure; the data part writes about 3 GB there and does not run without it')
+    parser.add_argument('--data-dir', help='a new folder on the volume to measure; the data part writes about 3 GB there, deletes them again, and does not run without it')
     parser.add_argument('--images', help='a folder with pictures of your own for the data part, instead of made-up ones')
     parser.add_argument('--quick', action='store_true', help='fewer repeats, no model at its full depth')
     parser.add_argument('--cpu', action='store_true', help='tries the script itself without a GPU: tiny networks, numbers without meaning')
     args = parser.parse_args(argv)
     if args.data_dir and os.path.exists(args.data_dir):
         parser.error(f'--data-dir {args.data_dir} exists: name a new folder')
+    if args.data_dir:
+        args.data_dir = os.path.abspath(args.data_dir)
+        above = os.path.dirname(args.data_dir)
+        if not os.path.isdir(above):
+            parser.error(f'--data-dir {args.data_dir}: there is no folder {above} to make it in')
+        free = shutil.disk_usage(above).free
+        if not args.cpu and free < DATA_NEEDS:
+            parser.error(f'--data-dir {args.data_dir}: {free / GIB:.1f} GiB are free there, {DATA_NEEDS / GIB:.0f} GiB are needed')
     if args.only and 'data' in args.only and not args.data_dir:
         parser.error('the data part needs --data-dir')
     if not args.cpu and not torch.cuda.is_available():
         parser.error('no CUDA GPU here. This check is for the machine you train on (--cpu only tries the script itself).')
     args.parts = [part for part in PARTS if part in (args.only or PARTS) and (part != 'data' or args.data_dir)]
+    unknown = [word for word in args.models or () if not chosen([*models.MODELS, *models.ENCODERS], [word])]
+    if unknown:
+        parser.error(f'--models: nothing has the name {", ".join(unknown)}. Models: {", ".join(models.MODELS)}')
     args.encoders = chosen(models.ENCODERS, args.models)
     args.models = chosen(models.MODELS, args.models)
-    if not args.models and not args.encoders:
-        parser.error(f'--models: nothing has that name. Models: {", ".join(models.MODELS)}')
     return args
 
 
@@ -1107,6 +1178,11 @@ def run(args):
     warnings.simplefilter('ignore')
     report = SpeedReport(args.out_dir)
     environment(report)
+    if device.type == 'cuda':
+        free, total = torch.cuda.mem_get_info(device)
+        report.line(f'  GPU memory free at the start: {free / GIB:.1f} of {total / GIB:.1f} GiB' + (
+            '. Something else uses this GPU: the times below are not those of a free one' if total - free > 2 * GIB else ''))
+        report.results['free GPU memory'] = free
     report.line('importing ComfyUI, diffusers, transformers and DeepSpeed (minutes on a slow network volume) ...')
     models.as_in_training(device)
     from utils import attention
@@ -1115,12 +1191,17 @@ def run(args):
     with contextlib.redirect_stdout(Tee(report)):
         attention.install()
     work = {'gradients': gradients, 'real': real_size, 'text': text, 'step': step_costs, 'inputs': inputs, 'data': data}
+    report.stopped = False
     with tempfile.TemporaryDirectory() as folder:
         one_rank(folder, device)
-        for part in args.parts:
-            begun = time.time()
-            guarded(report, part, partial(work[part], report, args, device))
-            report.line(f'  ({part}: {time.time() - begun:.0f} s)')
+        try:
+            for part in args.parts:
+                begun = time.time()
+                guarded(report, part, partial(work[part], report, args, device))
+                report.line(f'  ({part}: {time.time() - begun:.0f} s)')
+        except KeyboardInterrupt:
+            report.stopped = True
+            report.line(f'  stopped by Ctrl-C in part {part}')
     summary(report)
     report.line(f'{(time.time() - started) / 60:.1f} minutes')
     report.close()
@@ -1128,7 +1209,8 @@ def run(args):
 
 
 def main():
-    sys.exit(1 if run(parse_args()).failures else 0)
+    report = run(parse_args())
+    sys.exit(130 if report.stopped else 1 if report.failures else 0)
 
 
 if __name__ == '__main__':
