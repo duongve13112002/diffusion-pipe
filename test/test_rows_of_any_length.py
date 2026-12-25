@@ -1,9 +1,12 @@
 """RowsOfAnyLength (models/base.py): prompts of several lengths, with and without pictures, in one forward of MOSS-Image's,
 MiniMax H3's and P-H3-Image's text encoders give what each gives alone."""
 
+import base64
+import json
 import types
 
 import pytest
+import safetensors.torch
 import torch
 import torch.nn.functional as F
 
@@ -253,3 +256,60 @@ def test_the_captions_of_a_batch_give_what_each_gives_alone(name, monkeypatch):
     with pytest.raises(ZeroDivisionError):
         fn(captions, [False] * 4)
     assert inner.min_length == least
+
+
+def test_flux2_32b_captions_of_a_batch_give_what_each_gives_alone(tmp_path, monkeypatch):
+    from comfy.text_encoders import flux, llama
+    from models.flux2 import Flux2Pipeline
+    # FLUX.2's Mistral tokenizer is read from the checkpoint: one of single bytes here.
+    specials = (['<unk>', '<s>', '</s>', '[INST]', '[/INST]'] + [f'<r{n}>' for n in range(5, 11)] + ['<pad>']
+                + [f'<r{n}>' for n in range(12, 17)] + ['[SYSTEM_PROMPT]', '[/SYSTEM_PROMPT]'])
+    tekken = json.dumps({
+        'config': {'default_num_special_tokens': 1000, 'default_vocab_size': 1256, 'pattern': '.'},
+        'vocab': [{'rank': n, 'token_bytes': base64.b64encode(bytes([n])).decode()} for n in range(256)],
+        'special_tokens': [{'rank': n, 'token_str': token} for n, token in enumerate(specials)]}).encode()
+    init = llama.Mistral3Small24B.__init__
+    small = dict(hidden_size=64, intermediate_size=96, num_attention_heads=4, num_key_value_heads=2, vocab_size=1300)
+    monkeypatch.setattr(llama.Mistral3Small24B, '__init__',
+                        lambda self, config, *args, **kwargs: init(self, {**config, **small}, *args, **kwargs))
+
+    def load():
+        torch.manual_seed(3)
+        model = flux.flux2_te(pruned=True)(dtype=torch.float32)
+        with torch.no_grad():
+            for key, p in model.named_parameters():
+                if p.ndim > 1:
+                    p.copy_(torch.randn_like(p) * (1.0 if 'embed' in key else 1.5 / p.shape[-1] ** 0.5))
+                else:
+                    p.copy_(('norm' in key) + 0.1 * torch.randn_like(p))
+        data = {'tekken_model': torch.frombuffer(bytearray(tekken), dtype=torch.uint8)}
+        clip = Clip(flux.Flux2Tokenizer(tokenizer_data=data), model, 'mistral3_24b')
+        clip.cond_stage_model = model
+        clip.encode_from_tokens_scheduled = lambda tokens: [[(out := model.encode_token_weights(tokens))[0], *out[2:]]]
+        return clip
+
+    # The pipeline's own __init__, which changes how the encoder of the 32B pads, around a stand-in for what reads files.
+    checkpoint = tmp_path / 'transformer.safetensors'
+    safetensors.torch.save_file({'img_in.weight': torch.zeros(6144, 1)}, checkpoint)
+    wrapper = types.SimpleNamespace(_load_fn=load)
+
+    def loaded(self, config):
+        self.config = config
+        self.model_config, self.dtype, self.text_encoders = config['model'], torch.float32, [wrapper]
+        self._warned_long_captions = True
+    monkeypatch.setattr(models.base.ComfyPipeline, '__init__', loaded)
+    pipe = Flux2Pipeline({'model': {'diffusion_model': str(checkpoint), 'dtype': torch.float32}})
+    captions = ['a cat', 'a much longer caption about a red house by the lake ' * 3, '', 'x ' * 90]
+
+    def rows(clip, chosen):
+        pipe.text_encoders = [clip]
+        result = pipe.get_call_text_encoder_fn(clip)(chosen, [False] * len(chosen))
+        # As get_conds reads them: the first rows, as many as the mask counts.
+        return [z[:int(mask.sum())] for z, mask in zip(result['text_embeds_0'], result['attention_mask_0'])]
+    clip = wrapper._load_fn()
+    alone = [rows(clip, [caption])[0] for caption in captions]
+    for got, expected in zip(rows(clip, captions), alone, strict=True):
+        assert got.shape == expected.shape and (got - expected).norm() <= 1e-5 * expected.norm()
+    assert (alone[1][-4:] - alone[3][-4:]).norm() > 0.1 * alone[1][-4:].norm()
+    # As ComfyUI loads it, the padding cannot be told from the caption.
+    assert [len(got) for got in rows(load(), captions)] != [len(expected) for expected in alone]

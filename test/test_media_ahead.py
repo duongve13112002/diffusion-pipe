@@ -124,6 +124,14 @@ def test_iris_takes_uint8_pixels():
     assert torch.equal(encode(pixels.float() / 255)['latents'], pixels)
 
 
+def test_the_formats_of_pil_are_loaded_before_the_threads_start(monkeypatch):
+    # As in a process that has opened nothing yet.
+    monkeypatch.setattr(Image, '_initialized', 0)
+    with_threads(monkeypatch, 4)
+    found = media_ahead.decode_ahead(lambda item: Image._initialized, [1, 2])
+    assert [result for _, result in found] == [(2, None), (2, None)]
+
+
 def on_the_fly(model, config, batch=4):
     ds = dataset_util.Dataset(config, model)
     ds.cache_metadata()
@@ -174,6 +182,10 @@ def test_the_batches_do_not_depend_on_the_threads(tmp_path, monkeypatch, kind):
     model = Model(cache_latents=False, control='references' in kind, own_size='own' in kind)
     ds = on_the_fly(model, dataset_config(images, **directory))
     counting = Counting(monkeypatch)
+    # What the decoder hands on: floats here would be turned into bytes again, with the same result and more work.
+    decoded = set()
+    ship = dataset_util.pixels_to_uint8
+    monkeypatch.setattr(dataset_util, 'pixels_to_uint8', lambda tensor: decoded.add(tensor.dtype) or ship(tensor))
     results = {}
     for threads in (1, 8):
         with_threads(monkeypatch, threads)
@@ -181,6 +193,8 @@ def test_the_batches_do_not_depend_on_the_threads(tmp_path, monkeypatch, kind):
         results[threads] = [ds[n] for _ in range(2) for n in range(len(ds))], counting.calls
         assert (counting.most > 1) == (threads > 1)
     assert same(results[1], results[8]) and len(results[1][0]) == 8
+    # The test model resizes references of their own size as floats.
+    assert 'own' in kind or decoded == {torch.uint8}
     pixels = [value for batch in results[1][0][:4] for value in batch[PIXELS_KEY]]
     assert all(value.dtype == torch.uint8 for value in pixels)
     # Every image is drawn twice an epoch: alike, or with a crop of its own.

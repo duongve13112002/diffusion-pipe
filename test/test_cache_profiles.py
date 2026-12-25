@@ -20,7 +20,8 @@ import datasets
 from PIL import Image
 
 from utils import dataset as current
-from utils.cache_profiles import tensor_profile
+from utils.cache import Cache
+from utils.cache_profiles import ReadOnlyCache, tensor_profile
 from test.test_caption_filter_dropout import text_map, assert_embedding
 
 
@@ -544,8 +545,14 @@ def image_of(name, tar=None):
     return [tar, f'/images/{name}.png']
 
 
+class SomeRows(list):
+    def available_mask(self):
+        return np.arange(len(self)) % 3 == 1
+
+
 def every_lookup(text, specs):
     """The row of every caption of every image, as a dict of lists gives them; and KeyError past an image's last one."""
+    text.te_dataset = SomeRows(range(len(specs)))
     expected = {}
     for row, spec in enumerate(specs):
         expected.setdefault(tuple(spec), []).append(row)
@@ -554,8 +561,13 @@ def every_lookup(text, specs):
         for number in (len(rows), -1):
             with pytest.raises(KeyError):
                 text.get_text_embeddings(spec, number)
+            with pytest.raises(KeyError):
+                text.has_text_embeddings([specs[0], spec], [0, number])
     with pytest.raises(KeyError):
         text.get_text_embeddings((None, 'missing.png'), 0)
+    wanted = [(spec, number) for spec, rows in expected.items() for number in range(len(rows))]
+    found = text.has_text_embeddings([spec for spec, _ in wanted], [number for _, number in wanted])
+    assert found.tolist() == [expected[spec][number] % 3 == 1 for spec, number in wanted]
     return expected
 
 
@@ -712,6 +724,18 @@ def test_profile_startup_queries_do_not_scale_with_rows(tmp_path, monkeypatch, r
     assert [text.get_text_embeddings(tuple(target[i]['image_spec']), 1) for i in range(len(target))] == [
         2 * i + 1 for i in range(len(target))]
     profile.close()
+
+
+def test_a_cache_with_a_row_missing_from_its_table_is_refused(tmp_path):
+    cache = Cache(tmp_path, 'fp')
+    for n in range(4):
+        cache.add({'x': torch.tensor(n)})
+    cache.finalize_current_shard()
+    cache.con.execute('DELETE FROM items WHERE rowid = 2')
+    cache.con.commit()
+    cache.con.close()
+    with pytest.raises(ValueError, match='Non-contiguous'):
+        ReadOnlyCache(tmp_path).load_index()
 
 
 def test_digest_lookups_keep_the_legacy_duplicate_rules():
