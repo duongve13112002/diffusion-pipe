@@ -192,7 +192,7 @@ def test_random_per_epoch_keeps_the_captions_that_have_embeddings(tmp_path, reus
                                                        bucket.iteration_order['caption_numbers'])
               for n in numbers}
     embeddings = bucket.text_embedding_datasets[0]
-    assert cached and all(embeddings.has_text_embeddings(spec, n) for spec, n in cached)
+    assert cached and embeddings.has_text_embeddings(*zip(*cached)).all()
     # 4 of the 9 captions are cached, so some images keep fewer than their 3.
     assert 0 < len(cached) <= 4 and len(bucket.iteration_order) < 3 + 1
 

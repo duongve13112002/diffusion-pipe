@@ -2,7 +2,6 @@
 
 import contextlib
 import hashlib
-import io
 import json
 import logging
 import os
@@ -15,9 +14,8 @@ import zipfile
 import datasets
 from datasets.fingerprint import Hasher
 import numpy as np
-import torch
 
-from utils.embedding_dtype import decode_row
+from utils.cache_rows import open_shard, read_rows, row_places
 
 
 logger = logging.getLogger(__name__)
@@ -202,7 +200,7 @@ class ReadOnlyCache:
         self.__dict__.update(state)
 
     def _ensure_process(self):
-        # DataLoader workers must not share SQLite objects or seek offsets inherited by fork.
+        # DataLoader workers must not share SQLite objects inherited by fork.
         if self.pid != os.getpid():
             self.close()
             self.pid = os.getpid()
@@ -223,33 +221,19 @@ class ReadOnlyCache:
         if self._offset is not None:
             return
         self._ensure_reader()
-        shard = np.full(self.count, -1, dtype=np.int64)
-        shard_index = np.empty(self.count, dtype=np.int64)
-        cursor = self.con.execute('SELECT rowid, shard, shard_index FROM items')
-        while rows := cursor.fetchmany(1 << 20):
-            rows = np.asarray(rows, dtype=np.int64)
-            position = rows[:, 0] - 1
-            if position.min() < 0 or position.max() >= self.count:
-                raise ValueError(f'Non-contiguous item rows in {self.path}')
-            shard[position] = rows[:, 1]
-            shard_index[position] = rows[:, 2]
-        if (shard < 0).any():
+        if self.count and self.con.execute('SELECT MIN(rowid), MAX(rowid) FROM items').fetchone() != (1, self.count):
             raise ValueError(f'Non-contiguous item rows in {self.path}')
-        offset = np.empty(self.count, dtype=np.int64)
-        size = np.empty(self.count, dtype=np.int64)
-        for shard_id in np.unique(shard).tolist():
-            table = np.asarray(self.con.execute(
-                f'SELECT offset, size FROM shard_{int(shard_id)} ORDER BY rowid').fetchall(), dtype=np.int64)
-            selected = shard == shard_id
-            offset[selected] = table[shard_index[selected], 0]
-            size[selected] = table[shard_index[selected], 1]
-        self._shard, self._offset, self._size = shard.astype(np.int32), offset, size
+        self._shard, self._offset, self._size = row_places(self.con)
         self.close()  # Not needed any more; workers never reopen it.
 
     def __len__(self):
         return self.count
 
     def __getitem__(self, index):
+        return read_rows([(self, index)])[0]
+
+    def locate(self, index):
+        """Where the bytes of row `index` are: (open file, offset, size)."""
         if not 0 <= index < self.count:
             raise IndexError(index)
         if self._offset is not None:
@@ -261,11 +245,7 @@ class ReadOnlyCache:
                 'SELECT shard, shard_index FROM items WHERE rowid=?', (int(index) + 1,)).fetchone()
             offset, size = self.con.execute(
                 f'SELECT offset, size FROM shard_{int(shard)} WHERE rowid=?', (int(shard_index) + 1,)).fetchone()
-        if shard not in self.open_files:
-            self.open_files[shard] = open(self.path / f'shard_{shard}.bin', 'rb')
-        handle = self.open_files[shard]
-        handle.seek(offset)
-        return decode_row(torch.load(io.BytesIO(handle.read(size)), map_location='cpu'))
+        return open_shard(self.open_files, self.path, shard), offset, size
 
     def close(self):
         for handle in self.open_files.values():
@@ -299,12 +279,15 @@ class PrefixCache:
         return np.arange(self.total) < self.count
 
     def __getitem__(self, index):
+        return read_rows([(self, index)])[0]
+
+    def locate(self, index):
         index = int(index)
         if index < 0:
             index += self.total
         if not self.is_available(index):
             raise IndexError(f'row {index} is not cached')
-        return self.reader[index]
+        return self.reader.locate(index)
 
     def close(self):
         if self.reader is not None:
@@ -376,6 +359,9 @@ class IndexedCache:
         return np.ones(len(self._source), dtype=bool) if self.available is None else self.available
 
     def __getitem__(self, index):
+        return read_rows([(self, index)])[0]
+
+    def locate(self, index):
         index = int(index)
         if index < 0:
             index += len(self._source)
@@ -383,7 +369,7 @@ class IndexedCache:
             raise IndexError(index)
         if not self.is_available(index):
             raise IndexError(f'row {index} is not cached')
-        return self.sources[int(self._source[index])][int(self._index[index])]
+        return self.sources[int(self._source[index])].locate(int(self._index[index]))
 
     def close(self):
         for source in self.sources:
@@ -500,11 +486,26 @@ class IndexedTextEmbeddingDataset:
                 run += 1
         raise KeyError((image_spec, caption_number))
 
+    def place(self, image_spec, caption_number):
+        """(cache, row) of the embeddings of the image's caption `caption_number`."""
+        return self.te_dataset, self._row(image_spec, caption_number)
+
     def get_text_embeddings(self, image_spec, caption_number):
         return self.te_dataset[self._row(image_spec, caption_number)]
 
-    def has_text_embeddings(self, image_spec, caption_number):
-        return self.te_dataset.is_available(self._row(image_spec, caption_number))
+    def has_text_embeddings(self, image_specs, caption_numbers):
+        """Which of many captions, given as two lists, have their embeddings in the cache: a boolean array."""
+        rows = np.empty(len(image_specs), dtype=np.int64)
+        found = np.zeros(len(rows), dtype=bool)
+        if self._rows_by_image is None and len(self._hashes):
+            hashes = np.fromiter((_image_hash(_image_text(spec)) for spec in image_specs), dtype=np.uint64, count=len(rows))
+            numbers = np.asarray(caption_numbers, dtype=np.int64)
+            runs = np.minimum(np.searchsorted(self._hashes, hashes), len(self._hashes) - 1)
+            found = (self._hashes[runs] == hashes) & (numbers >= 0) & (numbers < self._counts[runs])
+            rows = self._starts[runs] + numbers
+        for n in np.flatnonzero(~found).tolist():
+            rows[n] = self._row(image_specs[n], caption_numbers[n])
+        return self.te_dataset.available_mask()[rows]
 
     def get_caption(self, image_spec, caption_number):
         """The text these embeddings were encoded from."""

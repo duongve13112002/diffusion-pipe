@@ -1,15 +1,14 @@
 import json
 import sqlite3
+from array import array
 from pathlib import Path
 import os
 import io
 import time
-from collections import defaultdict
 
 import torch
 
-from utils.cache_rows import read_at
-from utils.embedding_dtype import decode_row
+from utils.cache_rows import open_shard, read_rows, row_places
 
 
 class Cache:
@@ -51,20 +50,18 @@ class Cache:
 
 
     def __len__(self):
-        return len(self.items)
+        return len(self.item_shards)
 
 
     def __getitem__(self, idx):
+        return read_rows([(self, idx)])[0]
+
+
+    def locate(self, idx):
+        """Where the bytes of row idx are: (open file, offset, size)."""
         assert isinstance(idx, int)
-        shard_id, shard_index = self.items[idx]
-        offset, size = self.shard_metadata[shard_id][shard_index]
-        if shard_id not in self.open_files:
-            self.open_files[shard_id] = open(self.path / f'shard_{shard_id}.bin', 'rb', buffering=0)
-        # The DataLoader's forked workers share this file's position when the training process read a row before the
-        # fork (the empty caption's), so the read names its own.
-        byte_string = read_at(self.open_files[shard_id], offset, size)
-        item = torch.load(io.BytesIO(byte_string), map_location='cpu')
-        return decode_row(item)
+        shard_id = self.item_shards[idx]
+        return open_shard(self.open_files, self.path, shard_id), self.item_offsets[idx], self.item_sizes[idx]
 
 
     def init(self):
@@ -114,21 +111,14 @@ class Cache:
 
         # items table, current length, next shard index
         self.con.execute('CREATE TABLE IF NOT EXISTS items(shard, shard_index)')
-        self.items = self.con.execute('SELECT shard, shard_index FROM items').fetchall() or []
-        max_existing_shard = -1
-        for shard, _ in self.items:
-            max_existing_shard = max(max_existing_shard, shard)
-        self.shard = max_existing_shard + 1  # current shard to write to
+        # Where every row is. Arrays, not lists of tuples: forked DataLoader workers share them instead of copying them as
+        # they read them (232 MB for a million rows). array and not numpy: add() appends to them.
+        self.item_shards, self.item_offsets, self.item_sizes = array('i'), array('q'), array('q')
+        for index, values in zip((self.item_shards, self.item_offsets, self.item_sizes), row_places(self.con)):
+            index.frombytes(values.tobytes())
+        self.shard = max(self.item_shards, default=-1) + 1  # current shard to write to
         self.shard_file = None
         print(f'[CACHE] Existing cache length: {len(self)}')
-
-        # shard metadata
-        self.shard_metadata = defaultdict(list)
-        for table_name, in self.con.execute('SELECT name FROM sqlite_master').fetchall():
-            if table_name.startswith('shard_'):
-                shard_id = int(table_name.split('_')[-1])
-                for entry in self.con.execute(f'SELECT offset, size FROM {table_name}').fetchall():
-                    self.shard_metadata[shard_id].append(entry)
         self.open_files = {}
 
         # commit
@@ -252,17 +242,13 @@ class Cache:
         bytes_view = buffer.getbuffer()
         self.shard_file.write(bytes_view)
 
-        # update items metadata
-        item = (self.shard, self.shard_index)
-        self.items.append(item)
-        self.con.execute('INSERT INTO items VALUES(?, ?)', item)
-        self.shard_index += 1
-
-        # update shard metadata
         size = len(bytes_view)
-        entry = (self.offset, size)
-        self.shard_metadata[self.shard].append(entry)
-        self.con.execute(f'INSERT INTO {self.shard_table} VALUES (?, ?)', entry)
+        self.item_shards.append(self.shard)
+        self.item_offsets.append(self.offset)
+        self.item_sizes.append(size)
+        self.con.execute('INSERT INTO items VALUES(?, ?)', (self.shard, self.shard_index))
+        self.con.execute(f'INSERT INTO {self.shard_table} VALUES (?, ?)', (self.offset, size))
+        self.shard_index += 1
         self.offset += size
 
         # create new shard when existing one is large enough

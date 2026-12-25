@@ -79,7 +79,7 @@ def size_within_area(width, height, pixels):
     return tuple(max(CANVAS_MULTIPLE, round(side * scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE) for side in (width, height))
 
 
-def load_within_area(path, pixels):
+def load_within_area(path, pixels, as_uint8=False):
     """The image ([1, H, W, 3] in 0..1) scaled as ComfyUI's _resize_to scales it for a pixel area (down only, the aspect
     ratio kept up to the sides being a multiple of 32, the whole image stretched with lanczos, untouched when already
     there). Decoded as the dataset decodes the same file (convert_to_rgb: no EXIF rotation, transparency onto white), so
@@ -87,6 +87,10 @@ def load_within_area(path, pixels):
     ComfyUI's LoadImage gives."""
     with Image.open(open_media(path)) as img:
         img = convert_to_rgb(img)
+        if as_uint8:
+            # common_upscale's lanczos is this resize of the 8-bit picture.
+            size = size_within_area(img.width, img.height, pixels)
+            return torch.from_numpy(np.array(img if img.size == size else img.resize(size, Image.Resampling.LANCZOS)))[None]
         image = torch.from_numpy(np.array(img).astype(np.float32) / 255.0)[None]
     size = size_within_area(image.shape[2], image.shape[1], pixels)
     if (image.shape[2], image.shape[1]) == size:
@@ -101,13 +105,13 @@ def load_vision_image(path):
 
 
 class ImagePreprocess(PreprocessMediaFile):
-    def preprocess_control(self, path, size_bucket, index=0):
+    def preprocess_control(self, path, size_bucket, index=0, centering=(0.5, 0.5), as_uint8=False):
         """Reference `index` (0: control_path) of a sample whose target has the size bucket (width, height, frames). The
         first is cropped to the bucket, as the target is, so the edit stays aligned with it. The others are scaled within the
         target's pixel area with their own aspect ratio, as ComfyUI sizes the images after the first. [3, H, W] in 0..1."""
         if index == 0:
-            return self((None, path), None, size_bucket)[0][0]
-        return load_within_area(path, size_bucket[0] * size_bucket[1])[0].movedim(-1, 0)
+            return self((None, path), None, size_bucket, centering, as_uint8)[0][0]
+        return load_within_area(path, size_bucket[0] * size_bucket[1], as_uint8)[0].movedim(-1, 0)
 
 
 def edit_prompt(caption):

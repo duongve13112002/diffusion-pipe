@@ -568,11 +568,11 @@ def test_the_augmentation_keys_are_ignored_where_they_cannot_apply(tmp_path, cap
     assert layout.directory_datasets[0].pixel_augment == {'random_flip': True}
 
     class NoCentering(PreprocessMediaFile):
-        pass
+        def __call__(self, spec, mask_filepath, size_bucket=None):
+            return super().__call__(spec, mask_filepath, size_bucket)
 
     model = Model(cache_latents=False)
     fn = NoCentering({})
-    del fn.centering
     model.get_preprocess_media_file_fn = lambda: fn
     ds = dataset_util.Dataset(dataset_config(images, random_crop=True, random_flip=True), model)
     assert ds.directory_datasets[0].pixel_augment == {'random_flip': True}

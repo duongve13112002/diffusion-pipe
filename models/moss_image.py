@@ -816,17 +816,18 @@ def scale_to_area(image, pixels, max_tokens=None):
 class ImagePreprocess(PreprocessMediaFile):
     max_reference_tokens = MAX_REFERENCE_TOKENS
 
-    def preprocess_control(self, path, size_bucket, index=0, count=1):
+    def preprocess_control(self, path, size_bucket, index=0, count=1, as_uint8=False):
         """[3, H, W] in 0..1: a reference at the pixel area of the target's size bucket (width, height, frames), or smaller
         when the `count` references of its sample would be over max_reference_tokens. The first one too: no reference is
         tied to the target's shape, as in ai-toolkit (match_target_res) and ComfyUI."""
         limit = token_limit(size_bucket, count, self.max_reference_tokens)
-        return to_pixels(scale_to_area(load_rgb(path), size_bucket[0] * size_bucket[1], limit)).movedim(-1, 0)
+        image = scale_to_area(load_rgb(path), size_bucket[0] * size_bucket[1], limit)
+        return (torch.from_numpy(np.array(image)) if as_uint8 else to_pixels(image)).movedim(-1, 0)
 
-    def preprocess_controls(self, paths, size_bucket):
+    def preprocess_controls(self, paths, size_bucket, as_uint8=False):
         """All references of a sample (None: absent), which share the tokens."""
         count = sum(path is not None for path in paths)
-        return [None if path is None else self.preprocess_control(path, size_bucket, n, count) for n, path in enumerate(paths)]
+        return [None if path is None else self.preprocess_control(path, size_bucket, n, count, as_uint8) for n, path in enumerate(paths)]
 
 
 def control_key(n):

@@ -6,6 +6,7 @@ from collections import Counter, OrderedDict, defaultdict, deque
 import math
 import os
 import hashlib
+import itertools
 import pickle
 from queue import Empty
 from datetime import timedelta
@@ -17,6 +18,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from inspect import signature
 import sys
@@ -43,6 +45,9 @@ from utils import stop_signal
 from utils.broken_media import MAX_BROKEN_IN_A_ROW, BrokenMedia, read_or_find_broken
 from utils.common import all_ok, fsync_dir, is_file, is_main_process, VIDEO_EXTENSIONS, round_to_nearest_multiple, warn_ignored
 from utils.cache import Cache
+from utils import cache_rows, media_ahead
+from utils.cache_rows import read_rows
+from utils.media_ahead import accepted, decode_ahead
 from utils.embedding_dtype import check_text_embedding_dtype, encode_results
 from utils.cache_profiles import (align_legacy_metadata, IndexedTextEmbeddingDataset, RowsByImage, open_prefix_cache,
                                   tensor_profile)
@@ -91,6 +96,22 @@ ROUND_DECIMAL_DIGITS = 3
 METADATA_READ_THREADS = 16
 
 UNCOND_FRACTION = 0.0
+
+
+def set_thread_counts(config, local_world_size):
+    """The top-level keys metadata_read_threads, cache_read_threads and media_decode_threads of a run with
+    local_world_size processes on this machine."""
+    def threads(key, default):
+        value = config.get(key, default)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError(f'{key} must be a whole number of at least 1, got {value!r}')
+        return value
+
+    global METADATA_READ_THREADS
+    METADATA_READ_THREADS = threads('metadata_read_threads', METADATA_READ_THREADS)
+    cache_rows.CACHE_READ_THREADS = threads('cache_read_threads', cache_rows.CACHE_READ_THREADS)
+    media_ahead.MEDIA_DECODE_THREADS = threads('media_decode_threads', media_ahead.default_decode_threads(
+        config.get('dataloader_workers', 1), local_world_size))
 
 
 _read_pool = None
@@ -159,12 +180,15 @@ def _files_by_stem(directory):
 ABSENT_CONTROL = ''  # in control_extra_file: this sample has no file for that control_path_N (allow_missing_controls)
 
 
-def sized_controls(media_loader, files, size_bucket):
+def sized_controls(media_loader, files, size_bucket, **options):
     """The control images of a sample as a model that sizes them itself takes them, None for an absent one. A model whose
-    sizes depend on how many there are has preprocess_controls."""
+    sizes depend on how many there are has preprocess_controls. `options` are PreprocessMediaFile's, for a model that
+    takes them here as well."""
     if (together := getattr(media_loader, 'preprocess_controls', None)) is not None:
-        return together([None if file == ABSENT_CONTROL else file for file in files], size_bucket)
-    return [None if file == ABSENT_CONTROL else media_loader.preprocess_control(file, size_bucket, n)
+        return together([None if file == ABSENT_CONTROL else file for file in files], size_bucket,
+                        **accepted(together, **options))
+    options = accepted(media_loader.preprocess_control, **options)
+    return [None if file == ABSENT_CONTROL else media_loader.preprocess_control(file, size_bucket, n, **options)
             for n, file in enumerate(files)]
 
 
@@ -930,28 +954,6 @@ def _map_and_cache(dataset, map_fn, cache_dir, cache_file_prefix='', new_fingerp
     return cache
 
 
-class TextEmbeddingDataset:
-    def __init__(self, te_dataset, flattened_captions):
-        self.te_dataset = te_dataset
-        self.flattened_captions = flattened_captions
-        self.image_spec_to_te_idx = defaultdict(list)
-        # TODO: maybe make this use Dataset object like the latents. But, you won't be caching text embeddings
-        # when training on very large datasets, so perhaps it doesn't really matter.
-        # One Arrow column, not the rows one at a time (see _column_values).
-        for i, image_spec in enumerate(_column_values(flattened_captions, 'image_spec')):
-            self.image_spec_to_te_idx[tuple(image_spec)].append(i)
-
-    def get_text_embeddings(self, image_spec, caption_number):
-        return self.te_dataset[self.image_spec_to_te_idx[image_spec][caption_number]]
-
-    def has_text_embeddings(self, image_spec, caption_number):
-        return self.te_dataset.is_available(self.image_spec_to_te_idx[image_spec][caption_number])
-
-    def get_caption(self, image_spec, caption_number):
-        """The text these embeddings were encoded from."""
-        return self.flattened_captions[self.image_spec_to_te_idx[image_spec][caption_number]]['caption']
-
-
 def _save_dataset_atomically(dataset, path, replace=False):
     """save_to_disk under a temporary name, then renamed into place, so a run killed part-way
     (or a network volume that drops a write) never leaves a directory that looks complete.
@@ -1119,7 +1121,7 @@ def _cache_text_embeddings(metadata_dataset, map_fn, i, cache_dir, regenerate_ca
             new_fingerprint_args=[i, text_encoder_key] if text_encoder_key else [i],
             keep_on_fingerprint_change=keep_on_fingerprint_change, identity=identity,
             require_identity=require_identity, content_column='caption')
-        return TextEmbeddingDataset(te_dataset, flattened_captions)
+        return IndexedTextEmbeddingDataset(te_dataset, flattened_captions)
     te_dataset = _map_and_cache(
         flattened_captions,
         map_fn,
@@ -1141,7 +1143,7 @@ def _cache_text_embeddings(metadata_dataset, map_fn, i, cache_dir, regenerate_ca
         content_column='caption',
     )
     assert len(te_dataset) == len(flattened_captions)
-    return TextEmbeddingDataset(te_dataset, flattened_captions)
+    return IndexedTextEmbeddingDataset(te_dataset, flattened_captions)
 
 
 CAPTION_SAMPLING_MODES = ('all', 'random_per_epoch')
@@ -1279,10 +1281,16 @@ class OnTheFlyMediaDataset:
         self.random_flip = random_flip
         self.epoch = 1
         self.pixels_needed = True
+        # {(row, draw): [what in_threads gave for its sample, ...]} of the batch being made (read_media_ahead).
+        self.ready = {}
 
     def set_pixels_needed(self, needed):
         """False on the pipeline stage that receives its latents and masks from the first."""
         self.pixels_needed = needed
+
+    @property
+    def reads_media(self):
+        return self.pixels_needed or self.encode_fn is not None
 
     @property
     def augments(self):
@@ -1322,8 +1330,13 @@ class OnTheFlyMediaDataset:
         """Metadata row idx. `draw` is which draw of the epoch it is (an image drawn twice, as with
         num_repeats or several captions, is cropped and flipped differently each time). BrokenMedia when one of its
         files cannot be decoded."""
+        if self.ready.get((idx, draw)):
+            sample, error = self.ready[idx, draw].pop()
+            if error is not None:
+                raise error
+            return sample
         row = self.metadata_dataset[int(idx)]
-        if not self.pixels_needed and self.encode_fn is None:
+        if not self.reads_media:
             # Nothing of this sample is read here but its caption: the latents and the mask come from another stage.
             return {PIXELS_KEY: torch.zeros(1, dtype=torch.uint8), 'mask': None,
                     'image_spec': row['image_spec'], 'caption': row['caption']}
@@ -1332,21 +1345,18 @@ class OnTheFlyMediaDataset:
 
     def _sample(self, idx, draw, row):
         rng = self._rng(row['image_spec'], draw) if self.augments and not self._has_json_caption(idx, row) else None
-        crop = rng is not None and self.random_crop and hasattr(self.media_loader, 'centering')
-        if crop:
-            self.media_loader.centering = (rng.random(), rng.random())
-        try:
-            items = self.media_loader(row['image_spec'], row['mask_file'], row['size_bucket'])
-            if len(items) != 1:
-                raise RuntimeError(f'Expected exactly one item from {row["image_spec"]}, got {len(items)}')
-            tensor, audio, mask = items[0]
-            if self.encode_fn is not None:
-                latents = self.encode_fn(tensor.unsqueeze(0))['latents'][0]
-                return {'latents': latents, 'mask': mask, 'image_spec': row['image_spec'], 'caption': row['caption']}
-            control = self._control(row) if self.edit else None
-        finally:
-            if crop:
-                self.media_loader.centering = (0.5, 0.5)
+        options = {'as_uint8': True}
+        if rng is not None and self.random_crop:
+            options['centering'] = (rng.random(), rng.random())
+        items = self.media_loader(row['image_spec'], row['mask_file'], row['size_bucket'],
+                                  **accepted(self.media_loader, **options))
+        if len(items) != 1:
+            raise RuntimeError(f'Expected exactly one item from {row["image_spec"]}, got {len(items)}')
+        tensor, audio, mask = items[0]
+        if self.encode_fn is not None:
+            latents = self.encode_fn(tensor.unsqueeze(0))['latents'][0]
+            return {'latents': latents, 'mask': mask, 'image_spec': row['image_spec'], 'caption': row['caption']}
+        control = self._control(row, options) if self.edit else None
         flip = rng is not None and self.random_flip and rng.random() < 0.5
         out = {PIXELS_KEY: self._ship(tensor, flip), 'mask': mask if mask is None or not flip else mask.flip(-1),
                'image_spec': row['image_spec'], 'caption': row['caption']}
@@ -1361,14 +1371,14 @@ class OnTheFlyMediaDataset:
         tensor = pixels_to_uint8(tensor)
         return tensor.flip(-1) if flip else tensor
 
-    def _control(self, row):
+    def _control(self, row, options):
         """The control image of the row as the caching run gives it to the VAE: a list of the reference
         images when the model sizes them itself, else one tensor sized as the image."""
         size_bucket = row['size_bucket']
         files = [row['control_file']] + list(row.get('control_extra_file') or [])
         if self.preprocess_control is not None:
-            return sized_controls(self.media_loader, files, size_bucket)
-        items = self.media_loader((None, files[0]), None, size_bucket)
+            return sized_controls(self.media_loader, files, size_bucket, **options)
+        items = self.media_loader((None, files[0]), None, size_bucket, **accepted(self.media_loader, **options))
         assert len(items) == 1
         return items[0][0]
 
@@ -1465,6 +1475,43 @@ def agree_on_tag_repeats(digests):
 
 # The smallest unit of a dataset. Represents a single size bucket from a single folder of images
 # and captions on disk. Not batched; returns individual items.
+_empty_caption_rows = weakref.WeakKeyDictionary()
+
+
+def _clone_tensors(value):
+    if torch.is_tensor(value):
+        return value.clone()
+    if isinstance(value, dict):
+        return {key: _clone_tensors(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value)(_clone_tensors(item) for item in value)
+    return value
+
+
+def empty_caption_row(cache):
+    """The one row of a cache of the empty caption's embeddings, which every dropped caption takes: read once per process."""
+    if cache not in _empty_caption_rows:
+        _empty_caption_rows[cache] = cache[0]
+    return _clone_tensors(_empty_caption_rows[cache])
+
+
+def finish_samples(samples):
+    """The samples started with SizeBucketDataset.start_sample, their cached rows read together. Starting them draws from
+    `random`, so they are started in order, one after the other; reading and finishing them does not."""
+    reads = [next(sample) for sample in samples]
+    rows = iter(read_rows([read for own in reads for read in own]))
+    return [sample.send(list(itertools.islice(rows, len(own)))) for sample, own in zip(samples, reads)]
+
+
+def read_media_ahead(samples):
+    """Decode in threads what the samples [(SizeBucketDataset, idx), ...] of a batch read first. _read_media then takes it
+    from OnTheFlyMediaDataset.ready, in the order of the batch, so a broken file is replaced and counted as it is without
+    threads."""
+    wanted = [place for bucket, idx in samples if (place := bucket.first_media(idx)) is not None]
+    for (media, *place), result in decode_ahead(lambda place: place[0].sample(*place[1:]), wanted):
+        media.ready.setdefault(tuple(place), []).append(result)
+
+
 class SizeBucketDataset:
     def __init__(self, metadata_dataset, directory_config, size_bucket, cache_base, directory_dataset):
         # Shuffle deterministically based on size bucket, so that two resolutions of the same aspect ratio get different
@@ -1727,13 +1774,17 @@ class SizeBucketDataset:
         mask = []
         row = 0
         for batch in order.select_columns(['image_spec', numbers_column]).iter(batch_size=100_000):
-            for spec, numbers in zip(batch['image_spec'], batch[numbers_column]):
-                spec = tuple(spec)
-                for number in (numbers if random_per_epoch else [numbers]):
-                    mask.append(bool(keep[row]) and all(
-                        ds.has_text_embeddings(spec, number) for ds in self.text_embedding_datasets))
-                row += 1
-        return np.asarray(mask, dtype=bool)
+            specs, numbers = batch['image_spec'], batch[numbers_column]
+            have = keep[row:row + len(specs)]
+            row += len(specs)
+            if random_per_epoch:
+                have = np.repeat(have, [len(own) for own in numbers])
+                specs = [spec for spec, own in zip(specs, numbers) for _ in own]
+                numbers = [number for own in numbers for number in own]
+            for ds in self.text_embedding_datasets:
+                have = have & ds.has_text_embeddings(specs, numbers)
+            mask.append(have)
+        return np.concatenate(mask)
 
     @property
     def _caption_level_mask(self):
@@ -1813,6 +1864,17 @@ class SizeBucketDataset:
         if isinstance(latent_dataset, OnTheFlyMediaDataset):
             latent_dataset.set_epoch(epoch)
 
+    def first_media(self, idx):
+        """(OnTheFlyMediaDataset, row, draw) of the picture sample idx reads first, or None when there is nothing to decode
+        beside the others of its batch: a cached sample, a stage that needs no pixels, or a video, of which one at a time is
+        in memory as floats."""
+        media = self.latent_dataset
+        if not isinstance(media, OnTheFlyMediaDataset) or not media.reads_media or self.size_bucket[-1] != 1 \
+                or not accepted(media.media_loader, centering=None):
+            return None
+        row = self.iteration_order[idx % len(self.iteration_order)]['latents_idx']
+        return None if row in self.__dict__.get('_broken_rows', ()) else (media, row, idx)
+
     def _read_media(self, idx, draw):
         """The iteration-order entry at idx and its media, decoded now. An entry with a file that cannot be decoded gives
         its place to the next one. The last stage of a pipeline may not know (it decodes nothing), and need not: the
@@ -1845,14 +1907,19 @@ class SizeBucketDataset:
         return 'control_file' in self.metadata_dataset.column_names
 
     def __getitem__(self, idx):
+        return finish_samples([self.start_sample(idx)])[0]
+
+    def start_sample(self, idx):
+        """Sample idx in two steps, so that the cached rows of a whole batch are read together: a generator that makes the
+        sample's random draws, yields the rows it needs as [(cache, index), ...], is sent these rows, and yields the sample."""
         draw = idx
         idx = idx % len(self.iteration_order)
 
+        ret = None
         if isinstance(self.latent_dataset, OnTheFlyMediaDataset):
             entry, ret = self._read_media(idx, draw)
         else:
             entry = self.iteration_order[idx]
-            ret = self.latent_dataset[entry['latents_idx']]
 
         if self.caption_sampling == 'random_per_epoch':
             # Every caption of this image is cached; pick which one this pass uses. The same
@@ -1945,12 +2012,15 @@ class SizeBucketDataset:
         # A model whose dropped caption keeps its reference images (MOSS-Image): the row holds its own empty caption's
         # embeddings, empty_<key> next to <key>.
         keeps_references = getattr(self.directory_dataset, 'keeps_references_on_caption_dropout', False)
+        reads = [] if ret is not None else [(self.latent_dataset, entry['latents_idx'])]
+        if keeps_references or not use_uncond:
+            reads += [ds.place(tuple(entry['image_spec']), caption_number) for ds in self.text_embedding_datasets]
+        rows = iter((yield reads))
+        if ret is None:
+            ret = next(rows)
         null = {}
-        for ds, uncond_ds in zip(self.text_embedding_datasets, self.uncond_text_embeddings):
-            if use_uncond and not keeps_references:
-                emb_dict = uncond_ds[0]
-            else:
-                emb_dict = ds.get_text_embeddings(tuple(entry['image_spec']), caption_number)
+        for _, uncond_ds in zip(self.text_embedding_datasets, self.uncond_text_embeddings):
+            emb_dict = empty_caption_row(uncond_ds) if use_uncond and not keeps_references else next(rows)
             if keeps_references:
                 empty = {key.removeprefix('empty_'): value for key, value in emb_dict.items() if key.startswith('empty_')}
                 if (use_uncond or self.for_rl) and not empty:
@@ -1960,7 +2030,7 @@ class SizeBucketDataset:
                             for key, value in emb_dict.items() if not key.startswith('empty_')}
                 null.update(empty)
             elif self.for_rl:
-                null.update(uncond_ds[0])
+                null.update(empty_caption_row(uncond_ds))
             ret.update(emb_dict)
         ret['caption'] = caption
         if self.for_rl:
@@ -1980,7 +2050,7 @@ class SizeBucketDataset:
                 row = self.metadata_dataset[int(entry['latents_idx'])]
                 assert tuple(row['image_spec']) == tuple(entry['image_spec']), (row['image_spec'], entry['image_spec'])
                 ret[IS_VIDEO_KEY], ret[CONTROL_FILE_KEY] = row['is_video'], text_encoder_control_files(row)
-        return ret
+        yield ret
 
     def __len__(self):
         return int(len(self.iteration_order) * self.num_repeats)
@@ -2057,7 +2127,14 @@ class ConcatenatedBatchedDataset:
         block_start = idx * self.global_batch_size
         start_idx = block_start + self.data_parallel_rank * self.batch_size
         end_idx = start_idx + self.batch_size
-        examples = [self.datasets[i.item()][j.item()] for i, j in self.iteration_order[start_idx : end_idx]]
+        samples = [(self.datasets[i], j) for i, j in self.iteration_order[start_idx:end_idx].tolist()]
+        read_media_ahead(samples)
+        try:
+            examples = finish_samples([bucket.start_sample(j) for bucket, j in samples])
+        finally:
+            for bucket, _ in samples:
+                if isinstance(bucket.latent_dataset, OnTheFlyMediaDataset):
+                    bucket.latent_dataset.ready.clear()
         scale = self._batch_weight_scale(block_start)
         if scale is not None:
             for k, example in enumerate(examples):
@@ -3786,7 +3863,7 @@ class DirectoryDataset:
             warn_ignored(f'{where}: random_flip ignored: this directory has control images, which the text '
                          'encoder reads unflipped.')
             del wanted['random_flip']
-        if 'random_crop' in wanted and not hasattr(on_the_fly_media[0], 'centering'):
+        if 'random_crop' in wanted and not accepted(on_the_fly_media[0], centering=None):
             warn_ignored(f'{where}: random_crop ignored: this model\'s image preprocessing always crops the middle.')
             del wanted['random_crop']
         return wanted
@@ -4189,6 +4266,9 @@ class Dataset:
         elif encodes_vae_in_loader(model):
             # [model] cache_latents = false: the workers decode and resize, utils/vae_on_the_fly.py encodes.
             on_the_fly_media = (self.model.get_preprocess_media_file_fn(), None)
+
+        # Whether pictures or videos are decoded while training.
+        self.decodes_media = on_the_fly_media is not None or any('conversations' in d for d in dataset_config['directory'])
 
         # cache_text_embeddings = false on a model that cannot encode its captions itself.
         encode_text_in_loader = encodes_text_in_loader(model)
@@ -5184,12 +5264,16 @@ def _text_embedding_flags(metadata, te_dataset):
     te_dataset, and whether at least one has."""
     full, some = [], []
     for batch in metadata.select_columns(['image_spec', 'caption']).iter(batch_size=100_000):
-        for image_spec, captions in zip(batch['image_spec'], batch['caption']):
-            image_spec = tuple(image_spec)
-            have = [te_dataset.has_text_embeddings(image_spec, number) for number in range(len(captions))]
-            full.append(all(have))
-            some.append(any(have))
-    return np.asarray(full, dtype=bool), np.asarray(some, dtype=bool)
+        counts = np.array([len(captions) for captions in batch['caption']])
+        have = te_dataset.has_text_embeddings(
+            [spec for spec, count in zip(batch['image_spec'], counts) for _ in range(count)],
+            [number for count in counts for number in range(count)])
+        # How many of the captions before each file, and before the next one, have theirs.
+        before = np.concatenate([[0], np.cumsum(have)])[np.concatenate([[0], np.cumsum(counts)])]
+        found = np.diff(before)
+        full.append(found == counts)
+        some.append(found > 0)
+    return np.concatenate(full or [np.zeros(0, dtype=bool)]), np.concatenate(some or [np.zeros(0, dtype=bool)])
 
 
 def _one_line(error):

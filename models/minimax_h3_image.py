@@ -90,13 +90,17 @@ def control_key(n):
 CONTROL_KEYS = tuple(control_key(n) for n in range(MAX_REFERENCES))
 
 
-def load_scaled_image(path, low, high):
+def load_scaled_image(path, low, high, as_uint8=False):
     """The image ([1, H, W, 3] in 0..1) scaled as ComfyUI's _resize_to scales it: the short edge into [low, high], the
     sides a multiple of 32, the whole image stretched with lanczos (nothing is cropped), untouched when already there.
     Decoded as the dataset decodes the same file (convert_to_rgb: no EXIF rotation, transparency onto white), so the
     encoder's picture and the reference latent see one image."""
     with Image.open(open_media(path)) as img:
         img = convert_to_rgb(img)
+        if as_uint8:
+            # common_upscale's lanczos is this resize of the 8-bit picture.
+            size = size_short_edge(img.width, img.height, low, high)
+            return torch.from_numpy(np.array(img if img.size == size else img.resize(size, Image.Resampling.LANCZOS)))[None]
         image = torch.from_numpy(np.array(img).astype(np.float32) / 255.0)[None]
     size = size_short_edge(image.shape[2], image.shape[1], low, high)
     if (image.shape[2], image.shape[1]) == size:
@@ -106,11 +110,11 @@ def load_scaled_image(path, low, high):
 
 
 class ImagePreprocess(PreprocessMediaFile):
-    def preprocess_control(self, path, size_bucket=None, index=0):
+    def preprocess_control(self, path, size_bucket=None, index=0, as_uint8=False):
         """A reference at its own size (the target's size bucket does not matter), as ComfyUI sizes it for the VAE: the
         short edge into REFERENCE_SHORT_EDGE, the aspect ratio kept (up to the multiple of 32), the sides a multiple of 32.
         [3, H, W] in 0..1."""
-        return load_scaled_image(path, *REFERENCE_SHORT_EDGE)[0].movedim(-1, 0)
+        return load_scaled_image(path, *REFERENCE_SHORT_EDGE, as_uint8)[0].movedim(-1, 0)
 
 
 def load_vision_image(path):
