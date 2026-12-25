@@ -147,6 +147,19 @@ def test_an_error_that_is_not_the_files_is_not_hidden(tmp_path, monkeypatch):
         batches(model, dataset_config(images))
 
 
+def test_out_of_gpu_memory_is_not_looked_for_in_the_files(tmp_path):
+    calls = []
+
+    def read():
+        calls.append(1)
+        if len(calls) == 1:
+            raise torch.OutOfMemoryError('CUDA out of memory')
+
+    with pytest.raises(torch.OutOfMemoryError):
+        broken_media.read_or_find_broken(read, [(None, str(tmp_path / 'not there.png'))])
+    assert calls == [1]
+
+
 @pytest.mark.parametrize('failures', [2, 100])
 def test_an_io_error_of_the_volume_is_waited_out_and_never_costs_a_sample(tmp_path, monkeypatch, no_waiting, failures):
     images = make_images(tmp_path / 'images', 1)

@@ -81,6 +81,15 @@ def test_a_mixed_run_with_a_teacher_and_a_broken_picture_trains_and_resumes(tmp_
     assert {'epoch1', 'epoch2'} <= {p.name for p in run.iterdir()}
 
 
+def test_the_thread_keys_reach_the_run(tmp_path):
+    [(process, log)] = start(tmp_path / 'run', {'cache_read_threads': 0})
+    try:
+        process.wait(timeout=400)
+    finally:
+        process.kill()
+    assert process.returncode != 0 and 'cache_read_threads must be a whole number of at least 1' in log.read_text()
+
+
 def test_a_pipeline_stage_that_waits_for_the_batch_does_not_look_busy(tmp_path):
     options = {'teacher': {'loss_weight': 0.5}, 'model': {'cache_latents': False, 'cache_text_embeddings': False}, 'data': 'plain',
                'pipeline_stages': 3, 'eval_before_first_step': False, 'slow_vae': 2, 'log_step_timing': 4}
