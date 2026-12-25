@@ -55,8 +55,13 @@ hunyuan_attention.flash_attn_varlen_func = _varlen_attention
 TYPE_TO_PRECISION = {v: k for k, v in PRECISION_TO_TYPE.items()}
 
 
-# Computing the table takes the CPU 150 ms for 129 frames of 720p. Few, because that one is 120 MB.
+# Computing the tables takes the CPU 150 ms for 129 frames of 720p. Few, because those are 120 MB. By their numbers: a
+# transformer as the key would stay in memory with them.
 @functools.lru_cache(maxsize=4)
+def _rotary_tables(rope_dim_list, rope_sizes, rope_theta):
+    return get_nd_rotary_pos_embed(list(rope_dim_list), list(rope_sizes), theta=rope_theta, use_real=True, theta_rescale_factor=1)
+
+
 def get_rotary_pos_embed(transformer, video_length, height, width):
     target_ndim = 3
     ndim = 5 - 2
@@ -96,14 +101,7 @@ def get_rotary_pos_embed(transformer, video_length, height, width):
     assert (
         sum(rope_dim_list) == head_dim
     ), "sum(rope_dim_list) should equal to head_dim of attention layer"
-    freqs_cos, freqs_sin = get_nd_rotary_pos_embed(
-        rope_dim_list,
-        rope_sizes,
-        theta=rope_theta,
-        use_real=True,
-        theta_rescale_factor=1,
-    )
-    return freqs_cos, freqs_sin
+    return _rotary_tables(tuple(rope_dim_list), tuple(rope_sizes), rope_theta)
 
 
 def load_state_dict(args, pretrained_model_path):

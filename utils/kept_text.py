@@ -9,7 +9,7 @@ What a forward is decides what it keeps and takes:
 - the [teacher]'s forward (for_student) keeps its captions for the student's, which takes them. A caption's last use drops it.
 - a training forward keeps nothing, and where nothing is kept it is not even looked up.
 
-The rows are kept in host memory, at most KEPT_BYTES, up to the last real token and without a graph. Every forward gets a
+The rows are kept in (pinned) host memory, at most KEPT_BYTES, up to the last real token and without a graph. Every forward gets a
 batch of its own. A row made in fp8 is not taken where the encoder runs in bf16, nor the other way round. They belong to the
 encoder's module, so a [teacher] shares them with the student it shares the encoder with.
 """
@@ -140,6 +140,18 @@ def _find(encoder, ids, mask, zero_padded, training):
     return ids, mask, plan
 
 
+def _to_host(row):
+    """Pinned: PyTorch hands out such memory again when a row is dropped. Ordinary memory is new for every row, which made
+    keeping HiDream's 32 MiB per caption dearer than encoding it a second time."""
+    if row.device.type != 'cuda':
+        return row.to('cpu', copy=True)
+    try:
+        host = torch.empty(row.shape, dtype=row.dtype, pin_memory=True)
+    except RuntimeError:    # this machine has no more memory that may be pinned
+        host = torch.empty(row.shape, dtype=row.dtype)
+    return host.copy_(row)
+
+
 @torch.compiler.disable
 def _fill(plan, encoded):
     """The batch, from the rows the encoder just gave and the kept ones."""
@@ -151,7 +163,7 @@ def _fill(plan, encoded):
             for key, i in plan.missing.items():
                 row = new[key][:plan.lengths[i]]
                 if kept.nbytes() + row.nbytes <= KEPT_BYTES:
-                    keep_in[key] = _Row(row.to('cpu', copy=True), new[key].shape[0], kept.round)
+                    keep_in[key] = _Row(_to_host(row), new[key].shape[0], kept.round)
         if keep_in is kept.counted:
             for key in plan.keys:
                 if key in keep_in:
@@ -160,7 +172,7 @@ def _fill(plan, encoded):
         return encoded
     some = next(iter(plan.found.values()), None)
     length, sample = (encoded.shape[1], encoded[0]) if some is None else (some.length, some.tensor)
-    rows = {**new, **{key: row.tensor.to(plan.device) for key, row in plan.found.items()}}
+    rows = {**new, **{key: row.tensor.to(plan.device, non_blocking=row.tensor.is_pinned()) for key, row in plan.found.items()}}
     batch = torch.zeros((len(plan.keys), length, *sample.shape[1:]), dtype=sample.dtype, device=plan.device)
     for i, key in enumerate(plan.keys):
         batch[i, :rows[key].shape[0]] = rows[key]

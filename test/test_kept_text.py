@@ -499,3 +499,22 @@ def test_a_two_stage_teacher_and_student_encode_once(tmp_path):
     assert [held for _, _, held in results[True]] == [0, 0]
     assert results[True][0][0] == pytest.approx(results[False][0][0], abs=1e-6)
     assert len(set(results[True][0][0])) == 3, 'the student trains'
+
+
+def test_rows_go_to_memory_that_is_used_again_where_it_can_be_pinned(monkeypatch):
+    class OnGPU(torch.Tensor):
+        device = types.SimpleNamespace(type='cuda')
+    row, empty, asked, full = torch.randn(3, 2).as_subclass(OnGPU), torch.empty, [], [False]
+
+    def memory(*args, pin_memory=False, **kwargs):
+        asked.append(pin_memory)
+        if pin_memory and full[0]:
+            raise RuntimeError('cannot pin')
+        return empty(*args, **kwargs)
+    monkeypatch.setattr(torch, 'empty', memory)
+    assert torch.equal(kept_text._to_host(row), row) and asked == [True]
+    full[0] = True
+    assert torch.equal(kept_text._to_host(row), row) and asked == [True, True, False]
+    plain = torch.randn(3)
+    kept = kept_text._to_host(plain)
+    assert torch.equal(kept, plain) and kept.data_ptr() != plain.data_ptr() and len(asked) == 3

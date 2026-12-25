@@ -375,8 +375,9 @@ def test_the_rotary_table_of_hunyuan_video_is_computed_once_per_size_and_crosses
     vars(transformer).update(patch_size=[1, 2, 2], hidden_size=48, heads_num=3, rope_dim_list=[4, 6, 6])
     small, again, large = (module.get_rotary_pos_embed(transformer, 5, 64, width) for width in (96, 96, 128))
     assert small is again and small[0].shape == (2 * 4 * 6, 16) and large[0].shape == (2 * 4 * 8, 16)
-    fresh = module.get_rotary_pos_embed.__wrapped__(transformer, 5, 64, 96)
-    assert all(torch.equal(a, b) for a, b in zip(small, fresh))
+    module._rotary_tables.cache_clear()
+    fresh = module.get_rotary_pos_embed(transformer, 5, 64, 96)
+    assert fresh is not small and all(torch.equal(a, b) for a, b in zip(small, fresh))
     pipe = module.HunyuanVideoPipeline.__new__(module.HunyuanVideoPipeline)
     pipe.config = {'model': {}}
     pipe.model_config, pipe.transformer = {}, transformer
