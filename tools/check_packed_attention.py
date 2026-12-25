@@ -33,6 +33,8 @@ import traceback
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 sys.path.insert(0, ROOT)
+# Nothing here is downloaded, but importing bitsandbytes can ask the Hub for a kernel, which waits on a machine without internet.
+os.environ.setdefault('HF_HUB_OFFLINE', '1')
 
 import torch  # noqa: E402
 import torch.nn.functional as F  # noqa: E402
@@ -190,12 +192,15 @@ def tiny_models():
 
 def models(report, device, ways):
     report.section('3. Tiny models, a batch of several lengths')
+    report.line('  Importing ComfyUI and the models: thousands of small files, so the first time takes minutes on a network volume (NFS) ...')
+    started = time.perf_counter()
     try:
         cases = list(tiny_models())
     except ImportError as error:
         report.line(f'  [FAIL] not run: {error} (the models are built by the tests: pip install pytest)')
         report.record({'error': repr(error)}, False)
         return
+    report.line(f'  imported in {time.perf_counter() - started:.0f} s; {len(cases)} cases')
     import comfy.model_management
     layer_norm = F.layer_norm
     F.layer_norm = lambda x, *args, **kwargs: layer_norm(x.clone(), *args, **kwargs)  # HunyuanVideo-1.5 writes on its result
