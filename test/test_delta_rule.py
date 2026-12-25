@@ -86,3 +86,19 @@ def test_a_library_with_a_solve_of_its_own_is_left_alone(monkeypatch, tmp_path):
         monkeypatch.setattr(__import__('comfy.text_encoders', fromlist=['qwen35']), 'qwen35', library)
         delta_rule.patch_comfyui()
         assert forward.__defaults__ == (None, rule)
+
+
+@pytest.mark.parametrize('source, fla, patched', [
+    ('for i in range(1, chunk_size):', False, True),
+    ('for i in range(1, chunk_size):', True, False),
+    ('torch.linalg.solve_triangular(a, b)', False, False)])
+def test_transformers_rule_is_replaced_only_where_it_loops(monkeypatch, tmp_path, source, fla, patched):
+    from transformers.models import qwen3_5
+    loop = object()
+    library = types.SimpleNamespace(torch_chunk_gated_delta_rule=loop)
+    (tmp_path / 'library.py').write_text(source)
+    monkeypatch.setattr(qwen3_5, 'modeling_qwen3_5', library, raising=False)
+    monkeypatch.setattr(delta_rule.inspect, 'getsourcefile', lambda module: tmp_path / 'library.py')
+    monkeypatch.setattr(delta_rule.importlib.util, 'find_spec', lambda name: object() if fla and name == 'fla' else None)
+    delta_rule.patch_transformers()
+    assert library.torch_chunk_gated_delta_rule is (delta_rule.transformers_delta_rule if patched else loop)
