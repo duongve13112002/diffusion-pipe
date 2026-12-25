@@ -7,7 +7,7 @@ from torch import nn
 import torch.nn.functional as F
 
 from models.base import ComfyPipeline, make_contiguous, pad_text_rows
-from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift
+from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, numbers
 from utils.offloading import ModelOffloader
 import comfy.latent_formats
 from comfy.ldm.modules.attention import AttentionTensorContainer, optimized_attention
@@ -62,9 +62,8 @@ def pack_segments(segments, device):
 
 
 def unpack_segments(endpoints, masks):
-    endpoints = endpoints.tolist()
     segments = []
-    for ((start, end), mask) in zip(endpoints, masks):
+    for ((start, end), mask) in zip(numbers(endpoints), masks):
         if mask.numel() == 0:
             mask = None
         elif mask.ndim == 1:
@@ -309,7 +308,7 @@ class TransformerLayer(nn.Module):
     def forward(self, inputs):
         hidden_states, temb, pe, mod_scale1_a, mod_scale1_b, mod_gate1_a, mod_gate1_b, mod_scale2_a, mod_scale2_b, mod_gate2_a, mod_gate2_b, mod_zeros, sizes, endpoints, *masks = inputs
         mod = ((mod_scale1_a, mod_scale1_b), (mod_gate1_a, mod_gate1_b), (mod_scale2_a, mod_scale2_b), (mod_gate2_a, mod_gate2_b), mod_zeros)
-        seq_len, H, W = sizes.tolist()
+        seq_len, H, W = numbers(sizes)
         prefix_len = seq_len - H*W
         segments = unpack_segments(endpoints, masks)
 
@@ -336,7 +335,7 @@ class FinalLayer(nn.Module):
     @torch.compiler.disable
     def forward(self, inputs):
         hidden_states, temb, pe, mod_scale1_a, mod_scale1_b, mod_gate1_a, mod_gate1_b, mod_scale2_a, mod_scale2_b, mod_gate2_a, mod_gate2_b, mod_zeros, sizes, endpoints, *masks = inputs
-        seq_len, H, W = sizes.tolist()
+        seq_len, H, W = numbers(sizes)
         prefix_len = seq_len - H*W
         B = hidden_states.shape[0]
         hidden_states = self.norm_out(hidden_states[:, prefix_len:], temb[:-1])

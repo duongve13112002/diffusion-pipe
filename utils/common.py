@@ -86,6 +86,17 @@ class TensorCache:
         return values[key]
 
 
+_numbers = TensorCache()
+
+
+def numbers(tensor):
+    """tensor.tolist() of a small tensor the layers pass on (sizes, lengths, spans), read back from the GPU once per batch:
+    a read waits for all the work given to the GPU so far. Every layer gets the same list: do not change it."""
+    if torch.compiler.is_compiling():
+        return tensor.tolist()
+    return _numbers.get(tensor, 'numbers', tensor.tolist)
+
+
 class ComfyUtilsFallback(importlib.abc.MetaPathFinder):
     """ComfyUI's own modules import its top-level `utils` package (`from utils.json_util import ...` in
     comfy_extras/nodes_ideogram4.py and nodes_string.py, `utils.install_util` and others under app/). This repo has a

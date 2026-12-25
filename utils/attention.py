@@ -625,12 +625,17 @@ def _unpadded(keep):
     return index, cu, max(lengths, default=0)
 
 
+def unpadded(keep):
+    """_unpadded, once per mask."""
+    return _remembered(keep, 'unpadded', lambda: _unpadded(keep.bool()))
+
+
 def flash_unpadded(q, k, v, keep, softmax_scale=None, causal=False, deterministic=None, fallback=None):
     """Self-attention on (B, S, H, D) where `keep` (B, S) marks the real tokens of both queries and
     keys, as flash-attn 2's unpad_input / pad_input do it: padded output rows are zero. With fp8
     attention on, fallback() (or FlashAttention when it is enabled) runs the calls fp8 does not take."""
     b, s = keep.shape
-    index, cu, longest = _remembered(keep, 'unpadded', lambda: _unpadded(keep.bool()))
+    index, cu, longest = unpadded(keep)
     if not longest:
         return v * 0
     packed = [t.flatten(0, 1) if index is None else t.flatten(0, 1)[index] for t in (q, k, v)]

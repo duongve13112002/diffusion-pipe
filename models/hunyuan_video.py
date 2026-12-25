@@ -14,7 +14,7 @@ from accelerate.utils import set_module_tensor_to_device
 from loguru import logger
 
 from models.base import BasePipeline, PreprocessMediaFile, make_contiguous
-from utils.common import AUTOCAST_DTYPE, load_safetensors
+from utils.common import AUTOCAST_DTYPE, load_safetensors, numbers
 from utils.offloading import ModelOffloader
 from hyvideo.config import add_network_args, add_extra_models_args, add_denoise_schedule_args, add_inference_args, sanity_check_args
 from hyvideo.modules import load_model
@@ -662,7 +662,8 @@ class DoubleBlock(nn.Module):
         img, txt, vec, cu_seqlens, max_seqlen, freqs_cos, freqs_sin, txt_seq_len, img_seq_len, unpatchify_args = inputs
 
         self.offloader.wait_for_block(self.block_idx)
-        img, txt = self.block(img, txt, vec, cu_seqlens, cu_seqlens, max_seqlen.item(), max_seqlen.item(), (freqs_cos, freqs_sin))
+        longest = numbers(max_seqlen)
+        img, txt = self.block(img, txt, vec, cu_seqlens, cu_seqlens, longest, longest, (freqs_cos, freqs_sin))
         self.offloader.submit_move_blocks_forward(self.block_idx)
 
         return make_contiguous(img, txt, vec, cu_seqlens, max_seqlen, freqs_cos, freqs_sin, txt_seq_len, img_seq_len, unpatchify_args)
@@ -686,7 +687,8 @@ class SingleBlock(nn.Module):
         x, vec, cu_seqlens, max_seqlen, freqs_cos, freqs_sin, txt_seq_len, img_seq_len, unpatchify_args = inputs
 
         self.offloader.wait_for_block(self.block_idx)
-        x = self.block(x, vec, txt_seq_len.item(), cu_seqlens, cu_seqlens, max_seqlen.item(), max_seqlen.item(), (freqs_cos, freqs_sin))
+        longest = numbers(max_seqlen)
+        x = self.block(x, vec, numbers(txt_seq_len), cu_seqlens, cu_seqlens, longest, longest, (freqs_cos, freqs_sin))
         self.offloader.submit_move_blocks_forward(self.block_idx)
 
         return make_contiguous(x, vec, cu_seqlens, max_seqlen, freqs_cos, freqs_sin, txt_seq_len, img_seq_len, unpatchify_args)
@@ -702,10 +704,10 @@ class OutputLayer(nn.Module):
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
         x, vec, cu_seqlens, max_seqlen, freqs_cos, freqs_sin, txt_seq_len, img_seq_len, unpatchify_args = inputs
-        img = x[:, :img_seq_len.item(), ...]
+        img = x[:, :numbers(img_seq_len), ...]
 
         # ---------------------------- Final layer ------------------------------
         img = self.final_layer(img, vec)  # (N, T, patch_size ** 2 * out_channels)
 
-        tt, th, tw = (arg.item() for arg in unpatchify_args)
+        tt, th, tw = numbers(unpatchify_args)
         return self.transformer[0].unpatchify(img, tt, th, tw)

@@ -14,7 +14,7 @@ from safetensors.torch import save_file
 
 from models.base import BasePipeline, make_contiguous
 from utils.dora import DORA_SCALE, check_init_matches, has_dora_scale, kohya_module_name, saved_key
-from utils.common import AUTOCAST_DTYPE, is_main_process
+from utils.common import AUTOCAST_DTYPE, is_main_process, numbers
 from utils.text_encoding import free_text_encoder_off_first_stage
 
 
@@ -983,7 +983,7 @@ class UpsamplerLayer(nn.Module):
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
         hidden_states, timesteps, emb, encoder_hidden_states, *res_hidden_states, forward_upsample_size = inputs
-        if not self.is_final_block and forward_upsample_size:
+        if not self.is_final_block and numbers(forward_upsample_size):
             upsample_size = res_hidden_states[-1].shape[2:]
         else:
             upsample_size = None
@@ -1069,7 +1069,7 @@ class UnetUpBlockLayer(nn.Module):
 
         # if we have not reached the final block and need to forward the
         # upsample size, we do it here
-        if not self.is_final_block and forward_upsample_size:
+        if not self.is_final_block and numbers(forward_upsample_size):
             upsample_size = down_block_res_samples[-1].shape[2:]
         else:
             upsample_size = None

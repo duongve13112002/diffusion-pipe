@@ -60,7 +60,7 @@ from models.base import ComfyPipeline, ModelWrapper, PreprocessMediaFile, conver
 from utils import attention, fp8_training
 from utils.adapter_merge import parse_merge_adapters, repeated_adapters
 from utils.captions import validate_caption_dropout_rate
-from utils.common import TensorCache, is_main_process, launcher_rank, warn_ignored
+from utils.common import is_main_process, launcher_rank, numbers, warn_ignored
 from utils.memory_partition import text_encoder_bytes, text_files_bytes
 from utils.distillation import distill_loss, distill_warnings, parse_distill_config
 from utils.model_teacher import LabelHooks
@@ -1148,11 +1148,6 @@ class LayerState:
         self._rope_tables = ROPE_TABLES
         self._padded = OrderedDict()
         self._padded_tables = 2
-        self._numbers = TensorCache()
-
-    def numbers(self, tensor):
-        """The values of a tensor the layers pass on (lengths, sizes), read back from the GPU once per batch."""
-        return self._numbers.get(tensor, 'numbers', tensor.tolist)
 
     def agreed_calls(self, lengths, reference_sizes, image_tokens, device):
         """[zero] stage = 3 with [model] packed_attention: the calls of each block every rank makes for its batch, the most
@@ -2840,7 +2835,7 @@ class InitialLayer(nn.Module):
             ref_mod = self.shared_block_modulation(ref_vec).unflatten(-1, (6, -1))
             ref_out = [refs, ref_mod, ref_sizes]
         pieces = []
-        ref_list = None if references is None else self.state.numbers(ref_sizes)
+        ref_list = None if references is None else numbers(ref_sizes)
         calls = self.state.agreed_calls(lengths_list, ref_list, hw, device)
         for group in self.state.groups(lengths_list, ref_list, hw, calls):
             tables = self.state.tables(group, height, width, device, dtype)
@@ -2957,9 +2952,9 @@ class TransformerLayer(nn.Module):
         skipped = self.block_idx in self.state.skip_layers
         kvs = {}
         if not skipped or references is not None:
-            height, width, *calls = self.state.numbers(sizes)
+            height, width, *calls = numbers(sizes)
             hw = height * width
-            groups = self.state.groups(self.state.numbers(lengths), None if references is None else self.state.numbers(references[-1]),
+            groups = self.state.groups(numbers(lengths), None if references is None else numbers(references[-1]),
                                        hw, *calls)
 
             def tables_of(group):
@@ -3016,7 +3011,7 @@ class FinalLayer(nn.Module):
     def forward(self, inputs):
         hidden, mod, head, lengths, sizes, *extra = inputs
         extra, references = _split_references(extra, 3)
-        height, width, *_ = sizes.tolist() if self.state is None else self.state.numbers(sizes)
+        height, width, *_ = numbers(sizes)
         shift, scale = head.unsqueeze(2).unbind(1)
         x = modulated_rms_norm(hidden[:, :height * width], self.final_norm_video, scale, shift)
         x = self.final_linear_video(x)

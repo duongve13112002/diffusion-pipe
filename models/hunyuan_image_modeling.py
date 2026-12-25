@@ -7,15 +7,33 @@ from typing import Optional, Tuple
 import torch
 import torch.nn as nn
 
-from hyimage.models.hunyuan.modules.flash_attn_no_pad import flash_attn_no_pad as _flash_attn_2_no_pad
+from hyimage.models.hunyuan.modules.flash_attn_no_pad import flash_attn_varlen_qkvpacked_func
 from hyimage.models.hunyuan.modules import models as hyimage_models, token_refiner as hyimage_token_refiner
 from utils import attention as attention_util
+from utils.common import TensorCache
 
 from hyimage.models.hunyuan.modules.activation_layers import get_activation_layer
 from hyimage.models.hunyuan.modules.mlp_layers import MLP, LinearWarpforSingle
 from hyimage.models.hunyuan.modules.modulate_layers import ModulateDiT, apply_gate, modulate
 from hyimage.models.hunyuan.modules.norm_layers import get_norm_layer
 from hyimage.models.hunyuan.modules.posemb_layers import apply_rotary_emb
+
+
+def _flash_attn_2_no_pad(qkv, key_padding_mask, causal=False, dropout_p=0.0, softmax_scale=None, deterministic=False):
+    """The submodule's flash_attn_no_pad, which reads the lengths and the places of the real tokens back from the GPU in
+    every call; here once per mask."""
+    b, s, _, h, d = qkv.shape
+    index, cu_seqlens, longest = attention_util.unpadded(key_padding_mask)
+    if not longest:
+        return qkv[:, :, 2] * 0
+    packed = qkv.flatten(0, 1)
+    out = flash_attn_varlen_qkvpacked_func(packed if index is None else packed[index], cu_seqlens, longest, dropout_p,
+                                           softmax_scale=softmax_scale, causal=causal, deterministic=deterministic)
+    if isinstance(out, tuple):
+        out = out[0]
+    if index is not None:
+        out = out.new_zeros((b * s, h, d)).index_copy(0, index, out)
+    return out.view(b, s, h, d)
 
 
 def flash_attn_no_pad(qkv, key_padding_mask, causal=False, dropout_p=0.0, softmax_scale=None, deterministic=False):
@@ -43,6 +61,9 @@ hyimage_token_refiner.flash_attn_no_pad = flash_attn_no_pad
 hyimage_models.flash_attn_no_pad = flash_attn_no_pad
 
 
+_joint_masks = TensorCache()
+
+
 @torch.compiler.disable
 def attention(
     q,
@@ -67,7 +88,9 @@ def attention(
     # Stack query, key, value: B, S, 3, H, D
     qkv = torch.stack([query, key, value], dim=2)
 
-    attn_mask = torch.nn.functional.pad(text_mask, (sequence_length, 0), value=True)
+    # One mask for all the blocks of a batch: what is read from it is remembered with it.
+    attn_mask = _joint_masks.get(text_mask, sequence_length,
+                                 lambda: torch.nn.functional.pad(text_mask, (sequence_length, 0), value=True))
     hidden_states = flash_attn_no_pad(qkv, attn_mask, causal=False, dropout_p=0.0, softmax_scale=None)
 
     hidden_states, encoder_hidden_states = hidden_states.split_with_sizes(

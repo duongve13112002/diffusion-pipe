@@ -9,7 +9,7 @@ import torch.nn.functional as F
 import comfy_kitchen as ck
 
 from models.base import ComfyPipeline, make_contiguous, pad_text_rows, PreprocessMediaFile, ModelWrapper, checkpoint_transformer_config
-from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, one_at_a_time, round_down_to_multiple, warn_ignored
+from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, numbers, one_at_a_time, round_down_to_multiple, warn_ignored
 from utils.offloading import ModelOffloader
 import comfy.latent_formats
 import comfy.model_management
@@ -935,7 +935,7 @@ class TransformerLayer(nn.Module):
 
         self.offloader.wait_for_block(self.block_idx)
 
-        h = self.layer(h, t_emb, mod_segments.tolist(), rope_freqs, attention_mask=attention_mask)
+        h = self.layer(h, t_emb, numbers(mod_segments), rope_freqs, attention_mask=attention_mask)
         if len(uncond_tensors) > 0:
             h_uncond, attention_mask_uncond, mod_segments_uncond, rope_freqs_uncond, extra_ints_uncond = uncond_tensors
             # TODO: in the unsloth checkpointer, it only sees no_backward for all 5 tensors on the very first layer. For all other layers,
@@ -945,7 +945,7 @@ class TransformerLayer(nn.Module):
                 uncond_tensors = (None,)*len(uncond_tensors)
             else:
                 with torch.no_grad():
-                    h_uncond = self.layer(h_uncond, t_emb, mod_segments_uncond.tolist(), rope_freqs_uncond, attention_mask=attention_mask_uncond)
+                    h_uncond = self.layer(h_uncond, t_emb, numbers(mod_segments_uncond), rope_freqs_uncond, attention_mask=attention_mask_uncond)
                 uncond_tensors = (h_uncond, attention_mask_uncond, mod_segments_uncond, rope_freqs_uncond, extra_ints_uncond)
                 for x in uncond_tensors:
                     x.no_backward = True
@@ -967,12 +967,12 @@ class FinalLayer(nn.Module):
 
     @staticmethod
     def target_spans(extra_ints):
-        """(video span, audio span, (latent_t, lat_h, lat_w)) of extra_ints; the spans are lists, one per sample, when the
+        """(video span, audio span, [latent_t, lat_h, lat_w]) of extra_ints; the spans are lists, one per sample, when the
         samples' differ."""
-        shape = extra_ints[6:9]
-        if extra_ints.shape[0] == 9:
-            return extra_ints[:3], extra_ints[3:6], shape
-        values = extra_ints.tolist()
+        values = numbers(extra_ints)
+        shape = values[6:9]
+        if len(values) == 9:
+            return tuple(values[:3]), tuple(values[3:6]), shape
         spans = [values[:6]] + [values[i:i + 6] for i in range(9, len(values), 6)]
         return [s[:3] for s in spans], [s[3:] for s in spans], shape
 

@@ -562,7 +562,7 @@ class InitialLayer(nn.Module):
             context = text_embeddings_or_ids
             text_seq_lens = seq_lens_or_text_mask
 
-        context = [emb[:length] for emb, length in zip(context, text_seq_lens)]
+        context = [emb[:length] for emb, length in zip(context, text_seq_lens.flatten().tolist())]
 
         device = self.patch_embedding.weight.device
         if self.freqs.device != device:
