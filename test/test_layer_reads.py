@@ -213,15 +213,24 @@ def test_the_last_layer_waits_for_nothing(clean, importable, monkeypatch, name):
 
 # What the blocks and the last layer read that no first layer knows: the lengths of the captions, how many tokens of a Beers batch
 # have a text loss, and how many tokens each expert of HiDream gets, in each of the blocks.
-LENGTHS_READ = {'moss_image': 2, 'hunyuan_image': 2, 'beers': 1, 'hidream': 6, 'flux': 1, **{name: 1 for name in MODELS if name.startswith('wan')}}
+LENGTHS_READ = {'moss_image': 2, 'omnigen2': 2, 'hunyuan_image': 2, 'beers': 1, 'hidream': 6, 'flux': 1, **{name: 1 for name in MODELS if name.startswith('wan')}}
 
 
-# HunyuanVideo is in BUILD, for OmniGen2 see with_flash_attn.
-@pytest.mark.parametrize('name', [name for name in MODELS if name not in ('hunyuan_video', 'omnigen2')])
-def test_no_block_nor_last_layer_of_any_model_reads_the_sizes_back(clean, importable, name):
+def refine_no_references(monkeypatch):
+    """OmniGen2's refiner of the reference images runs without any too, on no tokens, which the stand-in cannot."""
+    from flash_attn import flash_attn_varlen_func
+    monkeypatch.setattr(importlib.import_module('models.omnigen2'), '_flash_attn_2_varlen', lambda q, *args, **kwargs: (
+        flash_attn_varlen_func(q, *args, **kwargs) if len(q) else q))
+
+
+# HunyuanVideo is in BUILD.
+@pytest.mark.parametrize('name', [name for name in MODELS if name != 'hunyuan_video'])
+def test_no_block_nor_last_layer_of_any_model_reads_the_sizes_back(clean, importable, monkeypatch, name):
     """The networks of tools/check_training_speed.py, one of every model that train.py has."""
     with flash_attn_importable():
         net = build_net(name)
+        if name == 'omnigen2':
+            refine_no_references(monkeypatch)
         for module in net.modules():
             module.train()
         reads, x = Reads(), net.inputs
@@ -246,9 +255,7 @@ def with_flash_attn(name, monkeypatch, lengths):
         monkeypatch.setattr(code, 'pad_input', pad_input, raising=False)
         monkeypatch.setattr(getattr(code, cls), method, None)
         module.count_once()
-        # The refiner of the reference images runs without any too, on no tokens, which the stand-in cannot.
-        monkeypatch.setattr(module, '_flash_attn_2_varlen', lambda q, *args, **kwargs: (
-            flash_attn_varlen_func(q, *args, **kwargs) if len(q) else q))
+        refine_no_references(monkeypatch)
     elif name == 'lumina_2':
         code, cls, method = module.lumina_2_model, 'JointAttention', '_upad_input'
     else:
