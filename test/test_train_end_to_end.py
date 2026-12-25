@@ -261,11 +261,16 @@ def test_sigterm_to_one_rank_during_a_preview_saves_the_step_before_it(stages, t
 
 
 def test_swapped_blocks_make_the_same_steps(tmp_path):
+    """Also when a part of them runs without a checkpoint beside reentrant ones."""
     runs, keys = [], {'eval_before_first_step': False, 'adapter': {'type': 'lora', 'rank': 4, 'dtype': 'float32'}}
-    for swapped in ({}, {'blocks_to_swap': 1}):
+    part = {'blocks_to_swap': 1, 'activation_checkpointing_fraction': 0.5, 'reentrant_activation_checkpointing': True}
+    for swapped in ({}, {'blocks_to_swap': 1}, part):
         # The same folder: the order of the pictures goes by their paths.
         [text] = launch(tmp_path / 'run', {**keys, **swapped})
         runs.append(steps(text))
         shutil.rmtree(tmp_path / 'run/out')
         assert ('SWAPPED' in text) == bool(swapped)
-    assert len(runs[0]) > 2 and [line['loss'] for line in runs[0]] == pytest.approx([line['loss'] for line in runs[1]], rel=1e-3)
+        assert ('stage 0 recomputes 2 of its 4 checkpointable layers' in text) == (swapped is part)
+    assert len(runs[0]) > 2
+    for run in runs[1:]:
+        assert [line['loss'] for line in runs[0]] == pytest.approx([line['loss'] for line in run], rel=1e-3)

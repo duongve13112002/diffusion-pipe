@@ -40,11 +40,11 @@ def test_what_the_key_does_not_apply_to_is_named(capsys):
     assert 'activation_checkpointing_fraction is ignored: activation_checkpointing is off' in capsys.readouterr().out
     config(activation_checkpointing=False)
     released = dict(pipeline_stages=2, gradient_accumulation_steps=4, optimizer={'gradient_release': True})
-    config(1.0, **released)
-    config(0.5, **{**released, 'gradient_accumulation_steps': 1})
+    assert config(1.0, **released) == 1
+    assert config(0.5, **{**released, 'gradient_accumulation_steps': 1}) == config(0.5, **{**released, 'pipeline_stages': 1}) == 0.5
     assert capsys.readouterr().out == ''
-    config(0.5, **released)
-    assert 'gradient_release' in capsys.readouterr().out
+    assert config(0.5, **released) == 1
+    assert 'activation_checkpointing_fraction is ignored with [optimizer] gradient_release' in capsys.readouterr().out
 
 
 def test_train_py_checks_the_key_after_zero_and_hands_it_to_the_module():

@@ -25,9 +25,10 @@ def apply_checkpointing_fraction_defaults(config):
         warn_ignored(f'{CHECKPOINTING_FRACTION} is ignored: activation_checkpointing is off, so no layer is checkpointed.')
     elif (fraction < 1 and config['pipeline_stages'] > 1 and config.get('gradient_accumulation_steps', 1) > 1
           and config.get('optimizer', {}).get('gradient_release')):
-        warn_ignored(f'{CHECKPOINTING_FRACTION} below 1 changes the training slightly with [optimizer] gradient_release and several '
-                     'micro batches in the pipeline: weights are stepped between them, and a layer that is not checkpointed keeps '
-                     'activations from before a step where a checkpointed one computes them again after it.')
+        config[CHECKPOINTING_FRACTION] = 1.0
+        warn_ignored(f'{CHECKPOINTING_FRACTION} is ignored with [optimizer] gradient_release when several micro batches are in the '
+                     'pipeline at once: weights are stepped between them, and a layer that is not checkpointed still needs the ones '
+                     'its forward used. Every layer is checkpointed.')
 
 
 # PipelineModule partition_method doesn't support uneven partitioning

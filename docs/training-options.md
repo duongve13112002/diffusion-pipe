@@ -298,8 +298,7 @@ activation_checkpointing_fraction = 0.5   # half of the blocks are recomputed, t
 ```
 
 The default is 1.0, every layer, as before. **Nothing gets faster until you set the key.** 0 is the same as
-`activation_checkpointing = false`. The weights a run ends with do not depend on it, up to rounding (one exception below), so it can be
-changed on a resume. It works with each kind of checkpoint (`true`, `reentrant_activation_checkpointing`, `'unsloth'`), with
+`activation_checkpointing = false`. The weights a run ends with do not depend on it, up to rounding, so it can be changed on a resume. It works with each kind of checkpoint (`true`, `reentrant_activation_checkpointing`, `'unsloth'`), with
 `blocks_to_swap`, `pipeline_stages`, `[zero]`, `[fp8_training]`, `[teacher]`, `[rl]` and `[turbo]`. The last layers of each pipeline
 stage are the ones left out: they are the first the backward pass is done with, so their memory is free again before anything is
 recomputed. Each stage prints one line with how many it leaves out. For SDXL it is a fraction of the layers, not of the memory: those of a
@@ -329,9 +328,9 @@ Two more things to know:
 
 - `partition_method = 'memory'` counts weights, gradients and optimizer states, not activations. If the first stage runs out of memory, give
   it less with `partition_extra_first_stage_gb`.
-- `[optimizer] gradient_release` with `pipeline_stages > 1` and gradient accumulation steps the weights while other micro batches are in the
-  pipeline. A recomputed layer sees the new weights and one that is not checkpointed keeps activations of the old ones, so there the fraction
-  changes the result a little (1e-4 in the weights of a small network). Neither is exact, and a warning says so.
+- With `[optimizer] gradient_release`, `pipeline_stages > 1` and `gradient_accumulation_steps > 1` the key is ignored with a warning, and every
+  layer is checkpointed: weights are stepped while other micro batches are in the pipeline, and a layer that is not checkpointed still needs
+  the ones its forward used (AdamW's backward stops with "modified by an inplace operation"). One micro batch per step is fine.
 
 ## Writing a model's layers for `pipeline_stages > 1`
 
