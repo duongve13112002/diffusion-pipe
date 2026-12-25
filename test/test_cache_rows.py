@@ -8,10 +8,14 @@ import os
 import random
 import signal
 import sqlite3
+import struct
 import threading
 import time
+import weakref
+import zipfile
 from collections import Counter
 
+import numpy as np
 import pytest
 import torch
 
@@ -156,6 +160,41 @@ def test_what_the_fast_way_does_not_know_goes_to_torch_load(monkeypatch, value):
     assert calls and same(loaded, value) and loaded.requires_grad == value.requires_grad
 
 
+def test_a_row_of_another_byte_order_goes_to_torch_load():
+    out = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(saved({'x': torch.arange(4, dtype=torch.int32)}))) as source:
+        assert any(name.endswith('/byteorder') for name in source.namelist())
+        with zipfile.ZipFile(out, 'w') as target:
+            for name in source.namelist():
+                target.writestr(name, b'big' if name.endswith('/byteorder') else source.read(name))
+    loaded = cache_rows.load_row(np.frombuffer(bytearray(out.getvalue()), dtype=np.uint8))
+    assert loaded['x'].tolist() == [n << 24 for n in range(4)]
+
+
+def test_a_record_that_runs_past_the_end_of_the_row_is_refused():
+    buffer = saved({'x': torch.ones(3)}).copy()
+    # The sizes of data.pkl in the directory of the zip file: a reader that slices would not notice them.
+    entry = buffer.tobytes().index(b'PK\x01\x02')
+    buffer[entry + 20:entry + 28] = np.frombuffer(struct.pack('<2L', len(buffer), len(buffer)), dtype=np.uint8)
+    with pytest.raises(RuntimeError):
+        cache_rows.load_row(buffer)
+
+
+def test_a_decoded_row_lets_go_of_its_bytes(tmp_path, monkeypatch):
+    cache = make_cache(tmp_path, [encode_results({'x': torch.randn(1, 64, 64)}, torch.int8) for _ in range(3)])
+    buffers, held = [], []
+    load_row, decode_row = cache_rows.load_row, cache_rows.decode_row
+
+    def loading(buffer):
+        held.append(sum(ref() is not None for ref in buffers))
+        buffers.append(weakref.ref(buffer.base))
+        return load_row(buffer)
+    monkeypatch.setattr(cache_rows, 'load_row', loading)
+    monkeypatch.setattr(cache_rows, 'decode_row', lambda row: decode_row(row))
+    cache_rows.read_rows([(cache, n) for n in range(3)])
+    assert held == [0, 0, 0]
+
+
 def test_a_row_can_be_written_to_without_touching_another(tmp_path):
     cache = make_cache(tmp_path, [{'x': torch.zeros(4), 'y': torch.ones(4)}] * 2)
     first, second = cache_rows.read_rows([(cache, 0), (cache, 0)])
@@ -204,14 +243,14 @@ def test_rows_added_after_a_load_and_to_an_empty_cache(tmp_path):
         assert [int(cache[n]['x']) for n in range(len(cache))] == list(range(start + 3))
 
 
-@pytest.mark.parametrize('harm', ['cut off', 'gone', 'unreadable', 'past the end'])
+@pytest.mark.parametrize('harm', ['cut off', 'gone', 'unreadable', 'past the end', 'cut off, then past the end'])
 @pytest.mark.parametrize('kind', [0, 1])
 def test_the_first_bad_row_of_a_batch_is_the_one_that_raises(tmp_path, monkeypatch, harm, kind):
     rows = [{'x': torch.full((300,), float(n))} for n in range(12)]
     cache = caches_of_both_kinds(tmp_path, rows, shard_size_gb=1e-6)[kind]  # One row a shard.
-    wanted = [0, 5, 3, 99] if harm == 'past the end' else [0, 5, 3, 7]
+    wanted = [0, 5, 3, 99] if 'past the end' in harm else [0, 5, 3, 7]
     expected = IndexError if harm == 'past the end' else RuntimeError
-    if harm == 'cut off':
+    if 'cut off' in harm:
         for n in (5, 3):
             os.truncate(tmp_path / f'shard_{n}.bin', 700)
     if harm == 'gone':
@@ -247,6 +286,22 @@ def test_short_reads_are_continued(tmp_path, monkeypatch, threads):
     preadv = os.preadv
     monkeypatch.setattr(os, 'preadv', lambda file, buffers, offset: preadv(file, [buffers[0][:4096]], offset))
     assert same(cache_rows.read_rows([(cache, n) for n in range(3)]), rows)
+
+
+def test_in_threads_hands_back_what_is_not_an_exception():
+    class Stop(BaseException):
+        pass
+
+    def work(n):
+        time.sleep(0.01)
+        raise Stop(n)
+
+    results = []
+    # A helper that dies never reports its item, and the caller would wait for it for ever.
+    caller = threading.Thread(target=lambda: results.extend(cache_rows.in_threads(work, list(range(6)), 3)), daemon=True)
+    caller.start()
+    caller.join(10)
+    assert [error.args for _, error in results] == [(n,) for n in range(6)]
 
 
 def test_in_threads_keeps_the_order_and_the_errors():
