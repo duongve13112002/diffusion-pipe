@@ -24,7 +24,7 @@ from .model import (
 )
 from .clip import CLIPModel
 from .attention import FLASH_ATTN_2_AVAILABLE
-from utils import attention as attention_util
+from utils import attention as attention_util, kept_text
 from . import configs as wan_configs
 
 KEEP_IN_HIGH_PRECISION = ['norm', 'bias', 'patch_embedding', 'text_embedding', 'time_embedding', 'time_projection', 'head', 'modulation']
@@ -559,8 +559,8 @@ class InitialLayer(nn.Module):
             # Frozen, so never in train mode: DeepSpeed's train() would turn its dropout on (the cached embeddings
             # are made in eval), and the student and a [teacher], which share this module, would draw different masks.
             self.text_encoder.eval()
-            with torch.no_grad():
-                context = encode_text(self.text_encoder, text_embeddings_or_ids, seq_lens_or_text_mask)
+            context = kept_text.encode(self.text_encoder, text_embeddings_or_ids, seq_lens_or_text_mask,
+                                       lambda ids, mask: encode_text(self.text_encoder, ids, mask))
             context.requires_grad_(True)
             text_seq_lens = seq_lens_or_text_mask.gt(0).sum(dim=1).long()
         else:

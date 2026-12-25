@@ -39,7 +39,7 @@ import re
 import torch
 
 from models.teacher_guidance import DECAYS, decay_at, is_anima_teacher, should_announce
-from utils import fp8_training
+from utils import fp8_training, kept_text
 from utils.adapter_merge import parse_merge_adapters
 from utils.common import ABOVE_THE_TABLES, all_ok, warn_ignored
 from utils.distillation import DistillConfig, distill_warnings
@@ -158,7 +158,7 @@ class ModelTeacher:
         x = tuple(t.to(self.device) if torch.is_tensor(t) and self.device is not None else t for t in features)
         # The student's fp8 attention sites count the calls of its own blocks: the teacher's attention is plain bf16,
         # and so are its Linear layers unless [fp8_training] teacher = true converted them.
-        with fp8_training.teacher_run():
+        with fp8_training.teacher_run(), kept_text.for_student():
             for layer in self.layers:
                 x = layer(x)
         outputs = self.select(x)
@@ -400,7 +400,7 @@ class TeacherPipeline:
         engine.total_loss = None
         engine.total_additional_losses = None
         engine.reset_activation_shape()
-        with fp8_training.teacher_run():
+        with fp8_training.teacher_run(), kept_text.for_student():
             teacher_items = (None if items is None else
                              [(self.hooks.inputs(features, label), label) for features, label in items])
             outputs = engine.eval_batch(iter(teacher_items) if items is not None else None, compute_loss=False,

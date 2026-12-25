@@ -38,6 +38,7 @@ from models.teacher_guidance import (
     teacher_warnings,
     validate_teacher_config,
 )
+from utils import kept_text
 from utils.common import load_state_dict, AUTOCAST_DTYPE, is_main_process, iterate_safetensors, all_ok, serialized_per_node
 from utils.offloading import ModelOffloader
 from utils.text_encoding import free_text_encoder_off_first_stage
@@ -1598,15 +1599,15 @@ class InitialLayer(nn.Module):
             else:
                 crossattn_emb, attn_mask, t5_input_ids, t5_attn_mask = prompt_embeds_or_batch_encoding
         else:
-            with torch.no_grad():
-                if self.use_context_refiner:
-                    input_ids, attn_mask = prompt_embeds_or_batch_encoding
-                else:
-                    input_ids, attn_mask, t5_input_ids, t5_attn_mask = prompt_embeds_or_batch_encoding
-                crossattn_emb = _compute_text_embeddings(
-                    self.text_encoder, input_ids, attn_mask,
-                    hidden_layer=self.llm_hidden_layer,
-                )
+            if self.use_context_refiner:
+                input_ids, attn_mask = prompt_embeds_or_batch_encoding
+            else:
+                input_ids, attn_mask, t5_input_ids, t5_attn_mask = prompt_embeds_or_batch_encoding
+            # Frozen, so never in train mode: DeepSpeed's train() would turn a T5's dropout on.
+            self.text_encoder.eval()
+            crossattn_emb = kept_text.encode(
+                self.text_encoder, input_ids, attn_mask,
+                lambda ids, mask: _compute_text_embeddings(self.text_encoder, ids, mask, hidden_layer=self.llm_hidden_layer))
 
         padding_mask = torch.zeros(x_B_C_T_H_W.shape[0], 1, x_B_C_T_H_W.shape[3], x_B_C_T_H_W.shape[4], dtype=x_B_C_T_H_W.dtype, device=x_B_C_T_H_W.device)
         x_B_T_H_W_D, rope_emb_L_1_1_D, extra_pos_emb_B_T_H_W_D_or_T_H_W_B_D = self.model[0].prepare_embedded_sequence(

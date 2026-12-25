@@ -38,7 +38,7 @@ from accelerate import init_empty_weights
 from accelerate.utils import set_module_tensor_to_device
 
 from models.base import BasePipeline, PreprocessMediaFile, longest_real, make_contiguous, zero_rows_after
-from utils import attention as attention_util
+from utils import attention as attention_util, kept_text
 from utils.adapter_merge import parse_merge_adapters
 from utils.common import AUTOCAST_DTYPE, is_main_process, iterate_safetensors, warn_ignored, zero_first
 from utils.offloading import ModelOffloader
@@ -342,7 +342,7 @@ class IrisTextEncoder(nn.Module):
             return_dict=True,
             output_hidden_states=bool(self.hidden_layers),
         )
-        mask = attention_mask[:, start:stop].to(torch.int64)
+        mask = self.caption_mask(attention_mask)
         if self.hidden_layers:
             embeddings = torch.stack(
                 [output.hidden_states[layer][:, start:stop] for layer in self.hidden_layers], dim=2)
@@ -352,6 +352,9 @@ class IrisTextEncoder(nn.Module):
             embeddings = zero_rows_after(output.last_hidden_state[:, start:stop], self.max_length)
             embeddings = embeddings * mask.unsqueeze(-1).to(embeddings.dtype)
         return embeddings, mask
+
+    def caption_mask(self, attention_mask):
+        return attention_mask[:, self.prefix_len:self.prefix_len + self.max_length].to(torch.int64)
 
     def encode(self, captions):
         return self(*self.tokenize(captions))
@@ -1271,8 +1274,9 @@ class TextEncoderLayer(nn.Module):
                 te.to(x.device)
             # Outside the layer's autocast, like Iris's trainer and like caching / --test_sample:
             # the encoder runs in its own text_encoder_dtype.
-            with torch.no_grad(), torch.autocast('cuda', enabled=False):
-                y, y_mask = te(text_a, text_b)
+            with torch.autocast('cuda', enabled=False):
+                y = kept_text.encode(te.decoder, text_a, text_b, lambda ids, mask: te(ids, mask)[0])
+                y_mask = te.caption_mask(text_b)
         outputs = make_contiguous(x, t, y, y_mask, *extra)
         # Marked here, in the one layer that is never checkpointed, so InitialLayer's inputs
         # already require grad when a checkpoint wrapper looks at them. Reentrant checkpointing
