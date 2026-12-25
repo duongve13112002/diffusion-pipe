@@ -460,8 +460,9 @@ Please note that resuming from checkpoint uses the **config file on the command 
 
 ### Stopping a run
 - **By hand**: create an empty file `save_quit` in the run directory (`touch <run dir>/save_quit`). The run looks for it
-  once a second at the most, between two steps; it saves a training checkpoint and quits. `save` instead of `save_quit` saves and goes on; `save_restart` saves and
-  quits with SIGTERM's exit code, which counts as a failure, so that a job with a restart policy starts again.
+  once a second at the most, between two steps; it saves a training checkpoint and quits. `save` instead of `save_quit`
+  saves and goes on; `save_restart` saves and quits with SIGTERM's exit code, which counts as a failure, so that a job with
+  a restart policy starts again.
 - **SIGTERM**, which is how Kubernetes, Slurm and the spot markets take a machine back: the same, on every rank and node,
   even when only one process got the signal. The exit code is 143, so a job with a restart policy starts again; keep
   `--resume_from_checkpoint` in its command. `save_on_sigterm = false` at the top level restores the immediate end.
