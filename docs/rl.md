@@ -303,7 +303,7 @@ endpoints = ['http://10.0.0.6:8000/v1']
 weight = 0.5
 ```
 
-`--limit-mm-per-prompt` is the number of pictures in one question: the references plus the image. Every endpoint is asked a
+`--limit-mm-per-prompt` is the number of pictures in one question: the references plus the image, or for a video its `frames` plus the references (4 frames and 2 references: 6). Set it to the largest a prompt of your dataset needs. Every endpoint is asked a
 test question at the start, and the run waits up to `wait_minutes` for one that is still loading its model. It starts as soon as
 one answers: the others join when they are up, and one that serves another model or refuses the question is left out with a
 warning. During the run a dead endpoint's work goes to the others; when all are dead the run waits `wait_minutes` and then stops
