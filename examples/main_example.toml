@@ -285,6 +285,8 @@ transformer_dtype = 'float8'
 timestep_sample_method = 'logit_normal'
 # Any model: false keeps the text encoders on the GPU and encodes each batch's captions during
 # training instead of caching their embeddings (see README "Text embeddings: cached or on the fly").
+# Wan, Iris, Cosmos-Predict2 / Anima and HiDream keep the captions of a rollout, preview or eval in host
+# memory (at most 2 GB) instead of encoding them again at every step.
 #cache_text_embeddings = false
 # Any model: false caches no latents; the DataLoader workers decode and resize the images (and
 # control images, video, audio) and each batch is encoded by the VAE in the training process, in the

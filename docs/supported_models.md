@@ -513,6 +513,8 @@ All model files are the ComfyUI versions. LoRAs are saved in ComfyUI format.
   `“...”` in order of appearance, without repeats, not `‘...’`, at most 256 byT5 tokens). ComfyUI's
   node encodes prompts the ComfyUI way, so to sample with these embeddings you need a pipeline that
   encodes the official way (the official repo, diffusers). Changing it rebuilds the text cache.
+  A text cache built before 2026-12-25 with this template, `caching_batch_size` above 1 and a directory holding
+  both images and videos has wrong embeddings: build it again with `--regenerate_cache`.
 
 The official pipeline keeps at most 1000 prompt tokens; ComfyUI and training keep the whole
 caption, and training prints a warning when a caption is longer.
