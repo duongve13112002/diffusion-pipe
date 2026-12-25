@@ -1,6 +1,6 @@
 """All-in-one check of what makes training fast, for every model type, on one GPU: run it, send back the report.
 
-    python tools/check_training_speed.py                                  # everything but the data, about 15 minutes
+    python tools/check_training_speed.py                                  # everything but the data, 10-15 minutes
     python tools/check_training_speed.py --data-dir /volume/new_folder    # the data too: about 3 GB there, for a while
     python tools/check_training_speed.py --quick                          # fewer repeats, no model with all of its blocks
     python tools/check_training_speed.py --only real --models wan flux    # some parts, some models
