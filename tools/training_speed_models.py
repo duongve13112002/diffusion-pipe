@@ -91,12 +91,13 @@ class Net:
 
 
 class Build:
-    """What a builder asks for: tiny or real, on which device, how many blocks of each kind."""
+    """What a builder asks for: tiny or real, on which device, how many blocks of each kind, how many samples in the real batch."""
 
-    def __init__(self, real=False, device='cpu', dtype=None, real_blocks=2, whole=False):
+    def __init__(self, real=False, device='cpu', dtype=None, real_blocks=2, whole=False, rows=1):
         self.real, self.device, self.whole, self.real_blocks = real, torch.device(device), whole, real_blocks
         self.dtype = dtype or (BF16 if real or self.device.type != 'cpu' else torch.float32)
         self.meta = self.device.type == 'meta'
+        self.rows = self.pick(2, rows)
 
     def pick(self, tiny, real):
         return real if self.real else tiny
@@ -137,10 +138,10 @@ class Build:
         """[batch, channels, *frames, height, width]"""
         torch.manual_seed(1)
         tail = (*frames, *self.pick(tiny, real))
-        return torch.randn(self.pick(2, 1), channels, *tail)
+        return torch.randn(self.rows, channels, *tail)
 
     def lengths(self, real=200, tiny=(9, 5)):
-        return self.pick(list(tiny), [real])
+        return self.pick(list(tiny), [max(1, real * part // 4) for part in ([4, 1, 3, 2] * self.rows)[:self.rows]])
 
     def words(self, width, real=200, tiny=(9, 5), extra=()):
         """[tokens, *extra, width] for each caption: as long as the caption, as most caches hold them."""
@@ -222,6 +223,8 @@ def sdpa_segments(q, k, v, ends_q, ends_k):
 def stand_in_flash_attn():
     """flash_attn on PyTorch's SDPA, for the models that import it whether it is installed or not."""
     def varlen(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, *args, **kwargs):
+        # Fewer heads of k and v than of q share them, as in flash-attn.
+        k, v = (t.repeat_interleave(q.shape[1] // t.shape[1], dim=1) for t in (k, v))
         return sdpa_segments(q, k, v, cu_seqlens_q.tolist()[1:], cu_seqlens_k.tolist()[1:])
 
     def varlen_qkv(qkv, cu_seqlens, max_seqlen, *args, **kwargs):
@@ -230,11 +233,21 @@ def stand_in_flash_attn():
     def func(q, k, v, *args, **kwargs):
         return F.scaled_dot_product_attention(*(t.transpose(1, 2) for t in (q, k, v))).transpose(1, 2)
 
+    def unpad(rows, mask):
+        """flash_attn.bert_padding: the rows [batch, tokens, ...] the mask keeps, one after the other."""
+        lengths = mask.sum(-1, dtype=torch.int32)
+        places = mask.flatten().nonzero().flatten()
+        return rows.flatten(0, 1)[places], places, F.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0)), int(lengths.max())
+
+    def pad(rows, places, batch, tokens):
+        padded = rows.new_zeros(batch * tokens, *rows.shape[1:])
+        return padded.index_copy(0, places, rows).unflatten(0, (batch, tokens))
+
     made = [types.ModuleType(name) for name in ('flash_attn', 'flash_attn.bert_padding', 'flash_attn.flash_attn_interface')]
     for module in made:
         module.__spec__ = importlib.machinery.ModuleSpec(module.__name__, None)
         vars(module).update(flash_attn_func=func, flash_attn_varlen_func=varlen, flash_attn_varlen_qkvpacked_func=varlen_qkv,
-                            pad_input=None, unpad_input=None, index_first_axis=None)
+                            pad_input=pad, unpad_input=unpad, index_first_axis=lambda rows, places: rows[places])
     return {module.__name__: module for module in made}
 
 
@@ -357,7 +370,7 @@ def sdxl(build, notes):
     parts = types.SimpleNamespace(unet=unet, text_encoder=encoders[0], text_encoder_2=encoders[1], tokenizer=tokenizer, tokenizer_2=tokenizer,
                                   vae_scale_factor=8, scheduler=diffusers.DDPMScheduler())
     parts._get_add_time_ids = lambda *args, **kwargs: torch.tensor([[1024.0, 1024, 0, 0, 1024, 1024]])
-    ids = torch.randint(1, 30, (build.pick(2, 1), 75))
+    ids = torch.randint(1, 30, (build.rows, 75))
     # The attributes the pipeline has as properties, which read `parts`, are not set on it.
     pipe = pipeline('sdxl', 'SDXLPipeline').__new__(pipeline('sdxl', 'SDXLPipeline'))
     pipe.config = {'model': {}}
@@ -434,7 +447,7 @@ def hunyuan_image(build, notes):
 def lumina_2(build, notes):
     with flash_attn_importable(notes):
         module = importlib.import_module('models.lumina_2')
-    tiny = dict(dim=96, n_heads=2, n_kv_heads=1, multiple_of=16, cap_feat_dim=24, axes_dims=[16, 16, 16], axes_lens=[64, 64, 64])
+    tiny = dict(dim=96, n_heads=4, n_kv_heads=2, multiple_of=16, cap_feat_dim=24, axes_dims=[8, 8, 8], axes_lens=[64, 64, 64])
     real = dict(dim=2304, n_heads=24, n_kv_heads=8, cap_feat_dim=2304, axes_dims=[32, 32, 32], axes_lens=[300, 512, 512])
     model = build.make(module.lumina_2_model.NextDiT, patch_size=2, in_channels=16, qk_norm=True, n_layers=build.depth(26),
                        n_refiner_layers=build.pick(1, 2), **build.pick(tiny, real))
@@ -674,7 +687,7 @@ def flux2_like(real, full, dev, build, notes):
                         global_modulation=True, mlp_silu_act=True, ops_bias=False, default_ref_method='index', ref_index_scale=10.0, **dims)
     pipe = bare(pipeline('flux2', 'Flux2Pipeline'), build, model, is_32b=dev)
     # Its VAE is 16x: 1024 px have 64x64 latents.
-    inputs = batch(build.latents(128, real=(64, 64)), text_embeds_0=torch.randn(build.pick(2, 1), 512, dims['context_in_dim']))
+    inputs = batch(build.latents(128, real=(64, 64)), text_embeds_0=torch.randn(build.rows, 512, dims['context_in_dim']))
     inputs['attention_mask_0'] = torch.stack([torch.arange(512) < n for n in build.lengths()])
     return pipe, model, inputs, [(model.double_blocks, full[0]), (model.single_blocks, full[1])]
 
@@ -732,7 +745,7 @@ def ideogram4_like(module, name, references, build):
     pipe = bare(pipeline(module, name), build, model, {'timestep_sample_method': 'ideogram46'} if references else {}, spatial_compression=16)
     inputs = batch(build.latents(128, real=(64, 64)), **text_and_mask(build, build.pick(24, 53248)))
     if references:
-        inputs['control_latents'] = [torch.randn(128, *build.pick((4, 2), (64, 64))) for _ in range(build.pick(2, 1))]
+        inputs['control_latents'] = [torch.randn(128, *build.pick((4, 2), (64, 64))) for _ in range(build.rows)]
     return pipe, model, inputs, [(model.layers, 34)]
 
 
@@ -865,7 +878,7 @@ def iris(build, notes):
         pipe = module.IrisPipeline({'model': {'type': 'iris', 'transformer_path': folder, 'dtype': build.dtype, 'load_text_encoder': False,
                                               'cache_text_embeddings': True}, 'optimizer': {'lr': 1e-4}, 'reentrant_activation_checkpointing': False})
     pipe._finish_transformer(model)
-    pixels = (torch.rand(build.pick(2, 1), 3, *build.pick((16, 24), (1024, 1024))) * 255).to(torch.uint8)
+    pixels = (torch.rand(build.rows, 3, *build.pick((16, 24), (1024, 1024))) * 255).to(torch.uint8)
     words = build.words(config.text_dim, extra=(config.text_lap_num_layers,))
     dual = config.dual_depth
     return pipe, model, batch(pixels, prompt_embeds=words), [
@@ -901,7 +914,7 @@ def beers(build, notes):
     model = build.make(beers_modeling.BeersModel, config)
     pipe = bare(module.BeersPipeline, build, model, beers_config=config, encoder=beers_sequence.Encoder(Letters()), ce_chunk=4096, has_text_loss=False,
                 build_settings=beers_data.BuildSettings(cfg_drop_rate=0.0))
-    pixels = (torch.rand(build.pick(2, 1), 3, *build.pick((64, 96), (1024, 1024))) * 255).to(torch.uint8)
+    pixels = (torch.rand(build.rows, 3, *build.pick((64, 96), (1024, 1024))) * 255).to(torch.uint8)
     inputs = batch(pixels)
     inputs['caption'] = [('a cat ' * 40)[:n] for n in build.lengths()]
     return pipe, model, inputs, [(model.lm.layers, full)]
@@ -960,6 +973,13 @@ def build_net(name, notes=None, extra=None, **settings):
     pipe, model, inputs, blocks = make(build, notes if notes is not None else [], **(extra or {}))
     inputs = () if build.meta else features(pipe, inputs, build, model)
     return Net(pipe, model, inputs, blocks, size)
+
+
+def build_batch(name, rows, real=True):
+    """(the pipeline, a batch as the dataset gives it, its size): on the CPU, with a network that has no memory."""
+    make, size, _ = MODELS[name]
+    pipe, _, inputs, _ = make(Build(real=real, device='meta', rows=rows), [])
+    return pipe, inputs, size
 
 
 class Encoder:

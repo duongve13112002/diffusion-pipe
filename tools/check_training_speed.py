@@ -16,6 +16,8 @@ What it measures, always next to a control:
   text       every family of text encoder: 16 captions one at a time, in the groups training makes, and in one batch; padded and
              cut to the longest; rows kept in host memory; the delta rule of Qwen3.5 with and without its loop;
   step       tools/check_step_costs.py: optimizer, clipping, timing, ComfyUI's loader;
+  inputs     every model at its real size, batch 4, captions of mixed length: a batch prepared on the CPU and copied, or copied and
+             prepared on the GPU (prepare_inputs_on), and what dataloader_pin_memory saves and costs. Control: the CPU's way twice;
   data       (with --data-dir) cached rows and pictures read by 1 to 16 threads. Control: one after the other, twice.
 
 "SLOWER" means every run of the new way took longer than every run of its control, by 3% or more, and so again when repeated. The report
@@ -51,14 +53,14 @@ import torch  # noqa: E402
 import torch.nn.functional as F  # noqa: E402
 from torch import nn  # noqa: E402
 from torch.utils._python_dispatch import TorchDispatchMode  # noqa: E402
-from torch.utils._pytree import tree_leaves  # noqa: E402
+from torch.utils._pytree import tree_leaves, tree_map  # noqa: E402
 
 import utils.common  # noqa: E402,F401  (claims the utils package before ComfyUI joins sys.path)
 from tools import training_speed_models as models  # noqa: E402
 from tools.check_flash_attention import Report, environment  # noqa: E402
 
 GIB = 2 ** 30
-PARTS = ('gradients', 'real', 'text', 'step', 'data')
+PARTS = ('gradients', 'real', 'text', 'step', 'inputs', 'data')
 FRACTIONS = (1.0, 0.5, 0.0)
 # Bytes a run needs besides the transformer and its activations: the CUDA context, fragmentation, latents.
 SPARE = 2 * GIB
@@ -74,7 +76,7 @@ CAPTIONS = [20, 105, 33, 250, 47, 24, 180, 64, 40, 215, 28, 88, 150, 55, 75, 125
 class SpeedReport(Report):
     def __init__(self, out_dir):
         super().__init__(out_dir, prefix='training_speed_check')
-        self.slower, self.advice = [], []
+        self.slower, self.advice, self.saved, self.pinning = [], [], [], []
 
     def section(self, title):
         # What is measured so far is on disk, whatever happens to the rest.
@@ -124,12 +126,17 @@ def is_slower(way, control):
 
 
 def versus(report, what, ways, repeats, device, judged):
-    """timed(), and a line in the report's list for each (way, control) of `judged` that is slower, twice."""
+    """timed(), and a line in the report's list for each (way, control) of `judged` that is slower, twice. "<control>, again" is the
+    same control a second time: its runs count too."""
     seconds, too_big = timed(ways, repeats, device)
+
+    def slower(found, name, control):
+        both = found.get(control, []) + found.get(f'{control}, again', [])
+        return name in found and control in found and is_slower(found[name], both)
     for name, control in judged:
-        if name in seconds and control in seconds and is_slower(seconds[name], seconds[control]):
-            again, _ = timed({control: ways[control], name: ways[name]}, 2 * repeats, device)
-            if name in again and control in again and is_slower(again[name], again[control]):
+        if slower(seconds, name, control):
+            again, _ = timed({n: run for n, run in ways.items() if n in (name, control, f'{control}, again')}, 2 * repeats, device)
+            if slower(again, name, control):
                 new, old = (statistics.median(again[n]) * 1e3 for n in (name, control))
                 report.slower.append(f'{what}: "{name}" {new:.2f} ms, "{control}" {old:.2f} ms ({new / old - 1:+.0%})')
     return {name: statistics.median(found) * 1e3 for name, found in seconds.items()}, too_big
@@ -248,16 +255,25 @@ def gradients_of(net, kind, fraction):
     return {name: p.grad.float() for name, p in params.items() if p.grad is not None}, len(runs) - len(hooks)
 
 
-def gradient_error(found, reference):
-    """The largest relative difference of one parameter's gradient. A gradient on one side only counts as wrong unless it is zero."""
+def gradient_errors(found, reference):
+    """{parameter: relative difference of its gradient}. A gradient on one side only counts as wrong unless it is zero."""
     whole = torch.stack([g.norm() for g in reference.values()]).norm()
-    worst = 0.0
+    errors = {}
     for name in found.keys() | reference.keys():
         a, b = found.get(name), reference.get(name)
         a, b = torch.zeros_like(b) if a is None else a, torch.zeros_like(a) if b is None else b
         off = float((a - b).norm() / b.norm().clamp(min=1e-6 * whole))
-        worst = max(worst, off if math.isfinite(off) else math.inf)
-    return worst
+        errors[name] = off if math.isfinite(off) else math.inf
+    return errors
+
+
+def bf16_rounding(name, net, reference, device):
+    """{parameter: how far the gradients are from those with the same weights in float32}"""
+    exact = models.build_net(name, dtype=torch.float32, device=device)
+    with torch.no_grad():
+        for p, q in zip(exact.parameters().values(), net.parameters().values(), strict=True):
+            p.copy_(q)
+    return gradient_errors(reference, gradients_of(exact, None, 1.0)[0])
 
 
 def check_gradients(report, name, device):
@@ -267,19 +283,24 @@ def check_gradients(report, name, device):
         report.line(f'  {name}: {note}')
     reference, _ = gradients_of(net, None, 1.0)
     again, _ = gradients_of(net, None, 1.0)
-    noise = gradient_error(again, reference)
-    # bf16 adds the parts of a gradient up in another order: a percent. A kernel that is less exact than that shows in `noise`.
-    allowed = max(1e-2, 3 * noise)
+    noise = max(gradient_errors(again, reference).values())
+    allowed, rounding = max(1e-2, 3 * noise), None
     count = sum(checkpointable(net))
     ways = [('true', f) for f in FRACTIONS] + [(kind, f) for kind in ('reentrant', 'unsloth') for f in FRACTIONS[:2]]
     cells, wrong = [], []
     for kind, fraction in ways:
         found, runs = gradients_of(net, kind, fraction)
-        off = gradient_error(found, reference)
+        errors = gradient_errors(found, reference)
+        off = max(errors.values())
         cells.append(f'{kind} {fraction:g}: {off:.0e}')
         report.record({'model': name, 'kind': kind, 'fraction': fraction, 'error': off, 'noise': noise, 'recomputed': runs})
-        if not off <= allowed:
-            wrong.append(f'{name}: gradients with activation_checkpointing {kind}, fraction {fraction:g} are {off:.1e} off ({allowed:.0e} allowed)')
+        if off > allowed and rounding is None:
+            # A reentrant checkpoint adds up the gradients of an activation that goes several ways (SDXL's skip connections) in another
+            # order. In bf16 that can move a small gradient by more than a percent, as bf16 itself does.
+            rounding = bf16_rounding(name, net, reference, device)
+        off, worst = max(((e, p) for p, e in errors.items() if e > max(allowed, 3 * (rounding or {}).get(p, 0))), default=(0, None))
+        if worst is not None:
+            wrong.append(f'{name}: activation_checkpointing {kind}, fraction {fraction:g}: the gradient of {worst} is {off:.1e} off')
         if runs != recomputed(fraction, count):
             wrong.append(f'{name}: {kind}, fraction {fraction:g} recomputed {runs} of {count} layers, not {recomputed(fraction, count)}')
     report.line(f'  {name:20} {len(reference)} gradients, {count} layers; repeated {noise:.0e} | {" | ".join(cells)}')
@@ -748,6 +769,146 @@ def step_costs(report, args, device):
         guarded(report, check.__name__, run)
 
 
+def inputs_apart(found, reference):
+    """The largest relative difference of two (features, label), infinite where they are not alike in shape, dtype or an integer."""
+    worst = 0.0
+    for a, b in zip([*found[0], *found[1]], [*reference[0], *reference[1]], strict=True):
+        if a is None and b is None:
+            continue
+        if a is None or b is None or a.shape != b.shape or a.dtype != b.dtype:
+            return math.inf
+        a, b = a.cpu(), b.cpu()
+        if not a.is_floating_point():
+            off = 0.0 if torch.equal(a, b) else math.inf
+        else:
+            off = float((a.double() - b.double()).norm() / b.double().norm().clamp(min=1e-12)) if a.numel() else 0.0
+        worst = max(worst, off if math.isfinite(off) else math.inf)
+    return worst
+
+
+def pinned(value, device):
+    """What the DataLoader's thread does with a batch. Without a GPU there is no pinned memory, only the copy."""
+    if device.type != 'cuda':
+        return tree_map(lambda t: t.clone() if torch.is_tensor(t) else t, value)
+    from torch.utils.data._utils.pin_memory import pin_memory
+    return pin_memory(value)
+
+
+def give_back_pinned_memory(device):
+    """PyTorch keeps pinned memory for the next tensor of about that size. After this it has to be made anew."""
+    if device.type == 'cuda':
+        (getattr(torch._C, '_accelerator_emptyHostCache', None) or torch._C._host_emptyCache)()
+
+
+def check_inputs(report, name, args, device):
+    from utils.batch_device import HostNoise, tensor_bytes, to_device
+    repeats = 3 if args.quick else 5
+    pipe, raw, size = models.build_batch(name, 4, real=device.type == 'cuda')
+
+    def prepare(batch):
+        # Beers draws the words around a caption.
+        random.seed(0)
+        return pipe.prepare_inputs(dict(batch))
+
+    def on_cpu():
+        return to_device(prepare(raw), device)
+
+    def on_gpu():
+        return prepare(to_device(raw, device))
+    torch.manual_seed(0)
+    reference = on_cpu()
+    torch.manual_seed(0)
+    with HostNoise():
+        apart = inputs_apart(on_gpu(), reference)
+    took = sum(map(tensor_bytes, reference))
+    del reference
+    free_memory()
+    with Memory(device) as memory:
+        before = memory.now()
+        memory.restart()
+        on_gpu()
+        extra = max(memory.peak() - before - took, 0)
+    ready = pinned(raw, device)
+    ms, _ = versus(report, f'{name}, inputs of a batch of 4', {
+        'on the CPU': on_cpu, 'on the CPU, again': on_cpu, 'on the GPU': on_gpu, 'copy': lambda: to_device(raw, device),
+        'copy of pinned memory': lambda: to_device(ready, device)}, repeats, device, [('on the GPU', 'on the CPU'), ('copy of pinned memory', 'copy')])
+    del ready
+    fresh = []
+    for _ in range(repeats):
+        give_back_pinned_memory(device)
+        started = time.perf_counter()
+        pinned(raw, device)
+        fresh.append((time.perf_counter() - started) * 1e3)
+    pin = statistics.median(fresh)
+    size_of = sum(t.nbytes for t in tree_leaves(raw) if torch.is_tensor(t))
+    report.line(f'  {name:20} {ms["on the CPU"]:7.1f} {ms["on the CPU, again"]:7.1f} {ms["on the GPU"]:7.1f} | {size_of / 2 ** 20:6.1f} {ms["copy"]:6.1f} '
+                f'{ms["copy of pinned memory"]:6.1f} {pin:6.1f} | {took / 2 ** 20:6.1f} {extra / 2 ** 20:6.1f} | {apart:.0e}  {size}')
+    report.record({'model': name, 'size': size, 'ms': ms, 'pinning new memory ms': pin, 'raw bytes': size_of, 'input bytes': took,
+                   'extra bytes': extra, 'apart': apart})
+    report.saved.append((ms['on the CPU'] - ms['on the GPU'], name))
+    if apart > 1e-2:
+        report.fail(f'{name}: with the same noise, the inputs prepared on the GPU are {apart:.1e} off those of the CPU')
+
+
+def batches_of(sizes, rows, scale):
+    """Batches of 16-channel latents and one bf16 caption of width 4096 for each, as the cache gives them: a size for each batch."""
+    out = []
+    for n, (height, width, lengths) in enumerate(sizes):
+        words = [torch.full((lengths[(n + i) % len(lengths)], 4096 // scale), 0.5, dtype=models.BF16) for i in range(rows)]
+        out.append({'latents': torch.full((rows, 16, height // scale, width // scale), 0.5), 'prompt_embeds': words})
+    return out
+
+
+def check_pinning(report, args, device):
+    from utils.batch_device import to_device
+    scale = 1 if device.type == 'cuda' else 8
+    rounds = 2 if args.quick else 4
+    sizes = [(128, 128), (144, 112), (112, 144), (160, 96), (96, 160), (152, 104), (104, 152), (136, 120), (120, 136), (168, 88)]
+    report.line()
+    report.line('  dataloader_pin_memory over 10 batches in a row. "first": pinned memory made anew. "later": what PyTorch kept is used again')
+    report.line('  where it fits. ms per batch: copy | first pinned, later pinned (worst), copy of pinned memory')
+    for rows in (4, 32):
+        for what, given in (('one size', [(128, 128, [200])] * len(sizes)), ('many sizes', [(h, w, [2 * n for n in CAPTIONS]) for h, w in sizes])):
+            batches = batches_of(given, rows, scale)
+            mib = statistics.mean(sum(t.nbytes for t in tree_leaves(b)) for b in batches) / 2 ** 20
+            to_device(batches[0], device)
+            copy, first, later, fast = [], [], [], []
+            for _ in range(rounds):
+                for batch in batches:
+                    wait(device)
+                    started = time.perf_counter()
+                    to_device(batch, device)
+                    wait(device)
+                    copy.append((time.perf_counter() - started) * 1e3)
+                give_back_pinned_memory(device)
+                for n, batch in enumerate(batches):
+                    started = time.perf_counter()
+                    ready = pinned(batch, device)
+                    (later if n else first).append((time.perf_counter() - started) * 1e3)
+                    started = time.perf_counter()
+                    to_device(ready, device)
+                    wait(device)
+                    fast.append((time.perf_counter() - started) * 1e3)
+                    del ready
+            old, new, pin = statistics.mean(copy), statistics.mean(fast), statistics.mean(later)
+            label = f'batch {rows}, {what}, {mib:.0f} MiB'
+            report.line(f'    {label:32} {old:7.1f} | {statistics.mean(first):7.1f} {pin:7.1f} ({max(later):.1f}) {new:7.1f}')
+            report.record({'pinning': label, 'copy ms': copy, 'first ms': first, 'later ms': later, 'copy of pinned ms': fast})
+            report.pinning.append(f'{label:32} the step waits {old - new:.1f} ms less ({old:.1f} -> {new:.1f}); the DataLoader works {pin:.1f} ms more')
+
+
+def inputs(report, args, device):
+    report.section('6. A batch becomes the inputs of a step: on the CPU or on the GPU (prepare_inputs_on), pinned or not')
+    report.line('  Batch 4 at the real size, captions of 200, 50, 150 and 100 tokens (or padded, as the model has them). ms until the GPU has the')
+    report.line(f'  inputs; the CPU has {torch.get_num_threads()} threads here, and fewer when more than one GPU trains.')
+    report.line('  on the CPU (twice), on the GPU | raw batch: MiB, its copy, that of pinned memory, pinning new memory |')
+    report.line('  MiB of the inputs, MiB more while the GPU prepares them (before the forward, when no activations are there) | how far the')
+    report.line('  inputs of both are apart with the same noise')
+    for name in args.models:
+        guarded(report, name, partial(check_inputs, report, name, args, device))
+    guarded(report, 'pinning', lambda: check_pinning(report, args, device))
+
+
 def read_in_turns(report, what, ways, items, batch, rounds, default):
     """Batches of their own for every way, in turns, so that no read is answered by the page cache of the one before."""
     draw = random.Random(0)
@@ -860,7 +1021,7 @@ def pictures(report, args, folder):
 
 
 def data(report, args, device):
-    report.section('6. Data: cached rows and pictures')
+    report.section('7. Data: cached rows and pictures')
     folder = Path(args.data_dir)
     folder.mkdir(parents=True)
     guarded(report, 'cached rows, float', lambda: cached_rows(report, args, folder, 'float latents + bf16 text', None))
@@ -884,7 +1045,14 @@ def summary(report):
         for entry in report.advice:
             report.line(f'  {entry}')
         report.line(f'  "fits" leaves {SPARE / GIB:.0f} GiB free and counts neither text encoder nor VAE nor optimizer state.')
-    report.results.update(slower=report.slower, advice=report.advice)
+    if report.saved:
+        (least, one), (most, other) = min(report.saved), max(report.saved)
+        report.line(f"prepare_inputs_on = 'gpu' instead of 'cpu' saves {least:.1f} ms ({one}) to {most:.1f} ms ({other}) for a batch of 4")
+    if report.pinning:
+        report.line('dataloader_pin_memory = true, per batch of part 6. Worth it when the step waits less and the DataLoader still keeps ahead of it:')
+        for entry in report.pinning:
+            report.line(f'  {entry}')
+    report.results.update(slower=report.slower, advice=report.advice, pinning=report.pinning)
     report.line(f'report: {report.txt_path}')
 
 
@@ -946,7 +1114,7 @@ def run(args):
     attention.configure({'model': {'type': 'moss_image'}})
     with contextlib.redirect_stdout(Tee(report)):
         attention.install()
-    work = {'gradients': gradients, 'real': real_size, 'text': text, 'step': step_costs, 'data': data}
+    work = {'gradients': gradients, 'real': real_size, 'text': text, 'step': step_costs, 'inputs': inputs, 'data': data}
     with tempfile.TemporaryDirectory() as folder:
         one_rank(folder, device)
         for part in args.parts:
