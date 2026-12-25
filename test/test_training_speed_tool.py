@@ -121,6 +121,7 @@ class TestSlower:
         ms, too_big = speed.versus(report, 'sleep', ways, 2, CPU, [('new', 'control'), ('fast', 'control')])
         assert too_big == [] and ms['fast'] < ms['control'] < ms['new']
         assert len(report.slower) == 1 and report.slower[0].startswith('sleep: "new"')
+        assert report.lines == [f'    SLOWER {report.slower[0]}']      # said at once too
 
     def test_slower_only_the_first_time_is_not_listed(self):
         report, runs = Lines(), []
@@ -273,6 +274,10 @@ def test_a_disk_without_room_is_refused_before_anything_runs(tmp_path, monkeypat
         speed.parse_args(['--data-dir', str(tmp_path / 'new')])
     assert '5.0 GiB are free there, 6 GiB are needed' in capsys.readouterr().err and free == [str(tmp_path)]
     monkeypatch.setattr(shutil, 'disk_usage', lambda path: usage._replace(free=7 * speed.GIB))
+    with monkeypatch.context() as patched, pytest.raises(SystemExit):
+        patched.setattr(os, 'access', lambda path, mode: False)
+        speed.parse_args(['--data-dir', str(tmp_path / 'new')])
+    assert 'cannot be written to' in capsys.readouterr().err
     assert speed.parse_args(['--data-dir', str(tmp_path / 'new')]).data_dir
 
 

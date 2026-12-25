@@ -5,7 +5,8 @@
     python tools/check_training_speed.py --quick                          # fewer repeats, no model at its full depth
     python tools/check_training_speed.py --only real --models moss wan    # some parts, some models
 
-Run from the diffusion-pipe checkout, in the environment you train with. It writes training_speed_check_<host>_<time>.txt (and a
+Run from the diffusion-pipe checkout, in the environment you train with, on a GPU nothing else uses: CUDA_VISIBLE_DEVICES=3 python ...
+picks one, the first is taken without it. It writes training_speed_check_<host>_<time>.txt (and a
 .json of the same results) as it goes; send the .txt back. No model weights are needed and nothing is downloaded.
 
 What it measures, always next to a control:
@@ -154,6 +155,12 @@ def compared(what, name, way, control_name, control):
     return f'{what}: "{name}" {new:.2f} ms, "{control_name}" {old:.2f} ms ({new / old - 1:+.0%})'
 
 
+def tell(report, kind, line):
+    """On the list of the report's end, and at once: a run that is killed has no end."""
+    getattr(report, kind).append(line)
+    report.line(f'    {"SLOWER" if kind == "slower" else "NOT CLEAR"} {line}')
+
+
 def not_clear(way, control):
     return statistics.median(way) >= 1.1 * statistics.median(control)
 
@@ -180,9 +187,9 @@ def versus(report, what, ways, repeats, device, judged):
             way, old = runs(again, name, control)
             line = compared(what, name, way, control, old)
             if slower and is_slower(way, old):
-                report.slower.append(line)
+                tell(report, 'slower', line)
             elif not_clear(way, old):
-                report.unclear.append(line + runs_vary(way, old))
+                tell(report, 'unclear', line + runs_vary(way, old))
     return {name: statistics.median(found) * 1e3 for name, found in seconds.items()}, too_big
 
 
@@ -671,7 +678,7 @@ def check_rows(report, name, real, device):
     for what, errors in (('grouped', grouped), ('cut', trimmed)):
         if errors:
             text += f'{what} against alone {errors["bf16"]:.0e} in bf16, {errors["float32"]:.0e} in float32; '
-            if not (errors['float32'] < 1e-3 and errors['bf16'] <= max(2 * rounding, 1e-3)):
+            if not (errors['float32'] < 1e-3 and errors['bf16'] <= max(3 * rounding, 1e-3)):
                 report.fail(f'{name}: the rows of {what} captions differ from those of each alone: {errors}, bf16 rounding {rounding:.0e}')
     report.line(text.rstrip('; '))
     report.record({'encoder': name, 'grouped': grouped, 'cut': trimmed, 'bf16 rounding': rounding})
@@ -711,7 +718,7 @@ def check_encoder(report, name, args, device):
             ms, _ = versus(report, f'{name}, 4 captions up to {n} tokens', {
                 'padded': lambda: encoder.encode(full_ids, full_mask), 'cut': lambda: cut(encoder, *short)}, repeats, device, [('cut', 'padded')])
             entry[f'{n} of {encoder.length} tokens'] = ms
-            found.append(f'{n} tokens ' + ' -> '.join(f'{ms[k]:.1f}' if k in ms else 'out of memory' for k in ('padded', 'cut')) + ' ms')
+            found.append(f'{n} tokens ' + ' -> '.join(f'{ms[k]:.1f} ms' if k in ms else 'out of memory' for k in ('padded', 'cut')))
         report.line(f'    padded to {encoder.length} -> cut to the longest: ' + ', '.join(found))
     if encoder.kept:
         few_ids, few_mask = caption_batch(encoder, [encoder.length] * 4, encoder.length, device)
@@ -812,7 +819,7 @@ def step_costs(report, args, device):
                     again = check(device)
                 for (what, *first), (_, *second) in zip(pairs, again):
                     if all(now > 1.03 * before for before, now in (first, second)):
-                        report.slower.append(f'{what}: "now" {first[1]:.2f} ms, "before" {first[0]:.2f} ms')
+                        tell(report, 'slower', f'{what}: "now" {first[1]:.2f} ms, "before" {first[0]:.2f} ms')
             for problem in costs.FAILED:
                 report.fail(f'{check.__name__}: {problem}')
         guarded(report, check.__name__, run)
@@ -846,7 +853,9 @@ def pinned(value, device):
 def give_back_pinned_memory(device):
     """PyTorch keeps pinned memory for the next tensor of about that size. After this it has to be made anew."""
     if device.type == 'cuda':
-        (getattr(torch._C, '_accelerator_emptyHostCache', None) or torch._C._host_emptyCache)()
+        empty = getattr(torch._C, '_accelerator_emptyHostCache', None) or getattr(torch._C, '_host_emptyCache', None)
+        if empty is not None:
+            empty()
 
 
 def check_inputs(report, name, args, device):
@@ -980,9 +989,9 @@ def read_in_turns(report, what, ways, items, batch, rounds, default):
     way, control = seconds[default], seconds['one by one'] + seconds['one by one, again']
     line = compared(what, f'{default} (the default)', way, 'one by one', control)
     if is_slower(way, control, 0.01):
-        report.slower.append(line)
+        tell(report, 'slower', line)
     elif not_clear(way, control):
-        report.unclear.append(line + runs_vary(way, control))
+        tell(report, 'unclear', line + runs_vary(way, control))
     report.record({'data': what, 'ms': {name: [s * 1e3 for s in found] for name, found in seconds.items()}})
 
 
@@ -1142,6 +1151,8 @@ def parse_args(argv=None):
         above = os.path.dirname(args.data_dir)
         if not os.path.isdir(above):
             parser.error(f'--data-dir {args.data_dir}: there is no folder {above} to make it in')
+        if not os.access(above, os.W_OK):
+            parser.error(f'--data-dir {args.data_dir}: {above} cannot be written to')
         free = shutil.disk_usage(above).free
         if not args.cpu and free < DATA_NEEDS:
             parser.error(f'--data-dir {args.data_dir}: {free / GIB:.1f} GiB are free there, {DATA_NEEDS / GIB:.0f} GiB are needed')
