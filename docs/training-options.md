@@ -305,6 +305,10 @@ works with each kind of checkpoint (`true`, `reentrant_activation_checkpointing`
 first the backward pass is done with, so their memory is free again before anything is recomputed. Each stage prints one line with how many
 it leaves out. For SDXL it is a fraction of the layers, not of the memory: those of a UNet differ in size.
 `python tools/check_partial_checkpointing.py` checks the gradients on your GPU with a small network; it needs no weights.
+`python tools/check_training_speed.py --only gradients real` does it with the layers of every model, and measures at the real size of each
+what every 0.1 less saves and costs, and the lowest value that fits your GPU. `--models moss wan` picks some of them, `--data-dir NEW_FOLDER`
+also times reading cached rows and pictures from the volume that folder is on. Without options it runs all parts but that one, in under 15
+minutes on an A100 (estimated); send the `.txt` it writes when you ask for help with speed.
 
 MOSS-Image on an A100 40 GB, forward and backward of the transformer:
 
