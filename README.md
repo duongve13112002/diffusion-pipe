@@ -621,7 +621,7 @@ The first two steps, evals, previews and saves are left out. The phases add up t
 
 | Phase | What it holds |
 |---|---|
-| `data` | waiting for the dataloader workers. More than a few ms: raise `num_dataloader_workers`, or look at the disk |
+| `data` | waiting for the dataloader workers. More than a few ms: raise `dataloader_workers`, or look at the disk |
 | `text_encoder`, `vae` | encoding captions and images on the fly, the captions a `[teacher]` or a rollout encodes included |
 | `inputs` | noise, timesteps and the copy to the GPU |
 | `teacher` | the forwards of the `[teacher]`, without its captions |
