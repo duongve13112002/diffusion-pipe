@@ -36,9 +36,10 @@ def test_a_wrong_value_is_refused_by_name(value):
 
 
 def test_what_the_key_does_not_apply_to_is_named(capsys):
+    config(activation_checkpointing=False)
+    assert capsys.readouterr().out == ''
     config(0.5, activation_checkpointing=False)
     assert 'activation_checkpointing_fraction is ignored: activation_checkpointing is off' in capsys.readouterr().out
-    config(activation_checkpointing=False)
     released = dict(pipeline_stages=2, gradient_accumulation_steps=4, optimizer={'gradient_release': True})
     assert config(1.0, **released) == 1
     assert config(0.5, **{**released, 'gradient_accumulation_steps': 1}) == config(0.5, **{**released, 'pipeline_stages': 1}) == 0.5
@@ -108,6 +109,11 @@ def test_the_first_blocks_stay_checkpointed(one_rank, capsys, fraction, kept):
     pipe.set_checkpoint_interval(0)
     pipe.set_checkpoint_interval(1)
     assert sum(pipe.is_checkpointable_results) == kept
+
+
+def test_a_rounding_error_checkpoints_no_layer_more(one_rank):
+    assert 0.28 * 25 > 7
+    assert sum(module_of([Block() for _ in range(25)], 0.28).is_checkpointable_results) == 7
 
 
 def test_a_stage_without_a_checkpointable_layer(one_rank, capsys):

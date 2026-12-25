@@ -161,7 +161,6 @@ def _worker(rank, folder):
                                verbose=False)
     from utils.patches import apply_patches
     apply_patches()
-    apply_patches()  # the second time changes nothing
     # An engine makes some seven groups, each with threads of its own: every engine gets the same ones here.
     make, made = deepspeed.comm.new_group, {}
 
@@ -244,6 +243,9 @@ def test_the_installed_deepspeed_is_one_the_patch_knows(engine_class, capsys):
                                     engine.PipelineEngine._exec_backward_pass))
     assert engine_class(method)._exec_backward_pass.deepspeed_original is method
     assert patches.BackwardPass in patches.PipelineEngine._INSTRUCTION_MAP
+    # The second time changes nothing.
+    patches.patch_stage_backward()
+    assert patches.PipelineEngine._exec_backward_pass.deepspeed_original is method
     assert capsys.readouterr().out == ''
 
 
