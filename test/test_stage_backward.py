@@ -142,7 +142,7 @@ def _run_case(way, micro_batches=2, release=False, deepspeed=False, fraction=1.0
                                        'gradient_clipping': 0.0, 'steps_per_print': 10**9})
     engine._support_torch_style_backward = True
     instructions = dict(PipelineEngine._INSTRUCTION_MAP)
-    assert instructions[BackwardPass] is PipelineEngine._exec_backward_pass
+    assert inspect.unwrap(instructions[BackwardPass]) is PipelineEngine._exec_backward_pass
     if deepspeed:
         PipelineEngine._INSTRUCTION_MAP[BackwardPass] = PipelineEngine._exec_backward_pass.deepspeed_original
     if release:
