@@ -439,3 +439,63 @@ def test_zero3_ranks_run_the_encoder_together(tmp_path, together):
         assert dict(out.get(timeout=5) for _ in workers) == {0: [1] * 7, 1: [1] * 7}
     else:
         assert codes != [0, 0], 'the ranks gather the weights at different times: a time-out, or gloo stops the process'
+
+
+def two_stage_worker(rank, init_file, kept, out):
+    import deepspeed
+    os.environ['LOCAL_RANK'] = str(rank)
+    deepspeed.init_distributed('gloo', auto_mpi_discovery=False, init_method=f'file://{init_file}',
+                               rank=rank, world_size=2, verbose=False)
+    from utils.patches import apply_patches
+    apply_patches()
+    from utils import model_teacher
+    from utils.pipeline import ManualPipelineModule
+    if not kept:
+        kept_text.encode = lambda encoder, ids, mask, run: run(ids, mask)
+
+    encoder = Encoder()
+
+    def engine_of(seed, trained, loss_fn=None):
+        torch.manual_seed(seed)
+        layers = [First(encoder), nn.Linear(6, 6)]
+        params = [p for layer in layers for p in layer.parameters() if p.requires_grad]
+        for p in params:
+            p.requires_grad_(trained)
+        module = ManualPipelineModule(layers=layers, num_stages=2, partition_method='uniform', loss_fn=loss_fn,
+                                      dynamic_shape=True)
+        params = [p for p in module.parameters() if p.requires_grad]
+        config = {'train_micro_batch_size_per_gpu': 2, 'gradient_accumulation_steps': 2, 'steps_per_print': 10**9}
+        engine, *_ = deepspeed.initialize(
+            model=module, config=config,
+            **(dict(model_parameters=params, optimizer=torch.optim.SGD(params, lr=0.1)) if trained else {}))
+        engine._support_torch_style_backward = True
+        return engine
+
+    teacher = model_teacher.ModelTeacher(model_teacher.ModelTeacherConfig(0.5, 'none', 10, None),
+                                         select=lambda output: (output,), device=torch.device('cpu'))
+    teacher.set_step(1)
+    student = engine_of(0, True, model_teacher.wrap_loss_fn(
+        lambda output, label: nn.functional.mse_loss(output, label[0]), teacher))
+    pipeline = model_teacher.TeacherPipeline(teacher, engine_of(1, False))
+    losses = []
+    for step in range(3):
+        items = [(captions(f'caption {step}', name), (torch.ones(2, TOKENS, 6), torch.ones(1)))
+                 for name in ('a cat', 'a dog')]
+        losses.append(student.train_batch(iter(pipeline.attach(items))).item())
+    store = encoder.__dict__.get('_kept_text')
+    torch.save((losses, encoder.ran, store.nbytes() if store else 0), f'{out}/{rank}.pt')
+
+
+def test_a_two_stage_teacher_and_student_encode_once(tmp_path):
+    results = {}
+    for kept in (True, False):
+        out = tmp_path / str(kept)
+        out.mkdir()
+        mp.spawn(two_stage_worker, args=(str(out / 'init'), kept, str(out)), nprocs=2)
+        results[kept] = [torch.load(out / f'{rank}.pt') for rank in range(2)]
+    # Of a step's two micro batches the second shares a caption with the first. The last stage has no encoder to run.
+    assert [ran for _, ran, _ in results[True]] == [[2, 1] * 3, []]
+    assert [ran for _, ran, _ in results[False]] == [[2] * 12, []]
+    assert [held for _, _, held in results[True]] == [0, 0]
+    assert results[True][0][0] == pytest.approx(results[False][0][0], abs=1e-6)
+    assert len(set(results[True][0][0])) == 3, 'the student trains'
