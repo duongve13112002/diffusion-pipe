@@ -257,7 +257,7 @@ def test_teachers_forwards_are_marked(layer):
 
     pipe = TeacherPipeline.__new__(TeacherPipeline)
     pipe.engine, pipe.hooks = Engine(), types.SimpleNamespace(inputs=lambda features, label: features)
-    pipe.teacher = types.SimpleNamespace(finished=lambda: False)
+    pipe.teacher, pipe.fits = types.SimpleNamespace(finished=lambda: False), True
     pipe.attach([(captions('a bird', 'a fish'), None)])
     train(layer, 'a bird', 'a fish')
     assert layer.text_encoder.ran == [2, 2] and kept_by(layer).nbytes() == 0

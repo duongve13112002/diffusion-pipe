@@ -11,6 +11,9 @@ Only the first stage does: it sends the encoded rows to the last stage, and the 
 batch drop the encoders they were built with.
 """
 
+import itertools
+import math
+import statistics
 from inspect import signature
 from pathlib import Path
 
@@ -22,7 +25,7 @@ from utils.batch_device import comfy_results_on
 from utils.broken_media import read_or_find_broken
 from utils.comfy_loader import resident_models
 from utils.common import all_ok, warn_ignored
-from utils.step_timing import phase
+from utils.step_timing import HostEvent, phase
 
 # Put into each sample by the dataset for TextEncodingOnTheFly, which takes them out of the batch
 # again before it reaches the model.
@@ -37,13 +40,70 @@ ERROR_KEY = '_text_encoder_error'
 # lowers the second for a model whose encoder returns a lot per token.
 MAX_CAPTIONS = 32
 MAX_TOKENS = 8192
-# What one more forward costs, in tokens (Qwen3.5-9B on an A100: 14 to 80 ms against 0.12 ms per token).
+# What one more forward costs, in tokens, until ForwardCost has measured it.
 FORWARD_TOKENS = 512
 
 
-def length_groups(lengths, max_rows, max_tokens):
+class ForwardCost:
+    """What one more forward of a text encoder costs on this GPU, in tokens: from the times of its first forwards, which are a
+    fixed part and one that grows with the tokens. Nothing waits for the GPU: a time is read once its forward is done.
+
+    The cheapest groups of a batch are all of about one size, which tells the two parts not apart, so until it is measured the
+    batches are cut in turn into groups for a dear forward and for a cheap one."""
+    guesses = (FORWARD_TOKENS, 8 * FORWARD_TOKENS, FORWARD_TOKENS // 8)
+    warmup = 2          # forwards that still load weights and choose kernels
+    enough = 12
+    give_up = 200       # forwards that were all of about one size
+
+    def __init__(self):
+        self.tokens = FORWARD_TOKENS
+        self.measuring = True
+        self.seen = 0
+        self.rounds = -1
+        self.pending, self.times = [], []
+
+    def event(self):
+        if not self.measuring:
+            return None
+        event = torch.cuda.Event(enable_timing=True) if torch.cuda.is_available() else HostEvent()
+        event.record()
+        return event
+
+    def ran(self, tokens, start):
+        """A forward of so many tokens, padding included, that began at the event `start`."""
+        if start is None:
+            return
+        self.seen += 1
+        if self.seen > self.warmup:
+            self.pending.append((tokens, start, self.event()))
+
+    def update(self, max_tokens):
+        if not self.measuring:
+            return
+        while self.pending and self.pending[0][2].query():
+            tokens, start, end = self.pending.pop(0)
+            self.times.append((tokens, start.elapsed_time(end)))
+        sizes = [tokens for tokens, _ in self.times]
+        if self.measuring and len(sizes) >= self.enough and max(sizes) >= 2 * min(sizes):
+            # Medians: a forward that waited for something else does not count.
+            slope = statistics.median((b - a) / (n - m) for (m, a), (n, b) in itertools.combinations(self.times, 2) if m != n)
+            fixed = statistics.median(ms - slope * tokens for tokens, ms in self.times)
+            tokens = min(max(fixed / slope, 16), max_tokens) if slope > 0 else max_tokens
+            # A power of two, so that runs on the same GPU come to the same groups.
+            self.tokens = 2 ** round(math.log2(tokens))
+            self.measuring = False
+        elif self.seen >= self.give_up:
+            self.tokens, self.measuring = FORWARD_TOKENS, False
+        else:
+            self.rounds += 1
+            self.tokens = self.guesses[self.rounds % len(self.guesses)]
+        if not self.measuring:
+            self.pending, self.times = [], []
+
+
+def length_groups(lengths, max_rows, max_tokens, forward_tokens=FORWARD_TOKENS):
     """Splits captions of these token counts into the forwards that cost the least, each padded to its longest: lists of
-    indices, the longest caption first. A caption longer than max_tokens goes alone."""
+    indices, the longest caption first. A caption longer than max_tokens goes alone. forward_tokens: what one more forward costs."""
     order = sorted(range(len(lengths)), key=lambda i: -lengths[i])
     # best[n]: the cost of the n longest captions and where their last group starts.
     best = [(0, 0)]
@@ -53,7 +113,7 @@ def length_groups(lengths, max_rows, max_tokens):
             padded = lengths[order[start]] * (end - start)
             if padded > max_tokens and end - start > 1:
                 break
-            choices.append((best[start][0] + FORWARD_TOKENS + padded, start))
+            choices.append((best[start][0] + forward_tokens + padded, start))
         best.append(min(choices))
     groups, end = [], len(order)
     while end:
@@ -89,17 +149,21 @@ class CaptionGroups:
     def __init__(self, max_rows=None, max_tokens=MAX_TOKENS):
         self.max_rows = max_rows
         self.max_tokens = max_tokens
+        self.cost = ForwardCost()
 
     def run(self, encode, lengths):
         """encode(indices) gives a row for each of these captions; the rows of all of them, in order."""
         rows = [None] * len(lengths)
         left = list(range(len(lengths)))
+        self.cost.update(self.max_tokens)
         while left:
-            for group in length_groups([lengths[i] for i in left], self.max_rows or len(left), self.max_tokens):
+            for group in length_groups([lengths[i] for i in left], self.max_rows or len(left), self.max_tokens, self.cost.tokens):
                 group = [left[i] for i in group]
                 encoded = None
+                started = self.cost.event()
                 try:
                     encoded = encode(group)
+                    self.cost.ran(len(group) * lengths[group[0]], started)
                 except torch.OutOfMemoryError:
                     if len(group) == 1:
                         raise
@@ -194,7 +258,9 @@ class TextEncodingOnTheFly:
         self.text_encoders = list(model.get_text_encoders())
         self.call_fns = [model.get_call_text_encoder_fn(text_encoder) for text_encoder in self.text_encoders]
         self.takes_control_file = [len(signature(fn).parameters) == 3 for fn in self.call_fns]
-        self.groups = CaptionGroups(text_encoder_batch_size or MAX_CAPTIONS, getattr(model, 'text_batch_tokens', MAX_TOKENS))
+        # One for each encoder: what a forward costs is not the same for all.
+        self.groups = [CaptionGroups(text_encoder_batch_size or MAX_CAPTIONS, getattr(model, 'text_batch_tokens', MAX_TOKENS))
+                       for _ in self.text_encoders]
         self.loaded = False
         self.encoders_loaded = False
         self.eval_cache = {}
@@ -349,7 +415,7 @@ class TextEncodingOnTheFly:
         copy_row = _row_to_cpu if device is None else _row_own
         # Caching runs with no autocast; the training step may have one active.
         with torch.autocast('cuda', enabled=False), resident_models(), comfy_results_on(device):
-            for call_fn, takes_control_file in zip(self.call_fns, self.takes_control_file):
+            for call_fn, takes_control_file, groups in zip(self.call_fns, self.takes_control_file, self.groups):
                 def encode(group):
                     group = [distinct[i] for i in group]
                     args = [[captions[i] for i in group], [is_video[i] for i in group]]
@@ -361,7 +427,7 @@ class TextEncodingOnTheFly:
                     result = read_or_find_broken(lambda: call_fn(*args), files)
                     return [{key: copy_row(value[n]) for key, value in result.items()} for n in range(len(group))]
 
-                for i, encoded in zip(distinct, self.groups.run(encode, lengths)):
+                for i, encoded in zip(distinct, groups.run(encode, lengths)):
                     rows[i].update(encoded)
         return [rows[first[key]] for key in keys]
 

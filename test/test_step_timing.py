@@ -345,7 +345,7 @@ class GpuEvent:
 
 
 def test_events_the_gpu_has_not_reached_wait_for_the_next_read(monkeypatch):
-    monkeypatch.setattr(step_timing, '_HostEvent', GpuEvent)
+    monkeypatch.setattr(step_timing, 'HostEvent', GpuEvent)
     begin(every=2)
     with phase('forward'):
         CLOCK.spend(10)

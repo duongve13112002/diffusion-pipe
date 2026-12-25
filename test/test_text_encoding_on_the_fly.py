@@ -309,8 +309,8 @@ def test_the_training_config_key(capsys):
             text_encoding.check_text_encoder_batch_size({'text_encoder_batch_size': value})
     model = Model(cache_text_embeddings=False)
     config = {**model.config, 'text_encoder_batch_size': 8}
-    assert text_encoding.text_encoding_for(model, config).groups.max_rows == 8
-    assert text_encoding.text_encoding_for(Model(cache_text_embeddings=False), model.config).groups.max_rows == 32
+    assert {groups.max_rows for groups in text_encoding.text_encoding_for(model, config).groups} == {8}
+    assert text_encoding.text_encoding_for(Model(cache_text_embeddings=False), model.config).groups[0].max_rows == 32
     assert 'ignored' not in capsys.readouterr().out
     assert text_encoding.text_encoding_for(Model(), Model().config) is None and not capsys.readouterr().out
     assert text_encoding.text_encoding_for(Model(), {**config, **Model().config}) is None

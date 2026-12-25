@@ -1,6 +1,7 @@
 """tools/check_training_speed.py: that it runs, and what it takes for right, wrong and slower."""
 
 import contextlib
+import gc
 import itertools
 import json
 import logging
@@ -25,6 +26,7 @@ from tools import training_speed_models as models
 
 ROOT = Path(__file__).resolve().parents[1]
 CPU = torch.device('cpu')
+GIB = speed.GIB
 
 
 class Lines:
@@ -33,6 +35,7 @@ class Lines:
     def __init__(self):
         self.lines, self.failures, self.slower, self.unclear, self.advice = [], [], [], [], []
         self.entries, self.saved, self.pinning = [], [], []
+        self.held = 0
 
     def line(self, text=''):
         self.lines.append(text)
@@ -330,6 +333,42 @@ def test_ctrl_c_still_ends_with_the_result(tmp_path, monkeypatch, without_the_se
     assert found['sections']['2. Gradients'] == [{'measured': 1}] and found['slower'] == ['something slow']
 
 
+def test_the_model_that_runs_whole_is_the_largest_with_room_on_this_gpu(monkeypatch):
+    G, real, built = speed.GIB, torch.device('cuda'), []
+    found = [{'model': name, 'weights': weights * G, 'whole': {1.0: (100, 3 * G)}, 'repeated': repeated}
+             for name, weights, repeated in (('small', 5, True), ('unet', 20, False), ('large', 30, True), ('middle', 15, True))]
+    monkeypatch.setattr(models, 'build_net', lambda name, **settings: built.append((name, settings['whole'])))
+    monkeypatch.setattr(speed, 'add_lora', lambda net: None)
+    monkeypatch.setattr(speed, 'chain', lambda *args: {1.0: (110, 3 * G)})
+    for free, expected in ((80, 'large'), (34, 'middle'), (19, 'small'), (9, None)):
+        monkeypatch.setattr(torch.cuda, 'mem_get_info', lambda device: (free * G, 80 * G))
+        report = Lines()
+        speed.whole_model(report, found, Quick, real)
+        assert (built.pop() if built else None) == (expected and (expected, True))
+        assert ('no model has room here' in report.lines[0]) is (expected is None)
+
+
+def test_memory_left_behind_and_a_missing_package_are_told(monkeypatch):
+    held = [0]
+    monkeypatch.setattr(speed, 'gpu_memory', lambda: (3 * GIB, 40 * GIB, held[0]))
+    report = Lines()
+
+    def leaks():
+        held[0] += 2 * GIB
+
+    def too_big():
+        raise torch.OutOfMemoryError('full')
+
+    def not_installed():
+        import no_such_package.inside  # noqa: F401
+    speed.guarded(report, 'the part', lambda: speed.guarded(report, 'leaking', leaks))
+    assert [f for f in report.failures] == ['leaking: 2.0 GiB of GPU memory are still held after it']      # once, not of the part too
+    speed.guarded(report, 'next', too_big)
+    assert '3.0 of 40.0 GiB are free without it, earlier checks hold 2.0' in report.lines[-1] and len(report.failures) == 1
+    speed.guarded(report, 'other', not_installed)
+    assert 'other: the package no_such_package is not installed' in report.failures[1]
+
+
 def test_inputs_that_do_not_fit_are_said_to_be_so(monkeypatch):
     class Pipe:
         def prepare_inputs(self, batch):
@@ -450,6 +489,32 @@ def predicted_and_measured(name):
     return found
 
 
+def blocks_of_a_whole_one(name):
+    net = models.build_net(name, whole=True)
+    speed.add_lora(net)
+    speed.forward_backward(speed.pipeline_module(net, 'true', 0.5), net.inputs)
+    return [[len(built), full] for built, full in net.blocks]
+
+
+def left_by_each_step(name):
+    """How many more bytes are alive after the third and the fourth step of the model than after the one before."""
+    net = models.build_net(name)
+    module, alive = speed.pipeline_module(net, 'true', 1.0), []
+    for _ in range(4):
+        speed.forward_backward(module, net.inputs)
+        for p in net.parameters().values():
+            p.grad = None
+        gc.collect()
+        alive.append(sum(o.nbytes for o in gc.get_objects() if isinstance(o, torch.Tensor)))
+    return [alive[2] - alive[1], alive[3] - alive[2]]
+
+
+def made_elsewhere(name):
+    """The parameters that are not on the device the model was asked for on."""
+    model = models.MODELS[name][0](models.Build(device='meta'), [])[1]
+    return [n for n, p in model.named_parameters() if p.device.type != 'meta']
+
+
 def billions(name):
     return models.build_net(name, real=True, device='meta').parameter_count() / 1e9
 
@@ -482,7 +547,8 @@ def child(folder):
     report = speed.run(args)
     results = {'txt': report.txt_path, 'json': report.json_path, 'failures': len(report.failures), 'sabotage': sabotage(),
                'memory': {name: predicted_and_measured(name) for name in ('moss_image', 'flux')}, 'billions': {name: billions(name) for name in KNOWN},
-               'experts': experts_without_gradient(), 'context': {name: encoder_reads_its_context(name) for name in models.ENCODERS}}
+               'left': {name: left_by_each_step(name) for name in models.MODELS}, 'elsewhere': {name: made_elsewhere(name) for name in models.MODELS},
+               'whole': {name: blocks_of_a_whole_one(name) for name in models.MODELS}, 'experts': experts_without_gradient(), 'context': {name: encoder_reads_its_context(name) for name in models.ENCODERS}}
     (folder / 'results.json').write_text(json.dumps(results))
 
 
@@ -510,7 +576,7 @@ def test_the_whole_script_runs_without_a_gpu(results):
     assert [entry['model'] for entry in prepared] == ['anima_refiner', 'moss_image', 'iris']
     assert all(entry['apart'] == 0 and entry['raw bytes'] and entry['input bytes'] for entry in prepared)
     assert "prepare_inputs_on = 'gpu' instead of" in text and 'dataloader_pin_memory = true, per batch' in text
-    assert 'is deleted again' in text and not (Path(results['txt']).parent / 'data').exists() and 'the docs' in text and 'delta rule' in text and 'copied from host memory' in text
+    assert 'is deleted again' in text and not (Path(results['txt']).parent / 'data').exists() and 'delta rule' in text and 'copied from host memory' in text
 
 
 def test_what_is_broken_is_reported(results):
@@ -540,6 +606,20 @@ def test_blocks_add_up_to_the_whole_model(results):
             predicted, measured = found[fraction]
             assert predicted == pytest.approx(measured, rel=0.05), (name, fraction)
         assert found['0'][1] > 3 * found['1'][1]        # so 5% tells the fractions apart
+
+
+def test_a_training_step_of_no_model_leaves_memory_behind(results):
+    assert results['left'] == {name: [0, 0] for name in models.MODELS}
+
+
+def test_every_model_is_made_on_the_device_it_was_asked_for_on(results):
+    assert results['elsewhere'] == {name: [] for name in models.MODELS}
+
+
+def test_every_model_can_run_with_all_of_its_blocks(results):
+    assert set(results['whole']) == set(models.MODELS)
+    for name, blocks in results['whole'].items():
+        assert all(built == full for built, full in blocks) and (blocks or name == 'sdxl'), name
 
 
 def test_real_sizes_are_the_released_ones(results):

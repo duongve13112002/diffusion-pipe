@@ -72,6 +72,8 @@ def one_rank(tmp_path_factory):
         patch.setattr(deepspeed.comm, 'new_group', lambda *args, **kwargs: dist.group.WORLD)
         yield
     dist.destroy_process_group()
+    # DeepSpeed would still ask the group that is gone, in every later test of this process.
+    deepspeed.comm.comm.cdb = None
 
 
 class Block(nn.Module):

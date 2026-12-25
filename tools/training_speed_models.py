@@ -119,7 +119,9 @@ class Build:
 
     def comfy(self, cls, **kwargs):
         import comfy.ops
-        return self.randomize(cls(**kwargs, dtype=self.dtype, device=self.device, operations=comfy.ops.manual_cast))
+        with torch.device(self.device):   # for the layers that ComfyUI makes without a device
+            model = cls(**kwargs, dtype=self.dtype, device=self.device, operations=comfy.ops.manual_cast)
+        return self.randomize(model)
 
     def randomize(self, model):
         if self.meta:
@@ -499,7 +501,7 @@ def hidream(build, notes):
                 num_activated_experts=2, axes_dims_rope=(64, 32, 32), max_resolution=(128, 128))
     doubles, singles = build.depth(16), build.depth(32)
     # The layer of the Llama each block reads. The release has a projection of it for each of its 48 blocks.
-    llama_layers = [min(i, 31) for i in range(48)] if build.real else [0, 1] * doubles
+    llama_layers = [min(i, 31) for i in range(48)] if build.real else [0, 1] * ((doubles + singles) // 2)
     model = build.make(module.HiDreamImageTransformer2DModel, patch_size=2, in_channels=16, out_channels=16, num_layers=doubles,
                        num_single_layers=singles, llama_layers=llama_layers, dtype=BF16, **build.pick(tiny, real))
     while len(model.caption_projection) <= len(llama_layers):
@@ -841,7 +843,7 @@ def p_h3_image(build, notes):
 
 
 # The defaults of ComfyUI's MOSSImage; a 16x VAE
-def moss_image(build, notes, size=(64, 64), rows=1):
+def moss_image(build, notes):
     module = importlib.import_module('models.moss_image')
     from comfy.ldm.moss_image.model import MOSSImage
     tiny = dict(dim=64, ffn_dim=96, num_heads=2, text_dim=48)
@@ -850,11 +852,8 @@ def moss_image(build, notes, size=(64, 64), rows=1):
                 on_caption_overflow='warn', cache_text_embeddings=True, distill=None, stream_metrics=None, stream_spec=None, clean_end_schedule=None,
                 noise_sampler=module.NoiseLevelSampler('logit_normal', -1.09, 1.0, 1.0, 0.1, 1.0, 0.1, 0.9), training_step=1, training_epoch=1,
                 layer_state=module.LayerState(model.rope, build.dtype))
-    latents = build.latents(128, real=size)
-    words = build.words(build.pick(48, 4096))
-    if build.real:
-        latents, words = latents.repeat(rows, 1, 1, 1), words * rows
-    return pipe, model, batch(latents, prompt_embeds=words), [(model.layers, module.RELEASED_NUM_LAYERS)]
+    latents = build.latents(128, real=(64, 64))
+    return pipe, model, batch(latents, prompt_embeds=build.words(build.pick(48, 4096))), [(model.layers, module.RELEASED_NUM_LAYERS)]
 
 
 # submodules/iris-3b/src/iris3b/config.py: the defaults are Iris-3B. It works on pixels.
@@ -867,7 +866,9 @@ def iris(build, notes):
     # The first dual_depth blocks have two streams, the others one.
     real = {} if build.whole or not build.real else dict(dual_depth=build.real_blocks, pixel=dict(depth=build.real_blocks))
     full = inference_config({'model': {}}).model
-    depth = 4 if not build.real else full.depth if build.whole else 2 * build.real_blocks
+    depth = full.depth if build.whole else build.pick(4, 2 * build.real_blocks)
+    if build.whole:
+        tiny.update(dual_depth=full.dual_depth, pixel={**tiny['pixel'], 'depth': full.pixel.depth})
     raw = {'model': {**build.pick(tiny, real), 'depth': depth}, 'flow': {'shift': 3.0}}
     if not build.real:
         raw['text_encoder'] = dict(dim=32, max_length=16, hidden_layers=[1, 2, 4])
@@ -966,11 +967,11 @@ MODELS = {
 }
 
 
-def build_net(name, notes=None, extra=None, **settings):
-    """settings: those of Build. extra: those of the model's own builder."""
+def build_net(name, notes=None, **settings):
+    """settings: those of Build."""
     build = Build(**settings)
     make, size, _ = MODELS[name]
-    pipe, model, inputs, blocks = make(build, notes if notes is not None else [], **(extra or {}))
+    pipe, model, inputs, blocks = make(build, notes if notes is not None else [])
     inputs = () if build.meta else features(pipe, inputs, build, model)
     return Net(pipe, model, inputs, blocks, size)
 

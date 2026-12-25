@@ -1,9 +1,9 @@
 """All-in-one check of what makes training fast, for every model type, on one GPU: run it, send back the report.
 
-    python tools/check_training_speed.py                                  # everything but the data, under 15 minutes
+    python tools/check_training_speed.py                                  # everything but the data, about 15 minutes
     python tools/check_training_speed.py --data-dir /volume/new_folder    # the data too: about 3 GB there, for a while
-    python tools/check_training_speed.py --quick                          # fewer repeats, no model at its full depth
-    python tools/check_training_speed.py --only real --models moss wan    # some parts, some models
+    python tools/check_training_speed.py --quick                          # fewer repeats, no model with all of its blocks
+    python tools/check_training_speed.py --only real --models wan flux    # some parts, some models
 
 Run from the diffusion-pipe checkout, in the environment you train with, on a GPU nothing else uses: CUDA_VISIBLE_DEVICES=3 python ...
 picks one, the first is taken without it. It writes training_speed_check_<host>_<time>.txt (and a
@@ -13,7 +13,8 @@ What it measures, always next to a control:
   gradients  every model, tiny: forward and backward through its own layers with every block checkpointed, half of them
              (activation_checkpointing_fraction = 0.5) and none, for each kind of checkpoint. Control: the same run repeated;
   real       every model at its real width with random weights: time and memory of each kind of block, recomputed and not, and from
-             them the whole model by its real number of blocks. Control: the built blocks run as one network, MOSS-Image at full depth;
+             them the whole model by its real number of blocks. Control: the built blocks run as one network, and
+             the largest model that has room on this GPU with all of its blocks;
   text       every family of text encoder: 16 captions one at a time, in the groups training makes, and in one batch; padded and
              cut to the longest; rows kept in host memory; the delta rule of Qwen3.5 with and without its loop;
   step       tools/check_step_costs.py: optimizer, clipping, timing, ComfyUI's loader;
@@ -42,7 +43,6 @@ import sys
 import tempfile
 import time
 import traceback
-import types
 import warnings
 import weakref
 from functools import partial
@@ -70,12 +70,8 @@ FRACTIONS = (1.0, 0.5, 0.0)
 SPARE = 2 * GIB
 # On the disk of --data-dir: what the data part writes, and as much again as a margin.
 DATA_NEEDS = 6 * GIB
-# docs/training-options.md: MOSS-Image on an A100 40 GB. (latent size, batch): {fraction: (ms, GiB)}
-MOSS_ON_A100 = {
-    ((16, 16), 4): {1.0: (559, 20.1), 0.5: (493, 26.8), 0.0: (431, 33.8)},
-    ((32, 32), 2): {1.0: (773, 20.2), 0.5: (684, 29.1)},
-    ((64, 64), 1): {1.0: (1381, 21.0), 0.5: (1215, 36.8)},
-}
+# GPU memory a check may leave behind: more is a leak, and the checks after it would run out of memory.
+LEFT_OVER = GIB // 4
 CAPTIONS = [20, 105, 33, 250, 47, 24, 180, 64, 40, 215, 28, 88, 150, 55, 75, 125]
 
 
@@ -83,6 +79,7 @@ class SpeedReport(Report):
     def __init__(self, out_dir):
         super().__init__(out_dir, prefix='training_speed_check')
         self.slower, self.unclear, self.advice, self.saved, self.pinning = [], [], [], [], []
+        self.held = 0   # bytes of GPU memory that earlier checks left behind
 
     def section(self, title):
         # What is measured so far is on disk, whatever happens to the rest.
@@ -104,6 +101,13 @@ def free_memory():
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
+
+
+def gpu_memory():
+    """(free, all, held by this process) in bytes."""
+    if not torch.cuda.is_available():
+        return 0, 0, 0
+    return *torch.cuda.mem_get_info(), torch.cuda.memory_allocated()
 
 
 def timed(ways, repeats, device):
@@ -368,15 +372,26 @@ def gradients(report, args, device):
 
 def guarded(report, name, run):
     """One model or encoder: what goes wrong in it is reported and the next one follows."""
+    out_of_memory = False
     try:
         run()
     except torch.OutOfMemoryError:
-        report.line(f'  {name}: out of memory on this GPU, not measured')
-        report.record({'model': name, 'out of memory': True})
+        out_of_memory = True
+    except ModuleNotFoundError as error:
+        report.fail(f'{name}: the package {error.name} is not installed (pip install -r requirements.txt)')
     except Exception as error:
         report.line(traceback.format_exc())
         report.fail(f'{name}: {type(error).__name__}: {str(error)[:300]}')
     free_memory()
+    # After the except: the error holds the tensors of the frames it went through.
+    free, total, held = gpu_memory()
+    if out_of_memory:
+        report.line(f'  {name}: out of memory on this GPU, not measured. {free / GIB:.1f} of {total / GIB:.1f} GiB are free without it'
+                    + (f', earlier checks hold {held / GIB:.1f}' if held > LEFT_OVER else ''))
+        report.record({'model': name, 'out of memory': True, 'free': free, 'held': held})
+    if held - report.held > LEFT_OVER:
+        report.fail(f'{name}: {(held - report.held) / GIB:.1f} GiB of GPU memory are still held after it')
+        report.held = held
 
 
 def add_lora(net, rank=16):
@@ -543,7 +558,7 @@ def check_real(report, name, args, device):
     table = {f: (whole(f)[0] * 1e3, whole(f)[1]) for f in FRACTIONS}
     ms, gib = (table[1.0][0] - table[0.0][0]) / 10, (table[0.0][1] - table[1.0][1]) / 10 / GIB
     percent = ms / table[1.0][0]
-    total = torch.cuda.get_device_properties(device).total_memory if real else 40 * GIB
+    total = torch.cuda.get_device_properties(device).total_memory if real else os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES')
     lowest = lowest_fraction(whole, weights, total)
     depth = '+'.join(str(full) for _, full in net.blocks) + ' blocks' if net.blocks else f'{sum(flags)} layers of different sizes, all built'
     report.line(f'  {name:20} {net.size}, {depth}, weights {weights / GIB:.1f} GiB' + ''.join(f'; {note}' for note in notes))
@@ -560,43 +575,32 @@ def check_real(report, name, args, device):
         'does not fit here even with all recomputed (needs blocks_to_swap or float8 weights)')
         + ('' if net.blocks else '. Its layers differ in size: an average, see the 0.5 above'))
     report.advice.append(advice)
-    report.record({'model': name, 'size': net.size, 'weights': weights, 'built': built, 'added up': parts, 'whole': table,
-                   'ms per 0.1': ms, 'GiB per 0.1': gib, 'lowest fraction': lowest, 'notes': notes})
+    entry = {'model': name, 'size': net.size, 'weights': weights, 'built': built, 'added up': parts, 'whole': table,
+             'ms per 0.1': ms, 'GiB per 0.1': gib, 'lowest fraction': lowest, 'notes': notes, 'repeated': bool(net.blocks)}
+    report.record(entry)
     for f in built:
         for unit, got, expected, least in (('time', built[f][0], parts[f][0] * 1e3, 5), ('memory', built[f][1], parts[f][1], GIB / 4)):
             if abs(got - expected) > max(0.15 * got, least):
                 report.line(f'    note: fraction {f:g}: the {unit} added up from single blocks is {expected / got - 1:+.0%} off here')
+    return entry
 
 
-def moss_against_the_docs(report, args, device):
-    """The one model whose numbers are known: added up from two blocks, and all of its blocks measured."""
-    real = device.type == 'cuda'
-    report.line()
-    report.line('  MOSS-Image: added up from 2 blocks, the whole model run, and docs/training-options.md (A100 40 GB)')
-    report.line('  (GiB: activations. The docs\' GiB have weights and gradients in them, so theirs are shown as the rise over 1.0.)')
-    for (size, rows), docs in MOSS_ON_A100.items():
-        extra = dict(size=size, rows=rows)
-        label = f'{size[0] * 16} px, batch {rows}'
-        repeats = 1 if args.quick else 3
-        net = models.build_net('moss_image', extra=extra, real=real, device=device)
-        add_lora(net)
-        costs, flags = layer_costs(net, device, repeats), checkpointable(net)
-        guess = {f: (s * 1e3, b) for f in FRACTIONS for s, b in [add_up(sequence(net, True), costs, flags, f)]}
-        del net
-        free_memory()
-        found = {}
-        if not args.quick:
-            net = models.build_net('moss_image', extra=extra, real=real, device=device, whole=True)
-            add_lora(net)
-            found = chain(report, f'MOSS-Image, all blocks, {label}', net, device, repeats)
-            del net
-            free_memory()
-        report.line(f'    {label:16} added up  {cells(guess)}')
-        if found:
-            report.line(f'    {"":16} measured  {cells(found)}')
-        rise = ' | '.join(f'{docs[f][0]:7.0f} ms {docs[f][1] - docs[1.0][1]:+6.2f} GiB' if f in docs else f'{"out of memory":>21}' for f in FRACTIONS)
-        report.line(f'    {"":16} the docs  {rise}')
-        report.record({'model': 'moss_image', 'size': label, 'added up': guess, 'measured': found, 'docs': docs})
+def whole_model(report, found, args, device):
+    """All the blocks of one model, against what its two of each kind added up to: the largest that has room here."""
+    free = torch.cuda.mem_get_info(device)[0] if device.type == 'cuda' else math.inf
+    fits = [entry for entry in found if entry['repeated'] and entry['weights'] + entry['whole'][1.0][1] + SPARE <= free]
+    if not fits:
+        report.line('  no model has room here with all of its blocks')
+        return
+    entry = max(fits, key=lambda entry: entry['weights'])
+    name = entry['model']
+    net = models.build_net(name, real=device.type == 'cuda', device=device, whole=True)
+    add_lora(net)
+    measured = chain(report, f'{name}, all blocks', net, device, 3)
+    report.line(f'  {name} with all of its blocks, the largest that has room here')
+    report.line(f'    added up           {cells(entry["whole"])}')
+    report.line(f'    measured           {cells(measured)}')
+    report.record({'all blocks': name, 'added up': entry['whole'], 'measured': measured})
 
 
 def real_size(report, args, device):
@@ -605,10 +609,11 @@ def real_size(report, args, device):
     report.line('  transformer alone; "whole model" adds them up to the real number of blocks. GiB: activations without the weights.')
     report.line('  A full fine-tune keeps the same activations (a LoRA on a Linear needs its input too) and adds the gradients, as large as')
     report.line('  the weights, and the optimizer state (adamw: 4 times the bf16 weights, adamw8bit: about as large as them).')
+    found = []
     for name in args.models:
-        guarded(report, name, partial(check_real, report, name, args, device))
-    if 'moss_image' in args.models:
-        guarded(report, 'moss_image against the docs', partial(moss_against_the_docs, report, args, device))
+        guarded(report, name, lambda: found.append(check_real(report, name, args, device)))
+    if not args.quick:
+        guarded(report, 'all blocks', lambda: whole_model(report, found, args, device))
 
 
 def caption_batch(encoder, lengths, width, device):
@@ -635,13 +640,28 @@ def one_at_a_time(encoder, ids, mask, lengths):
     return [encoder.encode(tokens(encoder, ids[i:i + 1], n), tokens(encoder, mask[i:i + 1], n))[0] for i, n in enumerate(lengths)]
 
 
-def in_groups(encoder, ids, mask, lengths):
+def caption_groups():
     from utils.text_encoding import MAX_CAPTIONS, CaptionGroups
+    return CaptionGroups(MAX_CAPTIONS)
+
+
+def in_groups(encoder, ids, mask, lengths, groups=None):
 
     def encode(group):
         longest = max(lengths[i] for i in group)
         return encoder.encode(tokens(encoder, ids[group], longest), tokens(encoder, mask[group], longest))
-    return CaptionGroups(MAX_CAPTIONS).run(encode, lengths)
+    return (groups or caption_groups()).run(encode, lengths)
+
+
+def learnt_groups(encoder, ids, mask, lengths, device):
+    """As they are after the first batches of a run, when they have measured what a forward costs here."""
+    groups = caption_groups()
+    for _ in range(20):
+        if not groups.cost.measuring:
+            break
+        in_groups(encoder, ids, mask, lengths, groups)
+        wait(device)
+    return groups
 
 
 def cut(encoder, ids, mask):
@@ -704,12 +724,14 @@ def check_encoder(report, name, args, device):
     lengths = [min(n, encoder.length) for n in CAPTIONS]
     ids, mask = caption_batch(encoder, lengths, max(lengths), device)
     entry = {'encoder': name, 'layers': encoder.layers, 'full': encoder.full}
-    ways = {'one at a time': lambda: one_at_a_time(encoder, ids, mask, lengths), 'groups': lambda: in_groups(encoder, ids, mask, lengths),
+    groups = learnt_groups(encoder, ids, mask, lengths, device)
+    entry['tokens per forward'] = groups.cost.tokens
+    ways = {'one at a time': lambda: one_at_a_time(encoder, ids, mask, lengths), 'groups': lambda: in_groups(encoder, ids, mask, lengths, groups),
             'all in one': lambda: encoder.encode(ids, mask)}
     ms, too_big = versus(report, f'{name}, 16 captions', ways, repeats, device, [('groups', 'one at a time'), ('groups', 'all in one')])
     entry['16 captions'] = ms
     report.line(f'    16 captions, {encoder.layers} of {encoder.full} layers: ' + ', '.join(f'{k} {v:.1f} ms' for k, v in ms.items())
-                + ''.join(f', {k} out of memory' for k in too_big))
+                + ''.join(f', {k} out of memory' for k in too_big) + f'; one more forward costs as much as {groups.cost.tokens} tokens')
     if encoder.trimmed is not None:
         found = []
         for n in sorted({min(40, encoder.length), min(200, encoder.length), encoder.length}):
@@ -954,13 +976,14 @@ def check_pinning(report, args, device):
             label = f'batch {rows}, {what}, {mib:.0f} MiB'
             report.line(f'    {label:32} {old:7.1f} | {statistics.mean(first):7.1f} {pin:7.1f} ({max(later):.1f}) {new:7.1f}')
             report.record({'pinning': label, 'copy ms': copy, 'first ms': first, 'later ms': later, 'copy of pinned ms': fast})
-            report.pinning.append(f'{label:32} the step waits {old - new:.1f} ms less ({old:.1f} -> {new:.1f}); the DataLoader works {pin:.1f} ms more')
+            report.pinning.append(f'{label:32} the step waits {abs(old - new):.1f} ms {"less" if new <= old else "MORE"} ({old:.1f} -> {new:.1f}); '
+                                  f'the DataLoader works {pin:.1f} ms more')
 
 
 def inputs(report, args, device):
     report.section('6. A batch becomes the inputs of a step: on the CPU or on the GPU (prepare_inputs_on), pinned or not')
     report.line('  Batch 4 at the real size, captions of 200, 50, 150 and 100 tokens (or padded, as the model has them). ms until the GPU has the')
-    report.line(f'  inputs; the CPU has {torch.get_num_threads()} threads here, and fewer when more than one GPU trains.')
+    report.line(f'  inputs. The CPU has {torch.get_num_threads()} threads here, as many as train.py gives each process when all visible GPUs train.')
     report.line('  on the CPU (twice), on the GPU | raw batch: MiB, its copy, that of pinned memory, pinning new memory |')
     report.line('  MiB of the inputs, MiB more while the GPU prepares them (before the forward, when no activations are there) | how far the')
     report.line('  inputs of both are apart with the same noise')
@@ -1141,7 +1164,7 @@ def parse_args(argv=None):
     parser.add_argument('--models', nargs='+', metavar='NAME', help='only models and text encoders with one of these words in their name')
     parser.add_argument('--data-dir', help='a new folder on the volume to measure; the data part writes about 3 GB there, deletes them again, and does not run without it')
     parser.add_argument('--images', help='a folder with pictures of your own for the data part, instead of made-up ones')
-    parser.add_argument('--quick', action='store_true', help='fewer repeats, no model at its full depth')
+    parser.add_argument('--quick', action='store_true', help='fewer repeats, no model with all of its blocks')
     parser.add_argument('--cpu', action='store_true', help='tries the script itself without a GPU: tiny networks, numbers without meaning')
     args = parser.parse_args(argv)
     if args.data_dir and os.path.exists(args.data_dir):
@@ -1196,9 +1219,11 @@ def run(args):
         report.results['free GPU memory'] = free
     report.line('importing ComfyUI, diffusers, transformers and DeepSpeed (minutes on a slow network volume) ...')
     models.as_in_training(device)
+    utils.common.limit_cpu_threads(max(1, torch.cuda.device_count()))
+    report.line(f'  CPUs this process may use: {utils.common.usable_cpu_count()}; threads, shared out as in train.py: {torch.get_num_threads()}')
     from utils import attention
     attention.settle_sdpa_priority(False)
-    attention.configure({'model': {'type': 'moss_image'}})
+    attention.configure({'model': {'type': 'all of them'}})
     with contextlib.redirect_stdout(Tee(report)):
         attention.install()
     work = {'gradients': gradients, 'real': real_size, 'text': text, 'step': step_costs, 'inputs': inputs, 'data': data}

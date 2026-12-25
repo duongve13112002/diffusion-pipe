@@ -36,8 +36,8 @@ FIRST_REPORT = 10
 _timeline = None
 
 
-class _HostEvent:
-    def record(self, stream):
+class HostEvent:
+    def record(self, stream=None):
         self.time = time.perf_counter()
 
     def query(self):
@@ -73,7 +73,7 @@ class Timeline:
         if self.free:
             event = self.free.pop()
         else:
-            event = torch.cuda.Event(enable_timing=True) if self.on_gpu else _HostEvent()
+            event = torch.cuda.Event(enable_timing=True) if self.on_gpu else HostEvent()
         event.record(self.stream)
         self.marks.append((phase, event))
 
