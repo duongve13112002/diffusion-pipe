@@ -8,7 +8,7 @@ import diffusers
 from accelerate import init_empty_weights
 from accelerate.utils import set_module_tensor_to_device
 
-from models.base import BasePipeline, make_contiguous
+from models.base import BasePipeline, longest_real, make_contiguous, zero_rows_after
 from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, iterate_safetensors, load_state_dict
 from utils.offloading import ModelOffloader
 
@@ -116,10 +116,12 @@ class AuraFlowPipeline(BasePipeline):
     def get_call_text_encoder_fn(self, text_encoder):
         def fn(captions, is_video):
             # args are lists
+            mask = self.tokenizer(captions, truncation=True, max_length=self.max_sequence_length, padding='max_length',
+                                  return_tensors='pt').attention_mask
             prompt_embeds, prompt_attention_mask, _, _ = self.encode_prompt(
-                captions, do_classifier_free_guidance=False, max_sequence_length=self.max_sequence_length,
+                captions, do_classifier_free_guidance=False, max_sequence_length=longest_real(mask),
                 device=text_encoder.device)
-            return {'prompt_embeds': prompt_embeds}
+            return {'prompt_embeds': zero_rows_after(prompt_embeds, self.max_sequence_length)}
         return fn
 
     def prepare_inputs(self, inputs, timestep_quantile=None):

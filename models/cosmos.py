@@ -12,7 +12,7 @@ import accelerate
 from einops import rearrange
 import safetensors
 
-from models.base import BasePipeline, PreprocessMediaFile, make_contiguous
+from models.base import BasePipeline, PreprocessMediaFile, longest_real, make_contiguous, zero_rows_after
 from utils.common import load_state_dict, AUTOCAST_DTYPE, is_main_process
 from cosmos1.models.diffusion.inference.inference_utils import load_model_by_config
 from cosmos1.models.autoregressive.tokenizer.modules import EncoderFactorized, DecoderFactorized, CausalConv3d
@@ -256,7 +256,7 @@ class CosmosPipeline(BasePipeline):
     def get_call_text_encoder_fn(self, text_encoder):
         def fn(captions, is_video):
             # args are lists
-            batch_encoding = self.tokenizer.batch_encode_plus(
+            batch_encoding = self.tokenizer(
                 captions,
                 return_tensors="pt",
                 truncation=True,
@@ -270,9 +270,10 @@ class CosmosPipeline(BasePipeline):
             attn_mask = batch_encoding.attention_mask
 
             device = text_encoder.device
-            outputs = text_encoder(input_ids=input_ids.to(device), attention_mask=attn_mask.to(device))
+            length = longest_real(attn_mask)
+            outputs = text_encoder(input_ids=input_ids[:, :length].to(device), attention_mask=attn_mask[:, :length].to(device))
 
-            encoded_text = outputs.last_hidden_state
+            encoded_text = zero_rows_after(outputs.last_hidden_state, input_ids.shape[1])
             lengths = attn_mask.sum(dim=1).cpu()
 
             for batch_id in range(encoded_text.shape[0]):

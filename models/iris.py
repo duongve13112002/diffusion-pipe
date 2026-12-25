@@ -37,7 +37,7 @@ import torch.nn.functional as F
 from accelerate import init_empty_weights
 from accelerate.utils import set_module_tensor_to_device
 
-from models.base import BasePipeline, PreprocessMediaFile, make_contiguous
+from models.base import BasePipeline, PreprocessMediaFile, longest_real, make_contiguous, zero_rows_after
 from utils import attention as attention_util
 from utils.adapter_merge import parse_merge_adapters
 from utils.common import AUTOCAST_DTYPE, is_main_process, iterate_safetensors, warn_ignored, zero_first
@@ -334,9 +334,10 @@ class IrisTextEncoder(nn.Module):
         attention_mask = attention_mask.to(device)
         start = self.prefix_len
         stop = start + self.max_length
+        length = longest_real(attention_mask)
         output = self.decoder(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
+            input_ids=input_ids[:, :length],
+            attention_mask=attention_mask[:, :length],
             use_cache=False,
             return_dict=True,
             output_hidden_states=bool(self.hidden_layers),
@@ -345,9 +346,10 @@ class IrisTextEncoder(nn.Module):
         if self.hidden_layers:
             embeddings = torch.stack(
                 [output.hidden_states[layer][:, start:stop] for layer in self.hidden_layers], dim=2)
+            embeddings = zero_rows_after(embeddings, self.max_length)
             embeddings = embeddings * mask[:, :, None, None].to(embeddings.dtype)
         else:
-            embeddings = output.last_hidden_state[:, start:stop]
+            embeddings = zero_rows_after(output.last_hidden_state[:, start:stop], self.max_length)
             embeddings = embeddings * mask.unsqueeze(-1).to(embeddings.dtype)
         return embeddings, mask
 

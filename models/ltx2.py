@@ -322,6 +322,21 @@ class LTX2Pipeline(ComfyPipeline):
         layers.append(FinalLayer(diffusion_model))
         return layers
 
+    def get_call_text_encoder_fn(self, text_encoder):
+        encode = super().get_call_text_encoder_fn(text_encoder)
+
+        def fn(captions, is_video):
+            tokenizer = getattr(text_encoder.tokenizer, text_encoder.tokenizer.clip)
+            # The tokenizer pads to 1024 on the left, and the connector reads the real tokens only (see
+            # connector_forward). Without its minimum, `encode` pads to the longest caption.
+            min_length, tokenizer.min_length = tokenizer.min_length, 1
+            try:
+                return encode(captions, is_video)
+            finally:
+                tokenizer.min_length = min_length
+
+        return fn
+
     def prepare_inputs(self, inputs, timestep_quantile=None):
         latents = inputs['latents'].float()
         text_embeds = inputs['text_embeds_0']

@@ -11,7 +11,7 @@ from diffusers import AutoencoderKL
 from einops import rearrange
 from deepspeed.utils.logging import logger
 
-from models.base import BasePipeline, make_contiguous
+from models.base import BasePipeline, longest_real, make_contiguous, zero_rows_after
 from utils.common import AUTOCAST_DTYPE
 
 from omnigen2.pipelines.omnigen2.pipeline_omnigen2 import OmniGen2Pipeline as OriginalOmniGen2Pipeline
@@ -147,12 +147,14 @@ class OmniGen2Pipeline(BasePipeline):
                 f" {max_sequence_length} tokens: {removed_text}"
             )
 
+        length = longest_real(text_inputs.attention_mask)
         prompt_attention_mask = text_inputs.attention_mask.to(device)
         prompt_embeds = self.mllm(
-            text_input_ids,
-            attention_mask=prompt_attention_mask,
+            text_input_ids[:, :length],
+            attention_mask=prompt_attention_mask[:, :length],
             output_hidden_states=True,
         ).hidden_states[-1]
+        prompt_embeds = zero_rows_after(prompt_embeds, max_sequence_length)
 
         if self.mllm is not None:
             dtype = self.mllm.dtype

@@ -26,7 +26,7 @@ from transformers import T5TokenizerFast, T5EncoderModel, AutoTokenizer, AutoMod
 from accelerate import init_empty_weights
 from accelerate.utils import set_module_tensor_to_device
 
-from models.base import BasePipeline, PreprocessMediaFile, make_contiguous
+from models.base import BasePipeline, PreprocessMediaFile, longest_real, make_contiguous, zero_rows_after
 from models.cosmos_predict2_modeling import MiniTrainDIT
 from models.text_refiner import extract_refiner_state_dict
 from models.teacher_guidance import (
@@ -233,8 +233,10 @@ def normalise_hidden_layer(hidden_layer):
 
 
 def _compute_text_embeddings(text_encoder, input_ids, attn_mask, hidden_layer=None):
-    input_ids = input_ids.to(text_encoder.device)
-    attn_mask = attn_mask.to(text_encoder.device)
+    full_length = input_ids.shape[1]
+    length = longest_real(attn_mask)
+    input_ids = input_ids[:, :length].to(text_encoder.device)
+    attn_mask = attn_mask[:, :length].to(text_encoder.device)
 
     if hidden_layer is None:
         outputs = text_encoder(input_ids=input_ids, attention_mask=attn_mask)
@@ -249,7 +251,7 @@ def _compute_text_embeddings(text_encoder, input_ids, attn_mask, hidden_layer=No
 
     encoded_text[~attn_mask.bool()] = 0
 
-    return encoded_text
+    return zero_rows_after(encoded_text, full_length)
 
 
 # Shipped with the repo so a bare Qwen3.5-2B-Base safetensors file works with no extra downloads.
