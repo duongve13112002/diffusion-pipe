@@ -54,6 +54,46 @@ def test_pinning_that_cannot_help_is_ignored_with_a_warning(keys, device, worker
     assert why in said and bool(said) is bool(why) and ('dataloader_pin_memory is ignored' in said) is bool(why)
 
 
+def test_previews_and_rollouts_prepare_their_inputs_where_the_layers_are(monkeypatch):
+    from utils import preview
+    monkeypatch.setattr(preview, 'input_device', lambda engine, config: (engine.device, config))
+    run = preview.StageForwards()
+    run.model = types.SimpleNamespace(config={'prepare_inputs_on': 'gpu'})
+    grid = types.SimpleNamespace(get_data_parallel_rank=lambda: 0, get_data_parallel_world_size=lambda: 1)
+    run._attach(types.SimpleNamespace(device=DEVICE, grid=grid, num_stages=1), torch.nn.Linear(1, 1))
+    assert run.model.layer_inputs_device == (DEVICE, run.model.config)
+
+
+def test_waiting_inputs_use_only_memory_no_step_has_needed(monkeypatch):
+    peak, spare = [0], [1000]
+    monkeypatch.setattr(torch.cuda, 'max_memory_allocated', lambda device: peak[0])
+    monkeypatch.setattr(batch_device, 'spare_memory', lambda device: spare[0])
+    waiting = batch_device.WaitingInputs(DEVICE)
+    batch = lambda size: [torch.zeros(size // 4, dtype=torch.uint8) for _ in range(4)]
+    assert waiting.place('a') is None
+    waiting.settle('a', batch(400), None)
+    peak[0], spare[0] = 5000, 200
+    assert waiting.place('a') is None and waiting.needed == 5000
+    peak[0], spare[0] = 4000, 1000
+    waiting = batch_device.WaitingInputs(DEVICE)
+    waiting.trained['a'] = 400
+    assert waiting.place('a') == DEVICE
+    waiting.settle('a', batch(400), DEVICE)
+    # The next peak holds the 300 bytes that waited: the step itself needed 100 more than before, and they are still free to take.
+    peak[0], spare[0] = 4400, 600
+    waiting.place('a')
+    assert waiting.needed == 4100 and waiting.room == 900
+
+
+def test_conversations_wait_where_the_largest_one_so_far_fits(monkeypatch):
+    monkeypatch.setattr(torch.cuda, 'max_memory_allocated', lambda device: 0)
+    monkeypatch.setattr(batch_device, 'spare_memory', lambda device: 500)
+    waiting = batch_device.WaitingInputs(DEVICE)
+    for size, there in [(600, None), (100, None), (100, None)]:
+        assert waiting.place(None) == there
+        waiting.settle(None, [torch.zeros(size, dtype=torch.uint8)], there)
+
+
 def test_a_batch_is_moved_whole_and_in_its_own_dtypes():
     batch = {'latents': torch.randn(2, 3), 'mask': None, 'caption': ['a', 'b'], 'count': 3, 'path': (None, 'x.png'),
              'pixels': torch.zeros(2, dtype=torch.uint8), 'rows': [torch.randn(2).to(torch.float16), None, [torch.ones(1)]]}

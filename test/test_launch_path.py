@@ -95,6 +95,21 @@ def test_a_finished_runs_checkpoint_has_nothing_left_to_train(train):
     assert not train.training_is_complete(1, 101, {'epochs': 3, 'max_steps': 200})
 
 
+def test_what_arrives_during_an_eval_is_asked_for_again_after_it(train):
+    source = inspect.getsource(train)
+    loop = source[source.index('eval_due = '):]
+    assert loop.index('evaluate(') < loop.index('saver.ask_again()') < loop.index('if finished_epoch:')
+
+
+def test_the_loaders_get_the_device_and_the_teachers_batches_are_handed_over(train):
+    source = inspect.getsource(train)
+    calls = [call.partition('PipelineDataLoader(')[2] for call in source.split('dataset_util.')[1:] if call.startswith('PipelineDataLoader(')]
+    assert len(calls) == 2 and all('device=inputs_device' in call[:500] for call in calls)
+    assert 'pin_memory=batch_device.pins_memory(config, inputs_device, ' in calls[0][:500]
+    attached = source.index('teacher_pipeline.attach(items)')
+    assert 'iterator = hand_over(items)' in source[attached:attached + 200]
+
+
 def test_the_loop_does_not_start_on_a_finished_checkpoint(train):
     source = inspect.getsource(train).split("if __name__ == '__main__':", 1)[1]
     assert 'already_complete = training_is_complete(epoch, step, config)' in source

@@ -86,16 +86,16 @@ def test_a_pipeline_stage_that_waits_for_the_batch_does_not_look_busy(tmp_path):
                'pipeline_stages': 3, 'eval_before_first_step': False, 'slow_vae': 2, 'log_step_timing': 4}
     texts = launch(tmp_path / 'run', options, ranks=3)
     first, middle, last = [json.loads(re.search(r'TIME OF THIS RANK (.*)', text)[1]) for text in texts]
-    # The report covers two steps, in which one more batch is read. The first stage alone runs the VAE: the last one waits for its
-    # latents and the middle one for the teacher to begin.
-    assert first['vae'] > 900
+    # Every step encodes the picture of its own batch, two seconds long. The first stage alone runs the VAE: the last one waits for
+    # its latents and the middle one for the teacher to begin.
+    assert first['vae'] > 1900
     for waiting in (middle, last):
-        assert waiting['other_gpus'] > 900
+        assert waiting['other_gpus'] > 1900
         assert all(ms < 500 for name, ms in waiting.items() if name not in ('other_gpus', 'host_wait')), waiting
     # The teacher encodes the captions, in the first stage; every stage runs its part of the teacher and of the student.
     assert first['text_encoder'] > 0 and middle['text_encoder'] == 0
     assert all(stage[name] > 0 for stage in (first, middle, last) for name in ('teacher', 'forward', 'backward', 'optimizer'))
-    assert re.search(r'^step 4 time, .*vae 1.*teacher \S+ \(all 3 stages \S+\)', texts[0], re.M)
+    assert re.search(r'^step 4 time, .*vae [2-9].*teacher \S+ \(all 3 stages \S+\)', texts[0], re.M)
 
 
 @pytest.mark.parametrize('generic', [False, True], ids=['moss', 'other models'])

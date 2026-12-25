@@ -31,7 +31,7 @@ Models supported: SDXL, Flux, LTX-Video, HunyuanVideo (t2v), Cosmos, Lumina Imag
   - Fixed: HunyuanVideo 1.5 with `prompt_template = 'official'` and `caching_batch_size > 1` cached wrong text embeddings for a directory with both images and videos (each batch was cut by the template of its first caption). Such a cache has to be built again with `--regenerate_cache`; all others stay valid. Cosmos could not encode captions with transformers 5. Cosmos-Predict2 with `cache_text_embeddings = false` trained on embeddings made with the T5's dropout on.
   - `[teacher]` with `pipeline_stages` above 1: a stage goes on to the student when its own part of the teacher is done. Every stage used to wait until the teacher had passed through the last one.
   - `log_step_timing` (default every 100 steps, `0` = off): the terminal and Tensorboard (`time/...`) show where the time of a step goes, for every model, engine and method, Iris-3B Turbo LoRA included. See [Where the time of a step goes](#where-the-time-of-a-step-goes).
-  - Less waiting around a step, with the same training results up to rounding: the blocks of Wan, HunyuanVideo, HunyuanImage-2.1, MiniMax-H3, MiniMax-H3-Image, P-H3-Image and Qwen-Image-2.1 read sizes back from the GPU once per batch, not once per block; `adamw8bit`, `AdamW8bitKahan` and `GenericOptim` wait for the GPU once or twice per step, not once per parameter; captions and latents encoded on the fly no longer empty the CUDA cache before every encode when nothing has to be loaded and memory is free; the rollouts of `[turbo]` and `[rl]` collect garbage only with block swap; the ranks agree on the epoch, signals and saves in one collective per step. `tools/check_step_costs.py` checks and times the parts that need a GPU; none of this was timed on one yet.
+  - Less waiting around a step, with the same training results up to rounding: the blocks of Wan, HunyuanVideo, HunyuanImage-2.1, MiniMax-H3, MiniMax-H3-Image, P-H3-Image and Qwen-Image-2.1 read sizes back from the GPU once per batch, not once per block; with flash-attn, OmniGen2 and Lumina 2 count the padding of a batch once, not in every block, and a HiDream block sorts its tokens by expert with one such wait instead of two per expert; `adamw8bit`, `AdamW8bitKahan` and `GenericOptim` wait for the GPU once or twice per step, not once per parameter; captions and latents encoded on the fly no longer empty the CUDA cache before every encode when nothing has to be loaded and memory is free; the rollouts of `[turbo]` and `[rl]` collect garbage only with block swap; the ranks agree on the epoch, signals and saves in one collective per step. `tools/check_step_costs.py` checks and times the parts that need a GPU; none of this was timed on one yet.
   - Changed: `[zero] overlap_comm` did nothing with `stage = 2`, as DeepSpeed switches it off for every model here. `true` now takes effect there, and the default is `false` for stage 2 (what ran before) and `true` for stage 3 (as before). `tools/zero_smoke_test.py --overlap` compares the two. With `[zero]`, DeepSpeed's timer no longer waits for the GPU twice per micro batch.
   - Fixed: `stabilize = true` of `AdamW8bitKahan` divided by the codes of its 8-bit state, which made the steps zero; it now scales by the real values. It is ignored with a warning under `[zero]`, where the optimizer sees slices of the parameters.
   - A `save`, `save_quit` or `save_restart` file is looked for once a second at the most. `train/repa_loss` and the stream penalty numbers of MOSS-Image are averaged over the GPUs on logged steps only.
@@ -630,7 +630,7 @@ The first two steps, evals, previews and saves are left out. The phases add up t
 | `make` | the rollout of `[rl]` or `[turbo]`, with rewards and the auxiliary network; its batches count as `data`, `text_encoder` and `vae` |
 | `forward`, `backward`, `optimizer` | the training itself |
 | `other_gpus` | sending to and waiting for other GPUs. With `pipeline_stages` above 1 a stage waits here while the first one loads and encodes the batch and while the others run the teacher and the student, so a large number is normal: look at what the other phases say |
-| `reduce` | averaging the gradients and the loss over the GPUs |
+| `reduce` | averaging the gradients and the loss over the GPUs. A GPU that is through with its batch waits here for the slowest one, whose time stands behind the phase that makes it slow |
 | `after_step`, `ema` | what follows the step: projections and decays, `log_update_norm`, the average of the weights |
 | `rest` | everything else in the loop, such as logging |
 
@@ -1010,7 +1010,8 @@ small. Equal captions of a batch (repeats, dropped captions) are encoded once.
 Where the text encoders live with `pipeline_stages > 1`: the first stage encodes. For the models of
 the last row, whose captions are encoded before the model (`utils/text_encoding.py`), the last stage
 also reads every batch (it needs the label), so it used to load the text encoders and encode every
-caption a second time; now the first stage sends its encoded rows to the last stage, which holds no
+caption a second time; now the first stage sends it the sizes of the encoded rows and their masks (the label needs no more
+of them), and the last stage holds no
 text encoder, and the stages between hold none either (they empty the weights the model loaded; a ComfyUI
 encoder is never loaded there). Wan, Cosmos-Predict2 / Anima, Iris and SDXL
 encode in their first layer, so only the first stage's GPU holds the encoder; Wan, Cosmos-Predict2,
@@ -1022,7 +1023,7 @@ as many blocks as the others plus that encoder. Two ways to move blocks off stag
 every parameter and buffer counts at its own dtype (a block kept in fp8 weighs half a bfloat16 one), frozen weights
 included, plus `partition_trainable_factor` (default 3: the gradient and two optimizer states, an Adam-like estimate)
 times the bytes of the trainable parameters, plus the first stage's text encoder (a ComfyUI one that is not loaded
-yet is taken from the size of its files). Whatever the tool cannot see, and the activations that the first stage
+yet is taken from the size of its files; for MOSS-Image, of the weights it loads from them). Whatever the tool cannot see, and the activations that the first stage
 holds most of, can be added as `partition_extra_first_stage_gb`. The chosen stages and their sizes are printed at
 startup; check them against `nvidia-smi` on the first run and adjust. A component whose learning rate is 0 (Iris, MOSS-Image,
 ...) is frozen only after the partition, so it still counts as trainable there. The `[teacher]`'s own pipeline is

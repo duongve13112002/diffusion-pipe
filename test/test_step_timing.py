@@ -207,6 +207,47 @@ def test_recording_changes_no_weight(engines):
     assert engines['1-0']['weights'] == engines['1-0']['weights without']
 
 
+def test_the_slowest_gpu_of_a_stage_stands_behind_the_phase_that_makes_it_slow(monkeypatch, capsys):
+    """Two stages of two GPUs: this one is on the first stage, and its partner there loads its batches more slowly."""
+    names = (*step_timing.PHASES, 'host_wait')
+    partner = {'data': 90, 'forward': 10, 'reduce': 1, 'other_gpus': 5}
+    later = [{'forward': 30, 'other_gpus': 80, 'reduce': 60}] * 2
+
+    def all_reduce(rows, op):
+        assert rows.shape == (2, len(names))
+        every = [rows.clone()]
+        for stage, values in ((0, partner), *((1, values) for values in later)):
+            other = torch.zeros_like(rows)
+            other[stage] = torch.tensor([values.get(name, 0) for name in names])
+            every.append(other)
+        rows.copy_(torch.stack(every).amax(0) if op == torch.distributed.ReduceOp.MAX else torch.stack(every).sum(0))
+    monkeypatch.setattr(torch.distributed, 'is_initialized', lambda: True)
+    monkeypatch.setattr(torch.distributed, 'get_world_size', lambda group=None: 4)
+    monkeypatch.setattr(torch.distributed, 'all_reduce', all_reduce)
+    begin(1, types.SimpleNamespace(stage_id=0, num_stages=2))
+    for name, ms in {'data': 3, 'forward': 11, 'reduce': 40, 'other_gpus': 20}.items():
+        with phase(name):
+            CLOCK.spend(ms)
+    capsys.readouterr()
+    assert report()['forward_all_stages'] == 11 + 30
+    line = capsys.readouterr().out
+    assert 'data 3.0 (slowest GPU 90)' in line and 'forward 11 (all 2 stages 41)' in line
+    assert line.count('slowest GPU') == 1
+
+
+def test_a_checkpoint_is_no_part_of_the_step():
+    from utils.saver import Saver
+    begin()
+
+    def is_decoupled():
+        CLOCK.spend(500)
+        return True
+    saver = types.SimpleNamespace(model_engine=types.SimpleNamespace(checkpoint_engine=types.SimpleNamespace(is_decoupled=is_decoupled)))
+    with pytest.raises(ValueError, match='decoupled'):
+        Saver.save_checkpoint(saver, 1, 0)
+    assert report() == {'host_wait': 0}
+
+
 def test_a_rollout_shows_the_batches_it_loads_and_holds_the_engine():
     begin()
     with phase('make'):

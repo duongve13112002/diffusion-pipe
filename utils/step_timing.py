@@ -128,7 +128,8 @@ class Timeline:
         def others(name, own, most):
             if together.get(name, 0) > own:
                 return f' (all {self.stages} stages {_ms(together[name])})'
-            slower = name != 'other_gpus' and most > 1.2 * own and most - own >= 1
+            # In these two the GPU that is through first waits for the slowest.
+            slower = name not in ('other_gpus', 'reduce') and most > 1.2 * own and most - own >= 1
             return f' (slowest GPU {_ms(most)})' if slower else ''
         parts = [f'{name} {_ms(own)}{others(name, own, most)}' for name, own, most in named[:-1] if max(own, most) >= 0.05]
         print(f'step {step} time, ms per step over the last {counted}: {"  ".join(parts)}  | sum {_ms(sum(mine[:-1]))}, '
