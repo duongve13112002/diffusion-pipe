@@ -8,6 +8,7 @@ from collections import defaultdict
 
 import torch
 
+from utils.cache_rows import read_at
 from utils.embedding_dtype import decode_row
 
 
@@ -58,12 +59,11 @@ class Cache:
         shard_id, shard_index = self.items[idx]
         offset, size = self.shard_metadata[shard_id][shard_index]
         if shard_id not in self.open_files:
-            self.open_files[shard_id] = open(self.path / f'shard_{shard_id}.bin', 'rb')
-        f = self.open_files[shard_id]
-        f.seek(offset)
-        byte_string = f.read(size)
-        buffer = io.BytesIO(byte_string)
-        item = torch.load(buffer, map_location='cpu')
+            self.open_files[shard_id] = open(self.path / f'shard_{shard_id}.bin', 'rb', buffering=0)
+        # The DataLoader's forked workers share this file's position when the training process read a row before the
+        # fork (the empty caption's), so the read names its own.
+        byte_string = read_at(self.open_files[shard_id], offset, size)
+        item = torch.load(io.BytesIO(byte_string), map_location='cpu')
         return decode_row(item)
 
 
