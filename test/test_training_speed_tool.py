@@ -14,6 +14,7 @@ import sys
 import time
 import types
 import warnings
+import weakref
 from functools import partial
 from pathlib import Path
 
@@ -319,15 +320,17 @@ def test_ctrl_c_still_ends_with_the_result(tmp_path, monkeypatch, without_the_se
     monkeypatch.setattr(speed, 'gradients', gradients)
     monkeypatch.setattr(speed, 'real_size', lambda *args: pytest.fail('went on'))
     monkeypatch.setattr(sys, 'argv', ['x', '--cpu', '--out-dir', str(tmp_path)])
-    monkeypatch.setattr(os, '_exit', sys.exit)      # it does not wait for what CUDA and NCCL do at the end
+
+    def exit_at_once(code):     # what CUDA and NCCL do at the end of a process can take minutes
+        raise RuntimeError(f'left with {code}')
+    monkeypatch.setattr(os, '_exit', exit_at_once)
     filters, level = warnings.filters[:], logging.getLogger().level
     try:
-        with pytest.raises(SystemExit) as stop:
+        with pytest.raises(RuntimeError, match='left with 130'):
             speed.main()
     finally:
         warnings.filters[:] = filters
         logging.getLogger().setLevel(level)
-    assert stop.value.code == 130
     lines, found = next(tmp_path.glob('*.txt')).read_text(), json.loads(next(tmp_path.glob('*.json')).read_text())
     assert 'stopped by Ctrl-C in part gradients' in lines and 'SLOWER than its control: 1\n  something slow' in lines
     assert 'NOT CLEAR, slower in the median but the runs vary: 1\n  something noisy' in lines and found['unclear'] == ['something noisy']
@@ -503,14 +506,15 @@ def alive():
 
 
 def left_by_a_model(name):
-    """How many more bytes are alive after the second model than after the first, when neither is used any more."""
+    """How many weights of the model are still in memory after a step, when nothing uses it any more."""
     def run():
         net = models.build_net(name)
         speed.forward_backward(speed.pipeline_module(net, 'true', 1.0), net.inputs)
-    run()
-    before = alive()
-    run()
-    return alive() - before
+        return [weakref.ref(p) for p in net.parameters().values()]
+    weights = run()
+    gc.collect()
+    assert weights
+    return sum(ref() is not None for ref in weights)
 
 
 def left_by_each_step(name):
@@ -630,8 +634,7 @@ def test_a_training_step_of_no_model_leaves_memory_behind(results):
 
 
 def test_a_model_that_is_not_used_any_more_is_gone(results):
-    # diffusers keeps the 0.5 MiB of Qwen-Image's rotary tables; a network that stays is more.
-    assert not {name: left for name, left in results['left by a model'].items() if left >= 2 ** 20}
+    assert results['left by a model'] == {name: 0 for name in models.MODELS}
 
 
 def test_every_model_is_made_on_the_device_it_was_asked_for_on(results):
