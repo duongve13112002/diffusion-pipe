@@ -61,7 +61,7 @@ def bare_pipeline(cls, diffusion_model, model_config=None):
     pipe.model_config = pipe.config['model']
     pipe.dtype = torch.float32
     pipe.diffusion_model = diffusion_model
-    pipe.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cpu'), False, debug=False)
+    pipe.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cpu'), debug=False)
     return pipe
 
 

@@ -92,7 +92,7 @@ def bare_pipeline(model_config=None, config=None):
     pipe.model_config = model_config or {}
     pipe.dtype = pipe.compute_dtype = torch.float32
     pipe.text_dim = TEXT_DIM
-    pipe.offloader = mi.ModelOffloader('dummy', [], 0, 0, True, torch.device('cpu'), False, debug=False)
+    pipe.offloader = mi.ModelOffloader('dummy', [], 0, 0, True, torch.device('cpu'), debug=False)
     pipe.learning_rates = mi.LearningRates(pipe.model_config, pipe.config.get('optimizer', {}))
     pipe.cache_text_embeddings = pipe.model_config.get('cache_text_embeddings', True)
     pipe.tokenizer = None

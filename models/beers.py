@@ -285,7 +285,7 @@ class BeersPipeline(BasePipeline):
             # cuDNN's SDPA backward gave NaN for a pixel-space transformer on Hopper (torch 2.12 / cuDNN 9.20); the same
             # kernels run Beers' attention, so it stays off unless asked for.
             torch.backends.cuda.enable_cudnn_sdp(False)
-        self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
+        self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), debug=False)
         self.pixel_encoder = PixelPassthrough()
         self.transformer = None
         self.sample_prompt = None
@@ -668,7 +668,7 @@ class BeersPipeline(BasePipeline):
         max_swap = len(blocks) - 2
         assert blocks_to_swap <= max_swap, f'Cannot swap {blocks_to_swap} blocks: at most {max_swap} can be swapped.'
         self.offloader = ModelOffloader('TextDecoderLayer', blocks, len(blocks), blocks_to_swap, True,
-                                        torch.device('cuda'), self.config['reentrant_activation_checkpointing'])
+                                        torch.device('cuda'))
         model.lm.layers = None
         model.to('cuda')
         model.lm.layers = nn.ModuleList(blocks)

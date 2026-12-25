@@ -195,7 +195,7 @@ class QwenImagePipeline(BasePipeline):
     def __init__(self, config):
         self.config = config
         self.model_config = self.config['model']
-        self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
+        self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), debug=False)
         dtype = self.model_config['dtype']
 
         self.preprocess_media_file_fn = PreprocessMediaFile(self.config, support_video=True, framerate=1)
@@ -535,8 +535,7 @@ class QwenImagePipeline(BasePipeline):
             blocks_to_swap <= num_blocks - 2
         ), f'Cannot swap more than {num_blocks - 2} blocks. Requested {blocks_to_swap} blocks to swap.'
         self.offloader = ModelOffloader(
-            'TransformerBlock', blocks, num_blocks, blocks_to_swap, True, torch.device('cuda'), self.config['reentrant_activation_checkpointing']
-        )
+            'TransformerBlock', blocks, num_blocks, blocks_to_swap, True, torch.device('cuda'))
         transformer.transformer_blocks = None
         transformer.to('cuda')
         transformer.transformer_blocks = blocks

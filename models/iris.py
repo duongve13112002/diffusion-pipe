@@ -575,8 +575,8 @@ class IrisPipeline(BasePipeline):
         self._repa_loss_sum = None
         self._checkpoint_repa_state = None
 
-        self.offloader_double = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
-        self.offloader_single = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
+        self.offloader_double = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), debug=False)
+        self.offloader_single = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), debug=False)
 
         self.text_encoder = None
         if self.model_config.get('load_text_encoder', True):
@@ -1130,10 +1130,10 @@ class IrisPipeline(BasePipeline):
             f'{max_single} single-stream blocks can be swapped.')
         self.offloader_double = ModelOffloader(
             'MMDiTBlock', list(double_blocks), len(double_blocks), double_to_swap, True,
-            torch.device('cuda'), self.config['reentrant_activation_checkpointing'])
+            torch.device('cuda'))
         self.offloader_single = ModelOffloader(
             'SingleStreamBlock', list(single_blocks), len(single_blocks), single_to_swap, True,
-            torch.device('cuda'), self.config['reentrant_activation_checkpointing'])
+            torch.device('cuda'))
         transformer.blocks = None
         transformer.to('cuda')
         transformer.blocks = blocks
