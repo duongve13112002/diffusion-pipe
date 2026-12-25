@@ -68,6 +68,9 @@ import comfy.sd
 import comfy.sd1_clip
 from comfy.sd1_clip import SD1Tokenizer
 from comfy import model_management
+from comfy.text_encoders.llama import rope_matrix
+from comfy.text_encoders.minimax import token_tags_from_embeds_info
+from comfy.text_encoders.qwen_vl import qwen2vl_mrope_position_ids, smart_resize
 from comfy_api.latest import InputImpl
 
 # Avoids using comfy_kitchen RoPE implementations that don't have backward defined
@@ -1259,6 +1262,67 @@ def encode_token_weights(self, token_weight_pairs):
 # Handle batch of different prompts.
 comfy.sd1_clip.ClipTokenWeightEncoder.encode_token_weights = encode_token_weights
 delta_rule.patch_comfyui()
+
+
+def vision_tokens(picture):
+    """How many tokens Qwen3.5's and Qwen3-VL's vision tower makes of a [1, H, W, 3] picture: one per 32 x 32 pixels of the
+    size ComfyUI resizes it to."""
+    height, width = smart_resize(picture.shape[1], picture.shape[2], 32, 3136, 12845056)
+    return height * width // 32 ** 2
+
+
+def prompt_length(row):
+    """The tokens of a prompt as ComfyUI's tokenizer gives them, the ones its pictures become included."""
+    return sum(vision_tokens(item[0]['data']) if isinstance(item[0], dict) else 1 for item in row)
+
+
+class RowsOfAnyLength:
+    """Put before SDClipModel in the bases of a Qwen3.5 or Qwen3-VL text encoder: takes the tokens of prompts of any
+    length, with pictures or not, in one forward, where ComfyUI needs equal lengths and the pictures of one prompt. The
+    shorter ones are padded on the right, which no token before the padding sees: a row is what the prompt gives alone.
+    The extra output has the length of each in row_lengths."""
+
+    def forward(self, tokens):
+        if len(tokens) > 1 and any(isinstance(token, dict) for row in tokens for token in row):
+            return self._forward_pictures(tokens)
+        lengths = [len(row) for row in tokens]
+        pad = self.special_tokens['pad']
+        z, pooled, extra = super().forward([[*row, *[pad] * (max(lengths) - len(row))] for row in tokens])
+        return z, pooled, {**extra, 'row_lengths': lengths if len(tokens) > 1 else [z.shape[1]]}
+
+    def _forward_pictures(self, tokens):
+        encoder = self.transformer
+        device = self.execution_device or encoder.get_input_embeddings().weight.device
+        # Each alone: the pictures take the place of one token each.
+        embeds, masks, _, infos = zip(*(self.process_tokens([row], device) for row in tokens))
+        lengths = [row.shape[1] for row in embeds]
+        longest = max(lengths)
+        embeds = torch.cat([F.pad(row, (0, 0, 0, longest - row.shape[1])) for row in embeds])
+        mask = torch.cat([F.pad(row, (0, longest - row.shape[1])) for row in masks])
+        # A picture moves the positions of what follows it, so every row has a rotary table of its own.
+        freqs = []
+        for info in infos:
+            positions = qwen2vl_mrope_position_ids(info, longest, device)
+            if positions is None:
+                positions = torch.arange(longest, device=device).expand(3, -1)
+            freqs.append(rope_matrix(encoder.model.compute_freqs_cis(positions, device)))
+        inputs = {'position_ids': positions, 'freqs_cis': torch.cat(freqs)[:, None]}
+        pictures = [(row, picture) for row, info in enumerate(infos) for picture in info if picture['type'] == 'image']
+        if pictures and isinstance(pictures[0][1]['extra'], dict):
+            # Qwen3-VL adds the vision tower's inner states to the pictures' tokens in its first layers.
+            visual = torch.zeros((len(tokens), longest), dtype=torch.bool, device=device)
+            for row, picture in pictures:
+                visual[row, picture['index']:picture['index'] + picture['size']] = True
+            deepstack = [torch.cat(states) for states in zip(*(picture['extra']['deepstack'] for _, picture in pictures))]
+            inputs.update(visual_pos_masks=visual, deepstack_embeds=deepstack)
+        out = encoder(
+            None, attention_mask=mask, embeds=embeds, num_tokens=mask.sum(1).tolist(), dtype=torch.float32,
+            intermediate_output=self.layer if isinstance(self.layer, list) else self.layer_idx,
+            final_layer_norm_intermediate=self.layer_norm_hidden_state, **inputs)
+        if hasattr(encoder, 'last_token_tags'):
+            encoder.last_token_tags = torch.stack([token_tags_from_embeds_info(longest, info) for info in infos])
+        z = out[0] if self.layer == 'last' else out[1]
+        return z.float(), None, {'attention_mask': mask, 'row_lengths': lengths}
 
 
 class ModelWrapper:
