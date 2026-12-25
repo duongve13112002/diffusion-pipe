@@ -230,11 +230,21 @@ def stand_in_flash_attn():
     def func(q, k, v, *args, **kwargs):
         return F.scaled_dot_product_attention(*(t.transpose(1, 2) for t in (q, k, v))).transpose(1, 2)
 
+    def unpad(rows, mask):
+        """flash_attn.bert_padding: the rows [batch, tokens, ...] the mask keeps, one after the other."""
+        lengths = mask.sum(-1, dtype=torch.int32)
+        places = mask.flatten().nonzero().flatten()
+        return rows.flatten(0, 1)[places], places, F.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0)), int(lengths.max())
+
+    def pad(rows, places, batch, tokens):
+        padded = rows.new_zeros(batch * tokens, *rows.shape[1:])
+        return padded.index_copy(0, places, rows).unflatten(0, (batch, tokens))
+
     made = [types.ModuleType(name) for name in ('flash_attn', 'flash_attn.bert_padding', 'flash_attn.flash_attn_interface')]
     for module in made:
         module.__spec__ = importlib.machinery.ModuleSpec(module.__name__, None)
         vars(module).update(flash_attn_func=func, flash_attn_varlen_func=varlen, flash_attn_varlen_qkvpacked_func=varlen_qkv,
-                            pad_input=None, unpad_input=None, index_first_axis=None)
+                            pad_input=pad, unpad_input=unpad, index_first_axis=lambda rows, places: rows[places])
     return {module.__name__: module for module in made}
 
 

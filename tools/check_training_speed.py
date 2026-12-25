@@ -248,16 +248,25 @@ def gradients_of(net, kind, fraction):
     return {name: p.grad.float() for name, p in params.items() if p.grad is not None}, len(runs) - len(hooks)
 
 
-def gradient_error(found, reference):
-    """The largest relative difference of one parameter's gradient. A gradient on one side only counts as wrong unless it is zero."""
+def gradient_errors(found, reference):
+    """{parameter: relative difference of its gradient}. A gradient on one side only counts as wrong unless it is zero."""
     whole = torch.stack([g.norm() for g in reference.values()]).norm()
-    worst = 0.0
+    errors = {}
     for name in found.keys() | reference.keys():
         a, b = found.get(name), reference.get(name)
         a, b = torch.zeros_like(b) if a is None else a, torch.zeros_like(a) if b is None else b
         off = float((a - b).norm() / b.norm().clamp(min=1e-6 * whole))
-        worst = max(worst, off if math.isfinite(off) else math.inf)
-    return worst
+        errors[name] = off if math.isfinite(off) else math.inf
+    return errors
+
+
+def bf16_rounding(name, net, reference, device):
+    """{parameter: how far the gradients are from those with the same weights in float32}"""
+    exact = models.build_net(name, dtype=torch.float32, device=device)
+    with torch.no_grad():
+        for p, q in zip(exact.parameters().values(), net.parameters().values(), strict=True):
+            p.copy_(q)
+    return gradient_errors(reference, gradients_of(exact, None, 1.0)[0])
 
 
 def check_gradients(report, name, device):
@@ -267,19 +276,24 @@ def check_gradients(report, name, device):
         report.line(f'  {name}: {note}')
     reference, _ = gradients_of(net, None, 1.0)
     again, _ = gradients_of(net, None, 1.0)
-    noise = gradient_error(again, reference)
-    # bf16 adds the parts of a gradient up in another order: a percent. A kernel that is less exact than that shows in `noise`.
-    allowed = max(1e-2, 3 * noise)
+    noise = max(gradient_errors(again, reference).values())
+    allowed, rounding = max(1e-2, 3 * noise), None
     count = sum(checkpointable(net))
     ways = [('true', f) for f in FRACTIONS] + [(kind, f) for kind in ('reentrant', 'unsloth') for f in FRACTIONS[:2]]
     cells, wrong = [], []
     for kind, fraction in ways:
         found, runs = gradients_of(net, kind, fraction)
-        off = gradient_error(found, reference)
+        errors = gradient_errors(found, reference)
+        off = max(errors.values())
         cells.append(f'{kind} {fraction:g}: {off:.0e}')
         report.record({'model': name, 'kind': kind, 'fraction': fraction, 'error': off, 'noise': noise, 'recomputed': runs})
-        if not off <= allowed:
-            wrong.append(f'{name}: gradients with activation_checkpointing {kind}, fraction {fraction:g} are {off:.1e} off ({allowed:.0e} allowed)')
+        if off > allowed and rounding is None:
+            # A reentrant checkpoint adds up the gradients of an activation that goes several ways (SDXL's skip connections) in another
+            # order. In bf16 that can move a small gradient by more than a percent, as bf16 itself does.
+            rounding = bf16_rounding(name, net, reference, device)
+        off, worst = max(((e, p) for p, e in errors.items() if e > max(allowed, 3 * (rounding or {}).get(p, 0))), default=(0, None))
+        if worst is not None:
+            wrong.append(f'{name}: activation_checkpointing {kind}, fraction {fraction:g}: the gradient of {worst} is {off:.1e} off')
         if runs != recomputed(fraction, count):
             wrong.append(f'{name}: {kind}, fraction {fraction:g} recomputed {runs} of {count} layers, not {recomputed(fraction, count)}')
     report.line(f'  {name:20} {len(reference)} gradients, {count} layers; repeated {noise:.0e} | {" | ".join(cells)}')

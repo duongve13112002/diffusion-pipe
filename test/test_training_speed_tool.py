@@ -86,13 +86,15 @@ class TestSlower:
 
 
 def test_a_gradient_that_differs_is_seen():
+    def off(found, reference):
+        return max(speed.gradient_errors(found, reference).values())
     reference = {'a': torch.tensor([3.0, 4.0]), 'b': torch.tensor([1.0]), 'zero': torch.zeros(2)}
-    assert speed.gradient_error(dict(reference), reference) == 0
-    assert speed.gradient_error({**reference, 'b': torch.tensor([1.1])}, reference) == pytest.approx(0.1, abs=1e-6)
+    assert off(dict(reference), reference) == 0
+    assert off({**reference, 'b': torch.tensor([1.1])}, reference) == pytest.approx(0.1, abs=1e-6)
     without = {k: v for k, v in reference.items() if k != 'b'}
-    assert speed.gradient_error(without, reference) == 1 and speed.gradient_error(reference, without) > 1
-    assert speed.gradient_error({k: v for k, v in reference.items() if k != 'zero'}, reference) == 0
-    assert speed.gradient_error({**reference, 'a': torch.tensor([float('nan'), 0])}, reference) == float('inf')
+    assert off(without, reference) == 1 and off(reference, without) > 1
+    assert off({k: v for k, v in reference.items() if k != 'zero'}, reference) == 0
+    assert off({**reference, 'a': torch.tensor([float('nan'), 0])}, reference) == float('inf')
 
 
 def test_live_bytes_counts_what_autograd_keeps():
