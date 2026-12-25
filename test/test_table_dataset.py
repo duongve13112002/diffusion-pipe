@@ -2,6 +2,7 @@
 tools/folder_to_table.py or by anything else. A table trains what the folder it was converted from trains:
 the same latents, captions, masks and reference images per sample."""
 
+import copy
 import sys
 from collections import Counter
 from pathlib import Path
@@ -25,6 +26,7 @@ from utils.captions import enumerate_captions  # noqa: E402
 from test_control_references import (  # noqa: E402
     OptionalReferenceModel, OwnSize, ReferenceModel, make_controls, missing_reference_directory,
 )
+from test_vae_on_the_fly import Model as LatentModel  # noqa: E402
 from test_text_encoding_on_the_fly import (  # noqa: E402,F401
     CAPTIONS, Model, batches, dataset_config, local_workers, make_images,
 )
@@ -198,13 +200,21 @@ def test_metadata_keeps_the_row_order_and_training_is_shuffled(tmp_path):
     assert sorted(order) == list(range(40)) and order != sorted(order), 'training draws them shuffled'
 
 
-def test_the_read_memory_limit_stops_before_training(tmp_path):
+def test_the_read_memory_limit_stops_before_training(tmp_path, monkeypatch):
     images = make_images(tmp_path / 'images', CAPTIONS)
     parquet = convert(images, tmp_path / 'parquet')
     config = as_table(dataset_config(images), parquet, table_max_read_memory_mb=0.001)
     with pytest.raises(RuntimeError, match='table_max_read_memory_mb = 0.001'):
         dataset_util.Dataset(config, Model())
     dataset_util.Dataset(as_table(dataset_config(images), parquet), Model())  # no limit: no check
+    # The threads count where pictures are decoded while training, for a limit between the two.
+    monkeypatch.setattr(dataset_util.media_ahead, 'MEDIA_DECODE_THREADS', 8)
+    shards = table_source.TableSource(write_shards(tmp_path / 'shards', 10, 3, 50000))
+    alone, together = [shards.read_memory_bytes(threads)[0] / 2**20 for threads in (1, 8)]
+    config = as_table(dataset_config(images), shards.location, table_max_read_memory_mb=(alone + together) / 2)
+    dataset_util.Dataset(copy.deepcopy(config), Model())
+    with pytest.raises(RuntimeError, match=r'other media_decode_threads \(of 8\)'):
+        dataset_util.Dataset(config, LatentModel(cache_latents=False))
     top_level = as_table(dataset_config(images), parquet)
     top_level['table_max_read_memory_mb'] = 0.001
     with pytest.raises(RuntimeError, match='row group 0'):
@@ -417,6 +427,10 @@ def test_a_process_holds_the_same_memory_however_many_files_it_reads(tmp_path, m
     footer = table_source.table_file(source.files[0]).footer_bytes()
     assert alone >= table_source.ROW_GROUP_CACHE * 50000 and needed - alone <= 2 * footer + 64
     assert unit in range(3) and file in source.files
+    # Each further thread that decodes pictures adds the row group it is at; the threads of one file take turns.
+    assert [source.read_memory_bytes(threads)[0] - needed >= 50000 * (threads - 1) for threads in (2, 8)] == [True, True]
+    assert source.read_memory_bytes(100)[0] == source.read_memory_bytes(10)[0]
+    assert one.read_memory_bytes(8)[0] == alone
 
 
 def test_a_replaced_table_trains_its_new_rows(tmp_path):

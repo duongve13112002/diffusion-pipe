@@ -9,6 +9,8 @@ import pytest
 import torch
 import transformers
 
+from utils.text_encoding import TextEncodingOnTheFly
+
 transformers.logging.set_verbosity_error()
 
 CAPTIONS = ['a cat', 'a longer caption about a red house by the lake ' * 2, '', 'a sign that says "OPEN"', 'a dog in the rain']
@@ -99,6 +101,12 @@ def test_hunyuan_video_runs_once_for_each_kind(hunyuan_video, kinds):
             assert difference(row[mask.bool()], own['prompt_embeds_1'][0][mask.bool()]) < 1e-5
             # The template in front changes what follows it.
             assert difference(row[mask.bool()], wrong['prompt_embeds_1'][0][mask.bool()]) > 1e-2
+
+
+def test_short_captions_count_at_hunyuan_videos_padded_length(hunyuan_video):
+    encoder = TextEncodingOnTheFly.__new__(TextEncodingOnTheFly)
+    encoder.model, encoder.takes_control_file = hunyuan_video[0], [False]
+    assert encoder._tokens('a cat', None) == 124 and encoder._tokens('a' * 3000, None) == 1064
 
 
 def test_hunyuan_videos_clip_has_no_template_and_runs_once(hunyuan_video):

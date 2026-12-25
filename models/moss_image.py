@@ -63,7 +63,6 @@ from utils.adapter_merge import parse_merge_adapters, repeated_adapters
 from utils.captions import validate_caption_dropout_rate
 from utils.comfy_loader import fully_loaded
 from utils.common import is_main_process, launcher_rank, numbers, warn_ignored
-from utils.memory_partition import text_files_bytes
 from utils.distillation import distill_loss, distill_warnings, parse_distill_config
 from utils.model_teacher import LabelHooks
 from utils.offloading import ModelOffloader
@@ -928,6 +927,18 @@ def load_text_encoder(path, vision=False):
     return clip
 
 
+def text_encoder_load_bytes(path, vision=False):
+    """The bytes load_text_encoder keeps of the files at `path`, from their headers: not lm_head, nor the vision tower unless
+    `vision`."""
+    path = Path(path).expanduser()
+    state = {}
+    for file in ([path] if path.is_file() else sorted(path.glob('*.safetensors'))):
+        with open(file, 'rb') as f:
+            header = json.loads(f.read(int.from_bytes(f.read(8), 'little')))
+        state.update({key: part['data_offsets'][1] - part['data_offsets'][0] for key, part in header.items() if key != '__metadata__'})
+    return sum(qwen35_comfy_layout(qwen35_vlm_layout(state), vision).values())
+
+
 def training_grid(total=NUM_TRAIN_TIMESTEPS, shift=1.0, dtype=torch.float64):
     """Noise levels of the training grid, ascending: sigma_j for j = 1..total.
 
@@ -1701,7 +1712,7 @@ class MossImagePipeline(ComfyPipeline):
         return MossLabelHooks(self.distill is not None and self.distill.references)
 
     def make_teacher_layers(self, path=None, merge_adapters=()):
-        """The layers of the teacher pipeline: a text encoder layer (the captions, when they are not cached), then
+        """The layers of the teacher pipeline: a layer in the place of the text encoder's (the captions come encoded), then
         the frozen copy's layers (its own state: no stream vector, never sampling). The copy is the starting model
         (the snapshot load_diffusion_model took) or the transformer at `path`; on the CPU, where the engine moves
         each stage's share to its GPU."""
@@ -1743,7 +1754,7 @@ class MossImagePipeline(ComfyPipeline):
         return fn
 
     def text_encoder_file_bytes(self):
-        return text_files_bytes(self.text_encoder_path)
+        return text_encoder_load_bytes(self.text_encoder_path, self.has_references)
 
     def get_text_encoders(self):
         return self.text_encoders

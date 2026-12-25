@@ -70,6 +70,9 @@ ELSEWHERE = {
     'keep_model_every_n_epochs': dict.fromkeys(('lora', 'full'), '[turbo] keep_last says how many saves stay'),
     'activation_checkpointing_fraction': dict.fromkeys(
         ('lora', 'full'), "activation_checkpointing = 'selective_layer' leaves every second block without a checkpoint there"),
+    **{key: dict.fromkeys(('lora', 'full'), 'Turbo trains on the captions alone: it reads no pictures and no cached rows')
+       for key in ('cache_read_threads', 'media_decode_threads', 'prepare_inputs_on', 'dataloader_pin_memory')},
+    'text_encoder_batch_size': dict.fromkeys(('lora', 'full'), 'Turbo encodes the captions of a batch together by itself'),
     'save_on_sigterm': {'lora': 'a Turbo LoRA run always saves on SIGTERM',
                         'full': 'full Turbo goes on from its last save_every_n_steps'},
 }

@@ -207,6 +207,32 @@ def tiny_comfy_text_encoder(state):
     return comfy.sd.CLIP(target, state_dict=[state], disable_dynamic=True)
 
 
+def test_the_first_stage_counts_what_the_text_encoder_keeps_of_its_files(tmp_path):
+    """partition_method = 'memory' plans the stages before the encoder is read, and a checkpoint resumes only under the
+    boundaries it was saved with: those of the weights alone, whatever else the files hold."""
+    from safetensors.torch import save_file
+    from utils import memory_partition
+    state = {f'model.{key}': value.contiguous().clone() for key, value in tiny_hf_text_encoder().state_dict().items()}
+    loaded = tiny_comfy_text_encoder(mi.qwen35_comfy_layout(mi.qwen35_vlm_layout(dict(state))))
+    vision = sum(value.nbytes for key, value in state.items() if '.visual.' in key)
+    extra = {'lm_head.weight': torch.zeros(50, 64), 'mtp.layers.0.weight': torch.zeros(7)}
+    keys = sorted(state)
+    (tmp_path / 'te').mkdir()
+    save_file({key: state[key] for key in keys[::2]}, tmp_path / 'te' / 'model-1.safetensors', metadata={'format': 'pt'})
+    save_file({**{key: state[key] for key in keys[1::2]}, **extra}, tmp_path / 'te' / 'model-2.safetensors')
+    assert vision > 0
+    for path in (tmp_path / 'te', tmp_path / 'one.safetensors'):
+        if not path.exists():
+            save_file({**state, **extra}, path)
+        pipe = bare_pipeline({})
+        pipe.text_encoder_path, pipe.has_references = str(path), False
+        # ComfyUI adds one number of its own (logit_scale).
+        assert memory_partition.loader_encoders_bytes(pipe, [types.SimpleNamespace(_model=None)]) \
+            == memory_partition.text_encoder_bytes(loaded) - 4
+        pipe.has_references = True
+        assert pipe.text_encoder_file_bytes() == loaded.patcher.model_size() - 4 + vision
+
+
 def test_text_encoder_matches_transformers():
     hf = tiny_hf_text_encoder()
     hf_state = {k: v.clone() for k, v in hf.state_dict().items()}
@@ -345,7 +371,7 @@ def test_on_the_fly_text_encoding_matches_cached_embeddings(monkeypatch):
     # '' for uncond_dict, then the captions of the batch together.
     assert encoder.encodes == 2 and encoder.loader_encodes == 0
     # Fully loaded once; later steps leave ComfyUI's memory manager alone.
-    assert loads == [([clip.patcher], {'force_full_load': True})] and mi.fully_loaded(clip.patcher)
+    assert loads == [([clip.patcher], {'memory_required': 0, 'force_full_load': True})] and mi.fully_loaded(clip.patcher)
     caption_batch(on_the_fly)
     assert len(loads) == 1 and encoder.encodes == 3
     out = layers[0](inputs)

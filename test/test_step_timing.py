@@ -326,7 +326,16 @@ def test_what_the_cpu_waits_for_is_counted_wherever_it_waits():
         assert NonFiniteGuard.is_finite(None)
     with host_wait():
         CLOCK.spend(2)
+    with suspended(), host_wait():  # a read in a save is no part of the step
+        CLOCK.spend(7)
     assert report()['host_wait'] == 52
+
+
+def test_the_note_on_the_second_forward_is_for_runs_that_have_one():
+    def notes(**config):
+        return [note for note in step_timing.reading_notes(config) if 'second forward' in note]
+    assert notes(activation_checkpointing=True) and notes(activation_checkpointing=True, activation_checkpointing_fraction=0.5)
+    assert notes(activation_checkpointing=True, activation_checkpointing_fraction=0) == notes() == []
 
 
 def test_the_reports_come_soon_and_then_every_so_many_steps(capsys):
@@ -438,6 +447,44 @@ def test_the_loader_gives_each_of_its_parts_a_phase():
     loader = dataset_util.PipelineDataLoader(Data(), engine, 1, Model(), num_dataloader_workers=0, text_encoding=encoder(2),
                                              vae_encoding=encoder(4), teacher=Teacher())
     begin()
-    # The first pull reads the batch after it as well.
+    # The first pull reads the batch after it as well, and prepares only its own.
     next(iter(loader))
-    assert report() == {'data': 2, 'text_encoder': 4, 'vae': 8, 'inputs': 16, 'teacher': 32, 'host_wait': 0}
+    assert report() == {'data': 2, 'text_encoder': 2, 'vae': 4, 'inputs': 8, 'teacher': 16, 'host_wait': 0}
+
+
+def test_the_rows_of_a_rollout_are_read_and_encoded_in_phases_of_their_own():
+    from utils import row_loader
+    from utils.text_encoding import CONTROL_FILE_KEY
+
+    class Data(torch.utils.data.Dataset):
+        def set_for_rl(self, name):
+            pass
+
+        def batch_size_bucket(self, i):
+            return 1.0, 64, 64, 1
+
+        def batch_kind(self, i):
+            return 'no_reference'
+
+        def __len__(self):
+            return 2
+
+        def __getitem__(self, i):
+            CLOCK.spend(1)
+            return {'caption': ['a'], CONTROL_FILE_KEY: [None], row_loader.FILES_KEY: [[]], row_loader.NAME_KEY: ['a.png']}
+
+    def encoder(ms):
+        def encode(batch, evaluating=None):
+            CLOCK.spend(ms)
+            return batch
+        return encode
+
+    engine = types.SimpleNamespace(is_pipe_parallel=False)
+    loader = row_loader.RowLoader(Data(), engine, types.SimpleNamespace(rl_row=lambda row: row), num_dataloader_workers=0,
+                                  text_encoding=encoder(2), vae_encoding=encoder(4))
+    begin()
+    with phase('make'):
+        CLOCK.spend(16)
+        next(iter(loader))
+    # Two rows, the second read ahead. The empty caption is encoded once.
+    assert report() == {'make': 16, 'data': 2, 'text_encoder': 2 * 2 + 2, 'vae': 2 * 4, 'host_wait': 0}

@@ -25,6 +25,7 @@ import numpy as np
 
 from utils import dataset as dataset_util
 from utils import attention as attention_util
+from utils import batch_device
 from utils import fp8_training
 from utils import startup_timing
 from utils import stop_signal
@@ -249,6 +250,8 @@ def set_config_defaults(config):
     config.setdefault('compile', False)
     # [model] attention: 'sdpa', 'flash3' or 'flash4' (FlashAttention-3 / -4); checked before anything loads.
     attention_util.attention_setting(config)
+    # prepare_inputs_on, dataloader_pin_memory: where a batch becomes the inputs of a step (utils/batch_device.py).
+    batch_device.apply_batch_device_config_defaults(config)
     # [fp8_training]: fp8 GEMMs (and optionally attention) through Transformer Engine (utils/fp8_training.py).
     fp8_training.apply_fp8_training_config_defaults(config)
     config.setdefault('x_axis_examples', False)
@@ -292,8 +295,12 @@ def get_micro_batches_for_step(dataloader, engine, num_micro_batches=None):
 
 
 def get_data_iterator_for_step(dataloader, engine, num_micro_batches=None):
-    items = get_micro_batches_for_step(dataloader, engine, num_micro_batches)
-    return None if items is None else iter(items)
+    return hand_over(get_micro_batches_for_step(dataloader, engine, num_micro_batches))
+
+
+def hand_over(items):
+    """The iterator the engine takes a step's micro batches from, each gone from memory once it is used."""
+    return None if items is None else batch_device.drain(items)
 
 
 def evaluate_single(model_engine, eval_dataloader, eval_gradient_accumulation_steps, quantile, pbar=None):
@@ -728,8 +735,6 @@ if __name__ == '__main__':
             batch_fill_defaults={'fill_rotate_per_epoch': False},
             batch_fill_overrides=batch_fill_overrides)
         dataset_manager.register(eval_data_map[name])
-    if 'media_decode_threads' in config and not any(data.decodes_media for data in (train_data, *eval_data_map.values())):
-        warn_ignored('media_decode_threads is ignored: the latents are cached, so no picture is decoded while training.')
 
     previews = None
     if preview.KEY in config and not (args.cache_only or args.cache_status or args.metadata_only or args.dump_dataset
@@ -1385,6 +1390,10 @@ if __name__ == '__main__':
             config['eval_gradient_accumulation_steps'],
             eval_image_micro_batch_size_per_gpu,
         )
+    ignored = [data.ignored_read_keys() for data in (train_data, *eval_data_map.values())]
+    for key in ('cache_read_threads', 'media_decode_threads'):
+        if key in config and all(key in reasons for reasons in ignored):
+            warn_ignored(f'{key} is ignored: {ignored[0][key]}.')
 
     # Might be useful because we set things in fp16 / bf16 without explicitly enabling Deepspeed fp16 mode.
     # Unsure if really needed. The trained weights are the adapter's when there is one: an fp32
@@ -1398,14 +1407,18 @@ if __name__ == '__main__':
     # media_decode_threads). More of them pay off when videos are decoded while training, one at a time in each.
     dataloader_kwargs = {'num_dataloader_workers': config.get('dataloader_workers', 1), 'text_encoding': text_encoding,
                          'vae_encoding': vae_encoding}
+    inputs_device = batch_device.input_device(model_engine, config)
     if maker is not None:
+        if config[batch_device.PIN_KEY]:
+            warn_ignored(f'{batch_device.PIN_KEY} is ignored: [rl] and [turbo] take their rows from the dataset on the CPU.')
         loader_class = PromptLoader if isinstance(maker, RLRun) else maker.loader_class
         train_dataloader = loader_class(train_data, model_engine, model, **dataloader_kwargs)
         steps_per_epoch = maker.steps_per_epoch(len(train_dataloader))
     else:
         train_dataloader = dataset_util.PipelineDataLoader(
             train_data, model_engine, model_engine.gradient_accumulation_steps(), model, **dataloader_kwargs,
-            teacher=teacher if teacher_pipeline is None and teacher_config is not None else None,
+            teacher=teacher if teacher_pipeline is None and teacher_config is not None else None, device=inputs_device,
+            pin_memory=batch_device.pins_memory(config, inputs_device, dataloader_kwargs['num_dataloader_workers']),
         )
         steps_per_epoch = len(train_dataloader) // model_engine.gradient_accumulation_steps()
     startup_timing.mark('batching (post_init) and dataloader')
@@ -1550,7 +1563,7 @@ if __name__ == '__main__':
     eval_dataloaders = {
         name: dataset_util.PipelineDataLoader(eval_data, model_engine, config['eval_gradient_accumulation_steps'], model,
                                               num_dataloader_workers=0, text_encoding=text_encoding,
-                                              vae_encoding=vae_encoding)
+                                              vae_encoding=vae_encoding, device=inputs_device)
         for name, eval_data in eval_data_map.items()
     }
 
@@ -1681,16 +1694,18 @@ if __name__ == '__main__':
         step_started = time.monotonic()
         times = {}
         model_engine.reset_activation_shape()
+        if teacher is not None:
+            # Before the step's batch is prepared: whether the teacher still runs for it follows from the step.
+            teacher.set_step(step)
         if teacher_pipeline is not None:
             # The teacher engine runs over this step's micro batches first, on every rank, and the last stage's
-            # labels carry its output (model_teacher.TeacherPipeline); lambda's step is set before.
-            teacher.set_step(step)
+            # labels carry its output (model_teacher.TeacherPipeline).
             items = get_micro_batches_for_step(train_dataloader, model_engine)
             teacher_started = time.monotonic()
             with phase('teacher'):
                 items = teacher_pipeline.attach(items)
             times['teacher_time'] = time.monotonic() - teacher_started
-            iterator = None if items is None else iter(items)
+            iterator = hand_over(items)
         elif maker is not None:
             if nan_check is not None:
                 # A NaN in the forwards of the rollouts is of this step too.
@@ -1712,8 +1727,6 @@ if __name__ == '__main__':
         # rank, as each pipeline stage's layers may read it.
         if hasattr(model, 'set_training_step'):
             model.set_training_step(step)
-        if teacher is not None:
-            teacher.set_step(step)
         if outlier_decay is not None:
             # DeepSpeed advances the scheduler inside train_batch, so the lr is read before it.
             outlier_decay.before_step()

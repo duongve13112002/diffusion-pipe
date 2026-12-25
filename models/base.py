@@ -86,9 +86,14 @@ def make_contiguous(*values):
     return tuple(x.contiguous() if torch.is_tensor(x) else x for x in values)
 
 
+def last_real_rows(masks):
+    """How many rows of each mask [..., L] reach its last kept one, read from the GPU all at once."""
+    return torch.stack([((m != 0) * torch.arange(1, m.shape[-1] + 1, device=m.device)).amax() if m.numel()
+                        else torch.zeros((), dtype=torch.long, device=m.device) for m in masks]).tolist()
+
+
 def last_real(mask):
-    """How many rows of a mask [..., L] reach its last kept one."""
-    return (mask != 0).flatten(0, -2).any(0).nonzero().max().item() + 1 if mask.any() else 0
+    return last_real_rows([mask])[0]
 
 
 def longest_real(mask, extra=0):
@@ -111,7 +116,7 @@ def pad_text_rows(embeds, masks, least=1):
     A caption cached in a batch (caching_batch_size > 1) is stored padded to the longest of that batch: what follows its
     last real token is cut off first, so a batch is no longer than its captions and one of equal lengths has no padding.
     A batch without any real token keeps `least` rows of what it has."""
-    lengths = [max(last_real(m[None]), min(least, m.shape[0])) for m in masks]
+    lengths = [max(rows, min(least, m.shape[0])) for rows, m in zip(last_real_rows(masks), masks)]
     longest = max(lengths)
     embeds = torch.stack([F.pad(e[:n], (0, 0, 0, longest - n)) for e, n in zip(embeds, lengths)])
     masks = torch.stack([F.pad(m[:n], (0, longest - n)) for m, n in zip(masks, lengths)])

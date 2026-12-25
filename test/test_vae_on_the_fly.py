@@ -622,6 +622,7 @@ def _relay_worker(rank, world, init_file, out_dir):
 
     class Prepared:
         def prepare_inputs(self, batch, timestep_quantile=None):
+            result['features'].append(batch['latents'].float().tolist())
             return (batch['latents'],), (torch.full((len(batch['caption']),), float(rank)), batch['mask'])
 
     batches_ = [{PIXELS_KEY: torch.full((2, 3, 4, 4), 10 * (k + 1), dtype=torch.uint8), 'caption': ['a', 'b'],
@@ -632,9 +633,7 @@ def _relay_worker(rank, world, init_file, out_dir):
     result = {'calls': 0, 'features': [], 'targets': [], 'masks': []}
     if rank == 0 or rank == world - 1:
         for _ in batches_:
-            features, label = next(loader)
-            result['features'].append(features[0].float().tolist() if torch.is_tensor(features) is False
-                                      else features.float().tolist())
+            _, label = next(loader)
             result['targets'].append(label[0].tolist())
             result['masks'].append(label[1].tolist())
     result['calls'] = len(model.vae_calls)

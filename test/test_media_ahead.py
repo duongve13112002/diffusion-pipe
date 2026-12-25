@@ -260,7 +260,9 @@ def test_videos_are_decoded_one_at_a_time(tmp_path, monkeypatch):
     for directory, bucket, expected in ((path, [32, 32, 9], False), (path / 'pictures', [32, 32, 1], True)):
         config = dataset_config(directory, size_buckets=[bucket])
         counting.most = 0
-        [batch] = [ds[n] for ds in [on_the_fly(VideoModel(cache_latents=False), config)] for n in range(len(ds))]
+        ds = on_the_fly(VideoModel(cache_latents=False), config)
+        [batch] = [ds[n] for n in range(len(ds))]
+        assert ('media_decode_threads' in ds.ignored_read_keys()) is not expected
         assert batch[PIXELS_KEY][0].shape[1] == bucket[2]
         assert (counting.most > 1) == expected
 
@@ -371,7 +373,15 @@ def test_the_pictures_of_conversations_are_decoded_in_threads(tmp_path, monkeypa
     assert len(seen) > 1 and same(alone, together)
 
 
-def test_media_decode_threads_applies_where_media_are_decoded(tmp_path):
+def test_the_keys_that_read_nothing_are_named(tmp_path):
     images = make_images(tmp_path / 'images', 2)
     for cached in (True, False):
-        assert dataset_util.Dataset(dataset_config(images), Model(cache_latents=cached)).decodes_media is not cached
+        ds = dataset_util.Dataset(dataset_config(images), Model(cache_latents=cached))
+        ds.cache_metadata()
+        assert ds.decodes_media is not cached
+        assert list(ds.ignored_read_keys()) == (['media_decode_threads'] if cached else ['cache_read_threads'])
+        for directory in ds.directory_datasets:
+            directory.caches_text_embeddings = True
+        assert list(ds.ignored_read_keys()) == (['media_decode_threads'] if cached else [])
+        ds.conversation_sources = [object()]
+        assert ds.ignored_read_keys() == {}

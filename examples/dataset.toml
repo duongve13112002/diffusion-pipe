@@ -241,7 +241,8 @@ num_repeats = 1
 # control_video, caption, width, height, frames, fps):
 # table_columns = {image = 'jpg', caption = 'text'}
 # A Parquet reader decodes a whole row group to take one row out of it, and keeps the two latest of
-# each media column, in every data loader process. Unset (the default) reads any row group size;
+# each media column, in every data loader process; with cache_latents = false each of the media_decode_threads
+# decodes one of its own at the same time. Unset (the default) reads any row group size;
 # set, start-up stops when a process would hold more than this many MB (CPU memory, not VRAM), and
 # tools/folder_to_table.py --rechunk TABLE --output NEW --row-group-mb 32 rewrites the table smaller.
 # Arrow files are memory mapped and need no limit (a compressed Arrow file is refused: rechunk it).

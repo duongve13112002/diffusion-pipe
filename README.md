@@ -18,6 +18,9 @@ Models supported: SDXL, Flux, LTX-Video, HunyuanVideo (t2v), Cosmos, Lumina Imag
 ## Recent changes
 
 - 2026-12-25
+  - A batch is prepared on the GPU (noise, noisy latents, padded captions), in the step that trains on it, for every model: `prepare_inputs_on = 'gpu'`, the default. `'cpu'` prepares it on the CPU. See [Where a batch is prepared](#where-a-batch-is-prepared). The noise of training now comes from the GPU's random numbers; it was never seeded.
+  - The decay of Anima's teacher follows the step it is in. It was one step late, because the batch was prepared in the step before. For the same reason the teacher of `[teacher]` ran for a batch or two more after its `decay` had ended.
+  - Fixed: LTX-Video stopped on any mask; LTX-Video with `first_frame_conditioning_p` and `pipeline_stages > 1` could leave out of the loss a first frame it had noised, or the other way round; a MiniMax-H3 sample without audio, in a batch with one that has it, got whatever was in memory as its audio; `--nan_check` named the batch after the one that failed; all micro batches of a step stayed in memory until its end.
   - `python tools/check_training_speed.py` measures on your GPU, for every model type and without any weights, what the changes below bring, each next to what ran before: gradients, time and memory with and without activation checkpointing, text encoders, optimizer and data loading. Its report ends with what `activation_checkpointing_fraction` buys and costs per model, and with a list of anything that is slower. See [How to pick it](docs/training-options.md#checkpointing-only-a-part-of-the-layers).
   - The step log says what the loss is made of with a `[teacher]`, for every model: `flow_loss` (toward the data), `teacher_loss` (toward the teacher), `distill_loss` (that times lambda) and `distill_lambda`; before, only MOSS-Image logged any of it. It also splits `step_time` into `batch_time`, `teacher_time` and `train_time`, and DeepSpeed's `steps: ... iter time ... samples/sec` line, which timed only the last of them and so gave a second, higher speed, is gone. See [Step metrics](#step-metrics).
   - A batch reads its cached rows together, in `cache_read_threads` threads (top level, default 16), instead of one after the other: on a network volume a batch then waits about as long as for one row. Rows are also taken apart faster than by `torch.load`. With `[model] cache_latents = false` (and Iris), the pictures of a batch are decoded in `media_decode_threads` threads, and no longer converted to floats and back. Both work with one dataloader worker, samples and random draws stay the same, and existing caches stay valid. Large datasets take less memory in each dataloader worker.
@@ -26,6 +29,7 @@ Models supported: SDXL, Flux, LTX-Video, HunyuanVideo (t2v), Cosmos, Lumina Imag
   - Wan, Iris, Cosmos-Predict2 / Anima and HiDream, whose text encoder runs inside the model during training, no longer encode the same caption again in every step and guidance branch of an `[rl]` or `[turbo]` rollout or a preview, at every noise level of an eval, or for the student after the `[teacher]`.
   - HunyuanVideo encodes a batch of captions with one forward for its videos and one for its images, instead of one for each caption.
   - Fixed: HunyuanVideo 1.5 with `prompt_template = 'official'` and `caching_batch_size > 1` cached wrong text embeddings for a directory with both images and videos (each batch was cut by the template of its first caption). Such a cache has to be built again with `--regenerate_cache`; all others stay valid. Cosmos could not encode captions with transformers 5. Cosmos-Predict2 with `cache_text_embeddings = false` trained on embeddings made with the T5's dropout on.
+  - `[teacher]` with `pipeline_stages` above 1: a stage goes on to the student when its own part of the teacher is done. Every stage used to wait until the teacher had passed through the last one.
   - `log_step_timing` (default every 100 steps, `0` = off): the terminal and Tensorboard (`time/...`) show where the time of a step goes, for every model, engine and method, Iris-3B Turbo LoRA included. See [Where the time of a step goes](#where-the-time-of-a-step-goes).
   - Less waiting around a step, with the same training results up to rounding: the blocks of Wan, HunyuanVideo, HunyuanImage-2.1, MiniMax-H3, MiniMax-H3-Image, P-H3-Image and Qwen-Image-2.1 read sizes back from the GPU once per batch, not once per block; `adamw8bit`, `AdamW8bitKahan` and `GenericOptim` wait for the GPU once or twice per step, not once per parameter; captions and latents encoded on the fly no longer empty the CUDA cache before every encode when nothing has to be loaded and memory is free; the rollouts of `[turbo]` and `[rl]` collect garbage only with block swap; the ranks agree on the epoch, signals and saves in one collective per step. `tools/check_step_costs.py` checks and times the parts that need a GPU; none of this was timed on one yet.
   - Changed: `[zero] overlap_comm` did nothing with `stage = 2`, as DeepSpeed switches it off for every model here. `true` now takes effect there, and the default is `false` for stage 2 (what ran before) and `true` for stage 3 (as before). `tools/zero_smoke_test.py --overlap` compares the two. With `[zero]`, DeepSpeed's timer no longer waits for the GPU twice per micro batch.
@@ -585,8 +589,8 @@ Every `logging_steps` steps Tensorboard (and wandb) get, besides `train/loss`, t
 - `train/step_time` and `train/samples_per_sec`: the wall-clock seconds of the whole step and the samples per second they
   make. `train/batch_time`, `train/teacher_time` and `train/train_time` are its parts: getting the batches (reading them and
   whatever is encoded and prepared with them in the loader: captions, images, the `[teacher]` with one pipeline stage), the
-  `[teacher]`'s forward with `pipeline_stages` above 1 (a MOSS-Image teacher encodes the captions in it, which the student
-  reuses), and the student's forward, backward and optimizer step. With `[rl]` and `[turbo]` the first is `train/make_time`: the
+  first stage's part of the `[teacher]` with `pipeline_stages` above 1 (its captions included for the models that encode them in
+  their first layer, such as Wan and Iris), and the student's forward, backward and optimizer step. With `[rl]` and `[turbo]` the first is `train/make_time`: the
   rollout with its rewards. They are rank 0's clock: GPU work that nobody waits for before the student starts counts in `train_time`.
 - `train/flow_loss`, `train/teacher_loss`, `train/distill_loss`, `train/distill_lambda`, with a `[teacher]`, for every model: the
   student's loss toward the data, its loss toward the teacher (how far the two are apart), that times lambda, and lambda.
@@ -614,12 +618,12 @@ step 200 time, ms per step over the last 100: data 3.1  text_encoder 41  forward
 and Tensorboard and wandb get the same numbers as `time/<phase>`. `log_step_timing = 0` turns it off. The numbers are rank 0's, in
 milliseconds per step (all micro batches together); where another GPU needs more than 1.2 times as long, its time stands behind them.
 With `pipeline_stages` above 1, `teacher`, `make`, `forward` and `backward` are this stage's part, and the parts of all stages together
-stand behind them (`teacher 900 (all 8 stages 7200)`, `time/teacher_all_stages`): that is how long one micro batch takes to get through.
+stand behind them (`teacher 900 (all 8 stages 7200)`, `time/teacher_all_stages`). The stages work one after the other, so with one micro batch per step that is what the phase adds to it.
 The first two steps, evals, previews and saves are left out. The phases add up to the time of the step:
 
 | Phase | What it holds |
 |---|---|
-| `data` | waiting for the dataloader workers. More than a few ms: raise `num_dataloader_workers`, or look at the disk |
+| `data` | waiting for the dataloader workers. More than a few ms: raise `cache_read_threads`, `media_decode_threads` or `dataloader_workers`, or look at the disk |
 | `text_encoder`, `vae` | encoding captions and images on the fly, the captions a `[teacher]` or a rollout encodes included |
 | `inputs` | noise, timesteps and the copy to the GPU |
 | `teacher` | the forwards of the `[teacher]`, without its captions |
@@ -631,8 +635,8 @@ The first two steps, evals, previews and saves are left out. The phases add up t
 | `rest` | everything else in the loop, such as logging |
 
 `train/batch_time`, `train/teacher_time` and `train/train_time` ([Step metrics](#step-metrics)) are the same step on rank 0's clock, by what the
-loop was in: `batch_time` is `data`, `vae`, `inputs` and the captions encoded in the loader; `teacher_time` ends when the last stage has the
-teacher's output, so it holds the captions the teacher encodes and, in `other_gpus`, the wait for the other stages.
+loop was in: `batch_time` is `data`, `vae`, `inputs` and the captions encoded in the loader; `teacher_time` ends when rank 0 is through with
+its own part of the teacher. It does not wait for the later stages (but in the first step): the student follows the teacher through them.
 
 CPU work that is done while the GPU is still busy costs nothing and is counted nowhere; work the GPU has to wait for counts in the phase
 that did it. Nothing waits for the GPU to be measured. `time/host_wait` is how long the CPU stood still for the GPU (reading the loss, the
@@ -1054,7 +1058,7 @@ The encoders inside the model's own first layer (Wan, Iris, Cosmos-Predict2 / An
 they have just encoded, in host memory (at most 2 GB for each process), so they run once for a caption where they ran for every forward:
 over the steps and guidance branches of a preview or of an `[rl]` / `[turbo]` rollout and the training on it, over the noise
 levels of an eval, and for the student after the `[teacher]`. Ordinary training keeps nothing: its first step after a
-preview or an eval drops what they left. MOSS-Image has a store of its own for this.
+preview or an eval drops what they left.
 Switching between `true` and `false` keeps the latent caches; the text embedding cache is only
 written and read with `true`.
 
@@ -1124,6 +1128,27 @@ when the buckets or the VAE change.
 Not run on a GPU or against a real VAE: the tests use a stand-in VAE and check that the batch is
 byte-for-byte the cached batch, the uint8 transport, the augmentation, the pipeline relay (gloo) and
 the keys of every kind of model.
+
+### Where a batch is prepared
+Before a step, the training process draws the noise level and the noise, mixes the noise with the latents, stacks and pads the
+captions, and does the same kind of work for reference images. This happens on the GPU, for every model, in training,
+evaluation, previews, `[rl]` and `[turbo]`, so the GPU does not wait for the CPU to do it.
+```
+prepare_inputs_on = 'gpu'      # default. 'cpu': on the CPU, copied to the GPU afterwards
+dataloader_pin_memory = false  # default. true: the DataLoader copies its batches to pinned memory
+```
+- A batch is prepared in the step that trains on it. Only its data is read ahead.
+- What is encoded on the fly (`cache_text_embeddings = false`, `cache_latents = false`) stays on the GPU. This includes the
+  results of ComfyUI's text encoders and VAEs, which otherwise go through the CPU.
+- With `gradient_accumulation_steps` above 1 the inputs of all micro batches of a step are on the GPU at once. That is done only
+  when they fit in memory the run has not used so far, even at its fullest moment. The first batch of each size (of the picture
+  and of its references) is prepared on the CPU, because the run does not know this yet. A batch whose captions turn out too long
+  for that memory goes back to the CPU. The pixels of `cache_latents = false` follow the same rule.
+- The noise of training comes from the GPU's random numbers. An evaluation and a preview still use the CPU's, so their numbers do
+  not depend on the setting.
+- `dataloader_pin_memory = true` makes the copy to the GPU faster, but pinning new memory can itself take long when batches
+  have many sizes. Measure it before you keep it. It is for the training DataLoader with `dataloader_workers` of 1 or more. With 0
+  workers, with `prepare_inputs_on = 'cpu'`, without a GPU, and with `[rl]` or `[turbo]` it is ignored with a warning.
 
 ### Checking a dataset for broken files
 ```bash
