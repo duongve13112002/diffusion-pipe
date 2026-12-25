@@ -19,7 +19,9 @@ import torch.distributed as torch_dist
 from torch import nn
 
 from utils.broken_media import read_or_find_broken
+from utils.comfy_loader import resident_models
 from utils.common import all_ok
+from utils.step_timing import phase
 
 # Put into each sample by the dataset for TextEncodingOnTheFly, which takes them out of the batch
 # again before it reaches the model.
@@ -129,11 +131,13 @@ class TextEncodingOnTheFly:
         return None
 
     def _send(self, value):
-        torch_dist.send_object_list([value], dst=self.relay[1], device=self._object_device())
+        with phase('other_gpus'):
+            torch_dist.send_object_list([value], dst=self.relay[1], device=self._object_device())
 
     def _receive(self):
         received = [None]
-        torch_dist.recv_object_list(received, src=self.relay[1], device=self._object_device())
+        with phase('other_gpus'):
+            torch_dist.recv_object_list(received, src=self.relay[1], device=self._object_device())
         return received[0]
 
     def _load_encoders(self):
@@ -223,7 +227,7 @@ class TextEncodingOnTheFly:
         """One dict per caption, holding each text encoder's results for it."""
         rows = [{} for _ in captions]
         # Caching runs with no autocast; the training step may have one active.
-        with torch.autocast('cuda', enabled=False):
+        with torch.autocast('cuda', enabled=False), resident_models():
             for call_fn, takes_control_file in zip(self.call_fns, self.takes_control_file):
                 for start in range(0, len(captions), self.caching_batch_size):
                     end = min(start + self.caching_batch_size, len(captions))

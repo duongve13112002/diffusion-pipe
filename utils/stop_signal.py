@@ -18,7 +18,6 @@ import signal
 import threading
 
 import torch
-import torch.distributed as dist
 import torch.multiprocessing
 
 EXIT_CODE = 128 + signal.SIGTERM
@@ -77,7 +76,7 @@ def uninstall():
 
 
 def received():
-    """Whether this very process got the signal. Not a collective."""
+    """Whether this very process got the signal. Not a collective: Saver.agree() tells the others."""
     return _received
 
 
@@ -85,12 +84,8 @@ def requested():
     """Whether any rank got the signal. A collective when it was installed; False without one when it was not."""
     if _pid is None:
         return False
-    if not dist.is_available() or not dist.is_initialized() or dist.get_world_size() == 1:
-        return _received
-    device = torch.device('cuda', torch.cuda.current_device()) if dist.get_backend() == 'nccl' else 'cpu'
-    flag = torch.tensor([int(_received)], device=device)
-    dist.all_reduce(flag, op=dist.ReduceOp.MAX)
-    return bool(flag.item())
+    from utils.common import max_over_ranks
+    return bool(max_over_ranks([_received])[0])
 
 
 def let_worker_finish(worker_id=None):

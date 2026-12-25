@@ -1108,9 +1108,14 @@ class IrisPipeline(BasePipeline):
             totals = (torch.zeros(2, dtype=torch.float64, device=device) if totals is None
                       else totals.to(device))
             torch.distributed.all_reduce(totals)
-        if totals is None or totals[1] == 0:
+        if totals is None:
             return {}
-        return {'train/repa_loss': float(totals[0] / totals[1])}
+        total, count = totals.tolist()
+        return {'train/repa_loss': total / count} if count else {}
+
+    def drop_extra_log_scalars(self):
+        """In place of the above on a step that is not logged."""
+        self._repa_loss_sum = None
 
     def drop_extra_log_scalars(self):
         """In place of the above on a step that is not logged."""

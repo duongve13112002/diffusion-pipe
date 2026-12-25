@@ -18,13 +18,15 @@ import torch.distributed as dist
 from deepspeed.runtime.engine import DeepSpeedEngine
 
 from utils.common import ABOVE_THE_TABLES, warn_ignored
+from utils.step_timing import phase
 
 ZERO_STAGES = (2, 3)
 KEY = 'zero'
 DEFAULTS = {
     'stage': None,
-    # Gradient reduction overlaps the backward pass.
-    'overlap_comm': True,
+    # Stage 2: the gradients are reduced while the backward pass runs. Stage 3: the parameters are fetched ahead of the layer
+    # that needs them as well. None: what DeepSpeed runs a pipeline module with, false for stage 2 and true for stage 3.
+    'overlap_comm': None,
     # MB of gradients (parameters, for the gathers of stage 3) moved by one collective.
     'reduce_bucket_size_mb': 200,
     'allgather_bucket_size_mb': 200,
@@ -45,7 +47,7 @@ ELEMENTWISE_OPTIMIZERS = ('adamw', 'adamw_optimi', 'sgd', 'adamw8bit', 'adamw8bi
 
 # Options of the optimizers above that look at a whole tensor (clipping to a percentile of its gradient norms,
 # its update norm, gradient centralization and normalisation): off under ZeRO, with a warning.
-PER_TENSOR_OPTIMIZER_OPTIONS = {'percentile_clipping': 100, 'max_unorm': 0.0, 'use_gc': False, 'adanorm': False}
+PER_TENSOR_OPTIMIZER_OPTIONS = {'percentile_clipping': 100, 'max_unorm': 0.0, 'use_gc': False, 'adanorm': False, 'stabilize': False}
 
 
 def is_partitioned(p):
@@ -130,15 +132,19 @@ class ZeroEngine(DeepSpeedEngine):
         total = None
         steps = self.gradient_accumulation_steps()
         for _ in range(steps):
-            inputs, labels = self._load_micro_batch(next(data_iter))
-            outputs = self(inputs)
-            loss = self.module.loss_fn(outputs, labels)
+            with phase('inputs'):
+                inputs, labels = self._load_micro_batch(next(data_iter))
+            with phase('forward'):
+                outputs = self(inputs)
+                loss = self.module.loss_fn(outputs, labels)
             if not isinstance(loss, torch.Tensor):
                 raise TypeError(f'the loss function returned {type(loss).__name__}, a tensor is needed with ZeRO')
             total = loss.detach().float() if total is None else total + loss.detach().float()
-            self.backward(loss)
-            self.step()
-        with torch.no_grad():
+            with phase('backward'):
+                self.backward(loss)
+            with phase('optimizer'):
+                self.step()
+        with torch.no_grad(), phase('reduce'):
             return self._mean_over_data_parallel(total / steps)
 
     def eval_batch(self, data_iter, return_logits=False, compute_loss=True, reduce_output='avg', bcast_loss=True,
@@ -181,7 +187,7 @@ def apply_zero_config_defaults(config):
     if table['stage'] not in ZERO_STAGES:
         raise ValueError(f'[{KEY}] stage must be 2 (gradients and optimizer state sharded) or 3 (the parameters too), '
                          f'got {table["stage"]!r}')
-    if not isinstance(table['overlap_comm'], bool):
+    if table['overlap_comm'] is not None and not isinstance(table['overlap_comm'], bool):
         raise ValueError(f'[{KEY}] overlap_comm must be true or false, got {table["overlap_comm"]!r}')
     for name in ('reduce_bucket_size_mb', 'allgather_bucket_size_mb', 'prefetch_bucket_size_mb'):
         if isinstance(table[name], bool) or not isinstance(table[name], (int, float)) or table[name] <= 0:
@@ -335,12 +341,17 @@ def bucket_elements(megabytes, element_bytes):
     return max(2, elements - elements % 2)
 
 
+def overlaps(table):
+    return table['stage'] == 3 if table['overlap_comm'] is None else table['overlap_comm']
+
+
 def zero_optimization_config(table, element_bytes=4):
     """The DeepSpeed `zero_optimization` section of a validated [zero] table. `element_bytes`: size of one element of
     the communication dtype (communication_data_type), which the *_bucket_size_mb options are megabytes of."""
     section = {
         'stage': table['stage'],
-        'overlap_comm': table['overlap_comm'],
+        # Stage 2: create_engine switches it on, DeepSpeed would not for a pipeline module.
+        'overlap_comm': table['stage'] == 3 and overlaps(table),
         'contiguous_gradients': True,
         'reduce_bucket_size': bucket_elements(table['reduce_bucket_size_mb'], element_bytes),
         'allgather_bucket_size': bucket_elements(table['allgather_bucket_size_mb'], element_bytes),
@@ -364,7 +375,8 @@ def create_engine(args, module, ds_config, optimizer, parameters, table=None):
     The communication dtype and the checks on the trained parameters are those of the parameters the built optimizer
     holds: get_param_groups freezes the groups with a learning rate of 0 after `parameters` was taken."""
     from deepspeed.runtime.config import DeepSpeedConfig
-    ds_config = {**ds_config}
+    # DeepSpeed's samples/sec line, which waits for the GPU twice per micro batch; train/samples_per_sec costs nothing.
+    ds_config = {**ds_config, 'timers': {'throughput': {'enabled': False}}}
     stage = ds_config.get('zero_optimization', {}).get('stage', 0)
     dtype_name = ds_config.setdefault('communication_data_type', communication_data_type(parameters))
     if table is not None:
@@ -399,4 +411,7 @@ def create_engine(args, module, ds_config, optimizer, parameters, table=None):
         # DeepSpeed skips a step with a NaN or inf in its gradient in stage 3, and in stage 2 only below bfloat16: one such step
         # makes every weight NaN.
         engine.optimizer.check_grad_overflow = True
+        # DeepSpeed switches the overlap off for every PipelineModule: with more than one stage its engine reduces the gradients
+        # itself, after the backward pass. This module has one stage and the backward pass of the plain engine.
+        engine.optimizer.overlap_comm = table is not None and overlaps(table)
     return engine

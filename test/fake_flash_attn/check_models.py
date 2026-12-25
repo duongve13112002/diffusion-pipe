@@ -117,6 +117,25 @@ def test_hunyuan_image(monkeypatch, backend):
     close(out, ref)
 
 
+@pytest.mark.parametrize('lengths', [[5, 2], [5, 5]])
+def test_hunyuan_image_packs_like_its_submodule(monkeypatch, lengths):
+    """What flash-attn 2 returns, and the gradient, without asking for the lengths of the mask in every block."""
+    sys.path.insert(0, os.path.join(ROOT, 'submodules', 'HunyuanImage-2.1'))
+    import models.hunyuan_image_modeling as modeling
+    from hyimage.models.hunyuan.modules import flash_attn_no_pad as theirs
+    use(monkeypatch, 'sdpa')
+    qkv = torch.stack([make(2, 5, 2, 32, seed=i) for i in range(3)], 2)
+    mask = torch.arange(5)[None, :] < torch.tensor(lengths)[:, None]
+    results = []
+    for function in (modeling.flash_attn_no_pad, theirs.flash_attn_no_pad):
+        leaf = qkv.detach().clone().requires_grad_()
+        out = function(leaf, mask)
+        results.append((out, torch.autograd.grad(out.square().sum(), leaf)[0]))
+    assert results[0][1].any()
+    for ours, want in zip(*results):
+        assert torch.equal(ours, want)
+
+
 @pytest.mark.parametrize('backend', ['flash3', 'flash4', 'sdpa'])
 def test_omnigen2(monkeypatch, backend):
     import models.omnigen2 as omnigen2

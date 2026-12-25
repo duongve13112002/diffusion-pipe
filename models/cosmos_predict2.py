@@ -41,6 +41,7 @@ from models.teacher_guidance import (
 from utils import kept_text
 from utils.common import load_state_dict, AUTOCAST_DTYPE, is_main_process, iterate_safetensors, all_ok, serialized_per_node
 from utils.offloading import ModelOffloader
+from utils.step_timing import phase
 from utils.stream_loss import StreamMetrics
 from utils.text_encoding import free_text_encoder_off_first_stage
 from models.wan.vae2_1 import WanVAE_, decode_wan_latents
@@ -1250,8 +1251,9 @@ class CosmosPredict2Pipeline(BasePipeline):
             if float(lam.max()) > 0:
                 self._ensure_teacher_device()
                 device = self.teacher.device
-                teacher_v = self.teacher.velocity(
-                    noisy_latents.to(device), t.to(device), captions)
+                with phase('teacher'):
+                    teacher_v = self.teacher.velocity(
+                        noisy_latents.to(device), t.to(device), captions)
                 teacher_v = teacher_v.to(target.device, target.dtype)
                 return ((noisy_latents, t, *prompt_embeds_or_batch_encoding),
                         (blend_target(target, teacher_v, lam), target, teacher_v, mask))

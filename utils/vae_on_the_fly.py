@@ -19,7 +19,9 @@ import torch
 import torch.distributed as torch_dist
 from torch import nn
 
+from utils.comfy_loader import resident_models
 from utils.common import all_ok, warn_ignored
+from utils.step_timing import phase
 from utils.text_encoding import _batched, _row_to_cpu
 
 # Put into each sample by the dataset for VaeOnTheFly, which takes them out of the batch again before it
@@ -133,11 +135,13 @@ class VaeOnTheFly:
         return None
 
     def _send(self, value):
-        torch_dist.send_object_list([value], dst=self.relay[1], device=self._object_device())
+        with phase('other_gpus'):
+            torch_dist.send_object_list([value], dst=self.relay[1], device=self._object_device())
 
     def _receive(self):
         received = [None]
-        torch_dist.recv_object_list(received, src=self.relay[1], device=self._object_device())
+        with phase('other_gpus'):
+            torch_dist.recv_object_list(received, src=self.relay[1], device=self._object_device())
         return received[0]
 
     def _load(self):
@@ -183,7 +187,7 @@ class VaeOnTheFly:
         rows = [{} for _ in range(count)]
         audio = None if audio is None else list(audio)
         # Caching runs with PyTorch's own attention, no autocast and no fp8: the training step has all three.
-        with torch.autocast('cuda', enabled=False), attention.bypass(), fp8_training.disabled():
+        with torch.autocast('cuda', enabled=False), attention.bypass(), fp8_training.disabled(), resident_models():
             for start in range(0, count, self.caching_batch_size):
                 end = min(start + self.caching_batch_size, count)
                 args = [pixels_from_uint8(pixels[start:end])]

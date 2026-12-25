@@ -1,9 +1,8 @@
 # Training options: step guard, weight decay target, LoRA+, cosine floor, distillation, checkpointing, ZeRO
 
-Five opt-in settings ported from KohakuMossTrainer. Four work for every model; distillation is
-MOSS-Image's. All are off unless the config turns them on, so a config that does not mention them trains
-exactly as before. Where each came from, and what was decided along the way, is in
-[the port plan](note/kohakumoss-port-plan-and-recommended-configs.md).
+Opt-in settings of the config. Most were ported from KohakuMossTrainer; where each of those came from, and what was decided along
+the way, is in [the port plan](note/kohakumoss-port-plan-and-recommended-configs.md). All are off unless the config turns them on, so
+a config that does not mention them trains exactly as before.
 
 | Setting | Where | Models | Training types |
 | --- | --- | --- | --- |
@@ -382,7 +381,7 @@ pipeline_stages = 1          # ZeRO and pipeline parallelism exclude each other:
 
 [zero]
 stage = 3                    # 2 or 3
-# overlap_comm = true                  # reduce the gradients while the backward pass runs
+# overlap_comm = false                 # reduce the gradients while the backward pass runs (default: false for stage 2, true for stage 3)
 # reduce_bucket_size_mb = 200          # MB of gradients (in the communication dtype) moved by one reduction
 # allgather_bucket_size_mb = 200
 # prefetch_bucket_size_mb = 100        # stage 3: parameters fetched ahead of the layer that needs them
@@ -399,6 +398,12 @@ are reduced in the dtype of the trained weights (the adapter's, or the model's f
 optimizer steps float32 master copies of them, so a bfloat16 full fine-tune accumulates its updates more precisely
 than the same run without ZeRO.
 
+`overlap_comm = true` with stage 2 sends a full bucket of gradients on a CUDA stream of its own while the backward pass goes on,
+instead of making the pass wait for it. The weights are the same. It takes a second buffer of `reduce_bucket_size_mb` on each GPU,
+and gains nothing with one GPU or with a LoRA whose gradients fit in one bucket. DeepSpeed switches the option off for a pipeline
+module, which every model here is, so until 2026-12-25 the default `true` did nothing in stage 2; now the default is `false`,
+what ran before, and `true` takes effect. `tools/zero_smoke_test.py --overlap` compares the two on your GPUs.
+
 `tools/zero_smoke_test.py` checks that it works on your machine in a few minutes, with random weights and no dataset:
 it trains the same small model without ZeRO and with stage 2 and 3, compares the losses and weights, resumes from a
 checkpoint, and prints the peak GPU memory of each. `deepspeed --num_gpus 2 tools/zero_smoke_test.py` (add `--full`
@@ -410,7 +415,7 @@ What it needs, and what it does with what cannot work:
 | | |
 | --- | --- |
 | `pipeline_stages` | ignored with a warning (1 is used): every GPU is a data-parallel rank. |
-| `[optimizer] type` | `adamw`, `adamw_optimi`, `sgd`, `adamw8bit`, `adamw8bitkahan` or `Lion` (any spelling of the name): ZeRO hands the optimizer slices of the flattened gradients, so a step that needs a parameter's shape or norm (Muon / `genericoptim`, `automagic`, `stableadamw`, Adafactor-like statistics, Prodigy) is refused with the list. The options of the accepted ones that act on a whole tensor (`percentile_clipping`, `max_unorm`, `use_gc`, `adanorm`) are ignored with a warning. `gradient_release` is ignored with a warning (ZeRO steps after the reduction). |
+| `[optimizer] type` | `adamw`, `adamw_optimi`, `sgd`, `adamw8bit`, `adamw8bitkahan` or `Lion` (any spelling of the name): ZeRO hands the optimizer slices of the flattened gradients, so a step that needs a parameter's shape or norm (Muon / `genericoptim`, `automagic`, `stableadamw`, Adafactor-like statistics, Prodigy) is refused with the list. The options of the accepted ones that act on a whole tensor (`percentile_clipping`, `max_unorm`, `use_gc`, `adanorm`, `stabilize`) are ignored with a warning. `gradient_release` is ignored with a warning (ZeRO steps after the reduction). |
 | `blocks_to_swap` | ignored with a warning (ZeRO shards the weights across the GPUs instead). |
 | `log_update_norm`, `[outlier_decay]`, `weight_decay_target` / `weight_decay_to_one`, `[adapter] oplora` | ignored with a warning: they read or edit the weights, which ZeRO keeps as shards of a float32 copy. |
 | `skip_nonfinite_steps` | ignored with a warning: ZeRO leaves out a step whose gradient has a NaN or inf in it by itself. `nonfinite_patience` (8) of them in a row stop the run, as without ZeRO. The loss of such a step is not in the logged averages. |

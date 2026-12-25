@@ -138,8 +138,12 @@ def check_bitsandbytes(record):
     if adamw8bit is None:
         return
 
-    for method in ('init_state', 'update_step', 'get_config', 'get_state_buffer'):
+    for method in ('init_state', 'update_step', 'get_config', 'get_state_buffer', 'step'):
         record(f'AdamW8bit.{method} exists', callable(getattr(adamw8bit, method, None)))
+
+    import bitsandbytes.optim.optimizer as bnb_optimizer
+    # Without it adamw8bit still trains, but waits for the GPU after every parameter.
+    record('optim.optimizer.sync_gpu exists', callable(getattr(bnb_optimizer, 'sync_gpu', None)))
 
     update_32bit = getattr(F, 'optimizer_update_32bit', None)
     record('functional.optimizer_update_32bit exists', callable(update_32bit))

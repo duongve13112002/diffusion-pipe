@@ -60,12 +60,14 @@ from models.base import ComfyPipeline, ModelWrapper, PreprocessMediaFile, conver
 from utils import attention, fp8_training
 from utils.adapter_merge import parse_merge_adapters, repeated_adapters
 from utils.captions import validate_caption_dropout_rate
-from utils.common import TensorCache, is_main_process, launcher_rank, warn_ignored
+from utils.comfy_loader import fully_loaded
+from utils.common import is_main_process, launcher_rank, numbers, warn_ignored
 from utils.memory_partition import text_encoder_bytes, text_files_bytes
 from utils.distillation import distill_loss, distill_warnings, parse_distill_config
 from utils.model_teacher import LabelHooks
 from utils.offloading import ModelOffloader
 from utils.placement import DEFAULT_PLACEMENT, data_rank_of_rank, stage_of_rank
+from utils.step_timing import phase
 from utils.stream_loss import StreamLayout, StreamMetrics, channel_energy, check_width, parse_stream_loss
 from utils.table_source import open_media
 from utils.zero_engine import zero_stage
@@ -1149,11 +1151,6 @@ class LayerState:
         self._rope_tables = ROPE_TABLES
         self._padded = OrderedDict()
         self._padded_tables = 2
-        self._numbers = TensorCache()
-
-    def numbers(self, tensor):
-        """The values of a tensor the layers pass on (lengths, sizes), read back from the GPU once per batch."""
-        return self._numbers.get(tensor, 'numbers', tensor.tolist)
 
     def agreed_calls(self, lengths, reference_sizes, image_tokens, device):
         """[zero] stage = 3 with [model] packed_attention: the calls of each block every rank makes for its batch, the most
@@ -2372,13 +2369,6 @@ def load_fully(text_encoder):
         comfy.model_management.load_models_gpu([text_encoder.patcher], force_full_load=True)
 
 
-def fully_loaded(patcher):
-    """Whether ComfyUI holds the model entirely on its load device (no low-VRAM offload)."""
-    return (patcher in comfy.model_management.loaded_models() and not patcher.model.model_lowvram
-            and patcher.loaded_size() >= patcher.model_size()
-            and patcher.current_loaded_device() == patcher.load_device)
-
-
 def token_batch(token_lists):
     """(ids, lengths): the prompts' token ids right-padded into one long tensor, and their counts."""
     rows = []
@@ -2478,8 +2468,9 @@ class TextEncoderLayer(nn.Module):
         if torch.is_floating_point(ids):
             text, mask = ids, lengths
         else:
-            lengths = lengths.tolist()
-            embeds = self.encode(ids, lengths, x.device)
+            with phase('text_encoder'):
+                lengths = lengths.tolist()
+                embeds = self.encode(ids, lengths, x.device)
             text = embeds[0].new_zeros((len(embeds), max(lengths), self.text_dim))
             mask = torch.zeros((len(embeds), max(lengths)), dtype=torch.bool, device=x.device)
             for i, e in enumerate(embeds):
@@ -2490,7 +2481,8 @@ class TextEncoderLayer(nn.Module):
         # has nothing to say about their targets (prepare_inputs leaves the noise level out of such a label as well).
         if (self.teacher and (self.teacher[0].references or not references) and self.training
                 and torch.is_grad_enabled() and not self.state.sampling):
-            outputs = make_contiguous(*outputs, self.teacher[0].velocity(x, sigma, text, mask, *references))
+            with phase('teacher'):
+                outputs = make_contiguous(*outputs, self.teacher[0].velocity(x, sigma, text, mask, *references))
         if references:
             outputs = make_contiguous(*outputs, *references)
         # Marked here, in a layer that is never checkpointed, as Iris does: a stage that ends with
@@ -2844,7 +2836,7 @@ class InitialLayer(nn.Module):
             ref_mod = self.shared_block_modulation(ref_vec).unflatten(-1, (6, -1))
             ref_out = [refs, ref_mod, ref_sizes]
         pieces = []
-        ref_list = None if references is None else self.state.numbers(ref_sizes)
+        ref_list = None if references is None else numbers(ref_sizes)
         calls = self.state.agreed_calls(lengths_list, ref_list, hw, device)
         for group in self.state.groups(lengths_list, ref_list, hw, calls):
             tables = self.state.tables(group, height, width, device, dtype)
@@ -2961,9 +2953,9 @@ class TransformerLayer(nn.Module):
         skipped = self.block_idx in self.state.skip_layers
         kvs = {}
         if not skipped or references is not None:
-            height, width, *calls = self.state.numbers(sizes)
+            height, width, *calls = numbers(sizes)
             hw = height * width
-            groups = self.state.groups(self.state.numbers(lengths), None if references is None else self.state.numbers(references[-1]),
+            groups = self.state.groups(numbers(lengths), None if references is None else numbers(references[-1]),
                                        hw, *calls)
 
             def tables_of(group):
@@ -3020,7 +3012,7 @@ class FinalLayer(nn.Module):
     def forward(self, inputs):
         hidden, mod, head, lengths, sizes, *extra = inputs
         extra, references = _split_references(extra, 3)
-        height, width, *_ = sizes.tolist() if self.state is None else self.state.numbers(sizes)
+        height, width, *_ = numbers(sizes)
         shift, scale = head.unsqueeze(2).unbind(1)
         x = modulated_rms_norm(hidden[:, :height * width], self.final_norm_video, scale, shift)
         x = self.final_linear_video(x)

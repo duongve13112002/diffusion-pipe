@@ -686,8 +686,7 @@ class TurboRun(Rollouts):
         with self._sampling():
             self._phase(lambda: self._walk(batches))
         with self._teaching():
-            self._phase(lambda: [self._follow_policy(rows) for rows in batches])
-        return [item for rows in batches for item in rows.items]
+            return self._phase(lambda: [item for rows in batches for item in self._follow_policy(rows)]) or []
 
     def _walk(self, batches):
         for rows in batches:
@@ -696,10 +695,12 @@ class TurboRun(Rollouts):
             rows.steps = steps
 
     def _follow_policy(self, rows):
-        """What the velocity of each step should be: the teacher's, averaged over places on the way that step takes."""
+        """An Item for each step, with what its velocity should be: the teacher's, averaged over places on the way that step
+        takes."""
         table, schedule = self.table, rows.schedule
         count = self._states
-        rows.items = []
+        # Not kept in rows, which every Item points to: tensors in a circle stay until Python's collector comes by.
+        items = []
         for step, (x, x0, n) in zip(rows.steps, rows.visited):
             level, share = schedule.levels[step], schedule.shares[step]
             end = schedule.shares[step + 1] if step + 1 < len(schedule) else 0.0
@@ -711,9 +712,11 @@ class TurboRun(Rollouts):
                 state = at.a * x0 + at.b * n
                 velocity += self._teacher_velocity(rows, state, quantile, at, step) / count
             target = (level.c + level.d) / (level.a + level.b) * x + velocity / level.gain
-            rows.items.append(Item(rows, x, schedule.quantiles[step],
-                                   mse_label(rows.denoiser.pack(target), [level.gain ** 2] * len(rows))))
+            items.append(Item(rows, x, schedule.quantiles[step],
+                              mse_label(rows.denoiser.pack(target), [level.gain ** 2] * len(rows))))
             self._note('teacher_gap', (velocity - (n - x0)).square().mean().sqrt())
+        rows.visited = None
+        return items
 
     def _teacher_velocity(self, rows, state, quantile, level, step):
         repulsion = self.table['repulsion']
@@ -736,8 +739,7 @@ class TurboRun(Rollouts):
             with mixture.mode(self.model, 'mixture'):
                 self._phase(lambda: self._walk_mixtures(batches, fold))
         with self._teaching():
-            self._phase(lambda: [self._follow_mixtures(rows, fold) for rows in batches])
-        return [item for rows in batches for item in rows.items]
+            return self._phase(lambda: [item for rows in batches for item in self._follow_mixtures(rows, fold)]) or []
 
     def _walk_mixtures(self, batches, fold):
         for rows in batches:
@@ -745,8 +747,8 @@ class TurboRun(Rollouts):
             rows.visited = mixture.walk(rows, self._one, steps, self.table, self._states, fold)
 
     def _follow_mixtures(self, rows, fold):
-        """The teacher's velocity at the states the policy of each step visits."""
-        rows.items, whole = [], sum(length for *_, length in rows.visited)
+        """An Item for each step, with the teacher's velocity at the states its policy visits."""
+        items, whole = [], sum(length for *_, length in rows.visited)
         for x, step, states, length in rows.visited:
             targets = []
             for (share, *_), z in states:
@@ -755,7 +757,9 @@ class TurboRun(Rollouts):
                 targets.append(mixture.unfolded(self._teacher_velocity(rows, state, quantile, level, step), fold))
             # What a step counts for is how long it is.
             label = mixture.label(rows, x, rows.schedule.levels[step], states, targets, length * len(rows.visited) / whole, fold)
-            rows.items.append(Item(rows, x, rows.schedule.quantiles[step], label))
+            items.append(Item(rows, x, rows.schedule.quantiles[step], label))
+        rows.visited = None
+        return items
 
     def after_step(self):
         """After an optimizer step. Returns its scalars."""

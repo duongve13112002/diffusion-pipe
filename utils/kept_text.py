@@ -20,6 +20,7 @@ from collections import Counter
 import torch
 
 from utils import fp8_training
+from utils.step_timing import phase
 from utils.zero_engine import is_partitioned
 
 KEPT_BYTES = 2 << 30
@@ -43,7 +44,7 @@ def encode(encoder, ids, mask, run, zero_padded=True):
     before. Called in the layer's own grad mode, which tells a training forward from the others; the encoder never builds
     a graph. zero_padded: nothing reads the rows after a caption's last real token, so they are zeros in a kept one."""
     training = torch.is_grad_enabled()
-    with torch.no_grad():
+    with phase('text_encoder'), torch.no_grad():
         ids, mask, plan = _find(encoder, ids, mask, zero_padded, training)
         encoded = None if ids is None else run(ids, mask)
         return encoded if plan is None else _fill(plan, encoded)

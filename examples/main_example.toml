@@ -207,6 +207,9 @@ caching_batch_size = 1
 
 # How often deepspeed logs to console.
 steps_per_print = 1
+# Every this many steps (default 100, and once after the first 10) print and log where the time of a step
+# goes: data, text encoder, forward, backward, optimizer, ... See "Where the time of a step goes" in the README. 0: off.
+#log_step_timing = 100
 # Log the size of each step's change to the trained weights (train/update_norm, train/update_ratio).
 # On by default for an adapter; for a full fine-tune it keeps a copy of the weights through the step.
 #log_update_norm = true
@@ -254,7 +257,7 @@ video_clip_mode = 'single_beginning'
 # weight_decay_target and OPLoRA are ignored with a warning. See docs/training-options.md#zero-2-and-zero-3.
 #[zero]
 #stage = 3
-#overlap_comm = true
+#overlap_comm = true                   # stage 2: reduce the gradients during the backward pass (default false; stage 3: true)
 #reduce_bucket_size_mb = 200
 #allgather_bucket_size_mb = 200
 #prefetch_bucket_size_mb = 100         # stage 3

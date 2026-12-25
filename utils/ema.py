@@ -44,6 +44,7 @@ import torch
 
 from utils.common import all_ok, torch_save_atomic, warn_ignored
 from utils.dora import DORA_SCALE, saved_key as dora_saved_key
+from utils.step_timing import host_wait
 
 DEVICES = ('cpu', 'gpu')
 DTYPES = {'float32': torch.float32, 'bfloat16': torch.bfloat16}
@@ -264,12 +265,13 @@ class ParameterEMA:
     def wait(self):
         """Block until the last update has landed in the shadow. Everything that reads or
         writes the shadow calls this first."""
-        if self._worker is not None:
-            self._worker.join()
-            self._worker = None
-        if self._pending is not None:
-            self._pending.synchronize()
-            self._pending = None
+        with host_wait():
+            if self._worker is not None:
+                self._worker.join()
+                self._worker = None
+            if self._pending is not None:
+                self._pending.synchronize()
+                self._pending = None
         if self._error is not None:
             error, self._error = self._error, None
             raise RuntimeError('EMA update failed') from error

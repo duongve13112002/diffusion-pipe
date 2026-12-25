@@ -279,5 +279,6 @@ class StreamMetrics:
             dist.all_reduce(totals)
         if totals is None:
             return {}
-        sums, counts = totals.tolist()[:len(self.names)], totals.tolist()[len(self.names):]
+        totals = totals.tolist()
+        sums, counts = totals[:len(self.names)], totals[len(self.names):]
         return {f'train/{name}': total / count for name, total, count in zip(self.names, sums, counts) if count}

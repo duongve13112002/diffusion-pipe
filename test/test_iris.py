@@ -813,6 +813,10 @@ def test_repa_log_scalar_is_the_mean_over_micro_batches(ckpt):
     pipe._record_repa_loss(torch.tensor([3.0]))
     assert pipe.get_extra_log_scalars() == {'train/repa_loss': 2.0}
     assert pipe.get_extra_log_scalars() == {}        # reset every step
+    pipe._record_repa_loss(torch.tensor([7.0]))
+    pipe.drop_extra_log_scalars()                    # a step that is not logged
+    pipe._record_repa_loss(torch.tensor([4.0]))
+    assert pipe.get_extra_log_scalars() == {'train/repa_loss': 4.0}
 
 
 def test_repa_with_adapter_keeps_projector_out_of_adapter_file(ckpt, fake_hub, tmp_path):

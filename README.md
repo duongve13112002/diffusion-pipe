@@ -25,6 +25,11 @@ Models supported: SDXL, Flux, LTX-Video, HunyuanVideo (t2v), Cosmos, Lumina Imag
   - Wan, Iris, Cosmos-Predict2 / Anima and HiDream, whose text encoder runs inside the model during training, no longer encode the same caption again in every step and guidance branch of an `[rl]` or `[turbo]` rollout or a preview, at every noise level of an eval, or for the student after the `[teacher]`.
   - HunyuanVideo encodes a batch of captions with one forward for its videos and one for its images, instead of one for each caption.
   - Fixed: HunyuanVideo 1.5 with `prompt_template = 'official'` and `caching_batch_size > 1` cached wrong text embeddings for a directory with both images and videos (each batch was cut by the template of its first caption). Such a cache has to be built again with `--regenerate_cache`; all others stay valid. Cosmos could not encode captions with transformers 5. Cosmos-Predict2 with `cache_text_embeddings = false` trained on embeddings made with the T5's dropout on.
+  - `log_step_timing` (default every 100 steps, `0` = off): the terminal and Tensorboard (`time/...`) show where the time of a step goes, for every model, engine and method, Iris-3B Turbo LoRA included. See [Where the time of a step goes](#where-the-time-of-a-step-goes).
+  - Less waiting around a step, with the same training results up to rounding: the blocks of Wan, HunyuanVideo, HunyuanImage-2.1, MiniMax-H3, MiniMax-H3-Image, P-H3-Image and Qwen-Image-2.1 read sizes back from the GPU once per batch, not once per block; `adamw8bit`, `AdamW8bitKahan` and `GenericOptim` wait for the GPU once or twice per step, not once per parameter; captions and latents encoded on the fly no longer empty the CUDA cache before every encode when nothing has to be loaded and memory is free; the rollouts of `[turbo]` and `[rl]` collect garbage only with block swap; the ranks agree on the epoch, signals and saves in one collective per step. `tools/check_step_costs.py` checks and times the parts that need a GPU; none of this was timed on one yet.
+  - Changed: `[zero] overlap_comm` did nothing with `stage = 2`, as DeepSpeed switches it off for every model here. `true` now takes effect there, and the default is `false` for stage 2 (what ran before) and `true` for stage 3 (as before). `tools/zero_smoke_test.py --overlap` compares the two. With `[zero]`, DeepSpeed's timer no longer waits for the GPU twice per micro batch.
+  - Fixed: `stabilize = true` of `AdamW8bitKahan` divided by the codes of its 8-bit state, which made the steps zero; it now scales by the real values. It is ignored with a warning under `[zero]`, where the optimizer sees slices of the parameters.
+  - A `save`, `save_quit` or `save_restart` file is looked for once a second at the most. `train/repa_loss` and the stream penalty numbers of MOSS-Image are averaged over the GPUs on logged steps only.
 - 2026-12-24
   - `[model] packed_attention` (default `true`), for every model: a batch whose captions (and reference images) have several lengths runs in one attention call without a mask, on PyTorch's flash kernel, FlashAttention-3 / -4 or fp8 attention, and masks that hide nothing are dropped. MOSS-Image no longer runs one call per caption length. `'split'` and `false` are the fallbacks. No cache is made again. Not timed on a GPU yet: `tools/check_packed_attention.py`. See [Batches of several caption lengths](#batches-of-several-caption-lengths-packed-attention).
   - `[fp8_training] attention_recipe = 'mxfp8'` now also takes calls with a padding mask, packed calls and sequence lengths that are no multiple of 128: they are padded to one. A small one is first compared with PyTorch's attention on the GPU; when it is off by more than 15%, those calls run without fp8, as before, and a warning says so.
@@ -461,9 +466,10 @@ If you enabled checkpointing, you can resume training from the latest checkpoint
 Please note that resuming from checkpoint uses the **config file on the command line**, not the config file saved into the output directory. You are responsible for making sure that the config file you pass in matches what was previously used.
 
 ### Stopping a run
-- **By hand**: create an empty file `save_quit` in the run directory (`touch <run dir>/save_quit`). After the step under way
-  the run saves a training checkpoint and quits. `save` instead of `save_quit` saves and goes on; `save_restart` saves and
-  quits with SIGTERM's exit code, which counts as a failure, so that a job with a restart policy starts again.
+- **By hand**: create an empty file `save_quit` in the run directory (`touch <run dir>/save_quit`). The run looks for it
+  once a second at the most, between two steps; it saves a training checkpoint and quits. `save` instead of `save_quit`
+  saves and goes on; `save_restart` saves and quits with SIGTERM's exit code, which counts as a failure, so that a job with
+  a restart policy starts again.
 - **SIGTERM**, which is how Kubernetes, Slurm and the spot markets take a machine back: the same, on every rank and node,
   even when only one process got the signal. The exit code is 143, so a job with a restart policy starts again; keep
   `--resume_from_checkpoint` in its command. `save_on_sigterm = false` at the top level restores the immediate end.
@@ -594,6 +600,40 @@ Every `logging_steps` steps Tensorboard (and wandb) get, besides `train/loss`, t
   dtype. Measuring it keeps a copy of the trained weights through the step: `log_update_norm` is on by default
   when training an adapter and off for a full fine-tune, where the copy is as large as the model.
 - `train/lr`: the first parameter group's learning rate.
+
+### Where the time of a step goes
+Every `log_step_timing` steps (100 by default, and once after the first 10) the console gets a line such as
+```
+step 200 time, ms per step over the last 100: data 3.1  text_encoder 41  forward 260  backward 610  optimizer 9.4 ...  | sum 931, CPU waiting for the GPU 820
+```
+and Tensorboard and wandb get the same numbers as `time/<phase>`. `log_step_timing = 0` turns it off. The numbers are rank 0's, in
+milliseconds per step (all micro batches together); where another GPU needs more than 1.2 times as long, its time stands behind them.
+With `pipeline_stages` above 1, `teacher`, `make`, `forward` and `backward` are this stage's part, and the parts of all stages together
+stand behind them (`teacher 900 (all 8 stages 7200)`, `time/teacher_all_stages`): that is how long one micro batch takes to get through.
+The first two steps, evals, previews and saves are left out. The phases add up to the time of the step:
+
+| Phase | What it holds |
+|---|---|
+| `data` | waiting for the dataloader workers. More than a few ms: raise `num_dataloader_workers`, or look at the disk |
+| `text_encoder`, `vae` | encoding captions and images on the fly, the captions a `[teacher]` or a rollout encodes included |
+| `inputs` | noise, timesteps and the copy to the GPU |
+| `teacher` | the forwards of the `[teacher]`, without its captions |
+| `make` | the rollout of `[rl]` or `[turbo]`, with rewards and the auxiliary network; its batches count as `data`, `text_encoder` and `vae` |
+| `forward`, `backward`, `optimizer` | the training itself |
+| `other_gpus` | sending to and waiting for other GPUs. With `pipeline_stages` above 1 a stage waits here while the first one loads and encodes the batch and while the others run the teacher and the student, so a large number is normal: look at what the other phases say |
+| `reduce` | averaging the gradients and the loss over the GPUs |
+| `after_step`, `ema` | what follows the step: projections and decays, `log_update_norm`, the average of the weights |
+| `rest` | everything else in the loop, such as logging |
+
+`train/batch_time`, `train/teacher_time` and `train/train_time` ([Step metrics](#step-metrics)) are the same step on rank 0's clock, by what the
+loop was in: `batch_time` is `data`, `vae`, `inputs` and the captions encoded in the loader; `teacher_time` ends when the last stage has the
+teacher's output, so it holds the captions the teacher encodes and, in `other_gpus`, the wait for the other stages.
+
+CPU work that is done while the GPU is still busy costs nothing and is counted nowhere; work the GPU has to wait for counts in the phase
+that did it. Nothing waits for the GPU to be measured. `time/host_wait` is how long the CPU stood still for the GPU (reading the loss, the
+check of `skip_nonfinite_steps`, the last EMA update): when it is near 0 the GPU is probably waiting for the CPU. The lines under the first
+report name what else a phase holds in this run: with `activation_checkpointing` the second forward is part of `backward`, with `[zero]` most
+of the averaging is, and with `compile = true` a text encoder that is part of the model's first layer counts as `forward`.
 
 ## FlashAttention
 `[model] attention` picks the attention kernel for training, for every model:

@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from utils.zero_engine import (ELEMENTWISE_OPTIMIZERS, apply_zero_config_defaults, check_shardable, communication_data_type,
-                               param_group_layout, split_groups_by_dtype, zero_optimization_config,
+                               overlaps, param_group_layout, split_groups_by_dtype, zero_optimization_config,
                                zero_stage)
 
 
@@ -25,7 +25,7 @@ def test_defaults_are_filled_in(stage):
     config = base(zero={'stage': stage})
     apply_zero_config_defaults(config)
     assert zero_stage(config) == stage
-    assert config['zero']['overlap_comm'] is True and config['zero']['reduce_bucket_size_mb'] == 200
+    assert overlaps(config['zero']) is (stage == 3) and config['zero']['reduce_bucket_size_mb'] == 200
 
 
 @pytest.mark.parametrize('table, message', [
@@ -90,6 +90,16 @@ def test_fp8_stays_on_except_what_stage_3_cannot_do(capfd):
     apply_zero_config_defaults(stage3)
     assert stage3['fp8_training'] == {'weights': 'dequantize', 'cache_frozen_weights': False}
     assert '"direct"' in capfd.readouterr().out
+
+
+@pytest.mark.parametrize('stage', [2, 3])
+@pytest.mark.parametrize('value', [True, False])
+def test_an_explicit_overlap_is_kept(stage, value):
+    config = base(zero={'stage': stage, 'overlap_comm': value})
+    apply_zero_config_defaults(config)
+    assert overlaps(config['zero']) is value
+    # DeepSpeed would say that it switches it off in stage 2: create_engine sets it there.
+    assert zero_optimization_config(config['zero'])['overlap_comm'] is (value and stage == 3)
 
 
 def test_the_deepspeed_section():
@@ -209,6 +219,9 @@ def test_options_that_look_at_a_whole_tensor_are_turned_off_with_a_warning(capfd
                                    'use_gc': False}
     out = capfd.readouterr().out
     assert 'percentile_clipping is ignored' in out and 'max_unorm is ignored' in out and 'use_gc is ignored' in out
+    config = base(optimizer={'type': 'adamw8bitkahan', 'lr': 1e-4, 'stabilize': True})
+    apply_zero_config_defaults(config)
+    assert config['optimizer']['stabilize'] is False and 'stabilize is ignored' in capfd.readouterr().out
     config = base(optimizer={'type': 'adamw8bit', 'lr': 1e-4, 'percentile_clipping': 100})
     apply_zero_config_defaults(config)
     assert 'percentile_clipping' not in capfd.readouterr().out

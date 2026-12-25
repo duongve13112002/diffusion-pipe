@@ -644,15 +644,26 @@ def _signal_worker(rank, init_file, out_dir, name):
     import deepspeed
     deepspeed.init_distributed('gloo', auto_mpi_discovery=False, init_method=f'file://{init_file}',
                                rank=rank, world_size=2, verbose=False)
-    from utils.saver import manual_save_signal
+    import types
+    from utils import saver as saver_util
     # Each rank its own view of the output directory: only rank 0 sees the file yet, as a rank
     # that got there first, or a node whose view of the volume is behind, would not.
     save_root = Path(out_dir) / f'view{rank}'
     save_root.mkdir()
     if rank == 0:
         (save_root / name).touch()
-    first = manual_save_signal(save_root)
-    second = manual_save_signal(save_root)
+    saver = saver_util.Saver.__new__(saver_util.Saver)
+    saver.config, saver.save_root, saver.train_dataloader = {}, save_root, types.SimpleNamespace(epoch=1)
+    saver.checkpointed_step, saver.before_quit = None, []
+    saver.save_checkpoint = lambda step, examples: None
+    saver_util.SECONDS_BETWEEN_LOOKS = 0
+
+    def step():
+        try:
+            return [saver.process_step(1, 0)[0], None]
+        except SystemExit as stop:
+            return [True, stop.code]
+    first, second = step(), step()
     with open(f'{out_dir}/{rank}.json', 'w') as f:
         json.dump({'first': first, 'second': second, 'left': sorted(p.name for p in save_root.iterdir())}, f)
 
