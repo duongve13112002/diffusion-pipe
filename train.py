@@ -447,11 +447,7 @@ if __name__ == '__main__':
     dataset_util.UNCOND_FRACTION = config.get('uncond_fraction', 0.0)
     if map_num_proc := config.get('map_num_proc', None):
         dataset_util.NUM_PROC = map_num_proc
-    if 'metadata_read_threads' in config:
-        threads = config['metadata_read_threads']
-        if isinstance(threads, bool) or not isinstance(threads, int) or threads < 1:
-            raise ValueError(f'metadata_read_threads must be a whole number of at least 1, got {threads!r}')
-        dataset_util.METADATA_READ_THREADS = threads
+    dataset_util.set_thread_counts(config, local_world_size)
 
     common.set_rendezvous_env(args.master_port)
     deepspeed.init_distributed()
@@ -726,6 +722,8 @@ if __name__ == '__main__':
             batch_fill_defaults={'fill_rotate_per_epoch': False},
             batch_fill_overrides=batch_fill_overrides)
         dataset_manager.register(eval_data_map[name])
+    if 'media_decode_threads' in config and not any(data.decodes_media for data in (train_data, *eval_data_map.values())):
+        warn_ignored('media_decode_threads is ignored: the latents are cached, so no picture is decoded while training.')
 
     previews = None
     if preview.KEY in config and not (args.cache_only or args.cache_status or args.metadata_only or args.dump_dataset
@@ -1389,8 +1387,8 @@ if __name__ == '__main__':
         model_engine.communication_data_type = communication_data_type
     model.free_unused_text_encoder(model_engine)
 
-    # More than one worker pays off when the dataset decodes media at __getitem__ time
-    # (models with load_media_on_the_fly, e.g. iris, or cache_latents = false); cached latents need only the default.
+    # One worker reads the cached rows and decodes the pictures of a batch in threads (cache_read_threads,
+    # media_decode_threads). More of them pay off when videos are decoded while training, one at a time in each.
     dataloader_kwargs = {'num_dataloader_workers': config.get('dataloader_workers', 1), 'text_encoding': text_encoding,
                          'vae_encoding': vae_encoding}
     if maker is not None:

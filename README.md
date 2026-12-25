@@ -19,6 +19,8 @@ Models supported: SDXL, Flux, LTX-Video, HunyuanVideo (t2v), Cosmos, Lumina Imag
 
 - 2026-12-25
   - The step log says what the loss is made of with a `[teacher]`, for every model: `flow_loss` (toward the data), `teacher_loss` (toward the teacher), `distill_loss` (that times lambda) and `distill_lambda`; before, only MOSS-Image logged any of it. It also splits `step_time` into `batch_time`, `teacher_time` and `train_time`, and DeepSpeed's `steps: ... iter time ... samples/sec` line, which timed only the last of them and so gave a second, higher speed, is gone. See [Step metrics](#step-metrics).
+  - A batch reads its cached rows together, in `cache_read_threads` threads (top level, default 16), instead of one after the other: on a network volume a batch then waits about as long as for one row. Rows are also taken apart faster than by `torch.load`. With `[model] cache_latents = false` (and Iris), the pictures of a batch are decoded in `media_decode_threads` threads, and no longer converted to floats and back. Both work with one dataloader worker, samples and random draws stay the same, and existing caches stay valid. Large datasets take less memory in each dataloader worker.
+  - Fixed: with `reuse_metadata_cache = false`, caption dropout and `dataloader_workers` of 2 or more, workers could read each other's rows and stop; a tar with a repeated member name stopped the start-up with `UNIQUE constraint failed`.
 - 2026-12-24
   - `[model] packed_attention` (default `true`), for every model: a batch whose captions (and reference images) have several lengths runs in one attention call without a mask, on PyTorch's flash kernel, FlashAttention-3 / -4 or fp8 attention, and masks that hide nothing are dropped. MOSS-Image no longer runs one call per caption length. `'split'` and `false` are the fallbacks. No cache is made again. Not timed on a GPU yet: `tools/check_packed_attention.py`. See [Batches of several caption lengths](#batches-of-several-caption-lengths-packed-attention).
   - `[fp8_training] attention_recipe = 'mxfp8'` now also takes calls with a padding mask, packed calls and sequence lengths that are no multiple of 128: they are padded to one. A small one is first compared with PyTorch's attention on the GPU; when it is off by more than 15%, those calls run without fp8, as before, and a warning says so.
@@ -993,8 +995,11 @@ encodes each batch during training. Text embeddings are chosen separately
 **`true`** (the default): the latents are encoded once, stored on disk, and the VAE is freed before
 training.
 
-**`false`**: nothing is cached for the VAE. The DataLoader workers (`dataloader_workers`, raise it
-from the default of 1 if the GPU waits for images) decode and resize the pixels exactly as the
+**`false`**: nothing is cached for the VAE. The DataLoader worker decodes and resizes the pictures of
+a batch side by side in `media_decode_threads` threads (top level; the default takes the CPUs of the
+machine divided by its GPU processes, less one, 8 at most; `1` decodes one after the other). Each
+thread holds one full-size picture. Videos are decoded one at a time in a worker, as their frames
+take gigabytes: raise `dataloader_workers` (default 1) for those. The pixels are made exactly as the
 caching run would (the bucket's crop, the control images of an edit dataset, the audio of
 MiniMax-H3), and hand them over as uint8, which loses nothing: every pixel the preprocessing makes
 is a multiple of 1/255. The training process then runs the model's own VAE function on them,

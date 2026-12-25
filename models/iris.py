@@ -373,7 +373,9 @@ class PixelCacheEncoder:
 
 def pixels_to_uint8(tensor):
     """[0, 1] float pixels as decoded by PreprocessMediaFile -> uint8. Exact for PIL-decoded
-    images, whose values are already k/255."""
+    images, whose values are already k/255. uint8 pixels are returned as they are."""
+    if tensor.dtype == torch.uint8:
+        return tensor
     return (tensor.float() * 255).round_().clamp_(0, 255).to(torch.uint8)
 
 
@@ -984,7 +986,7 @@ class IrisPipeline(BasePipeline):
                 # Nothing compares a preview with a clean image.
                 features += (torch.zeros((bs, 1, 1, 1), dtype=torch.uint8, device=x0.device),)
             else:
-                features += (pixels if pixels.dtype == torch.uint8 else pixels_to_uint8(pixels),)
+                features += (pixels_to_uint8(pixels),)
         return features, (target, mask)
 
     # ---- pipeline --------------------------------------------------------------------------------

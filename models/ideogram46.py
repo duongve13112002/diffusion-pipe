@@ -112,12 +112,13 @@ def load_image(path):
 
 
 class ImagePreprocess(PreprocessMediaFile):
-    def preprocess_control(self, path, size_bucket, index=0):
+    def preprocess_control(self, path, size_bucket, index=0, centering=(0.5, 0.5), as_uint8=False):
         """Reference `index` (0: control_path) of a sample whose target has the size bucket (width, height, frames). The
         first is cropped to the bucket, as the target is, so the edit stays aligned with it; the others are scaled to the
-        target's pixel area with their own aspect ratio. [3, H, W] in 0..1."""
+        target's pixel area with their own aspect ratio. [3, H, W] in 0..1, whatever as_uint8 says for these others: their
+        resize keeps values between two of 8 bits."""
         if index == 0:
-            return self((None, path), None, size_bucket)[0][0]
+            return self((None, path), None, size_bucket, centering, as_uint8)[0][0]
         width, height = size_bucket[0], size_bucket[1]
         return scale_to_area(load_image(path), width * height)[0]
 

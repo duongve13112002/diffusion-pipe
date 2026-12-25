@@ -1,7 +1,9 @@
 import contextlib
+import io
 from pathlib import Path
 import re
 import tarfile
+import threading
 import json
 import os
 import sys
@@ -28,6 +30,7 @@ sys.path.insert(0, os.path.join(os.path.abspath(os.path.dirname(__file__)), '../
 import peft
 from utils.dora import DORA_SCALE, check_dora_matches_model, saved_key
 
+import numpy as np
 import torch
 
 FLOAT8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
@@ -173,17 +176,30 @@ class PreprocessMediaFile:
         if self.support_audio:
             assert self.audio_sample_rate
         self.tarfile_map = {}
-        # Which part of the image the crop to the bucket's shape keeps, as ImageOps.fit's `centering`:
-        # (0.5, 0.5) the middle. [[directory]] random_crop (with cache_latents = false) sets it per sample.
-        self.centering = (0.5, 0.5)
+        # Held while a member is read and while the tars are closed: threads share them (media_decode_threads).
+        self.tar_lock = threading.Lock()
 
     def __del__(self):
         self.close_tars()
 
+    def __getstate__(self):
+        return {**self.__dict__, 'tarfile_map': {}, 'tar_lock': None}
+
+    def __setstate__(self, state):
+        self.__dict__.update(state, tar_lock=threading.Lock())
+
     def close_tars(self):
         """Close the tars, which are opened again when the next member is read."""
-        while self.tarfile_map:
-            self.tarfile_map.popitem()[1].close()
+        with self.tar_lock:
+            while self.tarfile_map:
+                self.tarfile_map.popitem()[1].close()
+
+    def read_tar_member(self, tar_filename, name):
+        """A member of a tar as a file in memory, so that it can be decoded while another thread reads the next one."""
+        with self.tar_lock:
+            if tar_filename not in self.tarfile_map:
+                self.tarfile_map[tar_filename] = tarfile.TarFile(tar_filename)
+            return io.BytesIO(self.tarfile_map[tar_filename].extractfile(name).read())
 
     def align_frames(self, frames):
         return round_down_to_multiple(frames - 1, self.round_frames) + 1
@@ -235,23 +251,20 @@ class PreprocessMediaFile:
         else:
             raise NotImplementedError(f'video_clip_mode={video_clip_mode} is not recognized')
 
-    def __call__(self, spec, mask_filepath, size_bucket=None):
+    def __call__(self, spec, mask_filepath, size_bucket=None, centering=(0.5, 0.5), as_uint8=False):
+        """[(pixels in 0..1, audio, mask)] of an image or video. `centering` is the part the crop to the bucket's shape keeps,
+        as ImageOps.fit takes it: the middle, or what [[directory]] random_crop drew for the sample. as_uint8: the pixels
+        as the uint8 they are decoded to, 255 times the floats."""
         extension = Path(spec[1]).suffix
         is_video = (extension in VIDEO_EXTENSIONS)
 
         if spec[0] is None:
-            tar_f = None
             # A control image or mask of a table is a cell reference (utils/table_source.py), opened from the table.
             filepath_or_file = open_media(str(spec[1]))
         elif is_table_file(spec[0]):
-            tar_f = None
             filepath_or_file = open_member(spec)
         else:
-            tar_filename = spec[0]
-            if tar_filename not in self.tarfile_map:
-                self.tarfile_map[tar_filename] = tarfile.TarFile(tar_filename)
-            tar_f = self.tarfile_map[tar_filename]
-            filepath_or_file = tar_f.extractfile(str(spec[1]))
+            filepath_or_file = self.read_tar_member(spec[0], str(spec[1]))
 
         audio = None
         if is_video:
@@ -297,18 +310,20 @@ class PreprocessMediaFile:
                     f'Image path: {spec[1]}\n'
                     f'Mask path: {mask_filepath}'
                 )
-            mask_img = ImageOps.fit(mask_img, resize_wh, centering=self.centering)
+            mask_img = ImageOps.fit(mask_img, resize_wh, centering=centering)
             mask = torchvision.transforms.functional.to_tensor(mask_img)[0].to(torch.float16)  # use first channel
         else:
             mask = None
 
-        resized_video = torch.empty((num_frames, 3, height_rounded, width_rounded))
+        resized_video = torch.empty((num_frames, 3, height_rounded, width_rounded), dtype=torch.uint8 if as_uint8 else torch.float32)
         for i, frame in enumerate(video):
             if not isinstance(frame, Image.Image):
                 frame = torchvision.transforms.functional.to_pil_image(frame)
-            cropped_image = convert_crop_and_resize(frame, resize_wh, self.centering)
-            tmp = self.pil_to_tensor(cropped_image)
-            resized_video[i, ...] = tmp
+            cropped_image = convert_crop_and_resize(frame, resize_wh, centering)
+            if as_uint8:
+                resized_video[i].numpy()[:] = np.asarray(cropped_image).transpose(2, 0, 1)
+            else:
+                resized_video[i] = self.pil_to_tensor(cropped_image)
 
         if hasattr(filepath_or_file, 'close'):
             filepath_or_file.close()

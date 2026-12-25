@@ -19,6 +19,7 @@ from pathlib import Path
 
 import torch
 from PIL import Image
+from utils.media_ahead import decode_ahead
 from utils.broken_media import MAX_BROKEN_IN_A_ROW, BrokenMedia, read_or_find_broken
 from utils.table_source import open_media
 
@@ -241,17 +242,28 @@ class ConversationBucket:
     def __getitem__(self, idx):
         assert self.post_init_called
         start = idx * self.global_batch_size + self.data_parallel_rank * self.batch_size
-        return [self._readable_sample(i) for i in range(start, start + self.batch_size)]
+        first = [self.order[i] for i in range(start, start + self.batch_size)]
+        with_pictures = [index for index in first if index not in self.broken and self.entries[index][1] is None]
+        ready = {}
+        for index, result in decode_ahead(self.sample, with_pictures):
+            ready.setdefault(index, []).append(result)
+        return [self._readable_sample(i, ready) for i in range(start, start + self.batch_size)]
 
-    def _readable_sample(self, position):
-        """The sample at `position` of the order, or the next one whose pictures can all be decoded."""
+    def _readable_sample(self, position, ready):
+        """The sample at `position` of the order, or the next one whose pictures can all be decoded. `ready` holds what
+        decode_ahead gave for some of them."""
         found = 0
         for step in range(len(self.order)):
             index = self.order[(position + step) % len(self.order)]
             if index in self.broken:
                 continue
             try:
-                return self.sample(index)
+                if not ready.get(index):
+                    return self.sample(index)
+                sample, error = ready[index].pop()
+                if error is not None:
+                    raise error
+                return sample
             except BrokenMedia as broken:
                 self.broken[index] = str(broken)
                 found += 1

@@ -124,7 +124,7 @@ class ImagePreprocess(PreprocessMediaFile):
     def __init__(self, config):
         super().__init__(config, support_video=False, round_height=32, round_width=32)
 
-    def preprocess_control(self, path, size_bucket, index=0):
+    def preprocess_control(self, path, size_bucket, index=0, as_uint8=False):
         """Reference `index` of a sample whose target has the size bucket (width, height, frames): scaled to fit the target's
         pixel area at its own aspect ratio, sides a multiple of 32. [3, H, W] in 0..1."""
         from PIL import Image
@@ -134,7 +134,8 @@ class ImagePreprocess(PreprocessMediaFile):
             if (h, w) != (img.height, img.width):
                 img = img.resize((w, h), Image.BICUBIC)
             data = torch.frombuffer(bytearray(img.tobytes()), dtype=torch.uint8)
-        return data.view(h, w, 3).permute(2, 0, 1).float() / 255.0
+        data = data.view(h, w, 3).permute(2, 0, 1)
+        return data if as_uint8 else data.float() / 255.0
 
 
 class TokenDenoiser:
