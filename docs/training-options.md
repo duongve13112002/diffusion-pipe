@@ -304,7 +304,7 @@ works with each kind of checkpoint (`true`, `reentrant_activation_checkpointing`
 `[zero]`, `[fp8_training]`, `[teacher]`, `[rl]` and `[turbo]`. The last layers of each pipeline stage are the ones left out: they are the
 first the backward pass is done with, so their memory is free again before anything is recomputed. Each stage prints one line with how many
 it leaves out. For SDXL it is a fraction of the layers, not of the memory: those of a UNet differ in size.
-`python tools/check_partial_checkpointing.py` checks the gradients on your GPU with a small network, a few seconds and no weights.
+`python tools/check_partial_checkpointing.py` checks the gradients on your GPU with a small network; it needs no weights.
 
 MOSS-Image on an A100 40 GB, forward and backward of the transformer:
 
