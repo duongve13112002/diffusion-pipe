@@ -107,10 +107,10 @@ def test_key_mapping():
 def test_features_of_the_normal_loop_are_noted_and_ignored(name, which):
     config = example(name)
     _, settings, _ = iris_turbo.translate(config)
-    config.update(preview={'every_n_steps': 500, 'prompts': ['a cat']}, keep_last_n_models=3, save_on_sigterm=True)
+    config.update(preview={'every_n_steps': 500, 'prompts': ['a cat']}, keep_last_n_models=3, save_on_sigterm=True, activation_checkpointing_fraction=0.5)
     mode, same, notes = iris_turbo.translate(config)
     assert mode == which and same == settings
-    assert [n.split(':')[0] for n in notes] == ['preview', 'keep_last_n_models', 'save_on_sigterm']
+    assert [n.split(':')[0] for n in notes] == ['preview', 'keep_last_n_models', 'activation_checkpointing_fraction', 'save_on_sigterm']
     assert ('sample_every' in notes[0]) == (which == 'lora')
 
 

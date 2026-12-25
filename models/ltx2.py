@@ -231,7 +231,7 @@ class LTX2Pipeline(ComfyPipeline):
             return comfy.sd.load_clip(ckpt_paths=[self.model_config['text_encoder'], self.model_config['diffusion_model']], clip_type=comfy.sd.CLIPType.LTXV)
         self.text_encoders = [ModelWrapper(load_fn)]
 
-        self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
+        self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), debug=False)
 
     def text_encoder_file_bytes(self):
         # One encoder file ([model] text_encoder); the diffusion checkpoint it is read together with is not counted.
@@ -404,8 +404,7 @@ class LTX2Pipeline(ComfyPipeline):
             blocks_to_swap <= num_blocks - 2
         ), f'Cannot swap more than {num_blocks - 2} blocks. Requested {blocks_to_swap} blocks to swap.'
         self.offloader = ModelOffloader(
-            'TransformerBlock', blocks, num_blocks, blocks_to_swap, True, torch.device('cuda'), self.config['reentrant_activation_checkpointing']
-        )
+            'TransformerBlock', blocks, num_blocks, blocks_to_swap, True, torch.device('cuda'))
         diffusion_model.transformer_blocks = None
         diffusion_model.to('cuda')
         diffusion_model.transformer_blocks = blocks

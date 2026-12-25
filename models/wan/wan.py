@@ -89,7 +89,7 @@ class WanPipeline(BasePipeline):
     def __init__(self, config):
         self.config = config
         self.model_config = self.config['model']
-        self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
+        self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), debug=False)
         self.cache_text_embeddings = self.model_config.get('cache_text_embeddings', True)
         self.t_dist = get_t_distribution(self.model_config).to('cuda')
         attention_util.note_if_unused('Wan', 'flash-attn 2' if FLASH_ATTN_2_AVAILABLE else 'PyTorch SDPA')
@@ -500,8 +500,7 @@ class WanPipeline(BasePipeline):
             blocks_to_swap <= num_blocks - 2
         ), f'Cannot swap more than {num_blocks - 2} blocks. Requested {blocks_to_swap} blocks to swap.'
         self.offloader = ModelOffloader(
-            'TransformerBlock', blocks, num_blocks, blocks_to_swap, True, torch.device('cuda'), self.config['reentrant_activation_checkpointing']
-        )
+            'TransformerBlock', blocks, num_blocks, blocks_to_swap, True, torch.device('cuda'))
         transformer.blocks = None
         transformer.to('cuda')
         transformer.blocks = blocks

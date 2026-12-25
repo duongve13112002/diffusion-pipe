@@ -1395,7 +1395,7 @@ class MossImagePipeline(ComfyPipeline):
         self.vae = ModelWrapper(lambda: self.load_vae(self.vae_dtypes.encode))
         # The vision tower (~0.9 GB) only where a reference image is looked at (see prepare_sample_test).
         self.text_encoders = [ModelWrapper(lambda: load_text_encoder(self.text_encoder_path, vision=self.has_references))]
-        self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
+        self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), debug=False)
         self.diffusion_model = None
         self.layer_state = None
         self.conds = self.unconds = None
@@ -2116,8 +2116,7 @@ class MossImagePipeline(ComfyPipeline):
         assert blocks_to_swap <= num_blocks - 2, (
             f'Cannot swap more than {num_blocks - 2} blocks. Requested {blocks_to_swap} blocks to swap.')
         self.offloader = ModelOffloader(
-            'Block', blocks, num_blocks, blocks_to_swap, True, torch.device('cuda'),
-            self.config['reentrant_activation_checkpointing'])
+            'Block', blocks, num_blocks, blocks_to_swap, True, torch.device('cuda'))
         model.layers = None
         model.to('cuda')
         model.layers = blocks
@@ -2547,7 +2546,7 @@ def teacher_chain(model, state, offloader=None):
     """InitialLayer, the blocks and FinalLayer of `model` (a frozen copy) with a state of their own."""
     if offloader is None:
         offloader = ModelOffloader('dummy', [], 0, 0, True,
-                                   torch.device('cuda' if torch.cuda.is_available() else 'cpu'), False, debug=False)
+                                   torch.device('cuda' if torch.cuda.is_available() else 'cpu'), debug=False)
     count = len(model.layers)
     return [InitialLayer(model, state),
             *[TransformerLayer(block, i, offloader, state, count) for i, block in enumerate(model.layers)],
@@ -2570,8 +2569,8 @@ class TeacherForward:
         self.adapter_off = adapter_off
         self.finished = finished
         self.state = state
-        offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda' if torch.cuda.is_available() else 'cpu'),
-                                   False, debug=False)
+        offloader = ModelOffloader('dummy', [], 0, 0, True,
+                                   torch.device('cuda' if torch.cuda.is_available() else 'cpu'), debug=False)
         self.layers = teacher_chain(model, state, offloader)
 
     @torch.no_grad()

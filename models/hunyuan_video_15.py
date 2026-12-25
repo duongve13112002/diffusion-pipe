@@ -64,7 +64,7 @@ class HunyuanVideo15Pipeline(ComfyPipeline):
         super().__init__(config, *args, **kwargs)
         self.refuse_unsupported_checkpoint()
         self.latent_format = comfy.latent_formats.HunyuanVideo15()
-        self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
+        self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), debug=False)
 
     def get_preprocess_media_file_fn(self):
         return PreprocessMediaFile(self.config, support_video=True, framerate=self.framerate)
@@ -277,8 +277,7 @@ class HunyuanVideo15Pipeline(ComfyPipeline):
             blocks_to_swap <= num_blocks - 2
         ), f'Cannot swap more than {num_blocks - 2} blocks. Requested {blocks_to_swap} blocks to swap.'
         self.offloader = ModelOffloader(
-            'TransformerBlock', blocks, num_blocks, blocks_to_swap, True, torch.device('cuda'), self.config['reentrant_activation_checkpointing']
-        )
+            'TransformerBlock', blocks, num_blocks, blocks_to_swap, True, torch.device('cuda'))
         diffusion_model.double_blocks = None
         diffusion_model.to('cuda')
         diffusion_model.double_blocks = blocks

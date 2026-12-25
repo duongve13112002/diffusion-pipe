@@ -63,7 +63,7 @@ class Ideogram4Pipeline(ComfyPipeline):
         self.refuse_unsupported_checkpoint()
         self.check_lr_keys()
         self.latent_format = comfy.latent_formats.Flux2()
-        self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
+        self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), debug=False)
 
     def check_lr_keys(self):
         for key in self.LR_COMPONENTS:
@@ -193,8 +193,7 @@ class Ideogram4Pipeline(ComfyPipeline):
             blocks_to_swap <= num_blocks - 2
         ), f'Cannot swap more than {num_blocks - 2} blocks. Requested {blocks_to_swap} blocks to swap.'
         self.offloader = ModelOffloader(
-            'TransformerBlock', blocks, num_blocks, blocks_to_swap, True, torch.device('cuda'), self.config['reentrant_activation_checkpointing']
-        )
+            'TransformerBlock', blocks, num_blocks, blocks_to_swap, True, torch.device('cuda'))
         diffusion_model.layers = None
         diffusion_model.to('cuda')
         diffusion_model.layers = blocks

@@ -66,6 +66,8 @@ ELSEWHERE = {
     'keep_last_n_models': dict.fromkeys(('lora', 'full'), '[turbo] keep_last says how many saves stay'),
     'keep_model_every_n_steps': dict.fromkeys(('lora', 'full'), '[turbo] keep_last says how many saves stay'),
     'keep_model_every_n_epochs': dict.fromkeys(('lora', 'full'), '[turbo] keep_last says how many saves stay'),
+    'activation_checkpointing_fraction': dict.fromkeys(
+        ('lora', 'full'), "activation_checkpointing = 'selective_layer' leaves every second block without a checkpoint there"),
     'save_on_sigterm': {'lora': 'a Turbo LoRA run always saves on SIGTERM',
                         'full': 'full Turbo goes on from its last save_every_n_steps'},
 }

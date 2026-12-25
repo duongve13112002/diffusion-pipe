@@ -90,8 +90,8 @@ class HiDreamPipeline(BasePipeline):
     def __init__(self, config):
         self.config = config
         self.model_config = self.config['model']
-        self.offloader_double = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
-        self.offloader_single = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
+        self.offloader_double = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), debug=False)
+        self.offloader_single = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), debug=False)
         attention_util.note_if_unused('HiDream', 'flash-attn 2' if flash_attn_2 is not None else 'PyTorch SDPA')
 
         dtype = self.model_config['dtype']
@@ -361,11 +361,9 @@ class HiDreamPipeline(BasePipeline):
         )
 
         self.offloader_double = ModelOffloader(
-            'DoubleBlock', double_blocks, num_double_blocks, double_blocks_to_swap, True, torch.device('cuda'), self.config['reentrant_activation_checkpointing']
-        )
+            'DoubleBlock', double_blocks, num_double_blocks, double_blocks_to_swap, True, torch.device('cuda'))
         self.offloader_single = ModelOffloader(
-            'SingleBlock', single_blocks, num_single_blocks, single_blocks_to_swap, True, torch.device('cuda'), self.config['reentrant_activation_checkpointing']
-        )
+            'SingleBlock', single_blocks, num_single_blocks, single_blocks_to_swap, True, torch.device('cuda'))
         transformer.double_stream_blocks = None
         transformer.single_stream_blocks = None
         transformer.to('cuda')

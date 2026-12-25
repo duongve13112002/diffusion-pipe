@@ -61,7 +61,7 @@ class ErnieImagePipeline(ComfyPipeline):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.latent_format = comfy.latent_formats.Flux2()
-        self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
+        self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), debug=False)
 
         te_wrapper = self.text_encoders[0]
         old_load_fn = te_wrapper._load_fn
@@ -145,8 +145,7 @@ class ErnieImagePipeline(ComfyPipeline):
             blocks_to_swap <= num_blocks - 2
         ), f'Cannot swap more than {num_blocks - 2} blocks. Requested {blocks_to_swap} blocks to swap.'
         self.offloader = ModelOffloader(
-            'TransformerBlock', blocks, num_blocks, blocks_to_swap, True, torch.device('cuda'), self.config['reentrant_activation_checkpointing']
-        )
+            'TransformerBlock', blocks, num_blocks, blocks_to_swap, True, torch.device('cuda'))
         diffusion_model.layers = None
         diffusion_model.to('cuda')
         diffusion_model.layers = blocks

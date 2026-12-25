@@ -757,6 +757,9 @@ The [wan_14b_min_vram.toml](./examples/wan_14b_min_vram.toml) example file has a
   - On my system, sometimes this causes random CUDA failures. If training gets through a few steps though, it will train indefinitely without failures. Very weird.
 - Use unsloth activation checkpointing: ```activation_checkpointing = 'unsloth'```
 
+The other way round, with VRAM to spare: `activation_checkpointing_fraction = 0.5` recomputes only half of the blocks (about 12% faster for
+MOSS-Image). It is 1 unless you set it. [How to pick it](docs/training-options.md#checkpointing-only-a-part-of-the-layers).
+
 ## Parallelism
 This code uses hybrid data- and pipeline-parallelism. Set the ```--num_gpus``` flag appropriately for your setup. Set ```pipeline_stages``` in the config file to control the degree of pipeline parallelism. Then the data parallelism degree will automatically be set to use all GPUs (number of GPUs must be divisible by pipeline_stages). For example, with 4 GPUs and pipeline_stages=2, you will run two instances of the model, each divided across two GPUs.
 

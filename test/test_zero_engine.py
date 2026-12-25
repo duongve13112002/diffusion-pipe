@@ -167,7 +167,7 @@ def worker(rank, case, init_file, out_dir):
         reentrant = case['checkpointing'] == 'reentrant'
         extra = {'activation_checkpoint_interval': 1, 'checkpointable_layers': ['Linear', 'Adapted', 'PeftWrap'],
                  'activation_checkpoint_func': partial(torch.utils.checkpoint.checkpoint, use_reentrant=reentrant),
-                 'mark_first_stage_inputs': reentrant}
+                 'mark_first_stage_inputs': reentrant, 'checkpoint_fraction': case.get('fraction', 1.0)}
     pipe = ManualPipelineModule(layers=build_layers(case['frozen_base'], case['adapter'], case['dtype'], case.get('mixed', False),
                                                     case.get('peft', False)), num_stages=1,
                                 loss_fn=loss_fn, partition_method='uniform', dynamic_shape=True, **extra)
@@ -232,7 +232,7 @@ def worker(rank, case, init_file, out_dir):
     for name, p in pipe.named_parameters():
         with gathered([p]):
             weights[name] = p.detach().float().tolist()
-    result = {'weights': weights, 'losses': losses, 'norms': norms}
+    result = {'weights': weights, 'losses': losses, 'norms': norms, 'checkpointed': [bool(f) for f in pipe.is_checkpointable_results]}
     if case.get('reset_optimizer') and case['stage'] == 2:
         masters = torch.cat([m.flatten() for m in engine.optimizer.single_partition_of_fp32_groups])
         params = torch.cat([p.detach().float().flatten() for p in trainable])
@@ -471,6 +471,24 @@ def test_activation_checkpointing_gives_the_same_weights(tmp_path, stage, checkp
     expected, _, _, _ = reference(case)
     for result in results:
         assert_same_weights(result['weights'], expected, atol=1e-5)
+
+
+@pytest.mark.parametrize('stage, checkpointing', [(2, 'reentrant'), (3, 'nonreentrant')])
+def test_a_run_goes_on_from_a_checkpoint_with_a_part_of_its_layers_checkpointed(tmp_path, stage, checkpointing):
+    """activation_checkpointing_fraction, changed on resume, with an average of the weights."""
+    common = dict(stage=stage, frozen_base=True, adapter=True, steps=4, gas=2, checkpointing=checkpointing, ema=True)
+    saved = str(tmp_path / 'saved')
+    for name in ('first', 'second'):
+        (tmp_path / name).mkdir()
+    case, first = run(tmp_path / 'first', fraction=0.5, save_to=saved, save_at=2, **common)
+    _, second = run(tmp_path / 'second', fraction=0.2, resume_from=saved, **common)
+    expected, shadow, _, _ = reference(case)
+    count = len(first[0]['checkpointed'])
+    assert first[0]['checkpointed'] == [i < (count + 1) // 2 for i in range(count)]
+    assert second[1]['checkpointed'] == [i < 1 for i in range(count)]
+    for result in first + second:
+        assert_same_weights(result['weights'], expected, atol=1e-5)
+    assert_same_weights(first[0]['ema'], {name: shadow[name] for name in first[0]['ema']}, atol=1e-5)
 
 
 @pytest.mark.parametrize('stage', [2, 3])
