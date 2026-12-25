@@ -21,6 +21,7 @@ from torch import nn
 
 from utils.comfy_loader import resident_models
 from utils.common import all_ok, warn_ignored
+from utils.step_timing import phase
 from utils.text_encoding import _batched, _row_to_cpu
 
 # Put into each sample by the dataset for VaeOnTheFly, which takes them out of the batch again before it
@@ -134,11 +135,13 @@ class VaeOnTheFly:
         return None
 
     def _send(self, value):
-        torch_dist.send_object_list([value], dst=self.relay[1], device=self._object_device())
+        with phase('other_gpus'):
+            torch_dist.send_object_list([value], dst=self.relay[1], device=self._object_device())
 
     def _receive(self):
         received = [None]
-        torch_dist.recv_object_list(received, src=self.relay[1], device=self._object_device())
+        with phase('other_gpus'):
+            torch_dist.recv_object_list(received, src=self.relay[1], device=self._object_device())
         return received[0]
 
     def _load(self):

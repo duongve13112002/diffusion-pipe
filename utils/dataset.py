@@ -5870,7 +5870,7 @@ class PipelineDataLoader:
         assert dest_rank in grid.pp_group
         target = target.to(_broadcast_device())  # must be on GPU to broadcast
 
-        with phase('stages'):
+        with phase('other_gpus'):
             if model_engine.is_first_stage():
                 dist.send(target, dest_rank)
             else:

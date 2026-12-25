@@ -13,6 +13,7 @@ from utils.common import all_ok, empty_cuda_cache
 from utils.isolate_rng import isolate_rng
 from utils.preview import (Decoding, FailedElsewhere, Interrupted, StageForwards, _EmaWeights, _object_device,
                            sampling_noise_levels)
+from utils.step_timing import phase
 
 
 class WeightCopy:
@@ -151,14 +152,16 @@ class Rollouts(StageForwards, Decoding):
             for item in items:
                 with self._making_inputs():
                     label = self._label(*item)
-                torch_dist.send_object_list([label], dst=grid.stage_to_global(self.stages - 1), device=_object_device())
+                with phase('other_gpus'):
+                    torch_dist.send_object_list([label], dst=grid.stage_to_global(self.stages - 1), device=_object_device())
             return self._micro_batches(items)
         if not self.engine.is_last_stage():
             return None
         labels = collections.deque()
         for _ in range(count):
             box = [None]
-            torch_dist.recv_object_list(box, src=grid.stage_to_global(0), device=_object_device())
+            with phase('other_gpus'):
+                torch_dist.recv_object_list(box, src=grid.stage_to_global(0), device=_object_device())
             labels.append(box[0])
         # The last stage reads the labels only.
         return (((torch.zeros(1),), labels.popleft()) for _ in range(len(labels)))

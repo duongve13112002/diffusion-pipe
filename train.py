@@ -4,6 +4,7 @@ import os
 import wandb
 from datetime import datetime, timezone
 import shutil
+import sys
 import time
 import random
 import json
@@ -683,7 +684,9 @@ if __name__ == '__main__':
         'gradient_accumulation_steps': config.get('gradient_accumulation_steps', 1),
         # Can't do gradient clipping with gradient release, since there are no grads at the end of the step anymore.
         'gradient_clipping': 0. if gradient_release else config.get('gradient_clipping', 1.0),
-        'steps_per_print': config.get('steps_per_print', 1),
+        # Never: its `steps: ... iter time ... samples/sec` line times train_batch alone, beside this script's own numbers for
+        # the whole step. The training loop prints what else it would say.
+        'steps_per_print': sys.maxsize,
     }
     zero = zero_engine.zero_stage(config)
     if zero:
@@ -1662,7 +1665,8 @@ if __name__ == '__main__':
     empty_cuda_cache()
     final_model_name = None
     already_complete = training_is_complete(epoch, step, config)
-    step_timeline.start(config[step_timeline.KEY], step_timeline.reading_notes(config))
+    step_timeline.start(config[step_timeline.KEY], step_timeline.reading_notes(config),
+                        getattr(model_engine, 'stage_id', 0), getattr(model_engine, 'num_stages', 1))
     # Nothing is trained here, so nothing is saved either, but for the model of a run that was cut off before it.
     saved = checkpointed = already_complete
     if already_complete and is_main_process():
@@ -1674,14 +1678,17 @@ if __name__ == '__main__':
         saved = not saver.is_missing(final_model_name)
     while not already_complete:
         step_started = time.monotonic()
+        times = {}
         model_engine.reset_activation_shape()
         if teacher_pipeline is not None:
             # The teacher engine runs over this step's micro batches first, on every rank, and the last stage's
             # labels carry its output (model_teacher.TeacherPipeline); lambda's step is set before.
             teacher.set_step(step)
             items = get_micro_batches_for_step(train_dataloader, model_engine)
+            teacher_started = time.monotonic()
             with phase('teacher'):
                 items = teacher_pipeline.attach(items)
+            times['teacher_time'] = time.monotonic() - teacher_started
             iterator = None if items is None else iter(items)
         elif maker is not None:
             if nan_check is not None:
@@ -1712,10 +1719,13 @@ if __name__ == '__main__':
         if weight_decay_target is not None:
             weight_decay_target.before_step()
         skipped_before = model_engine.skipped_steps
+        train_started = time.monotonic()
         with fp8_training.step_scope(training=True):
             loss = model_engine.train_batch(iterator)
             with step_timeline.host_wait():
                 loss = loss.item()
+        times['train_time'] = time.monotonic() - train_started
+        times['batch_time' if maker is None else 'make_time'] = train_started - step_started - times.get('teacher_time', 0)
         step_timeline.step_done()
         left_out = zero_skips is not None and model_engine.skipped_steps > skipped_before
         if zero_skips is not None:
@@ -1782,6 +1792,12 @@ if __name__ == '__main__':
         # which takes a collective and waits for the GPU: only on the steps that show them.
         extra_scalars = getattr(model, 'get_extra_log_scalars' if logged_step else 'drop_extra_log_scalars', lambda: None)() or {}
         extra_scalars = {**extra_scalars, **maker_scalars}
+        if teacher_config is not None:
+            # [teacher]: the loss toward the data and toward the teacher, over all ranks.
+            if logged_step:
+                extra_scalars = {**extra_scalars, **teacher.metrics.reduce()}
+            else:
+                teacher.metrics.drop()
         if nonfinite_guard is not None:
             extra_scalars = {**extra_scalars, **nonfinite_guard.log_scalars()}
         if loss_scaler is not None:
@@ -1792,7 +1808,7 @@ if __name__ == '__main__':
         # .get, because steps_per_print is read straight into the DeepSpeed config dict and is
         # never setdefault-ed onto config itself.
         if is_main_process():
-            extra_scalars = {**extra_scalars, **step_timing(step_seconds, global_batch_size)}
+            extra_scalars = {**extra_scalars, **step_timing(step_seconds, global_batch_size, times)}
         if is_main_process() and (extra_scalars or stats) and step % steps_per_print == 0:
             # Echoed to the console as well as Tensorboard. A run on a cluster usually has no
             # Tensorboard to hand, and a number nobody can see is not much better than no number:
@@ -1800,6 +1816,7 @@ if __name__ == '__main__':
             # to 0. On the steps_per_print cadence, because logging_steps defaults to every step.
             summary = '  '.join(f'{name.rsplit("/", 1)[-1]}={value:.4g}'
                                 for name, value in {'train/loss': loss, **stats, **extra_scalars}.items())
+            model_engine._report_progress(model_engine.global_steps)
             print(f'step {step}: {summary}')
 
         if is_main_process() and step % config['logging_steps'] == 0:

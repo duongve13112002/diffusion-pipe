@@ -1233,8 +1233,8 @@ rather than loaded with layers' weights in their neighbours.
   per micro-batch) and a full fine-tune keeps a frozen copy of the starting model on the GPU (about 10 GB in
   bf16). With `pipeline_stages > 1` the teacher is a frozen copy split over the stages as a second, forward-only pipeline. It
   runs in the text-encoder layer so activation checkpointing does not repeat it, for training batches only;
-  refused with `compile`, `blocks_to_swap` and unknown keys. The step log gets `train/distill_loss` and
-  `train/distill_lambda`. No image-quality benefit has been measured.
+  refused with `compile`, `blocks_to_swap` and unknown keys. The step log gets `train/flow_loss`,
+  `train/teacher_loss`, `train/distill_loss` and `train/distill_lambda`. No image-quality benefit has been measured.
 - float16 compute, as in the MOSS-Image-heal card's run (fp32 master weights, fp16 compute). `dtype` is how the
   weights are stored and `compute_dtype` what the layers compute in (default: `dtype`); every layer casts its
   weight to the compute dtype per call, so a full fine-tune stores `dtype = 'float32'` and computes in

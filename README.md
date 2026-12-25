@@ -18,9 +18,10 @@ Models supported: SDXL, Flux, LTX-Video, HunyuanVideo (t2v), Cosmos, Lumina Imag
 ## Recent changes
 
 - 2026-12-25
+  - The step log says what the loss is made of with a `[teacher]`, for every model: `flow_loss` (toward the data), `teacher_loss` (toward the teacher), `distill_loss` (that times lambda) and `distill_lambda`; before, only MOSS-Image logged any of it. It also splits `step_time` into `batch_time`, `teacher_time` and `train_time`, and DeepSpeed's `steps: ... iter time ... samples/sec` line, which timed only the last of them and so gave a second, higher speed, is gone. See [Step metrics](#step-metrics).
   - `log_step_timing` (default every 100 steps, `0` = off): the terminal and Tensorboard (`time/...`) show where the time of a step goes, for every model, engine and method, Iris-3B Turbo LoRA included. See [Where the time of a step goes](#where-the-time-of-a-step-goes).
   - Less waiting around a step, with the same training results up to rounding: the blocks of Wan, HunyuanVideo, HunyuanImage-2.1, MiniMax-H3, MiniMax-H3-Image, P-H3-Image and Qwen-Image-2.1 read sizes back from the GPU once per batch, not once per block; `adamw8bit`, `AdamW8bitKahan` and `GenericOptim` wait for the GPU once or twice per step, not once per parameter; captions and latents encoded on the fly no longer empty the CUDA cache before every encode when nothing has to be loaded and memory is free; the rollouts of `[turbo]` and `[rl]` collect garbage only with block swap; the ranks agree on the epoch, signals and saves in one collective per step. `tools/check_step_costs.py` checks and times the parts that need a GPU; none of this was timed on one yet.
-  - Changed: `[zero] overlap_comm` did nothing with `stage = 2`, as DeepSpeed switches it off for every model here. `true` now takes effect there, and the default is `false` for stage 2 (what ran before) and `true` for stage 3 (as before). `tools/zero_smoke_test.py --overlap` compares the two. With `[zero]`, DeepSpeed's own `samples/sec` line, which waited for the GPU twice per micro batch, is gone; `train/samples_per_sec` is still logged.
+  - Changed: `[zero] overlap_comm` did nothing with `stage = 2`, as DeepSpeed switches it off for every model here. `true` now takes effect there, and the default is `false` for stage 2 (what ran before) and `true` for stage 3 (as before). `tools/zero_smoke_test.py --overlap` compares the two. With `[zero]`, DeepSpeed's timer no longer waits for the GPU twice per micro batch.
   - Fixed: `stabilize = true` of `AdamW8bitKahan` divided by the codes of its 8-bit state, which made the steps zero; it now scales by the real values. It is ignored with a warning under `[zero]`, where the optimizer sees slices of the parameters.
   - A `save`, `save_quit` or `save_restart` file is looked for once a second at the most. `train/repa_loss` and the stream penalty numbers of MOSS-Image are averaged over the GPUs on logged steps only.
 - 2026-12-24
@@ -570,11 +571,17 @@ Every `logging_steps` steps Tensorboard (and wandb) get, besides `train/loss`, t
 - `train/loss_avg_reference` and `train/loss_avg_no_reference`: the same average for the steps with reference (control)
   images and for those without, each over its own last `loss_average_steps` steps. Only in a run that has both. The two
   losses are not on one level, so `train/loss_avg` also moves with the mix of the steps.
-- `train/step_time` and `train/samples_per_sec`: the wall-clock seconds of the whole step (reading the batches, the
-  `[teacher]`'s forward, the student's step) and the samples per second they make. DeepSpeed's own `steps: ... iter
-  time (s) ... samples/sec` line times only `train_batch`: with a `[teacher]` on a pipeline it leaves the teacher's
-  forward out, and with a MOSS-Image teacher it also leaves out the captions' text encoder pass, which the student
-  reuses from the teacher's. When the teacher ends, `iter time` therefore goes up while `step_time` goes down.
+- `train/step_time` and `train/samples_per_sec`: the wall-clock seconds of the whole step and the samples per second they
+  make. `train/batch_time`, `train/teacher_time` and `train/train_time` are its parts: getting the batches (reading them and
+  whatever is encoded and prepared with them in the loader: captions, images, the `[teacher]` with one pipeline stage), the
+  `[teacher]`'s forward with `pipeline_stages` above 1 (a MOSS-Image teacher encodes the captions in it, which the student
+  reuses), and the student's forward, backward and optimizer step. With `[rl]` and `[turbo]` the first is `train/make_time`: the
+  rollout with its rewards. They are rank 0's clock: GPU work that nobody waits for before the student starts counts in `train_time`.
+- `train/flow_loss`, `train/teacher_loss`, `train/distill_loss`, `train/distill_lambda`, with a `[teacher]`, for every model: the
+  student's loss toward the data, its loss toward the teacher (how far the two are apart), that times lambda, and lambda.
+  `train/loss` is `flow_loss + distill_loss`. anima_refiner's stock-Anima teacher mixes the two targets instead: it has
+  `flow_loss`, `teacher_loss` and `teacher_lambda`, and `train/loss` is the loss toward the mixed target. Once lambda has
+  decayed to 0 the teacher no longer runs and `teacher_loss` ends.
 - `train/grad_norm`: the norm of the whole model's gradient before clipping, over every pipeline stage. This is
   the number `gradient_clipping` is compared with.
 - `train/grad_clipped`: 1 on the steps that were clipped, 0 otherwise (with `gradient_clipping` above 0), so
@@ -595,20 +602,26 @@ step 200 time, ms per step over the last 100: data 3.1  text_encoder 41  forward
 ```
 and Tensorboard and wandb get the same numbers as `time/<phase>`. `log_step_timing = 0` turns it off. The numbers are rank 0's, in
 milliseconds per step (all micro batches together); where another GPU needs more than 1.2 times as long, its time stands behind them.
+With `pipeline_stages` above 1, `teacher`, `make`, `forward` and `backward` are this stage's part, and the parts of all stages together
+stand behind them (`teacher 900 (all 8 stages 7200)`, `time/teacher_all_stages`): that is how long one micro batch takes to get through.
 The first two steps, evals, previews and saves are left out. The phases add up to the time of the step:
 
 | Phase | What it holds |
 |---|---|
 | `data` | waiting for the dataloader workers. More than a few ms: raise `num_dataloader_workers`, or look at the disk |
-| `text_encoder`, `vae` | encoding captions and images on the fly |
+| `text_encoder`, `vae` | encoding captions and images on the fly, the captions a `[teacher]` or a rollout encodes included |
 | `inputs` | noise, timesteps and the copy to the GPU |
-| `teacher` | the forwards of the `[teacher]` |
+| `teacher` | the forwards of the `[teacher]`, without its captions |
 | `make` | the rollout of `[rl]` or `[turbo]`, with rewards and the auxiliary network; its batches count as `data`, `text_encoder` and `vae` |
 | `forward`, `backward`, `optimizer` | the training itself |
-| `stages` | with `pipeline_stages` above 1: sending to and waiting for the other stages |
+| `other_gpus` | sending to and waiting for other GPUs. With `pipeline_stages` above 1 a stage waits here while the first one loads and encodes the batch and while the others run the teacher and the student, so a large number is normal: look at what the other phases say |
 | `reduce` | averaging the gradients and the loss over the GPUs |
 | `after_step`, `ema` | what follows the step: projections and decays, `log_update_norm`, the average of the weights |
-| `rest` | everything else in the loop: logging, agreeing with the other GPUs |
+| `rest` | everything else in the loop, such as logging |
+
+`train/batch_time`, `train/teacher_time` and `train/train_time` ([Step metrics](#step-metrics)) are the same step on rank 0's clock, by what the
+loop was in: `batch_time` is `data`, `vae`, `inputs` and the captions encoded in the loader; `teacher_time` ends when the last stage has the
+teacher's output, so it holds the captions the teacher encodes and, in `other_gpus`, the wait for the other stages.
 
 CPU work that is done while the GPU is still busy costs nothing and is counted nowhere; work the GPU has to wait for counts in the phase
 that did it. Nothing waits for the GPU to be measured. `time/host_wait` is how long the CPU stood still for the GPU (reading the loss, the

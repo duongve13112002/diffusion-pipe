@@ -43,6 +43,7 @@ from utils import fp8_training
 from utils.adapter_merge import parse_merge_adapters
 from utils.common import ABOVE_THE_TABLES, all_ok, warn_ignored
 from utils.distillation import DistillConfig, distill_warnings
+from utils.stream_loss import StreamMetrics
 
 KEY = 'teacher'
 _KEYS = ('loss_weight', 'decay', 'decay_steps', 'path', 'merge_adapters')
@@ -138,6 +139,8 @@ class ModelTeacher:
         self.select = select
         self.device = device
         self.step = 1
+        # What the loss is made of, for the log (wrap_loss_fn). Every rank has it: averaging it is a collective.
+        self.metrics = StreamMetrics(['flow_loss', 'teacher_loss', 'distill_loss', 'distill_lambda'])
 
     def set_step(self, step):
         self.step = step
@@ -494,6 +497,10 @@ def wrap_loss_fn(inner, teacher):
         loss = inner(output, data_label)
         lam = teacher.lam()
         if lam == 0:
+            teacher.metrics.record({'flow_loss': loss, 'distill_lambda': 0.0})
             return loss
-        return loss + lam * inner(output, teacher_label)
+        distance = inner(output, teacher_label)
+        term = lam * distance
+        teacher.metrics.record({'flow_loss': loss, 'teacher_loss': distance, 'distill_loss': term, 'distill_lambda': lam})
+        return loss + term
     return loss_fn

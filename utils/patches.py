@@ -295,7 +295,8 @@ def grad_norm(parameters, norm_type=2, mpu=None):
         total_norm = total_norm.to(get_accelerator().current_device_name())
         # Take max across all GPUs.
         if mpu is not None:
-            dist.all_reduce(total_norm, op=dist.ReduceOp.MAX, group=mpu.get_model_parallel_group())
+            with phase('other_gpus'):
+                dist.all_reduce(total_norm, op=dist.ReduceOp.MAX, group=mpu.get_model_parallel_group())
     else:
         all_norms = norms_of([p.grad.detach() for p in parameters if counts_in_norm(p, mpu)], norm_type)
         if len(all_norms) > 0:
@@ -303,9 +304,10 @@ def grad_norm(parameters, norm_type=2, mpu=None):
         else:
             total_norm = get_accelerator().FloatTensor([0.0])
         total_norm = total_norm.to(get_accelerator().current_device_name())
-        # Sum across all model parallel GPUs.
+        # Sum across all model parallel GPUs. The later stages are through with their backward pass first and wait here.
         if mpu is not None:
-            dist.all_reduce(total_norm, op=dist.ReduceOp.SUM, group=mpu.get_model_parallel_group())
+            with phase('other_gpus'):
+                dist.all_reduce(total_norm, op=dist.ReduceOp.SUM, group=mpu.get_model_parallel_group())
         total_norm = total_norm.pow(1. / norm_type)
 
     # Need to average total_norm across different GPUs due to the presence of moe params
@@ -313,7 +315,8 @@ def grad_norm(parameters, norm_type=2, mpu=None):
     scaled_norm = total_norm * 1.0 / float(dist.get_world_size(group=pg))
     scaled_norm_tensor = scaled_norm
 
-    dist.all_reduce(scaled_norm_tensor, group=pg)
+    with phase('other_gpus'):
+        dist.all_reduce(scaled_norm_tensor, group=pg)
     total_norm = scaled_norm_tensor
     # Change this from the original Deepspeed code.
     if len(parameters) > 0:
@@ -545,8 +548,8 @@ def single_stream_forward(self, x: Tensor, vec: Tensor, pe: Tensor, attn_mask=No
 
 
 PHASE_OF_INSTRUCTION = {
-    LoadMicroBatch: 'inputs', ForwardPass: 'forward', BackwardPass: 'backward', SendActivation: 'stages', RecvActivation: 'stages',
-    SendGrad: 'stages', RecvGrad: 'stages', ReduceTiedGrads: 'reduce', ReduceGrads: 'reduce', OptimizerStep: 'optimizer'}
+    LoadMicroBatch: 'inputs', ForwardPass: 'forward', BackwardPass: 'backward', SendActivation: 'other_gpus',
+    RecvActivation: 'other_gpus', SendGrad: 'other_gpus', RecvGrad: 'other_gpus', ReduceTiedGrads: 'reduce', ReduceGrads: 'reduce', OptimizerStep: 'optimizer'}
 
 
 def _timed(function, name):
@@ -599,6 +602,8 @@ def apply_patches():
         PipelineEngine._INSTRUCTION_MAP = {instruction: _timed(function, PHASE_OF_INSTRUCTION[instruction])
                                            for instruction, function in PipelineEngine._INSTRUCTION_MAP.items()}
         PipelineEngine._aggregate_total_loss = _timed(PipelineEngine._aggregate_total_loss, 'reduce')
+        # eval_batch, which runs the teacher and the rollouts, begins with one.
+        deepspeed.comm.barrier = _timed(deepspeed.comm.barrier, 'other_gpus')
 
     # Efficiently send Tensors across Queues and Pipes when using the third-party multiprocess library.
     reduction.init_reductions()

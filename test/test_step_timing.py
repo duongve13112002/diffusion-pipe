@@ -41,8 +41,8 @@ def clock(monkeypatch):
     step_timing.start(0)
 
 
-def begin(every=1):
-    step_timing.start(every)
+def begin(every=1, engine=None):
+    step_timing.start(every, (), getattr(engine, 'stage_id', 0), getattr(engine, 'num_stages', 1))
     for _ in range(step_timing.WARMUP_STEPS):
         step_timing.step_done()
 
@@ -130,7 +130,7 @@ def train(case, every=1, rounds=2):
         items = [((torch.randn(2, WIDTH, generator=g).requires_grad_(True), torch.zeros(1, dtype=torch.long)), torch.randn(2, WIDTH, generator=g)) for _ in range(2)]
         return iter(items) if engine.is_first_stage() or engine.is_last_stage() else None
 
-    begin(every)
+    begin(every, engine)
     for number in range(rounds):
         with suspended():
             engine.eval_batch(batches())
@@ -174,29 +174,33 @@ def engines(tmp_path_factory):
     return {name: json.loads((folder / f'{name}.json').read_text()) for name in ('1-0', '2-0', '2-1')}
 
 
-# Two micro batches: 2 x 5 for the text encoder, 2 x (3 x 7 + 1) for the layers and the loss.
-STEP = {'data': 3, 'text_encoder': 10, 'forward': 44, 'optimizer': 11, 'rest': 2, 'host_wait': 0}
+# Two micro batches: 2 x 5 for the text encoder, once in the teacher and once in the student, 2 x (3 x 7 + 1) for the layers and the loss.
+STEP = {'data': 3, 'text_encoder': 20, 'forward': 44, 'optimizer': 11, 'rest': 2, 'host_wait': 0}
 
 
 @pytest.mark.parametrize('ranks, name', [(['1-0'], 'one stage'), (['2-0', '2-1'], 'zero2'), (['2-0', '2-1'], 'zero3')])
 def test_each_phase_has_its_own_time_and_they_add_up(engines, ranks, name):
-    """The teacher's forwards are `teacher` and an eval is in none of them."""
+    """The teacher's forwards are `teacher`, without the captions it encodes, and an eval is in none of them."""
     for rank in ranks:
-        assert engines[rank][name] == STEP | {'teacher': 52}
+        assert engines[rank][name] == STEP | {'teacher': 42}
 
 
 @pytest.mark.parametrize('name', ['checkpointing', 'reentrant checkpointing', 'unsloth'])
 def test_the_recomputed_forward_is_part_of_the_backward(engines, name):
     found = engines['1-0'][name]
-    assert found.pop('teacher') == 52
+    assert found.pop('teacher') == 42
     # The text encoder runs again, and is seen to; the last layer is recomputed as well as the two before it.
-    assert found == STEP | {'text_encoder': 20, 'backward': 42}
+    assert found == STEP | {'text_encoder': 30, 'backward': 42}
 
 
 def test_each_pipeline_stage_has_the_phases_it_runs(engines):
     first, last = engines['2-0']['stages'], engines['2-1']['stages']
-    assert (first['text_encoder'], first['forward'], first['optimizer']) == (10, 14, 11)
+    assert (first['text_encoder'], first['forward'], first['optimizer']) == (20, 14, 11)
     assert (last['text_encoder'], last['forward'], last['optimizer']) == (0, 30, 11)
+    assert first['forward_all_stages'] == last['forward_all_stages'] == 44
+    assert first['teacher'] + last['teacher'] == first['teacher_all_stages'] == 42
+    # Each stage steps its own weights, at the same time.
+    assert 'optimizer_all_stages' not in first
 
 
 def test_recording_changes_no_weight(engines):
@@ -217,7 +221,43 @@ def test_a_rollout_shows_the_batches_it_loads_and_holds_the_engine():
         CLOCK.spend(16)
     with phase('backward'):
         CLOCK.spend(32)
-    assert report() == {'make': 9, 'data': 2, 'text_encoder': 4, 'teacher': 16, 'backward': 32, 'host_wait': 0}
+    assert report() == {'make': 9, 'data': 2, 'text_encoder': 20, 'backward': 32, 'host_wait': 0}
+
+
+def test_the_wait_for_another_gpu_is_no_work_whatever_it_is_part_of(monkeypatch):
+    from utils import patches
+    from utils.common import all_ok
+    from utils.text_encoding import TextEncodingOnTheFly
+    from utils.vae_on_the_fly import VaeOnTheFly
+
+    def wait(*args, **kwargs):
+        CLOCK.spend(5)
+    for name in ('recv_object_list', 'send_object_list', 'all_gather_object'):
+        monkeypatch.setattr(torch.distributed, name, wait)
+    monkeypatch.setattr(torch.distributed, 'get_world_size', lambda group=None: 2)
+    monkeypatch.setattr(torch.distributed, 'is_initialized', lambda: True)
+    monkeypatch.setattr(step_timing, '_slowest_of_each_stage', lambda mine, stage, stages: [mine])
+    monkeypatch.setattr(patches, 'dist', types.SimpleNamespace(
+        get_world_size=lambda group: 1, all_reduce=wait, ReduceOp=torch.distributed.ReduceOp))
+    monkeypatch.setattr(patches.groups, '_get_data_parallel_group', lambda: None)
+    weight = torch.nn.Parameter(torch.ones(2))
+    weight.grad = torch.ones(2)
+    weight.ds_pipe_replicated = False
+    works = [('vae', lambda: VaeOnTheFly._receive(relay('vae'))), ('vae', lambda: VaeOnTheFly._send(relay('vae'), None)),
+             ('text_encoder', lambda: TextEncodingOnTheFly._receive(relay('text'))),
+             ('teacher', lambda: all_ok(None)), ('make', lambda: all_ok(None)),
+             ('optimizer', lambda: patches.grad_norm([weight], mpu=types.SimpleNamespace(
+                 get_model_parallel_group=lambda: None, get_model_parallel_rank=lambda: 0)))]
+    for name, work in works:
+        begin()
+        with phase(name):
+            CLOCK.spend(1)
+            work()
+        assert report() == {name: 1, 'other_gpus': 10 if name == 'optimizer' else 5, 'host_wait': 0}
+
+
+def relay(kind):
+    return types.SimpleNamespace(relay=(kind, 1), _object_device=lambda: None)
 
 
 def test_an_error_leaves_no_phase_open():

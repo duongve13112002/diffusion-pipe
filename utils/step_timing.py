@@ -21,11 +21,14 @@ from utils.common import is_main_process
 
 KEY = 'log_step_timing'
 DEFAULT_EVERY = 100
-PHASES = ('data', 'text_encoder', 'vae', 'inputs', 'teacher', 'make', 'forward', 'backward', 'stages', 'reduce', 'optimizer',
+PHASES = ('data', 'text_encoder', 'vae', 'inputs', 'teacher', 'make', 'forward', 'backward', 'other_gpus', 'reduce', 'optimizer',
           'after_step', 'ema', 'rest')
-ENGINE_PHASES = frozenset({'inputs', 'forward', 'backward', 'stages', 'reduce', 'optimizer'})
-# The phases that are part of another one while that one runs. The batches a rollout loads keep theirs.
-HOLDS = {'teacher': frozenset(PHASES), 'make': ENGINE_PHASES}
+# The phases of an engine, which are part of the teacher or the rollout that runs it. What loads and encodes a batch keeps its
+# name in there, and so does the wait for other GPUs: a pipeline stage that has nothing to do yet must not look busy.
+ENGINE_PHASES = frozenset({'inputs', 'forward', 'backward', 'reduce', 'optimizer'})
+HOLDS = {'teacher': ENGINE_PHASES, 'make': ENGINE_PHASES}
+# With pipeline stages: the phases every stage does its part of, one after the other.
+SHARED_BY_STAGES = ('teacher', 'make', 'forward', 'backward')
 # The first steps compile, choose kernels and fill the allocator's cache: they are left out, and the first report comes soon.
 WARMUP_STEPS = 2
 FIRST_REPORT = 10
@@ -45,8 +48,9 @@ class _HostEvent:
 
 
 class Timeline:
-    def __init__(self, every, notes=()):
+    def __init__(self, every, notes=(), stage=0, stages=1):
         self.every = every
+        self.stage, self.stages = stage, stages
         self.notes = notes
         self.thread = threading.get_ident()
         self.on_gpu = torch.cuda.is_available()
@@ -114,30 +118,40 @@ class Timeline:
         mine = [self.sums[phase] / self.counted for phase in PHASES] + [self.host_wait / self.counted]
         counted = self.counted
         self.clear()
-        slowest = _over_ranks(mine)
+        by_stage = _slowest_of_each_stage(mine, self.stage, self.stages)
         if not is_main_process():
             return {}
-        named = list(zip((*PHASES, 'host_wait'), mine, slowest))
-        parts = [f'{name} {_ms(own)}' + (f' (slowest GPU {_ms(most)})' if most > 1.2 * own and most - own >= 1 else '')
-                 for name, own, most in named[:-1] if max(own, most) >= 0.05]
+        names = (*PHASES, 'host_wait')
+        named = [(name, own, max(column)) for name, own, column in zip(names, mine, zip(*by_stage))]
+        together = {name: sum(column) for name, column in zip(names, zip(*by_stage)) if self.stages > 1 and name in SHARED_BY_STAGES}
+
+        def others(name, own, most):
+            if together.get(name, 0) > own:
+                return f' (all {self.stages} stages {_ms(together[name])})'
+            slower = name != 'other_gpus' and most > 1.2 * own and most - own >= 1
+            return f' (slowest GPU {_ms(most)})' if slower else ''
+        parts = [f'{name} {_ms(own)}{others(name, own, most)}' for name, own, most in named[:-1] if max(own, most) >= 0.05]
         print(f'step {step} time, ms per step over the last {counted}: {"  ".join(parts)}  | sum {_ms(sum(mine[:-1]))}, '
               f'CPU waiting for the GPU {_ms(mine[-1])}')
         for note in self.notes:
             print(f'  {note}')
         self.notes = ()
-        return {f'time/{name}': own for name, own, most in named if name == 'host_wait' or max(own, most) > 0}
+        return {**{f'time/{name}': own for name, own, most in named if name == 'host_wait' or max(own, most) > 0},
+                **{f'time/{name}_all_stages': total for name, total in together.items() if total > 0}}
 
 
 def _ms(value):
     return f'{value:.0f}' if value >= 10 else f'{value:.1f}'
 
 
-def _over_ranks(values):
+def _slowest_of_each_stage(values, stage, stages):
+    """A row of the values for each pipeline stage, each the largest of the GPUs that run the stage."""
     if not torch_dist.is_initialized() or torch_dist.get_world_size() == 1:
-        return values
-    values = torch.tensor(values, dtype=torch.float64, device=get_accelerator().current_device_name())
-    torch_dist.all_reduce(values, op=torch_dist.ReduceOp.MAX)
-    return values.tolist()
+        return [values]
+    rows = torch.zeros(stages, len(values), dtype=torch.float64, device=get_accelerator().current_device_name())
+    rows[stage] = torch.tensor(values)
+    torch_dist.all_reduce(rows, op=torch_dist.ReduceOp.MAX)
+    return rows.tolist()
 
 
 def check_setting(config):
@@ -169,10 +183,11 @@ def reading_notes(config):
     return notes
 
 
-def start(every, notes=()):
-    """Begin to record, right before the first step. `notes`: what to know when reading this run's numbers."""
+def start(every, notes=(), stage=0, stages=1):
+    """Begin to record, right before the first step. `notes`: what to know when reading this run's numbers. `stage`: the pipeline
+    stage this process runs, of `stages`."""
     global _timeline
-    _timeline = Timeline(every, notes) if every else None
+    _timeline = Timeline(every, notes, stage, stages) if every else None
 
 
 class _Phase:

@@ -14,7 +14,7 @@ from utils import memory_partition, stop_signal
 from utils.checkpoint_layout import PARAM_GROUPS_FILE
 from utils.dora import saved_key, saved_value
 from utils.ema import EMA_SUBDIR, save_ema_checkpoint
-from utils.step_timing import suspended
+from utils.step_timing import phase, suspended
 from utils.zero_engine import gathered
 
 
@@ -559,8 +559,9 @@ class Saver:
                 signal_file = take_signal_file(self.save_root)
                 self.last_look = time.monotonic()
             minutes_due = minutes_checkpoint_due(self.config)
-        self.train_dataloader.epoch, terminated, signal_file, minutes_due = max_over_ranks(
-            [self.train_dataloader.epoch, stop_signal.received(), signal_file, minutes_due])
+        with phase('other_gpus'):
+            self.train_dataloader.epoch, terminated, signal_file, minutes_due = max_over_ranks(
+                [self.train_dataloader.epoch, stop_signal.received(), signal_file, minutes_due])
         self.terminated, self.minutes_due = bool(terminated), bool(minutes_due)
         self.signal_file = max(self.signal_file, signal_file)
         self.asked = True

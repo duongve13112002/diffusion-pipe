@@ -539,8 +539,10 @@ def all_ok(error):
         if error is not None:
             raise error
         return
+    from utils.step_timing import phase
     errors = [None] * torch_dist.get_world_size()
-    torch_dist.all_gather_object(errors, None if error is None else f'{type(error).__name__}: {error}')
+    with phase('other_gpus'):
+        torch_dist.all_gather_object(errors, None if error is None else f'{type(error).__name__}: {error}')
     failed = [f'rank {i}: {e}' for i, e in enumerate(errors) if e is not None]
     if failed:
         if error is not None:

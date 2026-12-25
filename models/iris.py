@@ -1111,6 +1111,10 @@ class IrisPipeline(BasePipeline):
         """In place of the above on a step that is not logged."""
         self._repa_loss_sum = None
 
+    def drop_extra_log_scalars(self):
+        """In place of the above on a step that is not logged."""
+        self._repa_loss_sum = None
+
     # ---- block swap ------------------------------------------------------------------------------
 
     def enable_block_swap(self, blocks_to_swap):

@@ -140,8 +140,9 @@ references = false     # true: also on batches with reference images (see below)
 latent, noise level and text embedding, and `L` the loss the run already uses (MSE, or `huber_delta` /
 `smooth_l1_beta`). `lambda = loss_weight * shape(sigma) * decay(step)`, the schedule helpers of the anima
 refiner's teacher guidance. The second term keeps what the model predicts close to what it predicted
-before fine-tuning, which limits how far a small dataset can drag it. The step log adds
-`train/distill_loss` and `train/distill_lambda`; `train/loss` is their sum with `train/flow_loss`.
+before fine-tuning, which limits how far a small dataset can drag it. The step log adds `train/flow_loss`
+(toward the data), `train/teacher_loss` (toward the teacher), `train/distill_loss` (that times lambda) and
+`train/distill_lambda`; `train/loss` is `flow_loss + distill_loss`.
 
 - The teacher is the model the run starts from (or another transformer, see `path`). With one pipeline stage:
   LoRA/LoKr/OPLoRA use the same blocks with the adapter switched off, nothing to copy, one extra forward per
@@ -182,7 +183,8 @@ path = '/models/other_checkpoint'   # optional: another checkpoint of the same m
     loss = L(student, target) + lambda(step) * L(student, teacher)
 
 `L` is the model's own loss function, so its masking, `huber_delta` / `smooth_l1_beta` and weights apply to the
-second term as they do to the first, and `lambda = loss_weight * decay(step)`. This is for every model but
+second term as they do to the first, and `lambda = loss_weight * decay(step)`. The step log has the parts: `train/flow_loss`,
+`train/teacher_loss` (without lambda), `train/distill_loss` (with it) and `train/distill_lambda`. This is for every model but
 MOSS-Image (which has its own table above) and works with LoRA, LoKr, DoRA, OPLoRA and full fine-tuning,
 with one GPU, several, several nodes and any `pipeline_stages`. In a run with `[turbo]` the table means something else: which model is
 distilled, with `path` and `merge_adapters` as its only keys ([turbo.md](turbo.md#another-model-as-the-teacher)).

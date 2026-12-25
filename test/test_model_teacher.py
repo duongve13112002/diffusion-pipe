@@ -497,6 +497,26 @@ def test_loss_is_the_data_loss_plus_lambda_times_the_loss_toward_the_teacher():
     assert torch.allclose(output.grad, reference.grad)
 
 
+def test_the_parts_of_the_loss_are_reported():
+    teacher = mt.ModelTeacher(parse(loss_weight=0.5, decay='linear', decay_steps=4))
+    loss_fn = mt.wrap_loss_fn(mse_loss_fn, teacher)
+    output, target, toward = (torch.randn(4, 4) for _ in range(3))
+    output.requires_grad_()
+    empty = torch.tensor([])
+    data, distance = (mse_loss_fn(output, (t, empty)).item() for t in (target, toward))
+    teacher.set_step(2)
+    total = loss_fn(output, (target, empty, toward)).item()
+    with torch.no_grad():
+        loss_fn(output, (target * 9, empty))    # an eval in between
+    reported = teacher.metrics.reduce()
+    assert reported == {'train/flow_loss': pytest.approx(data), 'train/teacher_loss': pytest.approx(distance),
+                        'train/distill_loss': pytest.approx(0.25 * distance), 'train/distill_lambda': pytest.approx(0.25)}
+    assert total == pytest.approx(reported['train/flow_loss'] + reported['train/distill_loss'])
+    teacher.set_step(4)
+    loss_fn(output, (target, empty, toward))
+    assert teacher.metrics.reduce() == {'train/flow_loss': pytest.approx(data), 'train/distill_lambda': 0}
+
+
 def test_evaluation_is_the_plain_loss():
     loss_fn = mt.wrap_loss_fn(mse_loss_fn, mt.ModelTeacher(parse()))
     output, target = torch.randn(3, 4), torch.randn(3, 4)
