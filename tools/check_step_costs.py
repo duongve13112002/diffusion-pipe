@@ -77,10 +77,12 @@ def check_adamw8bit(device):
         ends.append([p.detach() for p in params] + [optimizer.state[p][name] for p in params for name in ('state1', 'state2')])
     check(all(torch.equal(a, b) for a, b in zip(*ends)), 'weights and 8-bit state are the same bits after 21 steps')
     print(f'  {times[0]:.2f} ms per step with the wait, {times[1]:.2f} without')
+    return [('adamw8bit', *times)]
 
 
 def check_clipping(device):
     from utils import patches
+    times = []
     for dtype in (torch.float32, torch.bfloat16):
         print(f'gradient norm and clipping, 800 {dtype} gradients')
         params = parameters(device, 800, dtype)
@@ -103,7 +105,10 @@ def check_clipping(device):
         check(abs(found.item() / norm.item() - 1) < 1e-6, f'norm {found.item():.8g}, one call each {norm.item():.8g}')
         factor = torch.min(torch.ones(1, device=device), 1.0 / (found + 1e-6))
         check(all(torch.equal(p.grad, g.mul_(factor)) for p, g in zip(params, before)), 'the clipped gradients are the same bits')
-        print(f'  {milliseconds(loop):.2f} ms with one call each, {milliseconds(lambda: patches.clip_grad_norm_(params, 1.0)):.2f} now')
+        each, now = milliseconds(loop), milliseconds(lambda: patches.clip_grad_norm_(params, 1.0))
+        print(f'  {each:.2f} ms with one call each, {now:.2f} now')
+        times.append((f'clipping {dtype} gradients', each, now))
+    return times
 
 
 def check_timing(device):
@@ -183,6 +188,7 @@ def check_comfy_loader(device):
         torch.cuda.empty_cache = empty
     print(f'  21 encodes: {before[0]:.2f} ms each and the cache emptied {before[1]} times; now {now[0]:.2f} ms and {now[1]} times')
     check(now[1] == 0 or mm.get_free_memory(device) < 4 << 30, 'the cache is left alone (with less than 4 GB free it need not be)')
+    return [("ComfyUI's loader around an encode", before[0], now[0])]
 
 
 def main():
