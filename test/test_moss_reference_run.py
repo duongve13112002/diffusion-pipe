@@ -796,11 +796,13 @@ def test_the_flow_loss_of_a_reference_batch_is_logged_with_a_teacher():
 
 
 def test_the_memory_plan_counts_the_text_encoder_the_loader_will_read(tmp_path):
+    from safetensors.torch import save_file
+
     from utils.memory_partition import loader_encoders_bytes
-    (tmp_path / 'te.safetensors').write_bytes(b'x' * 12345)
+    save_file({'model.layers.0.weight': torch.zeros(30, 20, dtype=torch.bfloat16), 'lm_head.weight': torch.zeros(70)}, tmp_path / 'te.safetensors')
     pipe = bare_pipeline()
     pipe.text_encoder_path = str(tmp_path / 'te.safetensors')
-    assert loader_encoders_bytes(pipe, [types.SimpleNamespace(_model=None)]) == 12345
+    assert loader_encoders_bytes(pipe, [types.SimpleNamespace(_model=None)]) == 30 * 20 * 2
 
 
 ZERO_3_BATCHES = [  # each rank's text lengths and reference sizes, per step
