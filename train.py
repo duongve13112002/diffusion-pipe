@@ -299,7 +299,8 @@ def get_data_iterator_for_step(dataloader, engine, num_micro_batches=None):
 
 
 def hand_over(items):
-    """The iterator the engine takes a step's micro batches from, each gone from memory once it is used."""
+    """The iterator the engine takes a step's micro batches from, each let go of once it is used: that frees
+    what it has for itself, like the teacher's output, and with the last one the batch they are views of."""
     return None if items is None else batch_device.drain(items)
 
 

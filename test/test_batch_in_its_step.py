@@ -353,7 +353,7 @@ def train(monkeypatch):
     return train
 
 
-def test_a_micro_batch_is_gone_once_the_engine_took_it(train):
+def test_what_a_micro_batch_has_for_itself_is_gone_once_the_engine_took_it(train):
     items, refs = steps_of_four()
     engine = types.SimpleNamespace(micro_batches=4, is_first_stage=lambda: True, is_last_stage=lambda: True)
     loader = batch_device.drain(items)

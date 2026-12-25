@@ -2,6 +2,7 @@
 
 import math
 import re
+import shutil
 import signal
 import time
 
@@ -70,6 +71,19 @@ def test_zero_3_shards_and_trains_as_plain_replicas_do(tmp_path):
     for one, other in zip(*runs, strict=True):
         assert one['mock_mean'] == pytest.approx(other['mock_mean'], abs=2e-4)
         assert one['loss'] == pytest.approx(other['loss'], rel=2e-2)
+
+
+@pytest.mark.parametrize('method', ['grpo', 'nft'])
+def test_blocks_without_a_checkpoint_make_the_same_steps(tmp_path, method):
+    runs = []
+    for part in ({}, {'activation_checkpointing_fraction': 0.5}):
+        [text] = launch(tmp_path / 'run', options(method, 2, **part))
+        runs.append(steps(text))
+        shutil.rmtree(tmp_path / 'run/out')
+        assert ('recomputes 2 of its 4 checkpointable layers' in text) == bool(part)
+    for one, other in zip(*runs, strict=True):
+        for key in ('loss', 'grad_norm', 'mock_mean', 'drift'):
+            assert one[key] == pytest.approx(other[key], rel=1e-3, abs=1e-6), key
 
 
 def test_nft_goes_on_from_a_checkpoint_as_if_nothing_had_happened(tmp_path):

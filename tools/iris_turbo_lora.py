@@ -989,7 +989,8 @@ class LoraDistiller:
             {'activation_checkpointing': cfg.activation_checkpointing != 'none'}))
         while self.step < cfg.max_steps:
             metrics = self.cycle()
-            terminated = stop_signal.requested()
+            with phase('other_gpus'):
+                terminated = stop_signal.requested()
             names = sorted(metrics)
             values = torch.stack([torch.as_tensor(metrics[k], device=self.device).float() for k in names])
             if self.world > 1:

@@ -100,7 +100,7 @@ class WaitingInputs:
 
 
 def drain(items):
-    """Takes the items out of the list one after the other, each when it is asked for."""
+    """Takes the items out of the list one after the other, each when it is asked for, so that nothing holds them after."""
     while items:
         yield items.pop(0)
 

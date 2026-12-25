@@ -320,3 +320,18 @@ def test_swapped_blocks_make_the_same_steps(tmp_path):
     assert len(runs[0]) > 2
     for run in runs[1:]:
         assert [line['loss'] for line in runs[0]] == pytest.approx([line['loss'] for line in run], rel=1e-3)
+
+
+def test_blocks_without_a_checkpoint_beside_a_teachers_pipeline_make_the_same_steps(tmp_path):
+    keys = {'teacher': {'loss_weight': 0.5}, 'data': 'plain', 'pipeline_stages': 2, 'eval_before_first_step': False}
+    runs = []
+    for part in ({}, {'activation_checkpointing_fraction': 0.5}):
+        texts = launch(tmp_path / 'run', {**keys, **part}, ranks=2)
+        runs.append(steps(texts[0]))
+        shutil.rmtree(tmp_path / 'run/out')
+        # Of the four blocks the first stage has one, whose half is rounded up.
+        assert 'recomputes' not in texts[0]
+        assert ('stage 1 recomputes 2 of its 3 checkpointable layers' in texts[1]) == bool(part)
+    assert len(runs[0]) > 2 and all(line['teacher_loss'] > 0 for line in runs[0])
+    for key in ('loss', 'teacher_loss', 'grad_norm'):
+        assert [line[key] for line in runs[0]] == pytest.approx([line[key] for line in runs[1]], rel=1e-3), key

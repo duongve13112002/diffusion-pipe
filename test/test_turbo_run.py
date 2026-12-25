@@ -90,6 +90,15 @@ def test_two_pipeline_stages_make_the_steps_of_one(runs, method, trained):
     same_steps(one, two, 1e-3, *SCALARS[method])
 
 
+@pytest.mark.parametrize('method', SCALARS)
+def test_blocks_without_a_checkpoint_make_the_same_steps(runs, method):
+    trained = LORA if method == 'piflow' else {}
+    whole = steps(runs.once(f'{method}_{"lora" if trained else "full"}', runs.options(method, **trained)))
+    text = runs.go(f'{method}_fraction', runs.options(method, activation_checkpointing_fraction=0.5, **trained))
+    assert 'recomputes 2 of its 4 checkpointable layers' in text
+    same_steps(whole, steps(text), 1e-3, *SCALARS[method])
+
+
 @pytest.mark.parametrize('method, stage', [('dmd', 2), ('dmd', 3), ('pfm', 3), ('piflow', 3), ('gmflow', 3)])
 def test_zero_shards_and_trains_as_plain_replicas_do(runs, method, stage):
     plain = steps(runs.once(f'{method}_replicas', runs.options(method), ranks=2))

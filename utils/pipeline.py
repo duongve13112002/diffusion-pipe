@@ -28,7 +28,7 @@ def apply_checkpointing_fraction_defaults(config):
         config['activation_checkpointing'] = checkpointing or True
         warn_ignored(f'{CHECKPOINTING_FRACTION if checkpointing else "activation_checkpointing = false"} is ignored with [optimizer] '
                      'gradient_release when several micro batches are in the pipeline at once: weights are stepped between them, and '
-                     'a layer that is not checkpointed still needs the ones its forward used. Every layer is checkpointed.')
+                     'a layer that is not checkpointed still needs the ones its forward used. Every checkpointable layer is checkpointed.')
     elif given and not checkpointing:
         warn_ignored(f'{CHECKPOINTING_FRACTION} is ignored: activation_checkpointing is off, so no layer is checkpointed.')
 
