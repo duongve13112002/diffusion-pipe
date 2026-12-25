@@ -19,6 +19,7 @@ import torch.distributed as torch_dist
 from torch import nn
 
 from utils.broken_media import read_or_find_broken
+from utils.comfy_loader import resident_models
 from utils.common import all_ok
 
 # Put into each sample by the dataset for TextEncodingOnTheFly, which takes them out of the batch
@@ -223,7 +224,7 @@ class TextEncodingOnTheFly:
         """One dict per caption, holding each text encoder's results for it."""
         rows = [{} for _ in captions]
         # Caching runs with no autocast; the training step may have one active.
-        with torch.autocast('cuda', enabled=False):
+        with torch.autocast('cuda', enabled=False), resident_models():
             for call_fn, takes_control_file in zip(self.call_fns, self.takes_control_file):
                 for start in range(0, len(captions), self.caching_batch_size):
                     end = min(start + self.caching_batch_size, len(captions))

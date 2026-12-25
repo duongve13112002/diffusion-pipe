@@ -60,6 +60,7 @@ from models.base import ComfyPipeline, ModelWrapper, PreprocessMediaFile, conver
 from utils import attention, fp8_training
 from utils.adapter_merge import parse_merge_adapters, repeated_adapters
 from utils.captions import validate_caption_dropout_rate
+from utils.comfy_loader import fully_loaded
 from utils.common import is_main_process, launcher_rank, numbers, warn_ignored
 from utils.memory_partition import text_encoder_bytes, text_files_bytes
 from utils.distillation import distill_loss, distill_warnings, parse_distill_config
@@ -2361,13 +2362,6 @@ def load_fully(text_encoder):
     """Onto the GPU as a whole, once: a partial (low VRAM) load would stream weights in every step."""
     if not fully_loaded(text_encoder.patcher):
         comfy.model_management.load_models_gpu([text_encoder.patcher], force_full_load=True)
-
-
-def fully_loaded(patcher):
-    """Whether ComfyUI holds the model entirely on its load device (no low-VRAM offload)."""
-    return (patcher in comfy.model_management.loaded_models() and not patcher.model.model_lowvram
-            and patcher.loaded_size() >= patcher.model_size()
-            and patcher.current_loaded_device() == patcher.load_device)
 
 
 def token_batch(token_lists):
