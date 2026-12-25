@@ -29,7 +29,7 @@ from PIL import Image
 from utils.table_source import open_media
 from tqdm import tqdm
 
-from models.base import PreprocessMediaFile, convert_to_rgb
+from models.base import PreprocessMediaFile, RowsOfAnyLength, convert_to_rgb
 from models.minimax_h3 import MinimaxH3Pipeline, InitialLayer, TransformerLayer, FinalLayer, pack_references
 from models.minimax_h3_image import control_key
 from utils.common import AUTOCAST_DTYPE
@@ -61,7 +61,7 @@ REFUSED_MODEL_KEYS = {
 }
 
 
-class PH3ImageClipModel(comfy.text_encoders.minimax.PH3ImageClipModel):
+class PH3ImageClipModel(RowsOfAnyLength, comfy.text_encoders.minimax.PH3ImageClipModel):
     # Attention masks on, as models/minimax_h3.py turns them on for H3: a batch of captions is
     # padded to its longest, and training needs to know where each caption ends.
     def __init__(self, *args, **kwargs):
@@ -258,30 +258,16 @@ class PH3ImagePipeline(MinimaxH3Pipeline):
                 result = batched(captions, is_video)
                 result[f'token_tags_{te_idx}'] = torch.ones_like(result[f'attention_mask_{te_idx}'], dtype=torch.long)
                 return result
-            # Edit: one caption at a time with its control image, as ComfyUI encodes it. The vision
-            # blocks of a batch differ in length, so the rows are a list.
-            embeds, masks, tags = [], [], []
+            # Edit: each caption with its control images, as ComfyUI encodes it.
+            prompts = []
             for caption, paths in zip(captions, control_file):
                 # one path, or the list of a sample's reference images
                 paths = [] if paths is None else [paths] if isinstance(paths, str) else list(paths)
                 images = [load_vision_image(path) for path in paths]
                 if images and self.edit_prompt_prefix:
                     caption = edit_prompt(caption)
-                tokens = text_encoder.tokenize(caption, images=images)
-                cond, extra = text_encoder.encode_from_tokens_scheduled(tokens)[0]
-                assert cond.shape[0] == 1, cond.shape
-                n = cond.shape[1]
-                token_tags = extra.get('minimax_token_tags')
-                token_tags = torch.ones(n, dtype=torch.long) if token_tags is None else token_tags.view(-1).long()
-                assert token_tags.shape[0] == n, (token_tags.shape, n)
-                embeds.append(cond[0].to(self.dtype))
-                masks.append(torch.ones(n, dtype=torch.int64))
-                tags.append(token_tags)
-            return {
-                f'text_embeds_{te_idx}': embeds,
-                f'attention_mask_{te_idx}': masks,
-                f'token_tags_{te_idx}': tags,
-            }
+                prompts.append(text_encoder.tokenize(caption, images=images))
+            return self.encode_edits(text_encoder, te_idx, prompts)
 
         return self.with_empty_captions(fn)
 

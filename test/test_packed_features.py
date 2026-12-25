@@ -81,9 +81,9 @@ def test_turning_it_off_and_on_encodes_nothing_again_from_the_caches(encoders, t
     encoded, results = [], []
     for value in (False, True, 'split', None):
         pipe = run_pipeline(encoders[0], config, monkeypatch, **({} if value is None else {'packed_attention': value}))
-        encode, encode_text = pipe.vae_encode, pipe.encode_prompt
+        encode, tokenize = pipe.vae_encode, pipe.tokenize
         monkeypatch.setattr(pipe, 'vae_encode', lambda *a, **k: encoded.append('image') or encode(*a, **k))
-        monkeypatch.setattr(pipe, 'encode_prompt', lambda *a, **k: encoded.append('text') or encode_text(*a, **k))
+        monkeypatch.setattr(pipe, 'tokenize', lambda *a, **k: encoded.append('text') or tokenize(*a, **k))
         _, result = run_batches(pipe, config)
         results.append(result)
         if value is False:

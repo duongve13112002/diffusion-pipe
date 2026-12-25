@@ -23,6 +23,7 @@ from utils.adapter_merge import adapter_file, parse_merge_adapters, repeated_ada
 from utils.broken_media import BrokenMedia, media_name
 from utils.common import warn_ignored, is_main_process, VIDEO_EXTENSIONS, round_to_nearest_multiple, round_down_to_multiple, AUTOCAST_DTYPE, empty_cuda_cache, TensorCache
 from utils.table_source import is_table_file, open_media, open_member
+from utils.text_encoding import MAX_TOKENS
 from utils.vae_on_the_fly import cache_latents_setting
 
 sys.path.insert(0, os.path.join(os.path.abspath(os.path.dirname(__file__)), '../submodules/ComfyUI'))
@@ -34,7 +35,7 @@ import numpy as np
 import torch
 
 FLOAT8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
-from utils import vae_dtype as vae_dtype_lib
+from utils import delta_rule, vae_dtype as vae_dtype_lib
 # torchaudio is required, and not only for the one resample call further down. The vendored
 # ComfyUI imports it at module scope in several places -- comfy.sd pulls in
 # comfy.ldm.lightricks.vae.audio_vae, which does -- so the `import comfy.sd` below needs it
@@ -70,6 +71,9 @@ import comfy.sd
 import comfy.sd1_clip
 from comfy.sd1_clip import SD1Tokenizer
 from comfy import model_management
+from comfy.text_encoders.llama import rope_matrix
+from comfy.text_encoders.minimax import token_tags_from_embeds_info
+from comfy.text_encoders.qwen_vl import qwen2vl_mrope_position_ids, smart_resize
 from comfy_api.latest import InputImpl
 
 # Avoids using comfy_kitchen RoPE implementations that don't have backward defined
@@ -366,6 +370,11 @@ class CommonPipeline:
     # cache_text_embeddings = false or always). Any other model with cache_text_embeddings =
     # false has each batch's captions encoded by utils/text_encoding.py with its text encoders.
     encodes_text_on_the_fly = False
+    # How utils/text_encoding.py sizes the groups of captions it encodes together: the tokens every caption is padded to
+    # at least, those of one reference image for a text encoder that sees them, and the most one forward gets.
+    text_encoder_min_tokens = 0
+    text_encoder_picture_tokens = 1400
+    text_batch_tokens = MAX_TOKENS
     # True for a model that reads its media while training and has no VAE to cache (Iris).
     load_media_on_the_fly = False
     pixels_round_to_multiple = 16
@@ -1281,6 +1290,68 @@ def encode_token_weights(self, token_weight_pairs):
 
 # Handle batch of different prompts.
 comfy.sd1_clip.ClipTokenWeightEncoder.encode_token_weights = encode_token_weights
+delta_rule.patch_comfyui()
+
+
+def vision_tokens(picture):
+    """How many tokens Qwen3.5's and Qwen3-VL's vision tower makes of a [1, H, W, 3] picture: one per 32 x 32 pixels of the
+    size ComfyUI resizes it to."""
+    height, width = smart_resize(picture.shape[1], picture.shape[2], 32, 3136, 12845056)
+    return height * width // 32 ** 2
+
+
+def prompt_length(row):
+    """The tokens of a prompt as ComfyUI's tokenizer gives them, the ones its pictures become included."""
+    return sum(vision_tokens(item[0]['data']) if isinstance(item[0], dict) else 1 for item in row)
+
+
+class RowsOfAnyLength:
+    """Put before SDClipModel in the bases of a Qwen3.5 or Qwen3-VL text encoder: takes the tokens of prompts of any
+    length, with pictures or not, in one forward, where ComfyUI needs equal lengths and the pictures of one prompt. The
+    shorter ones are padded on the right, which no token before the padding sees: a row is what the prompt gives alone.
+    The extra output has the length of each in row_lengths."""
+
+    def forward(self, tokens):
+        if len(tokens) > 1 and any(isinstance(token, dict) for row in tokens for token in row):
+            return self._forward_pictures(tokens)
+        lengths = [len(row) for row in tokens]
+        pad = self.special_tokens['pad']
+        z, pooled, extra = super().forward([[*row, *[pad] * (max(lengths) - len(row))] for row in tokens])
+        return z, pooled, {**extra, 'row_lengths': lengths if len(tokens) > 1 else [z.shape[1]]}
+
+    def _forward_pictures(self, tokens):
+        encoder = self.transformer
+        device = self.execution_device or encoder.get_input_embeddings().weight.device
+        # Each alone: the pictures take the place of one token each.
+        embeds, masks, _, infos = zip(*(self.process_tokens([row], device) for row in tokens))
+        lengths = [row.shape[1] for row in embeds]
+        longest = max(lengths)
+        embeds = torch.cat([F.pad(row, (0, 0, 0, longest - row.shape[1])) for row in embeds])
+        mask = torch.cat([F.pad(row, (0, longest - row.shape[1])) for row in masks])
+        # A picture moves the positions of what follows it, so every row has a rotary table of its own.
+        freqs = []
+        for info in infos:
+            positions = qwen2vl_mrope_position_ids(info, longest, device)
+            if positions is None:
+                positions = torch.arange(longest, device=device).expand(3, -1)
+            freqs.append(rope_matrix(encoder.model.compute_freqs_cis(positions, device)))
+        inputs = {'position_ids': positions, 'freqs_cis': torch.cat(freqs)[:, None]}
+        pictures = [(row, picture) for row, info in enumerate(infos) for picture in info if picture['type'] == 'image']
+        if pictures and isinstance(pictures[0][1]['extra'], dict):
+            # Qwen3-VL adds the vision tower's inner states to the pictures' tokens in its first layers.
+            visual = torch.zeros((len(tokens), longest), dtype=torch.bool, device=device)
+            for row, picture in pictures:
+                visual[row, picture['index']:picture['index'] + picture['size']] = True
+            deepstack = [torch.cat(states) for states in zip(*(picture['extra']['deepstack'] for _, picture in pictures))]
+            inputs.update(visual_pos_masks=visual, deepstack_embeds=deepstack)
+        out = encoder(
+            None, attention_mask=mask, embeds=embeds, num_tokens=mask.sum(1).tolist(), dtype=torch.float32,
+            intermediate_output=self.layer if isinstance(self.layer, list) else self.layer_idx,
+            final_layer_norm_intermediate=self.layer_norm_hidden_state, **inputs)
+        if hasattr(encoder, 'last_token_tags'):
+            encoder.last_token_tags = torch.stack([token_tags_from_embeds_info(longest, info) for info in infos])
+        z = out[0] if self.layer == 'last' else out[1]
+        return z.float(), None, {'attention_mask': mask, 'row_lengths': lengths}
 
 
 class ModelWrapper:
@@ -1648,37 +1719,21 @@ class ComfyPipeline(CommonPipeline):
         @torch.inference_mode()
         def fn(captions: list[str], is_video: list[bool]):
             tokenizer = getattr(text_encoder.tokenizer, text_encoder.tokenizer.clip)
-            original_min_length = tokenizer.min_length
-
-            max_length = 0
-            token_lengths = [0]*len(captions)
-            for i, text in enumerate(captions):
-                tokens = text_encoder.tokenize(text)
-                # tokens looks like {'qwen3_4b': [[(0, 1.0), (1, 1.0), (2, 1.0)]], 'keep_vision': False}
-                # keep_vision key first appeared for qwen image 2.1
-                if 'keep_vision' in tokens:
-                    del tokens['keep_vision']
-                for v in tokens.values():
-                    L = len(v[0])
-                    max_length = max(max_length, L)
-                    token_lengths[i] = L
-
-            self.warn_long_captions(token_lengths)
+            # Each looks like {'qwen3_4b': [[(0, 1.0), (1, 1.0), (2, 1.0)]], 'keep_vision': False}
+            # keep_vision key first appeared for qwen image 2.1
+            tokenized = [text_encoder.tokenize(text) for text in captions]
+            keep_vision = [tokens.pop('keep_vision') for tokens in tokenized if 'keep_vision' in tokens]
+            self.warn_long_captions([len(v[0]) for tokens in tokenized for v in tokens.values()])
 
             # Pad to max length in the batch. We need to do this ourselves or the ComfyUI backend code will fail (it concats tensors assumed to be the same length).
-            tokenizer.min_length = max_length
+            max_length = max(len(v[0]) for tokens in tokenized for v in tokens.values())
             tokens_dict = defaultdict(list)
-            for text in captions:
-                tokens = text_encoder.tokenize(text)
+            for tokens in tokenized:
                 for k, v in tokens.items():
-                    if k == 'keep_vision':
-                        continue
-                    token_list = v[0]
-                    maybe_pad(token_list, max_length, tokenizer)  # some tokenizers don't listen to min_length
-                    tokens_dict[k].append(token_list)
-
-            if 'keep_vision' in tokens:
-                tokens_dict['keep_vision'] = tokens['keep_vision']
+                    maybe_pad(v[0], max_length, tokenizer)
+                    tokens_dict[k].append(v[0])
+            if keep_vision:
+                tokens_dict['keep_vision'] = keep_vision[-1]
 
             o = text_encoder.encode_from_tokens_scheduled(tokens_dict)
 
@@ -1690,7 +1745,6 @@ class ComfyPipeline(CommonPipeline):
                 # Krea2 (maybe others) removes attention_mask if it is all 1s (e.g. batch size 1)
                 attention_mask = torch.ones(text_embeds.shape[:2], dtype=torch.int64, device=text_embeds.device)
 
-            tokenizer.min_length = original_min_length
             return {
                 f'text_embeds_{te_idx}': text_embeds,
                 f'attention_mask_{te_idx}': attention_mask,

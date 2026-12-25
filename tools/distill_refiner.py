@@ -60,7 +60,7 @@ from models.cosmos_predict2 import (get_dit_config, _tokenize as cosmos_tokenize
                                     normalise_hidden_layer)
 from models.cosmos_predict2_modeling import MiniTrainDIT
 from models.text_refiner import ContextRefiner, extract_refiner_state_dict
-from utils import stop_signal
+from utils import delta_rule, stop_signal
 from utils.common import iterate_safetensors, load_state_dict
 from utils.caption_corpus import read_corpus
 # The batch fill keys mean the same thing here as in a dataset config and are validated by the
@@ -551,6 +551,7 @@ def build_student(config, dtype, device, model_dim):
     training pipeline derives it from the checkpoint -- a config that disagrees with the
     weights is a mistake, not an instruction.
     """
+    delta_rule.patch_transformers()
     llm_path = config['student']['llm_path']
     tokenizer = AutoTokenizer.from_pretrained(llm_path, local_files_only=True)
     llm_config = transformers.AutoConfig.from_pretrained(llm_path, local_files_only=True)

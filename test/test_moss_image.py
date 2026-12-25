@@ -22,7 +22,9 @@ import comfy.ops
 from comfy.ldm.moss_image.model import MOSSImage
 
 from models import moss_image as mi
+from models.base import RowsOfAnyLength
 from utils import vae_dtype as vd
+from utils.text_encoding import CONTROL_FILE_KEY, IS_VIDEO_KEY, TextEncodingOnTheFly, encodes_text_in_loader
 
 TEXT_DIM = 48
 TINY = dict(dim=64, ffn_dim=96, num_heads=2, num_layers=3, text_dim=TEXT_DIM, latent_channels=128)
@@ -95,7 +97,6 @@ def bare_pipeline(model_config=None, config=None):
     pipe.offloader = mi.ModelOffloader('dummy', [], 0, 0, True, torch.device('cpu'), debug=False)
     pipe.learning_rates = mi.LearningRates(pipe.model_config, pipe.config.get('optimizer', {}))
     pipe.cache_text_embeddings = pipe.model_config.get('cache_text_embeddings', True)
-    pipe.tokenizer = None
     pipe.overflow_warned = set()
     pipe.on_caption_overflow = 'warn'
     pipe.clean_end_schedule = None
@@ -191,7 +192,7 @@ def tiny_comfy_text_encoder(state):
     overrides = dict(TINY_TEXT, lm_head=False, layer_types=['linear_attention'] * 3 + ['full_attention'])
     overrides.pop('linear_conv_kernel_dim')
 
-    class TinyClip(comfy.sd1_clip.SDClipModel):
+    class TinyClip(RowsOfAnyLength, comfy.sd1_clip.SDClipModel):
         def __init__(self, device='cpu', dtype=None, model_options={}):
             super().__init__(device=device, dtype=dtype, layer='last', textmodel_json_config=overrides,
                              model_class=mi.Qwen35TextOnly, special_tokens={'pad': 248044},
@@ -304,111 +305,97 @@ def on_the_fly_pipelines(monkeypatch):
     return clip, loads, pipes
 
 
-def caption_batch(pipe, captions=ON_THE_FLY_CAPTIONS, seed=6):
+def caption_batch(pipe, captions=ON_THE_FLY_CAPTIONS, seed=6, evaluating=False):
+    """prepare_inputs of a batch of the data loader, which encodes the captions."""
+    if not hasattr(pipe, 'text_encoding'):
+        pipe.config = {**pipe.config, 'model': {'cache_text_embeddings': False}}
+        pipe.text_encoding = TextEncodingOnTheFly(pipe)
     torch.manual_seed(5)
     latents = torch.randn(len(captions), 128, 4, 6)
+    batch = pipe.text_encoding({'latents': latents, 'mask': None, 'caption': list(captions), CONTROL_FILE_KEY: [None] * len(captions),
+                                IS_VIDEO_KEY: [False] * len(captions)}, evaluating=evaluating)
     torch.manual_seed(seed)
-    return pipe.prepare_inputs({'latents': latents, 'mask': None, 'caption': list(captions)})
+    return pipe.prepare_inputs(batch)
 
 
 def test_on_the_fly_text_encoding_matches_cached_embeddings(monkeypatch):
     clip, loads, (cached, on_the_fly) = on_the_fly_pipelines(monkeypatch)
-    assert cached.get_text_encoders() == cached.text_encoders and on_the_fly.get_text_encoders() == []
     layers = on_the_fly.pipeline_model.layers
-    assert type(layers[0]) is mi.TextEncoderLayer and type(layers[1]) is mi.InitialLayer
     # The same layout either way: DeepSpeed loads each layer by its index.
+    assert type(layers[0]) is mi.TextEncoderLayer and type(layers[1]) is mi.InitialLayer
     assert [type(layer) for layer in layers] == [type(layer) for layer in cached.pipeline_model.layers]
-    assert cached.pipeline_model.layers[0].text_encoder == []
-    # The frozen encoder is not the layer's submodule: no parameters for DeepSpeed to save or train.
     assert list(layers[0].parameters()) == [] and 'TextEncoderLayer' not in on_the_fly.checkpointable_layers
 
     torch.manual_seed(5)
     latents = torch.randn(len(ON_THE_FLY_CAPTIONS), 128, 4, 6)
-    with torch.inference_mode():  # as caching runs it
-        embeds = [cached.encode_prompt(clip, caption).clone() for caption in ON_THE_FLY_CAPTIONS]
+    encoder = on_the_fly.text_encoders[0]
+    with torch.inference_mode():  # as caching runs it, one caption at a time
+        cache = cached.get_call_text_encoder_fn(encoder)
+        embeds = [cache([caption], [False])['prompt_embeds'][0].clone() for caption in ON_THE_FLY_CAPTIONS]
+    assert encoder.loader_encodes == len(ON_THE_FLY_CAPTIONS)
     torch.manual_seed(6)
     cached_inputs, cached_target = cached.prepare_inputs({'latents': latents, 'mask': None, 'prompt_embeds': embeds})
-    inputs, target = caption_batch(on_the_fly)
-    ids, lengths = inputs[2:]
-    assert ids.dtype == lengths.dtype == torch.long
-    assert lengths.tolist() == [e.shape[0] for e in embeds]
-    torch.testing.assert_close(target[0], cached_target[0], rtol=0, atol=0)
-
-    encoder = on_the_fly.text_encoders[0]
     comfy.model_management.unload_all_models()
     loads.clear()
     encoder.encodes = encoder.loader_encodes = 0
-    out = layers[0](inputs)
-    text, mask = out[2:]
-    torch.testing.assert_close(text, cached_inputs[2], rtol=0, atol=0)
-    assert torch.equal(mask, cached_inputs[3])
-    # Marked for the next layer (or the next stage's backward), as cached embeddings are.
-    assert all(t.requires_grad for t in out if torch.is_floating_point(t))
-    assert encoder.encodes == len(ON_THE_FLY_CAPTIONS) and encoder.loader_encodes == 0
+    inputs, target = caption_batch(on_the_fly)
+    torch.testing.assert_close(target[0], cached_target[0], rtol=0, atol=0)
+    assert torch.equal(inputs[3], cached_inputs[3]) and inputs[3].sum(1).tolist() == [len(e) for e in embeds]
+    assert (inputs[2] - cached_inputs[2]).norm() < 1e-5 * cached_inputs[2].norm()
+    # '' for uncond_dict, then the captions of the batch together.
+    assert encoder.encodes == 2 and encoder.loader_encodes == 0
     # Fully loaded once; later steps leave ComfyUI's memory manager alone.
     assert loads == [([clip.patcher], {'force_full_load': True})] and mi.fully_loaded(clip.patcher)
-    layers[0](inputs)
-    assert len(loads) == 1
+    caption_batch(on_the_fly)
+    assert len(loads) == 1 and encoder.encodes == 3
+    out = layers[0](inputs)
+    # Marked for the next layer (or the next stage's backward).
+    assert all(t.requires_grad for t in out if torch.is_floating_point(t))
     with torch.no_grad():
-        torch.testing.assert_close(on_the_fly.pipeline_model(inputs), cached.pipeline_model(cached_inputs),
-                                   rtol=0, atol=0)
+        torch.testing.assert_close(on_the_fly.pipeline_model(inputs), cached.pipeline_model(cached_inputs), rtol=1e-4, atol=1e-4)
 
 
-def test_on_the_fly_layer_passes_embeddings_through(monkeypatch):
-    """Cached embeddings, and the previews' (--test_sample, sampling), pass through."""
-    _, loads, (cached, on_the_fly) = on_the_fly_pipelines(monkeypatch)
-    inputs = forward_inputs(dim=64)
-    with torch.no_grad():
-        torch.testing.assert_close(on_the_fly.pipeline_model(inputs), cached.pipeline_model(inputs), rtol=0, atol=0)
-    assert on_the_fly.text_encoders[0].encodes == 0 and loads == []
-    # Under no_grad the caller's tensors are left as they are (sampling reuses them).
+def test_the_captions_of_a_step_take_one_forward(monkeypatch):
+    """Micro batch 1 with gradient_accumulation_steps = 4: the data loader pulls the whole step as one batch."""
+    from utils.dataset import PipelineDataLoader
+    _, _, (_, pipe) = on_the_fly_pipelines(monkeypatch)
+    captions = ['a red fox', 'a dog', 'a red fox', 'an old house by a lake, seen from far away']
+    alone = [caption_batch(pipe, [caption])[0] for caption in captions]
+    batch = {'latents': torch.randn(4, 128, 4, 6), 'mask': None, 'caption': captions, IS_VIDEO_KEY: [False] * 4,
+             CONTROL_FILE_KEY: [None] * 4}
+    loader = PipelineDataLoader([batch], types.SimpleNamespace(is_pipe_parallel=False), 4, pipe, num_dataloader_workers=0,
+                                text_encoding=pipe.text_encoding)
+    encoder = pipe.text_encoders[0]
+    encoder.encodes = 0
+    steps = iter(loader)
+    micro_batches = [next(steps)[0] for _ in captions]
+    assert encoder.encodes == 1
+    for (_, _, text, mask), (_, _, expected, _) in zip(micro_batches, alone):
+        assert mask.sum() == expected.shape[1]
+        assert (text[:, :expected.shape[1]] - expected).norm() < 1e-5 * expected.norm()
+
+
+def test_the_first_layer_passes_embeddings_through(monkeypatch):
+    """Under no_grad the caller's tensors are left as they are (sampling reuses them)."""
+    _, _, (cached, _) = on_the_fly_pipelines(monkeypatch)
     fresh = forward_inputs(dim=64)
     with torch.no_grad():
-        on_the_fly.pipeline_model.layers[0](fresh)
-    assert not any(t.requires_grad for t in fresh)
-    with pytest.raises(RuntimeError, match='caches its text embeddings'):
-        cached.pipeline_model.layers[0](caption_batch(on_the_fly)[0])
+        out = cached.pipeline_model.layers[0](fresh)
+    assert all(torch.equal(a, b) for a, b in zip(out, fresh)) and not any(t.requires_grad for t in fresh)
 
 
-def test_eval_passes_encode_each_caption_once(monkeypatch):
+def test_eval_passes_encode_each_batch_once(monkeypatch):
     """train.py evaluates the same batches once per timestep quantile."""
     _, _, (_, pipe) = on_the_fly_pipelines(monkeypatch)
-    layer, encoder = pipe.pipeline_model.layers[0], pipe.text_encoders[0]
-    inputs = caption_batch(pipe)[0]
-    with torch.no_grad():
-        first = layer(inputs)[2]
-        assert encoder.encodes == len(ON_THE_FLY_CAPTIONS)
-        torch.testing.assert_close(layer(inputs)[2], first, rtol=0, atol=0)
-        assert encoder.encodes == len(ON_THE_FLY_CAPTIONS)
+    caption_batch(pipe, ['load'])
+    encoder = pipe.text_encoders[0]
+    encoder.encodes = 0
+    first = caption_batch(pipe, evaluating=True)[0][2]
+    torch.testing.assert_close(caption_batch(pipe, evaluating=True)[0][2], first, rtol=0, atol=0)
+    assert encoder.encodes == 1
     # Training encodes afresh and drops what eval kept.
-    layer(inputs)
-    assert encoder.encodes == 2 * len(ON_THE_FLY_CAPTIONS) and layer.eval_cache == {}
-    monkeypatch.setattr(mi, 'EVAL_CACHE_BYTES', 0)
-    with torch.no_grad():
-        layer(inputs)
-        layer(inputs)
-    assert encoder.encodes == 4 * len(ON_THE_FLY_CAPTIONS)
-
-
-def test_the_first_stage_loads_the_encoder_before_training(monkeypatch, tmp_path):
-    path = tmp_path / 'transformer'
-    write_transformer_dir(tiny_state(tiny_reference()), path)
-    gpu_loads = []
-    monkeypatch.setattr(comfy.model_management, 'load_models_gpu',
-                        lambda models, **kwargs: gpu_loads.append((models, kwargs)))
-    for rank, cache, loads in [(0, False, 1), (1, False, 0), (0, True, 0)]:
-        monkeypatch.setattr(mi, 'rank_and_world_size', lambda: (rank, 2))
-        encoder = CountingEncoder.__new__(CountingEncoder)
-        encoder.loads = 0
-        encoder.clip = type('Clip', (), {'patcher': object()})()
-        gpu_loads.clear()
-        pipe = bare_pipeline({'cache_text_embeddings': cache}, {'pipeline_stages': 2})
-        pipe.text_encoders = [encoder]
-        pipe.transformer_path = str(path)
-        pipe.load_diffusion_model()
-        assert encoder.loads == loads, (rank, cache)
-        # Onto the GPU at once, so its copy in RAM goes before DeepSpeed takes the transformer.
-        assert gpu_loads == ([([encoder.clip.patcher], {'force_full_load': True})] if loads else []), (rank, cache)
+    caption_batch(pipe)
+    assert encoder.encodes == 2 and pipe.text_encoding.eval_cache == {}
 
 
 def test_checkpoints_from_before_the_text_encoder_layer_resume_shifted(tmp_path):
@@ -425,34 +412,24 @@ def test_checkpoints_from_before_the_text_encoder_layer_resume_shifted(tmp_path)
 
 def test_on_the_fly_captions_follow_on_caption_overflow(monkeypatch, capsys):
     _, _, (_, pipe) = on_the_fly_pipelines(monkeypatch)
-    batch = {'latents': torch.randn(2, 128, 4, 6), 'mask': None, 'caption': ['a cat', 'word ' * 5000]}
-    _, _, ids, lengths = pipe.prepare_inputs(batch)[0]
-    assert lengths[1] == ids.shape[1] == mi.MAX_TEXT_TOKENS and 'truncated to 4096' in capsys.readouterr().out
+    captions = ['a cat', 'word ' * 5000]
+    _, _, text, mask = caption_batch(pipe, captions)[0]
+    assert mask[1].sum() == text.shape[1] == mi.MAX_TEXT_TOKENS and 'truncated to 4096' in capsys.readouterr().out
     # Once per caption, not every epoch.
-    pipe.prepare_inputs(batch)
+    caption_batch(pipe, captions)
     assert 'truncated' not in capsys.readouterr().out
-    # The last pipeline stage tokenizes the same batches: it leaves the warning to the first.
-    pipe.overflow_warned.clear()
-    pipe.config['pipeline_stages'] = 2
-    monkeypatch.setattr(mi, 'rank_and_world_size', lambda: (1, 2))
-    pipe.prepare_inputs(batch)
-    assert 'truncated' not in capsys.readouterr().out
-    monkeypatch.setattr(mi, 'rank_and_world_size', lambda: (0, 2))
-    pipe.prepare_inputs(batch)
-    assert 'truncated to 4096' in capsys.readouterr().out
     pipe.on_caption_overflow = 'error'
     with pytest.raises(ValueError, match='truncated to 4096'):
-        pipe.prepare_inputs(batch)
+        caption_batch(pipe, captions)
 
 
 def test_on_the_fly_is_the_default(tmp_path):
     root = diffusers_dir(tmp_path)
     pipe = make_pipeline({'diffusers_path': str(root)})
     # Written into the config: train.py reads it with a default of true.
-    assert pipe.model_config['cache_text_embeddings'] is False and pipe.get_text_encoders() == []
-    assert pipe.block_swap_supports_uncached_text_embeddings
+    assert pipe.model_config['cache_text_embeddings'] is False and encodes_text_in_loader(pipe)
     pipe = make_pipeline({'diffusers_path': str(root), 'cache_text_embeddings': True})
-    assert pipe.get_text_encoders() == pipe.text_encoders
+    assert pipe.get_text_encoders() == pipe.text_encoders and not encodes_text_in_loader(pipe)
 
 
 def test_long_prompts_are_truncated_with_a_warning(capsys):

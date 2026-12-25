@@ -1,3 +1,4 @@
+import functools
 import os
 import sys
 import types
@@ -8,9 +9,11 @@ from torch import nn
 import torch.nn.functional as F
 import comfy_kitchen as ck
 
-from models.base import ComfyPipeline, make_contiguous, pad_text_rows, PreprocessMediaFile, ModelWrapper, checkpoint_transformer_config
+from models.base import (ComfyPipeline, make_contiguous, pad_text_rows, PreprocessMediaFile, ModelWrapper, RowsOfAnyLength,
+                         checkpoint_transformer_config, prompt_length)
 from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, numbers, one_at_a_time, round_down_to_multiple, warn_ignored
 from utils.offloading import ModelOffloader
+from utils.text_encoding import CaptionGroups
 import comfy.latent_formats
 import comfy.model_management
 import comfy.ldm.minimax.model
@@ -24,7 +27,7 @@ import comfy.text_encoders.minimax
 FRAMERATE = 24  # fixed for this model
 
 
-class MiniMaxH3ClipModel(comfy.sd1_clip.SDClipModel):
+class MiniMaxH3ClipModel(RowsOfAnyLength, comfy.sd1_clip.SDClipModel):
     def __init__(self, device="cpu", layer="last", layer_idx=None, dtype=None, model_options={}):
         super().__init__(device=device, layer="last", layer_idx=None, textmodel_json_config={},
                          dtype=dtype, special_tokens={"pad": 151643}, layer_norm_hidden_state=False,
@@ -381,6 +384,27 @@ class MinimaxH3Pipeline(ComfyPipeline):
 
     def text_encoder_control_cache_key(self, i):
         return 'empty-prompt' if self.keeps_references_on_caption_dropout else ''
+
+    def encode_edits(self, text_encoder, te_idx, prompts):
+        """Prompts with reference images: `prompts` has the tokens of each. The vision blocks differ in length, so the rows
+        are lists, as each prompt alone gives them."""
+        def encode(group):
+            rows = {key: [prompts[i][key][0] for i in group] for key in prompts[0]}
+            cond, extra = text_encoder.encode_from_tokens_scheduled(rows)[0]
+            tags = extra['minimax_token_tags'].expand(len(group), -1).long()
+            return [(cond[i, :n].to(self.dtype, copy=True), tags[i, :n].clone()) for i, n in enumerate(extra['row_lengths'])]
+
+        lengths = [prompt_length(next(iter(prompt.values()))[0]) for prompt in prompts]
+        embeds, tags = zip(*self.edit_groups.run(encode, lengths))
+        return {
+            f'text_embeds_{te_idx}': list(embeds),
+            f'attention_mask_{te_idx}': [torch.ones(len(row), dtype=torch.int64) for row in embeds],
+            f'token_tags_{te_idx}': list(tags),
+        }
+
+    @functools.cached_property
+    def edit_groups(self):
+        return CaptionGroups()
 
     def with_empty_captions(self, fn):
         """To cache: also what the text encoder gives for each row's reference images without its caption

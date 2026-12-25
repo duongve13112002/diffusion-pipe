@@ -34,7 +34,7 @@ from utils import common
 from utils.common import is_main_process, get_rank, DTYPE_MAP, empty_cuda_cache, all_ok, serialized_per_node, warn_ignored
 import utils.saver
 from utils.isolate_rng import isolate_rng
-from utils.text_encoding import TextEncodingOnTheFly, encodes_text_in_loader
+from utils.text_encoding import check_text_encoder_batch_size, text_encoding_for
 from utils.vae_on_the_fly import VaeOnTheFly, encodes_vae_in_loader
 from utils.patches import apply_patches
 from utils.unsloth_utils import unsloth_checkpoint
@@ -239,6 +239,7 @@ def set_config_defaults(config):
     # Caching: MB of results queued for the thread that writes them, and how often (seconds) each
     # GPU rank prints where its time went; checked here so a typo fails before any model loads.
     config['caching_write_queue_mb'], config['caching_report_seconds'] = dataset_util.caching_progress_settings(config)
+    check_text_encoder_batch_size(config)
     config.setdefault('eval_datasets', [])
     config.setdefault('eval_gradient_accumulation_steps', 1)
     config.setdefault('eval_every_n_steps', None)
@@ -698,8 +699,7 @@ if __name__ == '__main__':
                                                   report_seconds=config['caching_report_seconds'])
     # cache_text_embeddings = false on a model that does not encode its captions itself: its text
     # encoders encode each batch's captions in the training process instead of filling a cache.
-    text_encoding = (TextEncodingOnTheFly(model, caching_batch_size=caching_batch_size)
-                     if encodes_text_in_loader(model) else None)
+    text_encoding = text_encoding_for(model, config)
     # cache_latents = false: the VAE encodes each batch's pixels in the training process instead of filling a cache.
     vae_encoding = (VaeOnTheFly(model, caching_batch_size=caching_batch_size)
                     if encodes_vae_in_loader(model) else None)
