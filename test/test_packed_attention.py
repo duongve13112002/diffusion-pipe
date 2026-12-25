@@ -495,7 +495,7 @@ def test_packed_queries_keep_no_more_than_themselves(joint, grad, copied):
     b, n, heads, head_dim = 2, 6, 4, 8
     made = torch.randn(b, n, 3 if joint else 1, heads, head_dim, requires_grad=True) * 1
     q = made[:, :, 0].transpose(1, 2)
-    info = attention._analyse_mask(key_padding(n, [6, 3]), b, heads, n, n)
+    info = attention._analyse_mask(key_padding(n, [6, 3])[:, None, None], b, heads, n, n)
     given = []
 
     def kernel(q, k, v, *args, **kwargs):
