@@ -27,6 +27,11 @@ pipeline_stages = 1
 # Number of micro-batches sent through the pipeline for each training step.
 # If pipeline_stages > 1, a higher GAS means better GPU utilization due to smaller pipeline bubbles (where GPUs aren't overlapping computation).
 gradient_accumulation_steps = 1
+# Where the noise is drawn and a batch becomes the inputs of the model: 'gpu' (default) or 'cpu'. README, "Where a batch is
+# prepared".
+#prepare_inputs_on = 'cpu'
+# The DataLoader's batches in pinned memory: a faster copy to the GPU, but pinning can stall when batches have many sizes.
+#dataloader_pin_memory = true
 # Grad norm clipping.
 gradient_clipping = 1.0
 # Learning rate warmup, counted in optimizer (global) steps. One step is one optimizer update

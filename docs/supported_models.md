@@ -1528,7 +1528,8 @@ All `[model]` options:
 
 Top-level `dataloader_workers` (default 1) sets the training DataLoader worker count; with the
 default on-the-fly pixels, 4 or more keeps image decoding off the critical path. It is per GPU
-process: the machine runs `dataloader_workers` x GPUs workers in total.
+process: the machine runs `dataloader_workers` x GPUs workers in total. The noise and the padded captions are made on the
+GPU ([README](../README.md#where-a-batch-is-prepared)), not by the workers.
 
 Starting from an Anima dataset cache: Iris keeps its own cache in `<path>/cache/iris/` (under `cache_path` when set), so its
 first run scans the dataset again (every file, image header and caption). On a very large

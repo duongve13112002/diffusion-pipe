@@ -17,6 +17,10 @@ Models supported: SDXL, Flux, LTX-Video, HunyuanVideo (t2v), Cosmos, Lumina Imag
 
 ## Recent changes
 
+- 2026-12-25
+  - A batch is prepared on the GPU (noise, noisy latents, padded captions), in the step that trains on it, for every model: `prepare_inputs_on = 'gpu'`, the default. `'cpu'` prepares it on the CPU. See [Where a batch is prepared](#where-a-batch-is-prepared). The noise of training now comes from the GPU's random numbers; it was never seeded.
+  - The decay of Anima's teacher follows the step it is in. It was one step late, because the batch was prepared in the step before. For the same reason the teacher of `[teacher]` ran for a batch or two more after its `decay` had ended.
+  - Fixed: LTX-Video stopped on any mask; LTX-Video with `first_frame_conditioning_p` and `pipeline_stages > 1` could leave out of the loss a first frame it had noised, or the other way round; a MiniMax-H3 sample without audio, in a batch with one that has it, got whatever was in memory as its audio; `--nan_check` named the batch after the one that failed; all micro batches of a step stayed in memory until its end.
 - 2026-12-24
   - `[model] packed_attention` (default `true`), for every model: a batch whose captions (and reference images) have several lengths runs in one attention call without a mask, on PyTorch's flash kernel, FlashAttention-3 / -4 or fp8 attention, and masks that hide nothing are dropped. MOSS-Image no longer runs one call per caption length. `'split'` and `false` are the fallbacks. No cache is made again. Not timed on a GPU yet: `tools/check_packed_attention.py`. See [Batches of several caption lengths](#batches-of-several-caption-lengths-packed-attention).
   - `[fp8_training] attention_recipe = 'mxfp8'` now also takes calls with a padding mask, packed calls and sequence lengths that are no multiple of 128: they are padded to one. A small one is first compared with PyTorch's attention on the GPU; when it is off by more than 15%, those calls run without fp8, as before, and a warning says so.
@@ -1039,6 +1043,26 @@ when the buckets or the VAE change.
 Not run on a GPU or against a real VAE: the tests use a stand-in VAE and check that the batch is
 byte-for-byte the cached batch, the uint8 transport, the augmentation, the pipeline relay (gloo) and
 the keys of every kind of model.
+
+### Where a batch is prepared
+Before a step, the training process draws the noise level and the noise, mixes the noise with the latents, stacks and pads the
+captions, and does the same kind of work for reference images. This happens on the GPU, for every model, in training,
+evaluation, previews, `[rl]` and `[turbo]`, so the GPU does not wait for the CPU to do it.
+```
+prepare_inputs_on = 'gpu'      # default. 'cpu': on the CPU, copied to the GPU afterwards
+dataloader_pin_memory = false  # default. true: the DataLoader copies its batches to pinned memory
+```
+- A batch is prepared in the step that trains on it. Only its data is read ahead.
+- What is encoded on the fly (`cache_text_embeddings = false`, `cache_latents = false`) stays on the GPU. This includes the
+  results of ComfyUI's text encoders and VAEs, which otherwise go through the CPU.
+- With `gradient_accumulation_steps` above 1 the inputs of all micro batches of a step are on the GPU at once. That is done only
+  when they fit in memory the run has not used so far, even at its fullest moment. The first batch of each size is prepared on
+  the CPU, because the run does not know this yet. The pixels of `cache_latents = false` follow the same rule.
+- The noise of training comes from the GPU's random numbers. An evaluation and a preview still use the CPU's, so their numbers do
+  not depend on the setting.
+- `dataloader_pin_memory = true` makes the copy to the GPU faster, but pinning new memory can itself take long when batches
+  have many sizes. Measure it before you keep it. It is for the training DataLoader with `dataloader_workers` of 1 or more. With 0
+  workers, with `prepare_inputs_on = 'cpu'`, without a GPU, and with `[rl]` or `[turbo]` it is ignored with a warning.
 
 ### Checking a dataset for broken files
 ```bash
