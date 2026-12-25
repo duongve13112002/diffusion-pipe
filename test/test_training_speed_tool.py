@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 import time
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -24,7 +25,7 @@ class Lines:
     """A report without files."""
 
     def __init__(self):
-        self.lines, self.failures, self.slower, self.advice, self.entries = [], [], [], [], []
+        self.lines, self.failures, self.slower, self.advice, self.entries, self.saved, self.pinning = [], [], [], [], [], [], []
 
     def line(self, text=''):
         self.lines.append(text)
@@ -70,6 +71,13 @@ class TestSlower:
         speed.versus(report, 'sleep', {'control': lambda: time.sleep(0.01), 'new': new}, 2, CPU, [('new', 'control')])
         assert report.slower == [] and len(runs) > 3
 
+    def test_a_control_that_ran_twice_counts_with_both(self):
+        for again, listed in ((0.03, 0), (0.01, 1)):
+            report = Lines()
+            ways = {'cpu': lambda: time.sleep(0.01), 'cpu, again': lambda: time.sleep(again), 'gpu': lambda: time.sleep(0.02)}
+            speed.versus(report, 'sleep', ways, 2, CPU, [('gpu', 'cpu')])
+            assert len(report.slower) == listed
+
     def test_what_does_not_fit_is_left_out_and_the_rest_goes_on(self):
         def full():
             raise torch.OutOfMemoryError('full')
@@ -95,6 +103,56 @@ def test_a_gradient_that_differs_is_seen():
     assert off(without, reference) == 1 and off(reference, without) > 1
     assert off({k: v for k, v in reference.items() if k != 'zero'}, reference) == 0
     assert off({**reference, 'a': torch.tensor([float('nan'), 0])}, reference) == float('inf')
+
+
+def test_inputs_that_differ_are_seen():
+    x, ids = torch.tensor([3.0, 4.0]), torch.tensor([1, 2])
+    reference = ((x, None, ids, torch.tensor([])), (x,))
+    assert speed.inputs_apart(reference, reference) == 0
+    assert speed.inputs_apart(((x, None, ids, torch.tensor([])), (x * 1.1,)), reference) == pytest.approx(0.1, abs=1e-6)
+    for other in ((x, x, ids), (None, None, ids), (x.double(), None, ids), (x[:1], None, ids), (x, None, ids + 1), (x / 0, None, ids)):
+        assert speed.inputs_apart(((*other, torch.tensor([])), (x,)), reference) == float('inf')
+
+
+class Quick:
+    quick = True
+
+
+def test_memory_and_time_of_a_batch(monkeypatch):
+    """A pipeline that needs 40000 bytes for a moment and gives 4000."""
+    class Pipe:
+        def prepare_inputs(self, batch):
+            time.sleep(0.005)
+            room = torch.zeros(10000)
+            return (batch['latents'] + room[0],), (None,)
+    raw = {'latents': torch.randn(1000), 'caption': ['a cat']}
+    monkeypatch.setattr(models, 'build_batch', lambda name, rows, real: (Pipe(), raw, 'its size'))
+    monkeypatch.setattr(speed, 'pinned', lambda value, device: time.sleep(0.003) or value)
+    report = Lines()
+    speed.check_inputs(report, 'x', Quick, CPU)
+    entry = report.entries[0]
+    assert (entry['raw bytes'], entry['input bytes'], entry['extra bytes']) == (4000, 4000, 40000)
+    assert entry['ms']['on the GPU'] >= 5 > entry['ms']['copy'] and entry['pinning new memory ms'] >= 3
+    assert entry['apart'] == 0 and report.failures == report.slower == []
+
+
+def test_pinned_memory_that_is_made_anew_is_told_from_the_kept(monkeypatch):
+    kept = set()
+
+    def pinned(batch, device):
+        size = sum(t.nbytes for t in (batch['latents'], *batch['prompt_embeds']))
+        time.sleep(0 if size in kept else 0.01)
+        kept.add(size)
+        return batch
+    monkeypatch.setattr(speed, 'pinned', pinned)
+    monkeypatch.setattr(speed, 'give_back_pinned_memory', lambda device: kept.clear())
+    report = Lines()
+    speed.check_pinning(report, Quick, CPU)
+    one, many = report.entries[0], report.entries[1]
+    assert len(report.pinning) == 4 and 'one size' in one['pinning'] and 'many sizes' in many['pinning']
+    assert len(one['copy ms']) == len(one['copy of pinned ms']) == 20 and len(one['later ms']) == 18
+    assert min(one['first ms'] + many['first ms']) >= 10 > max(one['later ms'])
+    assert sum(ms >= 10 for ms in many['later ms']) >= 10
 
 
 def test_live_bytes_counts_what_autograd_keeps():
@@ -135,7 +193,7 @@ def test_the_fraction_that_fits():
 
 def test_arguments(tmp_path, capsys):
     args = speed.parse_args(['--cpu', '--models', 'moss', 'Wan T2V'])
-    assert args.parts == ['gradients', 'real', 'text', 'step']
+    assert args.parts == ['gradients', 'real', 'text', 'step', 'inputs']
     assert args.models == ['moss_image', 'wan t2v 1.3B', 'wan t2v 14B'] and args.encoders == ['Qwen3.5-9B (MOSS-Image)']
     new = tmp_path / 'new'
     assert speed.parse_args(['--cpu', '--data-dir', str(new)]).parts[-1] == 'data'
@@ -161,6 +219,7 @@ def sabotage():
     from deepspeed.pipe import PipelineModule
 
     from models import base
+    from utils import batch_device
     from utils.pipeline import ManualPipelineModule
     found = {}
 
@@ -181,15 +240,26 @@ def sabotage():
     with mock.patch.object(ManualPipelineModule, '_precompute_checkpointable_values', PipelineModule._precompute_checkpointable_values):
         note('the fraction ignored', gradients)
 
-    class Args:
-        quick = True
     encoder = 'UMT5-XXL (Wan)'
-    note('encoder', lambda report: speed.check_encoder_without_gradients(report, encoder, Args, CPU))
+    note('encoder', lambda report: speed.check_encoder_without_gradients(report, encoder, Quick, CPU))
     longest = base.longest_real
     with mock.patch.object(base, 'longest_real', lambda mask, extra=0: longest(mask, extra) - 16):
         note('a caption cut too short', lambda report: speed.check_rows(report, encoder, False, CPU))
     with mock.patch.object(base, 'longest_real', lambda mask, extra=0: (time.sleep(0.2), longest(mask, extra))[1]):
-        note('a slow cut', lambda report: speed.check_encoder_without_gradients(report, encoder, Args, CPU))
+        note('a slow cut', lambda report: speed.check_encoder_without_gradients(report, encoder, Quick, CPU))
+
+    def inputs(report):
+        speed.check_inputs(report, 'moss_image', Quick, CPU)
+    note('inputs', inputs)
+    to_device = batch_device.to_device
+
+    def raw(value, device, change):
+        # The GPU's way copies the batch, a dict; the CPU's way the inputs, a tuple.
+        return change(to_device(value, device)) if isinstance(value, dict) else to_device(value, device)
+    with mock.patch.object(batch_device, 'to_device', partial(raw, change=lambda batch: {**batch, 'latents': batch['latents'] * 1.1})):
+        note('a batch changed on its way', inputs)
+    with mock.patch.object(batch_device, 'to_device', partial(raw, change=lambda batch: time.sleep(0.02) or batch)):
+        note('a slow way to the GPU', inputs)
 
     class Slow(nn.Module):
         def __init__(self, layer, plain):
@@ -271,12 +341,16 @@ def test_the_whole_script_runs_without_a_gpu(results):
     text = Path(results['txt']).read_text()
     assert results['failures'] == 0 and 'Failures: none' in text
     sections = json.loads(Path(results['json']).read_text())['sections']
-    assert [title[0] for title in sections] == ['1', '2', '3', '4', '5', '6', 'R'] and all(entries for title, entries in sections.items() if title[0] not in '1R')
+    assert [title[0] for title in sections] == ['1', '2', '3', '4', '5', '6', '7', 'R'] and all(entries for title, entries in sections.items() if title[0] not in '1R')
     real = {entry['model']: entry for title, entries in sections.items() if title[0] == '3' for entry in entries if 'whole' in entry}
     assert set(real) == {'moss_image', 'anima_refiner', 'iris'}
     for entry in real.values():
         assert entry['whole']['0.0'][1] > entry['whole']['0.5'][1] > entry['whole']['1.0'][1] > 0     # less recomputed, more kept
         assert entry['ms per 0.1'] > 0
+    prepared = [entry for title, entries in sections.items() if title[0] == '6' for entry in entries if 'apart' in entry]
+    assert [entry['model'] for entry in prepared] == ['anima_refiner', 'moss_image', 'iris']
+    assert all(entry['apart'] == 0 and entry['raw bytes'] and entry['input bytes'] for entry in prepared)
+    assert "prepare_inputs_on = 'gpu' instead of" in text and 'dataloader_pin_memory = true, per batch' in text
     assert 'can be deleted' in text and 'the docs' in text and 'delta rule' in text and 'copied from host memory' in text
 
 
@@ -289,6 +363,9 @@ def test_what_is_broken_is_reported(results):
     assert any('the rows of cut captions differ' in failure for failure in found['a caption cut too short'][0])
     assert any('"cut"' in entry for entry in found['a slow cut'][1]) and not any('"cut"' in entry for entry in found['encoder'][1])
     assert len(found['slow without checkpoints'][1]) == 2
+    assert found['inputs'] == [[], []]
+    assert ['with the same noise' in failure for failure in found['a batch changed on its way'][0]] == [True]
+    assert any('"on the GPU"' in entry for entry in found['a slow way to the GPU'][1]) and found['a slow way to the GPU'][0] == []
 
 
 def test_blocks_add_up_to_the_whole_model(results):
