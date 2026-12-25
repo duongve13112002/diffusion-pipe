@@ -21,7 +21,7 @@ from hi_diffusers import HiDreamImagePipeline, HiDreamImageTransformer2DModel
 from hi_diffusers.schedulers.fm_solvers_unipc import FlowUniPCMultistepScheduler
 from hi_diffusers.models.moe import MoEGate
 from hi_diffusers.models import attention_processor as hidream_attention_processor
-from utils import attention as attention_util
+from utils import attention as attention_util, kept_text
 
 try:
     import flash_attn as flash_attn_2
@@ -90,8 +90,8 @@ class HiDreamPipeline(BasePipeline):
     def __init__(self, config):
         self.config = config
         self.model_config = self.config['model']
-        self.offloader_double = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
-        self.offloader_single = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
+        self.offloader_double = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), debug=False)
+        self.offloader_single = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), debug=False)
         attention_util.note_if_unused('HiDream', 'flash-attn 2' if flash_attn_2 is not None else 'PyTorch SDPA')
 
         dtype = self.model_config['dtype']
@@ -361,11 +361,9 @@ class HiDreamPipeline(BasePipeline):
         )
 
         self.offloader_double = ModelOffloader(
-            'DoubleBlock', double_blocks, num_double_blocks, double_blocks_to_swap, True, torch.device('cuda'), self.config['reentrant_activation_checkpointing']
-        )
+            'DoubleBlock', double_blocks, num_double_blocks, double_blocks_to_swap, True, torch.device('cuda'))
         self.offloader_single = ModelOffloader(
-            'SingleBlock', single_blocks, num_single_blocks, single_blocks_to_swap, True, torch.device('cuda'), self.config['reentrant_activation_checkpointing']
-        )
+            'SingleBlock', single_blocks, num_single_blocks, single_blocks_to_swap, True, torch.device('cuda'))
         transformer.double_stream_blocks = None
         transformer.single_stream_blocks = None
         transformer.to('cuda')
@@ -403,15 +401,14 @@ class LlamaLayer(nn.Module):
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
         hidden_states, img_ids, timesteps, pooled_embeds, t5_prompt_embeds, llama_input_ids, llama_attention_mask = inputs
-        with torch.no_grad():
-            outputs = self.llama_model(
-                llama_input_ids,
-                attention_mask=llama_attention_mask,
-                output_hidden_states=True,
-            )
 
-        llama3_prompt_embeds = outputs.hidden_states[1:]
-        llama3_prompt_embeds = torch.stack(llama3_prompt_embeds, dim=0).detach()
+        def encode(ids, mask):
+            outputs = self.llama_model(ids, attention_mask=mask, output_hidden_states=True)
+            return torch.stack(outputs.hidden_states[1:], dim=0).transpose(0, 1)    # the batch first
+
+        # The model reads the padding too, so every row is kept whole.
+        llama3_prompt_embeds = kept_text.encode(self.llama_model, llama_input_ids, llama_attention_mask, encode,
+                                                zero_padded=False).transpose(0, 1)
         result = make_contiguous(hidden_states, img_ids, timesteps, pooled_embeds, t5_prompt_embeds, llama3_prompt_embeds)
         for item in result:
             if torch.is_floating_point(item):

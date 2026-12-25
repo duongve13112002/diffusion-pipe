@@ -13,6 +13,7 @@ from utils.common import all_ok, empty_cuda_cache
 from utils.isolate_rng import isolate_rng
 from utils.preview import (Decoding, FailedElsewhere, Interrupted, StageForwards, _EmaWeights, _object_device,
                            sampling_noise_levels)
+from utils.step_timing import phase
 
 
 class WeightCopy:
@@ -62,7 +63,7 @@ class WeightCopy:
 
 
 class Rollouts(StageForwards, Decoding):
-    """Needs self.model, self.disable_block_swap and _attach(). A subclass says what the layers and the loss get for an item:
+    """Needs self.model, self.block_swap, self.disable_block_swap and _attach(). A subclass says what the layers and the loss get for an item:
     _features(*item) and _label(*item)."""
 
     def _branch(self, branch, step, fresh):
@@ -118,7 +119,10 @@ class Rollouts(StageForwards, Decoding):
         """Forwards outside a training step, with these weights (None: the model's). Nothing in here changes the training."""
         module = self.engine.module
         was_training = module.training
-        empty_cuda_cache()
+        # The blocks that come back to the GPU need what the pass before left in the allocator's cache. Without block swap that
+        # memory is used again as it is: a collection costs a third of a second, and there are up to six per optimizer step.
+        if self.block_swap:
+            empty_cuda_cache()
         self.model.prepare_block_swap_inference(disable_block_swap=self.disable_block_swap)
         try:
             with torch.no_grad(), isolate_rng(), sampling_noise_levels(self.model):
@@ -127,7 +131,8 @@ class Rollouts(StageForwards, Decoding):
                     yield
         finally:
             module.train(was_training)
-            empty_cuda_cache()
+            if self.block_swap:
+                empty_cuda_cache()
             self.model.prepare_block_swap_training()
 
     @contextlib.contextmanager
@@ -147,14 +152,16 @@ class Rollouts(StageForwards, Decoding):
             for item in items:
                 with self._making_inputs():
                     label = self._label(*item)
-                torch_dist.send_object_list([label], dst=grid.stage_to_global(self.stages - 1), device=_object_device())
+                with phase('other_gpus'):
+                    torch_dist.send_object_list([label], dst=grid.stage_to_global(self.stages - 1), device=_object_device())
             return self._micro_batches(items)
         if not self.engine.is_last_stage():
             return None
         labels = collections.deque()
         for _ in range(count):
             box = [None]
-            torch_dist.recv_object_list(box, src=grid.stage_to_global(0), device=_object_device())
+            with phase('other_gpus'):
+                torch_dist.recv_object_list(box, src=grid.stage_to_global(0), device=_object_device())
             labels.append(box[0])
         # The last stage reads the labels only.
         return (((torch.zeros(1),), labels.popleft()) for _ in range(len(labels)))

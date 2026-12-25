@@ -276,9 +276,11 @@ def test_a_micro_batch_is_gone_once_the_engine_took_it(train):
     items, refs = steps_of_four()
     engine = types.SimpleNamespace(micro_batches=4, is_first_stage=lambda: True, is_last_stage=lambda: True)
     loader = batch_device.drain(items)
-    del items
     iterator = train.get_data_iterator_for_step(loader, engine)
     assert left_after_each(iterator, refs) == [3, 2, 1, 0]
+    # train.py has a name for the list a [teacher] was attached to.
+    items, refs = steps_of_four()
+    assert left_after_each(train.hand_over(items), refs) == [3, 2, 1, 0]
     items, refs = steps_of_four()
     assert left_after_each(iter(items), refs) == [4, 4, 4, 4]
     assert train.hand_over(None) is None

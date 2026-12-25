@@ -21,11 +21,6 @@ NS_STEPS = 5
 SINKHORN_ITERATIONS = 5
 
 
-def has_inf_or_nan(x):
-    s = x.sum()
-    return s.isinf() or s.isnan()
-
-
 def get_and_update_subset_norm_denom(group, state, grad, beta2):
     # First, compute subset norm if applicable
     if "subset_size" in group:
@@ -458,7 +453,11 @@ class GenericOptim(Optimizer):
 
         synchronize = False
         skipped_parameter_names = []
-        total_norm = 0
+        norms = []
+        # One read from the GPU for all the parameters: each waits for the work queued so far.
+        with_grad = [p for group in self.param_groups for p in group['params'] if p.grad is not None and not p.grad.is_sparse]
+        valid = dict(zip(with_grad, torch.stack([p.grad.sum().isfinite() for p in with_grad]).tolist())) \
+            if self.skip_invalid_grads and with_grad else {}
 
         for group in self.param_groups:
             for p in group["params"]:
@@ -467,12 +466,11 @@ class GenericOptim(Optimizer):
                 if p.grad.is_sparse:
                     raise RuntimeError("Currently does not support sparse gradients.")
 
-                if self.skip_invalid_grads and has_inf_or_nan(p.grad):
+                if not valid.get(p, True):
                     skipped_parameter_names.append(getattr(p, 'original_name', None))
                     continue
 
-                param_norm = p.grad.data.norm(2).float()
-                total_norm += param_norm.item()**2
+                norms.append(p.grad.data.norm(2).float())
 
                 # Setup
                 state = self.state[p]
@@ -596,7 +594,8 @@ class GenericOptim(Optimizer):
         if len(skipped_parameter_names) > 0:
             print(f'WARNING: {len(skipped_parameter_names)} parameter updates were skipped due to Inf or NaN.')
 
-        total_norm_cuda = get_accelerator().FloatTensor([float(total_norm)])
+        total_norm = sum(norm ** 2 for norm in torch.stack(norms).tolist()) if norms else 0.0
+        total_norm_cuda = get_accelerator().FloatTensor([total_norm])
         if self.mpu is not None:
             dist.all_reduce(total_norm_cuda, op=dist.ReduceOp.SUM, group=self.mpu.get_model_parallel_group())
         self._grad_norm = total_norm_cuda[0].item()**(0.5)

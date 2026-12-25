@@ -1,7 +1,8 @@
 from typing import Optional
+import inspect
 import sys
 import os.path
-from functools import reduce
+from functools import reduce, wraps
 from operator import mul
 sys.path.insert(0, os.path.join(os.path.abspath(os.path.dirname(__file__)), '../submodules/HunyuanVideo'))
 sys.path.insert(0, os.path.join(os.path.abspath(os.path.dirname(__file__)), '../submodules/ComfyUI'))
@@ -28,6 +29,7 @@ except ModuleNotFoundError:
 from deepspeed.accelerator import get_accelerator
 
 from . import reduction
+from .step_timing import phase
 import hyvideo.text_encoder
 from hyvideo.constants import PRECISION_TO_TYPE, TEXT_ENCODER_PATH
 
@@ -173,6 +175,47 @@ def _pipeline_backward_prologue_per_tensor(self, grad):
     return grad
 
 
+class StageOutputs:
+    """The floating outputs of a pipeline stage, with the .backward() of one tensor: a single backward pass from all of them."""
+
+    def __init__(self, tensors):
+        self.tensors = tensors
+
+    def backward(self, gradient):
+        assert len(self.tensors) == len(gradient)
+        torch.autograd.backward(self.tensors, list(gradient))
+
+
+def single_backward_pass(exec_backward_pass):
+    """DeepSpeed's _exec_backward_pass with one backward pass per micro batch. On every stage but the last it runs one per floating
+    output, which walks the layers behind several outputs again for each: a checkpointed block is recomputed every time, and
+    [optimizer] gradient_release steps a weight on each part of its gradient. The method runs `outputs.backward(gradient=...)` when the
+    stage's output is not a tuple, and that is what it is given here; everything around the backward stays DeepSpeed's."""
+    def _exec_backward_pass(self, buffer_id):
+        outputs = self.pipe_buffers['outputs'][buffer_id]
+        # With slices (tensor parallelism, not used in this repo) the outputs are put together inside the method.
+        if not self.is_last_stage() and isinstance(outputs, tuple) and not self.is_pipe_partitioned:
+            self.pipe_buffers['outputs'][buffer_id] = StageOutputs([t for t in outputs if t.is_floating_point()])
+        exec_backward_pass(self, buffer_id)
+    _exec_backward_pass.deepspeed_original = exec_backward_pass
+    return _exec_backward_pass
+
+
+def patch_stage_backward():
+    backward_pass = PipelineEngine._exec_backward_pass
+    if hasattr(backward_pass, 'deepspeed_original'):
+        return
+    source = inspect.getsource(backward_pass)
+    if 'out.backward(gradient=grad, retain_graph=' in source and 'outputs.backward(gradient=grad_tensors)' in source:
+        PipelineEngine._exec_backward_pass = single_backward_pass(backward_pass)
+        # The engine looks its instructions up here.
+        PipelineEngine._INSTRUCTION_MAP[BackwardPass] = PipelineEngine._exec_backward_pass
+    elif 'torch.autograd.backward(' not in source:
+        print(f'WARNING: DeepSpeed {deepspeed.__version__} runs the backward pass of a pipeline stage in a way this trainer does not '
+              'know. With pipeline_stages > 1 it may recompute checkpointed blocks several times per micro batch (slower), and '
+              '[optimizer] gradient_release may step a weight more than once per micro batch.')
+
+
 def _allocate_or_extend_buffers(self, idx, shape, dtype):
     # Upstream DeepSpeed reuses pooled recv buffers by numel only and ignores the requested dtype.
     # The pool is shared between activation recvs (which for some models include int64 tensors, e.g.
@@ -259,9 +302,27 @@ def clip_grad_norm_(parameters, max_norm, norm_type=2, mpu=None, total_norm=None
     clip_coef = max_norm / (total_norm + 1e-6)
     tmp_tensor = torch.tensor([1.0], device=clip_coef.device)
     clip_coef = torch.min(tmp_tensor, clip_coef)
+    # One call for all the float32 ones. Lower precision stays with one call each, which multiplies by the float32 factor: the
+    # common call may round the factor to their dtype first.
+    full = [p.grad.data for p in parameters if p.grad.dtype == torch.float32]
+    if full:
+        torch._foreach_mul_(full, clip_coef.squeeze())
     for p in parameters:
-        p.grad.data.mul_(clip_coef)
+        if p.grad.dtype != torch.float32:
+            p.grad.data.mul_(clip_coef)
     return total_norm
+
+
+def norms_of(tensors, norm_type=2.0):
+    """The float32 norm of each tensor, in few GPU calls and without a float32 copy of it."""
+    alike = {}
+    for i, tensor in enumerate(tensors):
+        alike.setdefault((tensor.device, tensor.dtype), []).append(i)
+    norms = [None] * len(tensors)
+    for positions in alike.values():
+        for i, norm in zip(positions, torch._foreach_norm([tensors[i] for i in positions], norm_type, dtype=torch.float32)):
+            norms[i] = norm
+    return norms
 
 
 def grad_norm(parameters, norm_type=2, mpu=None):
@@ -276,20 +337,19 @@ def grad_norm(parameters, norm_type=2, mpu=None):
         total_norm = total_norm.to(get_accelerator().current_device_name())
         # Take max across all GPUs.
         if mpu is not None:
-            dist.all_reduce(total_norm, op=dist.ReduceOp.MAX, group=mpu.get_model_parallel_group())
+            with phase('other_gpus'):
+                dist.all_reduce(total_norm, op=dist.ReduceOp.MAX, group=mpu.get_model_parallel_group())
     else:
-        total_norm = 0
-        for p in parameters:
-            if counts_in_norm(p, mpu):
-                all_norms.append(p.grad.data.detach().float().norm(norm_type))
+        all_norms = norms_of([p.grad.detach() for p in parameters if counts_in_norm(p, mpu)], norm_type)
         if len(all_norms) > 0:
             total_norm = torch.stack(all_norms).square().sum().float()
         else:
             total_norm = get_accelerator().FloatTensor([0.0])
         total_norm = total_norm.to(get_accelerator().current_device_name())
-        # Sum across all model parallel GPUs.
+        # Sum across all model parallel GPUs. The later stages are through with their backward pass first and wait here.
         if mpu is not None:
-            dist.all_reduce(total_norm, op=dist.ReduceOp.SUM, group=mpu.get_model_parallel_group())
+            with phase('other_gpus'):
+                dist.all_reduce(total_norm, op=dist.ReduceOp.SUM, group=mpu.get_model_parallel_group())
         total_norm = total_norm.pow(1. / norm_type)
 
     # Need to average total_norm across different GPUs due to the presence of moe params
@@ -297,12 +357,33 @@ def grad_norm(parameters, norm_type=2, mpu=None):
     scaled_norm = total_norm * 1.0 / float(dist.get_world_size(group=pg))
     scaled_norm_tensor = scaled_norm
 
-    dist.all_reduce(scaled_norm_tensor, group=pg)
+    with phase('other_gpus'):
+        dist.all_reduce(scaled_norm_tensor, group=pg)
     total_norm = scaled_norm_tensor
     # Change this from the original Deepspeed code.
     if len(parameters) > 0:
         total_norm = total_norm.to(parameters[0].device)
     return total_norm
+
+
+_reduce_non_expert_gradients = deepspeed.runtime.engine.DeepSpeedEngine._reduce_non_expert_gradients
+
+
+def _reduce_gradients(self, grads, elements_per_buffer):
+    """DeepSpeed copies every gradient into one buffer, averages that over the data-parallel ranks and copies it back. With one
+    such rank all this does is to round the gradients to the dtype it sends them in, where that is the narrower one."""
+    if self.dp_world_size != 1 or self.gradient_predivide_factor() != 1.0 or not all(torch.is_tensor(g) for g in grads):
+        return _reduce_non_expert_gradients(self, grads, elements_per_buffer)
+    sent_as = self.communication_data_type
+    for g in grads:
+        if torch.promote_types(g.dtype, sent_as) != sent_as:
+            g.copy_(g.to(sent_as))
+
+
+def _allreduce_and_copy(self, small_bucket, dp_group, dp_world_size=None):
+    # As DeepSpeed's, with one call for the copies back.
+    reduced = self.allreduce_bucket(small_bucket, dp_group, dp_world_size)
+    torch._foreach_copy_(small_bucket, self.unflatten(reduced, small_bucket))
 
 
 def _clip_fp32_gradients(self):
@@ -508,6 +589,19 @@ def single_stream_forward(self, x: Tensor, vec: Tensor, pe: Tensor, attn_mask=No
     return x
 
 
+PHASE_OF_INSTRUCTION = {
+    LoadMicroBatch: 'inputs', ForwardPass: 'forward', BackwardPass: 'backward', SendActivation: 'other_gpus',
+    RecvActivation: 'other_gpus', SendGrad: 'other_gpus', RecvGrad: 'other_gpus', ReduceTiedGrads: 'reduce', ReduceGrads: 'reduce', OptimizerStep: 'optimizer'}
+
+
+def _timed(function, name):
+    @wraps(function)
+    def run(*args, **kwargs):
+        with phase(name):
+            return function(*args, **kwargs)
+    return run
+
+
 def apply_patches():
     # Prevent PEFT from downcasting LoRA weights to fp8 only for this script to upcast them again.
     # TODO: probably should send a PR to PEFT. Default behavior looks like a mistake to me.
@@ -531,6 +625,8 @@ def apply_patches():
     # Don't fail if there are no trainable parameters on a stage.
     deepspeed.runtime.engine.DeepSpeedEngine.clip_fp32_gradients = _clip_fp32_gradients
     deepspeed.runtime.engine.DeepSpeedEngine._take_model_step = _take_model_step_measured
+    deepspeed.runtime.engine.DeepSpeedEngine._reduce_non_expert_gradients = _reduce_gradients
+    deepspeed.runtime.engine.DeepSpeedEngine.allreduce_and_copy = _allreduce_and_copy
 
     # Fix pipeline_stages > 2 hanging before the first step (#511): the pooled recv buffers must be
     # reallocated when the requested dtype differs, otherwise int64 tensors in the inter-stage tuple
@@ -542,6 +638,16 @@ def apply_patches():
     # DeepSpeed 0.19.9 and newer do this themselves (PipelineEngine defines its own), and no longer have _scale_wrt_gas.
     if '_backward_prologue_per_tensor' not in vars(PipelineEngine):
         PipelineEngine._backward_prologue_per_tensor = _pipeline_backward_prologue_per_tensor
+
+    # With pipeline_stages > 1, one backward pass per micro batch on every stage.
+    patch_stage_backward()
+    # Where the time of a step goes (utils/step_timing.py).
+    if not hasattr(PipelineEngine._aggregate_total_loss, '__wrapped__'):
+        PipelineEngine._INSTRUCTION_MAP = {instruction: _timed(function, PHASE_OF_INSTRUCTION[instruction])
+                                           for instruction, function in PipelineEngine._INSTRUCTION_MAP.items()}
+        PipelineEngine._aggregate_total_loss = _timed(PipelineEngine._aggregate_total_loss, 'reduce')
+        # eval_batch, which runs the teacher and the rollouts, begins with one.
+        deepspeed.comm.barrier = _timed(deepspeed.comm.barrier, 'other_gpus')
 
     # Efficiently send Tensors across Queues and Pipes when using the third-party multiprocess library.
     reduction.init_reductions()

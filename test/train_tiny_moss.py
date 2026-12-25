@@ -35,6 +35,10 @@ poisoned_step = options.pop('poisoned_step', None)
 poisoned_from = options.pop('poisoned_from', None)
 # [steps before it, rank]: a [turbo] run whose forwards for that step give NaN on one rank, or whose rows raise there.
 nan_forwards, broken_rows = options.pop('nan_forwards', None), options.pop('broken_rows', None)
+# [teacher] as every model but MOSS-Image has it.
+generic_teacher = options.pop('generic_teacher', False)
+# Seconds an image takes in the VAE; every rank then prints its own time per phase.
+slow_vae = options.pop('slow_vae', 0)
 rank = int(os.environ['RANK'])
 
 
@@ -91,6 +95,7 @@ class Vae:
         self.patcher = types.SimpleNamespace(model=self.first_stage_model, load_device=torch.device('cpu'))
 
     def encode(self, pixels):
+        time.sleep(slow_vae)
         return torch.nn.functional.avg_pool2d(pixels.movedim(-1, 1), 16).repeat(1, 43, 1, 1)[:, :128]
 
     def decode(self, latents):
@@ -290,6 +295,19 @@ if broken_rows is not None:
             raise RuntimeError('these rows are broken')
         return as_rows(self, *args)
     TurboRun._as_rows = broken
+if generic_teacher:
+    from utils import model_teacher
+    parse = model_teacher.parse_model_teacher_config
+    model_teacher.parse_model_teacher_config = lambda config: parse({**config, 'model': {**config['model'], 'type': 'other'}})
+    moss_image.parse_distill_config = lambda config: None
+if slow_vae:
+    from utils import step_timing
+    gather = step_timing._slowest_of_each_stage
+
+    def with_a_note(mine, stage, stages):
+        print('TIME OF THIS RANK', json.dumps(dict(zip((*step_timing.PHASES, 'host_wait'), mine))))
+        return gather(mine, stage, stages)
+    step_timing._slowest_of_each_stage = with_a_note
 # An adapter's first weights are drawn at random.
 torch.manual_seed(0)
 sys.argv = ['train.py', '--deepspeed', '--config', str(root / 'config.toml'), *flags]

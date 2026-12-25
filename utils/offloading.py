@@ -138,6 +138,12 @@ def weights_to_device(layer: nn.Module, device: torch.device):
                 weight.data = weight.data.to(device, non_blocking=True)
 
 
+def in_backward():
+    """True inside a backward pass, where the only forward that runs is activation checkpointing's recomputation of a block, whatever
+    the kind of checkpoint. A block that is not checkpointed runs its one forward with gradients on, outside of it."""
+    return torch._C._current_graph_task_id() != -1
+
+
 class Offloader:
     """
     common offloading class
@@ -214,14 +220,12 @@ class ModelOffloader(Offloader):
         blocks_to_swap: int,
         supports_backward: bool,
         device: torch.device,
-        reentrant_activation_checkpointing: bool,
         debug: bool = False,
     ):
         super().__init__(block_type, blocks, num_blocks, blocks_to_swap, device, debug)
 
         self.supports_backward = supports_backward
         self.forward_only = not supports_backward  # forward only offloading: can be changed to True for inference
-        self.reentrant_activation_checkpointing = reentrant_activation_checkpointing
         # The blocks whose backward hook has run since their layer's last forward (see create_backward_hook).
         self.backward_seen = set()
 
@@ -316,7 +320,7 @@ class ModelOffloader(Offloader):
         self.backward_seen.discard(block_idx)
         if self.blocks_to_swap is None or self.blocks_to_swap == 0:
             return
-        if self.reentrant_activation_checkpointing and torch.is_grad_enabled():
+        if in_backward():
             # Second forward pass, don't do block swapping
             return
         self._wait_blocks_move(block_idx)
@@ -326,7 +330,7 @@ class ModelOffloader(Offloader):
         if self.blocks_to_swap is None or self.blocks_to_swap == 0:
             return
 
-        if self.reentrant_activation_checkpointing and torch.is_grad_enabled():
+        if in_backward():
             # Second forward pass, don't do block swapping
             return
 

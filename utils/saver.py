@@ -9,11 +9,12 @@ import torch
 from deepspeed.runtime.checkpoint_engine.torch_checkpoint_engine import TorchCheckpointEngine
 from deepspeed.utils.logging import logger
 
-from utils.common import all_ok, fsync_dir, is_main_process, torch_save_atomic, warn_ignored, write_atomic
+from utils.common import all_ok, fsync_dir, is_main_process, max_over_ranks, torch_save_atomic, warn_ignored, write_atomic
 from utils import memory_partition, stop_signal
 from utils.checkpoint_layout import PARAM_GROUPS_FILE
 from utils.dora import saved_key, saved_value
 from utils.ema import EMA_SUBDIR, save_ema_checkpoint
+from utils.step_timing import phase, suspended
 from utils.zero_engine import gathered
 
 
@@ -253,31 +254,25 @@ def last_due(every, epochs):
     return next((epoch for epoch in reversed(epochs) if every and epoch % every == 0), None)
 
 
-def need_to_checkpoint(config, epochs=None):
+def restart_checkpoint_clock():
     global last_checkpoint_time
+    last_checkpoint_time = time.time()
 
-    if epochs is not None:
-        if last_due(config.get('checkpoint_every_n_epochs'), epochs) is not None:
-            last_checkpoint_time = time.time()
-            return True
-        else:
-            return False
 
+def epoch_checkpoint_due(config, epochs):
+    if last_due(config.get('checkpoint_every_n_epochs'), epochs) is None:
+        return False
+    restart_checkpoint_clock()
+    return True
+
+
+def minutes_checkpoint_due(config):
+    """By this rank's clock; Saver.agree() goes by rank 0's."""
     if 'checkpoint_every_n_minutes' not in config:
         return False
-
-    checkpoint = False
-    # rank 0 tracks if we need to checkpoint, broadcasts to everyone else
-    if is_main_process():
-        current_time = time.time()
-        if last_checkpoint_time is None:
-            last_checkpoint_time = current_time
-        elif (current_time - last_checkpoint_time) / 60 > config['checkpoint_every_n_minutes']:
-            checkpoint = True
-            last_checkpoint_time = current_time
-    result = [checkpoint]
-    torch.distributed.broadcast_object_list(result, src=0)
-    return result[0]
+    if last_checkpoint_time is None:
+        restart_checkpoint_clock()
+    return (time.time() - last_checkpoint_time) / 60 > config['checkpoint_every_n_minutes']
 
 
 # How long the writer of a save looks for the other stages' files: a volume shared between nodes
@@ -301,28 +296,35 @@ def stage_files(tmp_dir, num_stages):
     return paths
 
 
-def manual_save_signal(save_root):
-    """(save, exit code or None) from the signal files the user can create in save_root: `save`, `save_quit`
-    to save and quit, or `save_restart` to do that with SIGTERM's exit code, which has a job with a restart
-    policy start again. Rank 0 alone looks and tells the others. Ranks reach this at different times
-    (pipeline stages, other nodes), and a file seen by only some of them would send those into the
-    save's collectives while the others go on training."""
-    signal = [(False, None)]
-    if is_main_process():
-        for name, exit_code in (('save', None), ('save_quit', 0), ('save_restart', stop_signal.EXIT_CODE)):
-            path = save_root / name
-            if path.is_file():
-                signal[0] = (True, exit_code)
-                try:
-                    os.remove(path)
-                except OSError as e:
-                    print(f'WARNING: could not remove the signal file {path}: {e}')
-                break
-    torch.distributed.broadcast_object_list(signal, src=0)
-    return signal[0]
+# The files the user can create in the run directory, with the exit code of a run that quits after the save: `save`,
+# `save_quit`, and `save_restart`, whose code is SIGTERM's and has a job with a restart policy start again.
+SIGNAL_FILES = (('save', None), ('save_quit', 0), ('save_restart', stop_signal.EXIT_CODE))
+# A look costs three questions to the volume, which may be a network's.
+SECONDS_BETWEEN_LOOKS = 1.0
+
+
+def take_signal_file(save_root):
+    """The number (from 1) of the first of SIGNAL_FILES that is there, which is removed, or 0."""
+    for number, (name, _) in enumerate(SIGNAL_FILES, 1):
+        path = Path(save_root) / name
+        if path.is_file():
+            try:
+                os.remove(path)
+            except OSError as e:
+                print(f'WARNING: could not remove the signal file {path}: {e}')
+            return number
+    return 0
 
 
 class Saver:
+    # What agree() found: whether any rank got SIGTERM, the number of a signal file (kept until process_step acts on it) and
+    # whether checkpoint_every_n_minutes is due. Once something slow has run, `asked` is False and the next use asks again.
+    asked = False
+    terminated = False
+    signal_file = 0
+    minutes_due = False
+    last_look = float('-inf')
+
     def __init__(self, args, config, is_adapter, save_root, model, train_dataloader, model_engine, pipeline_model,
                  ema=None, loss_average=None, maker=None):
         self.args = args
@@ -457,6 +459,7 @@ class Saver:
             return {name: value for name, value in values.items() if value is not None}
         self._save(name, ema, collect, self.model.save_model)
 
+    @suspended()
     def save_model(self, name):
         if is_main_process():
             print(f'Saving model to directory {name}')
@@ -465,6 +468,7 @@ class Saver:
         if self.ema is not None:
             save(name, ema=True)
 
+    @suspended()
     def save_checkpoint(self, step, examples):
         if self.model_engine.checkpoint_engine.is_decoupled():
             # Its files are written after save_checkpoint returns, so `latest` would come first.
@@ -541,8 +545,35 @@ class Saver:
         all_ok(error)
         self.checkpointed_step = step
 
+    @suspended()
     def prune(self, step):
         prune_all_checkpoint_kinds(self.config, self.save_root, step, self.train_dataloader.epoch - 1)
+
+    def agree(self):
+        """What the ranks have to know of each other after a step, in one all_reduce: the loader's epoch (only the first and
+        the last pipeline stage read batches), and what stops or saves the run. Every rank acts on the same answer: one that saw
+        a file or a signal alone would wait in the save's collectives while the others train on."""
+        signal_file, minutes_due = 0, False
+        if is_main_process():
+            if time.monotonic() - self.last_look >= SECONDS_BETWEEN_LOOKS:
+                signal_file = take_signal_file(self.save_root)
+                self.last_look = time.monotonic()
+            minutes_due = minutes_checkpoint_due(self.config)
+        with phase('other_gpus'):
+            self.train_dataloader.epoch, terminated, signal_file, minutes_due = max_over_ranks(
+                [self.train_dataloader.epoch, stop_signal.received(), signal_file, minutes_due])
+        self.terminated, self.minutes_due = bool(terminated), bool(minutes_due)
+        self.signal_file = max(self.signal_file, signal_file)
+        self.asked = True
+
+    def is_terminated(self):
+        if not self.asked:
+            self.agree()
+        return self.terminated
+
+    def ask_again(self):
+        """After an eval or a save, which take time: what arrived meanwhile counts for this step already."""
+        self.asked = False
 
     def _is_last(self, step):
         return 'max_steps' in self.config and step >= self.config['max_steps']
@@ -559,7 +590,7 @@ class Saver:
         checkpointed, saved = False, False
         if self.train_dataloader.epoch != epoch:
             over = self.train_dataloader.epoch > self.config['epochs'] or self._is_last(step)
-            if stop_signal.requested() and not over:
+            if self.is_terminated() and not over:
                 # As in process_step: with the launcher's thirty seconds, what the run goes on from comes first.
                 self.save_checkpoint(step, examples)
                 checkpointed = True
@@ -568,13 +599,14 @@ class Saver:
             if (due := last_due(self.config.get('save_every_n_epochs'), finished)) is not None:
                 self.save_model(f'epoch{due}')
                 saved = True
-            if need_to_checkpoint(self.config, finished) and not checkpointed:
+            if epoch_checkpoint_due(self.config, finished) and not checkpointed:
                 self.save_checkpoint(step, examples)
                 checkpointed = True
             if checkpointed or saved:
                 # After both possible writes for this epoch, so a checkpoint and a model saved
                 # on the same epoch are pruned in one pass.
                 self.prune(step)
+                self.ask_again()
             epoch = self.train_dataloader.epoch
             if epoch > self.config['epochs']:
                 return None, checkpointed, saved
@@ -609,9 +641,12 @@ class Saver:
 
     def process_step(self, step, examples):
         checkpointed, saved = False, False
-        # Look at some simple "signal files" the user can write to save and optionally quit manually
-        should_manually_save, manual_exit_code = manual_save_signal(self.save_root)
-        terminated = stop_signal.requested()
+        terminated = self.is_terminated()
+        # One of the files the user can create to save, and to quit after it.
+        should_manually_save = self.signal_file > 0
+        manual_exit_code = SIGNAL_FILES[self.signal_file - 1][1] if should_manually_save else None
+        self.signal_file = 0
+        self.ask_again()
         if self._is_last(step):
             # The run ends by itself now, with its model and then a checkpoint. Not the other way round: a run resumed from
             # that checkpoint has nothing left to do.
@@ -628,7 +663,9 @@ class Saver:
             self.save_model(f'step{step}')
             saved = True
 
-        if not checkpointed and not self._is_last(step) and (need_to_checkpoint(self.config) or should_manually_save):
+        if not checkpointed and not self._is_last(step) and (self.minutes_due or should_manually_save):
+            if self.minutes_due:
+                restart_checkpoint_clock()
             self.save_checkpoint(step, examples)
             checkpointed = True
 

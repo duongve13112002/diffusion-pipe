@@ -4,6 +4,7 @@ import os
 import wandb
 from datetime import datetime, timezone
 import shutil
+import sys
 import time
 import random
 import json
@@ -29,15 +30,16 @@ from utils import fp8_training
 from utils import startup_timing
 from utils import stop_signal
 from utils import preview
+from utils import step_timing as step_timeline
 from utils import common
 from utils.common import is_main_process, get_rank, DTYPE_MAP, empty_cuda_cache, all_ok, serialized_per_node, warn_ignored
 import utils.saver
 from utils.isolate_rng import isolate_rng
-from utils.text_encoding import TextEncodingOnTheFly, encodes_text_in_loader
+from utils.text_encoding import check_text_encoder_batch_size, text_encoding_for
 from utils.vae_on_the_fly import VaeOnTheFly, encodes_vae_in_loader
 from utils.patches import apply_patches
 from utils.unsloth_utils import unsloth_checkpoint
-from utils.pipeline import ManualPipelineModule
+from utils.pipeline import ManualPipelineModule, apply_checkpointing_fraction_defaults
 from utils import memory_partition
 from utils.placement import DEFAULT_PLACEMENT, check_placement, stage_of_rank, straddling_note
 from utils.placement import local_world_size as gpus_per_node
@@ -68,7 +70,8 @@ from utils.lora_plus import NAME as LORA_PLUS, apply_lora_plus_config_defaults, 
 from utils.param_groups import check_resumed_param_groups, group_names, split_2d_param_groups
 from utils.ema import GatheredParameterEMA, ParameterEMA, apply_ema_config_defaults, load_ema_checkpoint, load_ema_weights
 from utils.optimizer_factory import resolve_optimizer_class
-from utils.step_stats import LossAverage, StepStats, step_timing
+from utils.step_stats import LossAverage, StepStats, step_timing, write_scalars
+from utils.step_timing import phase
 from utils.pipeline_optim import (DummyOptimizer, check_pipeline_optimizer, check_prodigy_learning_rates,
                                   pipeline_collective, sync_prodigy)
 
@@ -237,6 +240,7 @@ def set_config_defaults(config):
     # Caching: MB of results queued for the thread that writes them, and how often (seconds) each
     # GPU rank prints where its time went; checked here so a typo fails before any model loads.
     config['caching_write_queue_mb'], config['caching_report_seconds'] = dataset_util.caching_progress_settings(config)
+    check_text_encoder_batch_size(config)
     config.setdefault('eval_datasets', [])
     config.setdefault('eval_gradient_accumulation_steps', 1)
     config.setdefault('eval_every_n_steps', None)
@@ -251,8 +255,11 @@ def set_config_defaults(config):
     # [fp8_training]: fp8 GEMMs (and optionally attention) through Transformer Engine (utils/fp8_training.py).
     fp8_training.apply_fp8_training_config_defaults(config)
     config.setdefault('x_axis_examples', False)
+    step_timeline.check_setting(config)
     # [zero] stage = 2 or 3: DeepSpeed ZeRO (utils/zero_engine.py). Last: it ignores what the others set up and cannot work with.
     zero_engine.apply_zero_config_defaults(config)
+    # After it, which can change pipeline_stages and gradient_release.
+    apply_checkpointing_fraction_defaults(config)
 
 
 def steps_of_examples(key, examples, global_batch_size):
@@ -292,8 +299,7 @@ def get_data_iterator_for_step(dataloader, engine, num_micro_batches=None):
 
 
 def hand_over(items):
-    """The iterator the engine takes a step's micro batches from, each gone from memory once it is used. Call it on the
-    list itself: a name for the list would keep them."""
+    """The iterator the engine takes a step's micro batches from, each gone from memory once it is used."""
     return None if items is None else batch_device.drain(items)
 
 
@@ -360,6 +366,7 @@ def _evaluate(model_engine, eval_dataloaders, tb_writer, step, eval_gradient_acc
         pbar.close()
 
 
+@step_timeline.suspended()
 def evaluate(model, model_engine, eval_dataloaders, tb_writer, step, eval_gradient_accumulation_steps, disable_block_swap):
     if len(eval_dataloaders) == 0:
         return
@@ -454,11 +461,7 @@ if __name__ == '__main__':
     dataset_util.UNCOND_FRACTION = config.get('uncond_fraction', 0.0)
     if map_num_proc := config.get('map_num_proc', None):
         dataset_util.NUM_PROC = map_num_proc
-    if 'metadata_read_threads' in config:
-        threads = config['metadata_read_threads']
-        if isinstance(threads, bool) or not isinstance(threads, int) or threads < 1:
-            raise ValueError(f'metadata_read_threads must be a whole number of at least 1, got {threads!r}')
-        dataset_util.METADATA_READ_THREADS = threads
+    dataset_util.set_thread_counts(config, local_world_size)
 
     common.set_rendezvous_env(args.master_port)
     deepspeed.init_distributed()
@@ -687,7 +690,9 @@ if __name__ == '__main__':
         'gradient_accumulation_steps': config.get('gradient_accumulation_steps', 1),
         # Can't do gradient clipping with gradient release, since there are no grads at the end of the step anymore.
         'gradient_clipping': 0. if gradient_release else config.get('gradient_clipping', 1.0),
-        'steps_per_print': config.get('steps_per_print', 1),
+        # Never: its `steps: ... iter time ... samples/sec` line times train_batch alone, beside this script's own numbers for
+        # the whole step. The training loop prints what else it would say.
+        'steps_per_print': sys.maxsize,
     }
     zero = zero_engine.zero_stage(config)
     if zero:
@@ -701,8 +706,7 @@ if __name__ == '__main__':
                                                   report_seconds=config['caching_report_seconds'])
     # cache_text_embeddings = false on a model that does not encode its captions itself: its text
     # encoders encode each batch's captions in the training process instead of filling a cache.
-    text_encoding = (TextEncodingOnTheFly(model, caching_batch_size=caching_batch_size)
-                     if encodes_text_in_loader(model) else None)
+    text_encoding = text_encoding_for(model, config)
     # cache_latents = false: the VAE encodes each batch's pixels in the training process instead of filling a cache.
     vae_encoding = (VaeOnTheFly(model, caching_batch_size=caching_batch_size)
                     if encodes_vae_in_loader(model) else None)
@@ -731,6 +735,8 @@ if __name__ == '__main__':
             batch_fill_defaults={'fill_rotate_per_epoch': False},
             batch_fill_overrides=batch_fill_overrides)
         dataset_manager.register(eval_data_map[name])
+    if 'media_decode_threads' in config and not any(data.decodes_media for data in (train_data, *eval_data_map.values())):
+        warn_ignored('media_decode_threads is ignored: the latents are cached, so no picture is decoded while training.')
 
     previews = None
     if preview.KEY in config and not (args.cache_only or args.cache_status or args.metadata_only or args.dump_dataset
@@ -1026,6 +1032,7 @@ if __name__ == '__main__':
             'activation_checkpoint_interval': 1,
             'checkpointable_layers': model.checkpointable_layers,
             'activation_checkpoint_func': checkpoint_func,
+            'checkpoint_fraction': config['activation_checkpointing_fraction'],
             # a reentrant checkpoint (unsloth's included) gives its outputs a graph only when an input requires grad
             'mark_first_stage_inputs': bool(config['reentrant_activation_checkpointing']) or activation_checkpointing == 'unsloth',
         })
@@ -1394,8 +1401,8 @@ if __name__ == '__main__':
         model_engine.communication_data_type = communication_data_type
     model.free_unused_text_encoder(model_engine)
 
-    # More than one worker pays off when the dataset decodes media at __getitem__ time
-    # (models with load_media_on_the_fly, e.g. iris, or cache_latents = false); cached latents need only the default.
+    # One worker reads the cached rows and decodes the pictures of a batch in threads (cache_read_threads,
+    # media_decode_threads). More of them pay off when videos are decoded while training, one at a time in each.
     dataloader_kwargs = {'num_dataloader_workers': config.get('dataloader_workers', 1), 'text_encoding': text_encoding,
                          'vae_encoding': vae_encoding}
     inputs_device = batch_device.input_device(model_engine, config)
@@ -1670,6 +1677,8 @@ if __name__ == '__main__':
     empty_cuda_cache()
     final_model_name = None
     already_complete = training_is_complete(epoch, step, config)
+    step_timeline.start(config[step_timeline.KEY], step_timeline.reading_notes(config),
+                        getattr(model_engine, 'stage_id', 0), getattr(model_engine, 'num_stages', 1))
     # Nothing is trained here, so nothing is saved either, but for the model of a run that was cut off before it.
     saved = checkpointed = already_complete
     if already_complete and is_main_process():
@@ -1681,6 +1690,7 @@ if __name__ == '__main__':
         saved = not saver.is_missing(final_model_name)
     while not already_complete:
         step_started = time.monotonic()
+        times = {}
         model_engine.reset_activation_shape()
         if teacher is not None:
             # Before the step's batch is prepared: whether the teacher still runs for it follows from the step.
@@ -1688,13 +1698,19 @@ if __name__ == '__main__':
         if teacher_pipeline is not None:
             # The teacher engine runs over this step's micro batches first, on every rank, and the last stage's
             # labels carry its output (model_teacher.TeacherPipeline).
-            iterator = hand_over(teacher_pipeline.attach(get_micro_batches_for_step(train_dataloader, model_engine)))
+            items = get_micro_batches_for_step(train_dataloader, model_engine)
+            teacher_started = time.monotonic()
+            with phase('teacher'):
+                items = teacher_pipeline.attach(items)
+            times['teacher_time'] = time.monotonic() - teacher_started
+            iterator = hand_over(items)
         elif maker is not None:
             if nan_check is not None:
                 # A NaN in the forwards of the rollouts is of this step too.
                 nan_check.before_step(step)
             try:
-                items = maker.next_step()
+                with phase('make'):
+                    items = maker.next_step()
             except preview.Interrupted:
                 # In the middle of making images: the last finished step is what there is to save.
                 saver.quit_if_terminated(step - 1, examples - global_batch_size)
@@ -1715,8 +1731,14 @@ if __name__ == '__main__':
         if weight_decay_target is not None:
             weight_decay_target.before_step()
         skipped_before = model_engine.skipped_steps
+        train_started = time.monotonic()
         with fp8_training.step_scope(training=True):
-            loss = model_engine.train_batch(iterator).item()
+            loss = model_engine.train_batch(iterator)
+            with step_timeline.host_wait():
+                loss = loss.item()
+        times['train_time'] = time.monotonic() - train_started
+        times['batch_time' if maker is None else 'make_time'] = train_started - step_started - times.get('teacher_time', 0)
+        step_timeline.step_done()
         left_out = zero_skips is not None and model_engine.skipped_steps > skipped_before
         if zero_skips is not None:
             zero_skips.count(left_out)
@@ -1745,23 +1767,26 @@ if __name__ == '__main__':
             (zero_skips if left_out else nonfinite_guard).check_patience()
         else:
             loss_average.add(loss, train_dataloader.kind)
-        if oplora_projector is not None and not step_skipped:
-            oplora_projector.project()
-        if outlier_decay is not None and not step_skipped:
-            outlier_decay.apply(step)
-        if weight_decay_target is not None and not step_skipped:
-            weight_decay_target.apply(step)
-        # After the projection and the decay, which are part of what the step changes.
-        stats = step_stats.after_step() if logged_step else {}
+        with phase('after_step'):
+            if oplora_projector is not None and not step_skipped:
+                oplora_projector.project()
+            if outlier_decay is not None and not step_skipped:
+                outlier_decay.apply(step)
+            if weight_decay_target is not None and not step_skipped:
+                weight_decay_target.apply(step)
+            # After the projection and the decay, which are part of what the step changes.
+            stats = step_stats.after_step() if logged_step else {}
         if stats and optimizer.param_groups:
             stats['train/lr'] = optimizer.param_groups[0]['lr']
         if logged_step:
             stats = {'train/loss_avg': loss_average.average(),
                      **(loss_average.averages_by_kind() if train_dataloader.kind else {}), **stats}
         if ema is not None and not step_skipped:
-            ema.update(step)
-        maker_scalars = maker.after_step() if maker is not None else {}
-        train_dataloader.sync_epoch()
+            with phase('ema'):
+                ema.update(step)
+        with phase('after_step'):
+            maker_scalars = maker.after_step() if maker is not None else {}
+        saver.agree()
         step_seconds = time.monotonic() - step_started
 
         # Before process_epoch, whose checkpoint must not carry the finished epoch's losses into
@@ -1775,8 +1800,16 @@ if __name__ == '__main__':
         x_axis = examples if config['x_axis_examples'] else step
 
         # Models may expose extra per-step scalars. Reached through getattr so a model that
-        # defines nothing logs nothing and is untouched by this.
-        extra_scalars = {**getattr(model, 'get_extra_log_scalars', lambda: {})(), **maker_scalars}
+        # defines nothing logs nothing and is untouched by this. Some average them over the ranks,
+        # which takes a collective and waits for the GPU: only on the steps that show them.
+        extra_scalars = getattr(model, 'get_extra_log_scalars' if logged_step else 'drop_extra_log_scalars', lambda: None)() or {}
+        extra_scalars = {**extra_scalars, **maker_scalars}
+        if teacher_config is not None:
+            # [teacher]: the loss toward the data and toward the teacher, over all ranks.
+            if logged_step:
+                extra_scalars = {**extra_scalars, **teacher.metrics.reduce()}
+            else:
+                teacher.metrics.drop()
         if nonfinite_guard is not None:
             extra_scalars = {**extra_scalars, **nonfinite_guard.log_scalars()}
         if loss_scaler is not None:
@@ -1787,7 +1820,7 @@ if __name__ == '__main__':
         # .get, because steps_per_print is read straight into the DeepSpeed config dict and is
         # never setdefault-ed onto config itself.
         if is_main_process():
-            extra_scalars = {**extra_scalars, **step_timing(step_seconds, global_batch_size)}
+            extra_scalars = {**extra_scalars, **step_timing(step_seconds, global_batch_size, times)}
         if is_main_process() and (extra_scalars or stats) and step % steps_per_print == 0:
             # Echoed to the console as well as Tensorboard. A run on a cluster usually has no
             # Tensorboard to hand, and a number nobody can see is not much better than no number:
@@ -1795,30 +1828,35 @@ if __name__ == '__main__':
             # to 0. On the steps_per_print cadence, because logging_steps defaults to every step.
             summary = '  '.join(f'{name.rsplit("/", 1)[-1]}={value:.4g}'
                                 for name, value in {'train/loss': loss, **stats, **extra_scalars}.items())
+            model_engine._report_progress(model_engine.global_steps)
             print(f'step {step}: {summary}')
 
         if is_main_process() and step % config['logging_steps'] == 0:
             if 'train/grad_norm' not in stats and hasattr(optimizer, '_grad_norm'):
                 # Gradient release: GenericOptim's own norm, the only one there is.
                 stats['train/grad_norm'] = optimizer._grad_norm
-            tb_writer.add_scalar(f'train/loss', loss, x_axis)
-            for name, value in {**stats, **extra_scalars}.items():
-                tb_writer.add_scalar(name, value, x_axis)
+            scalars = {'train/loss': loss, **stats, **extra_scalars}
             if wandb_enable:
-                wandb.log({'train/loss': loss, **stats, **extra_scalars, 'step': x_axis})
+                wandb.log({**scalars, 'step': x_axis})
             if optimizer.__class__.__name__ == 'Prodigy':
-                prodigy_d = get_prodigy_d(optimizer)
-                tb_writer.add_scalar(f'train/prodigy_d', prodigy_d, x_axis)
+                scalars['train/prodigy_d'] = get_prodigy_d(optimizer)
+            write_scalars(tb_writer, scalars, x_axis)
             if optimizer.__class__.__name__ in ('Automagic', 'GenericOptim'):
                 lrs, avg_lr = _get_automagic_lrs(optimizer)
                 if avg_lr > 0:
                     tb_writer.add_histogram(f'train/automagic_lrs', lrs, x_axis)
                     tb_writer.add_scalar(f'train/automagic_avg_lr', avg_lr, x_axis)
 
+        if time_per_phase := step_timeline.report(step):
+            write_scalars(tb_writer, time_per_phase, x_axis)
+            if wandb_enable:
+                wandb.log({**time_per_phase, 'step': x_axis})
+
         eval_due = ((config['eval_every_n_steps'] and step % config['eval_every_n_steps'] == 0)
                     or utils.saver.last_due(config['eval_every_n_epochs'], finished_epochs) is not None)
-        if eval_due and not stop_signal.requested():
+        if eval_due and not saver.is_terminated():
             evaluate(model, model_engine, eval_dataloaders, tb_writer, x_axis, config['eval_gradient_accumulation_steps'], disable_block_swap_for_eval)
+            saver.ask_again()
 
         if finished_epoch:
             if is_main_process():

@@ -37,8 +37,8 @@ import torch.nn.functional as F
 from accelerate import init_empty_weights
 from accelerate.utils import set_module_tensor_to_device
 
-from models.base import BasePipeline, PreprocessMediaFile, make_contiguous
-from utils import attention as attention_util
+from models.base import BasePipeline, PreprocessMediaFile, longest_real, make_contiguous, zero_rows_after
+from utils import attention as attention_util, kept_text
 from utils.adapter_merge import parse_merge_adapters
 from utils.common import AUTOCAST_DTYPE, is_main_process, iterate_safetensors, warn_ignored, zero_first
 from utils.offloading import ModelOffloader
@@ -334,22 +334,27 @@ class IrisTextEncoder(nn.Module):
         attention_mask = attention_mask.to(device)
         start = self.prefix_len
         stop = start + self.max_length
+        length = longest_real(attention_mask)
         output = self.decoder(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
+            input_ids=input_ids[:, :length],
+            attention_mask=attention_mask[:, :length],
             use_cache=False,
             return_dict=True,
             output_hidden_states=bool(self.hidden_layers),
         )
-        mask = attention_mask[:, start:stop].to(torch.int64)
+        mask = self.caption_mask(attention_mask)
         if self.hidden_layers:
             embeddings = torch.stack(
                 [output.hidden_states[layer][:, start:stop] for layer in self.hidden_layers], dim=2)
+            embeddings = zero_rows_after(embeddings, self.max_length)
             embeddings = embeddings * mask[:, :, None, None].to(embeddings.dtype)
         else:
-            embeddings = output.last_hidden_state[:, start:stop]
+            embeddings = zero_rows_after(output.last_hidden_state[:, start:stop], self.max_length)
             embeddings = embeddings * mask.unsqueeze(-1).to(embeddings.dtype)
         return embeddings, mask
+
+    def caption_mask(self, attention_mask):
+        return attention_mask[:, self.prefix_len:self.prefix_len + self.max_length].to(torch.int64)
 
     def encode(self, captions):
         return self(*self.tokenize(captions))
@@ -373,7 +378,9 @@ class PixelCacheEncoder:
 
 def pixels_to_uint8(tensor):
     """[0, 1] float pixels as decoded by PreprocessMediaFile -> uint8. Exact for PIL-decoded
-    images, whose values are already k/255."""
+    images, whose values are already k/255. uint8 pixels are returned as they are."""
+    if tensor.dtype == torch.uint8:
+        return tensor
     return (tensor.float() * 255).round_().clamp_(0, 255).to(torch.uint8)
 
 
@@ -575,8 +582,8 @@ class IrisPipeline(BasePipeline):
         self._repa_loss_sum = None
         self._checkpoint_repa_state = None
 
-        self.offloader_double = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
-        self.offloader_single = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
+        self.offloader_double = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), debug=False)
+        self.offloader_single = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), debug=False)
 
         self.text_encoder = None
         if self.model_config.get('load_text_encoder', True):
@@ -984,7 +991,7 @@ class IrisPipeline(BasePipeline):
                 # Nothing compares a preview with a clean image.
                 features += (torch.zeros((bs, 1, 1, 1), dtype=torch.uint8, device=x0.device),)
             else:
-                features += (pixels if pixels.dtype == torch.uint8 else pixels_to_uint8(pixels),)
+                features += (pixels_to_uint8(pixels),)
         return features, (target, mask)
 
     # ---- pipeline --------------------------------------------------------------------------------
@@ -1090,8 +1097,8 @@ class IrisPipeline(BasePipeline):
         self._repa_loss_sum[1] += 1
 
     def get_extra_log_scalars(self):
-        """train/repa_loss: the mean REPA loss of the step. train.py calls this on every rank each
-        step, so the reduction below is a collective every rank joins."""
+        """train/repa_loss: the mean REPA loss of the step. train.py calls this on every rank on each step
+        it logs, so the reduction below is a collective every rank joins."""
         if self.repa_weight <= 0:
             return {}
         totals = self._repa_loss_sum
@@ -1101,9 +1108,14 @@ class IrisPipeline(BasePipeline):
             totals = (torch.zeros(2, dtype=torch.float64, device=device) if totals is None
                       else totals.to(device))
             torch.distributed.all_reduce(totals)
-        if totals is None or totals[1] == 0:
+        if totals is None:
             return {}
-        return {'train/repa_loss': float(totals[0] / totals[1])}
+        total, count = totals.tolist()
+        return {'train/repa_loss': total / count} if count else {}
+
+    def drop_extra_log_scalars(self):
+        """In place of the above on a step that is not logged."""
+        self._repa_loss_sum = None
 
     # ---- block swap ------------------------------------------------------------------------------
 
@@ -1130,10 +1142,10 @@ class IrisPipeline(BasePipeline):
             f'{max_single} single-stream blocks can be swapped.')
         self.offloader_double = ModelOffloader(
             'MMDiTBlock', list(double_blocks), len(double_blocks), double_to_swap, True,
-            torch.device('cuda'), self.config['reentrant_activation_checkpointing'])
+            torch.device('cuda'))
         self.offloader_single = ModelOffloader(
             'SingleStreamBlock', list(single_blocks), len(single_blocks), single_to_swap, True,
-            torch.device('cuda'), self.config['reentrant_activation_checkpointing'])
+            torch.device('cuda'))
         transformer.blocks = None
         transformer.to('cuda')
         transformer.blocks = blocks
@@ -1269,8 +1281,9 @@ class TextEncoderLayer(nn.Module):
                 te.to(x.device)
             # Outside the layer's autocast, like Iris's trainer and like caching / --test_sample:
             # the encoder runs in its own text_encoder_dtype.
-            with torch.no_grad(), torch.autocast('cuda', enabled=False):
-                y, y_mask = te(text_a, text_b)
+            with torch.autocast('cuda', enabled=False):
+                y = kept_text.encode(te.decoder, text_a, text_b, lambda ids, mask: te(ids, mask)[0])
+                y_mask = te.caption_mask(text_b)
         outputs = make_contiguous(x, t, y, y_mask, *extra)
         # Marked here, in the one layer that is never checkpointed, so InitialLayer's inputs
         # already require grad when a checkpoint wrapper looks at them. Reentrant checkpointing

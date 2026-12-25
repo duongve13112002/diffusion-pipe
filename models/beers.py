@@ -124,7 +124,7 @@ class ImagePreprocess(PreprocessMediaFile):
     def __init__(self, config):
         super().__init__(config, support_video=False, round_height=32, round_width=32)
 
-    def preprocess_control(self, path, size_bucket, index=0):
+    def preprocess_control(self, path, size_bucket, index=0, as_uint8=False):
         """Reference `index` of a sample whose target has the size bucket (width, height, frames): scaled to fit the target's
         pixel area at its own aspect ratio, sides a multiple of 32. [3, H, W] in 0..1."""
         from PIL import Image
@@ -134,7 +134,8 @@ class ImagePreprocess(PreprocessMediaFile):
             if (h, w) != (img.height, img.width):
                 img = img.resize((w, h), Image.BICUBIC)
             data = torch.frombuffer(bytearray(img.tobytes()), dtype=torch.uint8)
-        return data.view(h, w, 3).permute(2, 0, 1).float() / 255.0
+        data = data.view(h, w, 3).permute(2, 0, 1)
+        return data if as_uint8 else data.float() / 255.0
 
 
 class TokenDenoiser:
@@ -285,7 +286,7 @@ class BeersPipeline(BasePipeline):
             # cuDNN's SDPA backward gave NaN for a pixel-space transformer on Hopper (torch 2.12 / cuDNN 9.20); the same
             # kernels run Beers' attention, so it stays off unless asked for.
             torch.backends.cuda.enable_cudnn_sdp(False)
-        self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
+        self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), debug=False)
         self.pixel_encoder = PixelPassthrough()
         self.transformer = None
         self.sample_prompt = None
@@ -668,7 +669,7 @@ class BeersPipeline(BasePipeline):
         max_swap = len(blocks) - 2
         assert blocks_to_swap <= max_swap, f'Cannot swap {blocks_to_swap} blocks: at most {max_swap} can be swapped.'
         self.offloader = ModelOffloader('TextDecoderLayer', blocks, len(blocks), blocks_to_swap, True,
-                                        torch.device('cuda'), self.config['reentrant_activation_checkpointing'])
+                                        torch.device('cuda'))
         model.lm.layers = None
         model.to('cuda')
         model.lm.layers = nn.ModuleList(blocks)

@@ -32,7 +32,7 @@ class Krea2Pipeline(ComfyPipeline):
         super().__init__(*args, **kwargs)
         self.is_video_vae = True
         self.latent_format = comfy.latent_formats.Wan21()
-        self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
+        self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), debug=False)
 
     # override this to target the txtmlp weights with LoRA
     def get_target_modules(self, target_model):
@@ -126,8 +126,7 @@ class Krea2Pipeline(ComfyPipeline):
             blocks_to_swap <= num_blocks - 2
         ), f'Cannot swap more than {num_blocks - 2} blocks. Requested {blocks_to_swap} blocks to swap.'
         self.offloader = ModelOffloader(
-            'TransformerBlock', blocks, num_blocks, blocks_to_swap, True, torch.device('cuda'), self.config['reentrant_activation_checkpointing']
-        )
+            'TransformerBlock', blocks, num_blocks, blocks_to_swap, True, torch.device('cuda'))
         diffusion_model.blocks = None
         diffusion_model.to('cuda')
         diffusion_model.blocks = blocks

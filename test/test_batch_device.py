@@ -113,7 +113,7 @@ class TextModel:
 
 def test_text_encoded_for_the_gpu_stays_there_as_rows_of_its_own():
     def encoded(**kwargs):
-        encoding = TextEncodingOnTheFly(TextModel(), caching_batch_size=2)
+        encoding = TextEncodingOnTheFly(TextModel())
         encoding.loaded = True
         batch = {'caption': ['a', 'bb'], IS_VIDEO_KEY: [False] * 2, CONTROL_FILE_KEY: [None] * 2}
         with FakeGPU() as gpu:
@@ -185,7 +185,7 @@ def test_pixels_become_floats_on_the_gpu_in_memory_nothing_has_needed(monkeypatc
 
 def test_the_last_stage_is_sent_rows_of_the_cpu(monkeypatch):
     sent = []
-    text, pixels = TextEncodingOnTheFly(TextModel(), caching_batch_size=2), VaeOnTheFly(PixelModel())
+    text, pixels = TextEncodingOnTheFly(TextModel()), VaeOnTheFly(PixelModel())
     monkeypatch.setattr(vae_on_the_fly, 'spare_memory', lambda device: 0)
     for encoder in (text, pixels):
         encoder.loaded, encoder.relay = True, ('send', 1)

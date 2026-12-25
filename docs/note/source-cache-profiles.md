@@ -42,7 +42,7 @@ caption) was cheap on a local disk but slow on network storage, where each query
 reads and lock round trips. Referenced readers load their item/shard tables into numpy arrays
 once (about 20 bytes per item, shared copy-on-write with DataLoader workers), and the caption
 lookup keeps sorted 64-bit image-key hashes in a .lookup.npz; only a hash collision among a
-profile's own images builds the exact SQLite table it then falls back to.
+profile's own images makes each process build an exact table of them in memory instead.
 
 Startup builds no SQLite row by row either. Donor lookups (tensor_lookups/<stamp>.npz), the
 snapshot's legacy media attributes and the legacy order alignment are sorted 128-bit row

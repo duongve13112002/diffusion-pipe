@@ -1,3 +1,4 @@
+import functools
 import os
 import sys
 import types
@@ -8,9 +9,11 @@ from torch import nn
 import torch.nn.functional as F
 import comfy_kitchen as ck
 
-from models.base import ComfyPipeline, make_contiguous, pad_text_rows, PreprocessMediaFile, ModelWrapper, checkpoint_transformer_config
-from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, one_at_a_time, round_down_to_multiple, warn_ignored
+from models.base import (ComfyPipeline, make_contiguous, pad_text_rows, PreprocessMediaFile, ModelWrapper, RowsOfAnyLength,
+                         checkpoint_transformer_config, prompt_length)
+from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, numbers, one_at_a_time, round_down_to_multiple, warn_ignored
 from utils.offloading import ModelOffloader
+from utils.text_encoding import CaptionGroups
 import comfy.latent_formats
 import comfy.model_management
 import comfy.ldm.minimax.model
@@ -24,7 +27,7 @@ import comfy.text_encoders.minimax
 FRAMERATE = 24  # fixed for this model
 
 
-class MiniMaxH3ClipModel(comfy.sd1_clip.SDClipModel):
+class MiniMaxH3ClipModel(RowsOfAnyLength, comfy.sd1_clip.SDClipModel):
     def __init__(self, device="cpu", layer="last", layer_idx=None, dtype=None, model_options={}):
         super().__init__(device=device, layer="last", layer_idx=None, textmodel_json_config={},
                          dtype=dtype, special_tokens={"pad": 151643}, layer_norm_hidden_state=False,
@@ -253,7 +256,7 @@ class MinimaxH3Pipeline(ComfyPipeline):
         self.refuse_unsupported_checkpoint()
         self.is_video_vae = True
         self.latent_format = comfy.latent_formats.MiniMaxH3Video()
-        self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
+        self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), debug=False)
         self.framerate = FRAMERATE
 
         self.cfg = self.model_config.get('cfg', 1.0)
@@ -381,6 +384,27 @@ class MinimaxH3Pipeline(ComfyPipeline):
 
     def text_encoder_control_cache_key(self, i):
         return 'empty-prompt' if self.keeps_references_on_caption_dropout else ''
+
+    def encode_edits(self, text_encoder, te_idx, prompts):
+        """Prompts with reference images: `prompts` has the tokens of each. The vision blocks differ in length, so the rows
+        are lists, as each prompt alone gives them."""
+        def encode(group):
+            rows = {key: [prompts[i][key][0] for i in group] for key in prompts[0]}
+            cond, extra = text_encoder.encode_from_tokens_scheduled(rows)[0]
+            tags = extra['minimax_token_tags'].expand(len(group), -1).long()
+            return [(cond[i, :n].to(self.dtype, copy=True), tags[i, :n].clone()) for i, n in enumerate(extra['row_lengths'])]
+
+        lengths = [prompt_length(next(iter(prompt.values()))[0]) for prompt in prompts]
+        embeds, tags = zip(*self.edit_groups.run(encode, lengths))
+        return {
+            f'text_embeds_{te_idx}': list(embeds),
+            f'attention_mask_{te_idx}': [torch.ones(len(row), dtype=torch.int64) for row in embeds],
+            f'token_tags_{te_idx}': list(tags),
+        }
+
+    @functools.cached_property
+    def edit_groups(self):
+        return CaptionGroups()
 
     def with_empty_captions(self, fn):
         """To cache: also what the text encoder gives for each row's reference images without its caption
@@ -598,8 +622,7 @@ class MinimaxH3Pipeline(ComfyPipeline):
             blocks_to_swap <= num_blocks - 2
         ), f'Cannot swap more than {num_blocks - 2} blocks. Requested {blocks_to_swap} blocks to swap.'
         self.offloader = ModelOffloader(
-            'TransformerBlock', blocks, num_blocks, blocks_to_swap, True, torch.device('cuda'), self.config['reentrant_activation_checkpointing']
-        )
+            'TransformerBlock', blocks, num_blocks, blocks_to_swap, True, torch.device('cuda'))
         diffusion_model.blocks = None
         diffusion_model.to('cuda')
         diffusion_model.blocks = blocks
@@ -935,7 +958,7 @@ class TransformerLayer(nn.Module):
 
         self.offloader.wait_for_block(self.block_idx)
 
-        h = self.layer(h, t_emb, mod_segments.tolist(), rope_freqs, attention_mask=attention_mask)
+        h = self.layer(h, t_emb, numbers(mod_segments), rope_freqs, attention_mask=attention_mask)
         if len(uncond_tensors) > 0:
             h_uncond, attention_mask_uncond, mod_segments_uncond, rope_freqs_uncond, extra_ints_uncond = uncond_tensors
             # TODO: in the unsloth checkpointer, it only sees no_backward for all 5 tensors on the very first layer. For all other layers,
@@ -945,7 +968,7 @@ class TransformerLayer(nn.Module):
                 uncond_tensors = (None,)*len(uncond_tensors)
             else:
                 with torch.no_grad():
-                    h_uncond = self.layer(h_uncond, t_emb, mod_segments_uncond.tolist(), rope_freqs_uncond, attention_mask=attention_mask_uncond)
+                    h_uncond = self.layer(h_uncond, t_emb, numbers(mod_segments_uncond), rope_freqs_uncond, attention_mask=attention_mask_uncond)
                 uncond_tensors = (h_uncond, attention_mask_uncond, mod_segments_uncond, rope_freqs_uncond, extra_ints_uncond)
                 for x in uncond_tensors:
                     x.no_backward = True
@@ -967,12 +990,12 @@ class FinalLayer(nn.Module):
 
     @staticmethod
     def target_spans(extra_ints):
-        """(video span, audio span, (latent_t, lat_h, lat_w)) of extra_ints; the spans are lists, one per sample, when the
+        """(video span, audio span, [latent_t, lat_h, lat_w]) of extra_ints; the spans are lists, one per sample, when the
         samples' differ."""
-        shape = extra_ints[6:9]
-        if extra_ints.shape[0] == 9:
-            return extra_ints[:3], extra_ints[3:6], shape
-        values = extra_ints.tolist()
+        values = numbers(extra_ints)
+        shape = values[6:9]
+        if len(values) == 9:
+            return tuple(values[:3]), tuple(values[3:6]), shape
         spans = [values[:6]] + [values[i:i + 6] for i in range(9, len(values), 6)]
         return [s[:3] for s in spans], [s[3:] for s in spans], shape
 

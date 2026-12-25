@@ -94,13 +94,13 @@ def test_the_term_is_lambda_times_the_data_loss_form():
     output, teacher = torch.randn(3, 4, 2, 2), torch.randn(3, 4, 2, 2)
     sigma = torch.tensor([0.2, 0.5, 0.9])
     config = cfg(loss_weight=2.0)
-    term, mean_lambda = distill_loss(output, teacher, sigma, torch.empty(0), 1, config, {})
+    term, mean_lambda, distance = distill_loss(output, teacher, sigma, torch.empty(0), 1, config, {})
     assert float(term) == pytest.approx(2.0 * float(F.mse_loss(output, teacher)), rel=1e-6)
     assert float(mean_lambda) == pytest.approx(2.0)
     # huber and smooth l1 follow the data loss's setting
     for key, value, expected in (('huber_delta', 0.5, F.huber_loss(output, teacher, delta=0.5)),
                                  ('smooth_l1_beta', 0.3, F.smooth_l1_loss(output, teacher, beta=0.3))):
-        term, _ = distill_loss(output, teacher, sigma, torch.empty(0), 1, config, {key: value})
+        term, *_ = distill_loss(output, teacher, sigma, torch.empty(0), 1, config, {key: value})
         assert float(term) == pytest.approx(2.0 * float(expected), rel=1e-6)
     assert elementwise_loss(output, teacher, {}).shape == output.shape
 
@@ -112,9 +112,10 @@ def test_per_sample_weights_follow_sigma_and_the_mask_applies():
     config = cfg(loss_weight=1.0, shape='sigmoid', t_mid=0.5, width=0.15)
     mask = torch.ones(3, 1, 2, 2)
     mask[0, :, 0] = 0
-    term, mean_lambda = distill_loss(output, teacher, sigma, mask, 1, config, {})
+    term, mean_lambda, distance = distill_loss(output, teacher, sigma, mask, 1, config, {})
     lam = torch.sigmoid((sigma - 0.5) / 0.15)
     expected = ((output - teacher) ** 2 * mask * lam.view(3, 1, 1, 1)).mean()
+    assert float(distance) == pytest.approx(float(((output - teacher) ** 2 * mask).mean()), rel=1e-6)
     assert float(term) == pytest.approx(float(expected), rel=1e-6)
     assert float(mean_lambda) == pytest.approx(float(lam.mean()), rel=1e-6)
     assert float(lam[0]) < 0.1 < 0.9 < float(lam[2])
@@ -132,7 +133,7 @@ def test_the_decay_schedule(decay, steps, factors):
 def test_the_teacher_is_a_constant_and_a_wrong_shape_is_an_error():
     output = torch.randn(2, 3, 2, 2, requires_grad=True)
     teacher = torch.randn(2, 3, 2, 2, requires_grad=True)
-    term, _ = distill_loss(output, teacher, torch.tensor([0.3, 0.6]), torch.empty(0), 1, cfg(), {})
+    term, *_ = distill_loss(output, teacher, torch.tensor([0.3, 0.6]), torch.empty(0), 1, cfg(), {})
     term.backward()
     assert output.grad is not None and teacher.grad is None
     with pytest.raises(RuntimeError, match='does not match'):
@@ -179,7 +180,7 @@ def distilling_pipeline(lora=False, distill=None, stream=None, reference=None, s
         pipe.layer_state.stream = layout
         pipe.stream_spec = stream
     names = pipe.layer_state.stream.metric_names() if stream is not None else ['flow_loss']
-    pipe.stream_metrics = StreamMetrics(names + ['distill_loss', 'distill_lambda'])
+    pipe.stream_metrics = StreamMetrics(names + ['teacher_loss', 'distill_loss', 'distill_lambda'])
     pipe.pipeline_model = Runner(pipe.to_layers())
     return pipe, reference
 
@@ -427,8 +428,8 @@ def test_the_stream_penalty_is_unchanged_by_the_teacher_pass():
             assert layer._writes is None and layer._gates is None
     loss = both.get_loss_fn()(( out, stream, teacher), label_with_sigma(out, inputs[1]))
     assert torch.isfinite(loss)
-    assert set(both.get_extra_log_scalars()) >= {'train/flow_loss', 'train/stream_penalty', 'train/distill_loss',
-                                                'train/distill_lambda'}
+    assert set(both.get_extra_log_scalars()) >= {'train/flow_loss', 'train/stream_penalty', 'train/teacher_loss',
+                                                'train/distill_loss', 'train/distill_lambda'}
 
 
 def test_the_adapter_switch_restores_every_flag():
@@ -446,12 +447,10 @@ def test_the_adapter_switch_restores_every_flag():
     assert [p.requires_grad for p in params] == before
 
 
-def test_the_teacher_reads_the_embeddings_the_text_layer_encodes_on_the_fly(monkeypatch):
-    """cache_text_embeddings = false: the batch carries token ids, TextEncoderLayer encodes them, and the
-    teacher gets the same embeddings the student does (the student starts equal to it)."""
+def test_the_teacher_reads_the_embeddings_encoded_on_the_fly(monkeypatch):
+    """cache_text_embeddings = false: the teacher gets the embeddings the student does (which starts equal to it)."""
     _, _, (cached, on_the_fly) = on_the_fly_pipelines(monkeypatch)
     inputs, _ = caption_batch(on_the_fly)
-    assert not torch.is_floating_point(inputs[2])
     with torch.no_grad():
         expected = on_the_fly.pipeline_model(tuple(t.clone() for t in inputs))
     on_the_fly.distill = cfg(loss_weight=1.0)

@@ -90,13 +90,17 @@ def control_key(n):
 CONTROL_KEYS = tuple(control_key(n) for n in range(MAX_REFERENCES))
 
 
-def load_scaled_image(path, low, high):
+def load_scaled_image(path, low, high, as_uint8=False):
     """The image ([1, H, W, 3] in 0..1) scaled as ComfyUI's _resize_to scales it: the short edge into [low, high], the
     sides a multiple of 32, the whole image stretched with lanczos (nothing is cropped), untouched when already there.
     Decoded as the dataset decodes the same file (convert_to_rgb: no EXIF rotation, transparency onto white), so the
     encoder's picture and the reference latent see one image."""
     with Image.open(open_media(path)) as img:
         img = convert_to_rgb(img)
+        if as_uint8:
+            # common_upscale's lanczos is this resize of the 8-bit picture.
+            size = size_short_edge(img.width, img.height, low, high)
+            return torch.from_numpy(np.array(img if img.size == size else img.resize(size, Image.Resampling.LANCZOS)))[None]
         image = torch.from_numpy(np.array(img).astype(np.float32) / 255.0)[None]
     size = size_short_edge(image.shape[2], image.shape[1], low, high)
     if (image.shape[2], image.shape[1]) == size:
@@ -106,11 +110,11 @@ def load_scaled_image(path, low, high):
 
 
 class ImagePreprocess(PreprocessMediaFile):
-    def preprocess_control(self, path, size_bucket=None, index=0):
+    def preprocess_control(self, path, size_bucket=None, index=0, as_uint8=False):
         """A reference at its own size (the target's size bucket does not matter), as ComfyUI sizes it for the VAE: the
         short edge into REFERENCE_SHORT_EDGE, the aspect ratio kept (up to the multiple of 32), the sides a multiple of 32.
         [3, H, W] in 0..1."""
-        return load_scaled_image(path, *REFERENCE_SHORT_EDGE)[0].movedim(-1, 0)
+        return load_scaled_image(path, *REFERENCE_SHORT_EDGE, as_uint8)[0].movedim(-1, 0)
 
 
 def load_vision_image(path):
@@ -372,28 +376,14 @@ class MiniMaxH3ImagePipeline(MinimaxH3Pipeline):
                 result = batched(captions, is_video)
                 result[f'token_tags_{te_idx}'] = torch.ones_like(result[f'attention_mask_{te_idx}'], dtype=torch.long)
                 return result
-            # Edit: one caption at a time with its control image, as ComfyUI encodes it. The vision blocks of a
-            # batch differ in length, so the rows are a list.
-            embeds, masks, tags = [], [], []
+            # Edit: each caption with its control images, as ComfyUI encodes it.
+            prompts = []
             for caption, paths in zip(captions, control_file):
                 # one path, or the list of a sample's reference images
                 paths = [] if paths is None else [paths] if isinstance(paths, str) else list(paths)
                 images = [load_vision_image(path) for path in paths]
-                tokens = text_encoder.tokenize(caption, images=images, picture_label=PICTURE_LABEL)
-                cond, extra = text_encoder.encode_from_tokens_scheduled(tokens)[0]
-                assert cond.shape[0] == 1, cond.shape
-                n = cond.shape[1]
-                token_tags = extra.get('minimax_token_tags')
-                token_tags = torch.ones(n, dtype=torch.long) if token_tags is None else token_tags.view(-1).long()
-                assert token_tags.shape[0] == n, (token_tags.shape, n)
-                embeds.append(cond[0].to(self.dtype))
-                masks.append(torch.ones(n, dtype=torch.int64))
-                tags.append(token_tags)
-            return {
-                f'text_embeds_{te_idx}': embeds,
-                f'attention_mask_{te_idx}': masks,
-                f'token_tags_{te_idx}': tags,
-            }
+                prompts.append(text_encoder.tokenize(caption, images=images, picture_label=PICTURE_LABEL))
+            return self.encode_edits(text_encoder, te_idx, prompts)
 
         return self.with_empty_captions(fn)
 

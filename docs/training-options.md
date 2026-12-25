@@ -1,9 +1,8 @@
-# Training options: step guard, weight decay target, LoRA+, cosine floor, distillation, ZeRO
+# Training options: step guard, weight decay target, LoRA+, cosine floor, distillation, checkpointing, ZeRO
 
-Five opt-in settings ported from KohakuMossTrainer. Four work for every model; distillation is
-MOSS-Image's. All are off unless the config turns them on, so a config that does not mention them trains
-exactly as before. Where each came from, and what was decided along the way, is in
-[the port plan](note/kohakumoss-port-plan-and-recommended-configs.md).
+Opt-in settings of the config. Most were ported from KohakuMossTrainer; where each of those came from, and what was decided along
+the way, is in [the port plan](note/kohakumoss-port-plan-and-recommended-configs.md). All are off unless the config turns them on, so
+a config that does not mention them trains exactly as before.
 
 | Setting | Where | Models | Training types |
 | --- | --- | --- | --- |
@@ -13,6 +12,7 @@ exactly as before. Where each came from, and what was decided along the way, is 
 | [`lr_scheduler_min_ratio`](#cosine-and-linear-floor) | top level | all | all |
 | [`[teacher]`](#distillation-toward-the-starting-model-moss-image) | top level table | MOSS-Image | LoRA, LoKr, OPLoRA, full fine-tune |
 | [`[teacher]`](#distillation-toward-a-teacher-every-other-model) | top level table | every other model | LoRA, LoKr, DoRA, OPLoRA, full fine-tune |
+| [`activation_checkpointing_fraction`](#checkpointing-only-a-part-of-the-layers) | top level | all (not `[turbo]` of Iris-3B) | all |
 | [`[zero]`](#zero-2-and-zero-3) | top level table | all (the standard training path) | full fine-tune, LoRA, OPLoRA, LoKr, DoRA |
 
 Each setting is written to run the same on one GPU, several GPUs and several nodes, and the CPU tests
@@ -140,8 +140,9 @@ references = false     # true: also on batches with reference images (see below)
 latent, noise level and text embedding, and `L` the loss the run already uses (MSE, or `huber_delta` /
 `smooth_l1_beta`). `lambda = loss_weight * shape(sigma) * decay(step)`, the schedule helpers of the anima
 refiner's teacher guidance. The second term keeps what the model predicts close to what it predicted
-before fine-tuning, which limits how far a small dataset can drag it. The step log adds
-`train/distill_loss` and `train/distill_lambda`; `train/loss` is their sum with `train/flow_loss`.
+before fine-tuning, which limits how far a small dataset can drag it. The step log adds `train/flow_loss`
+(toward the data), `train/teacher_loss` (toward the teacher), `train/distill_loss` (that times lambda) and
+`train/distill_lambda`; `train/loss` is `flow_loss + distill_loss`.
 
 - The teacher is the model the run starts from (or another transformer, see `path`). With one pipeline stage:
   LoRA/LoKr/OPLoRA use the same blocks with the adapter switched off, nothing to copy, one extra forward per
@@ -182,7 +183,8 @@ path = '/models/other_checkpoint'   # optional: another checkpoint of the same m
     loss = L(student, target) + lambda(step) * L(student, teacher)
 
 `L` is the model's own loss function, so its masking, `huber_delta` / `smooth_l1_beta` and weights apply to the
-second term as they do to the first, and `lambda = loss_weight * decay(step)`. This is for every model but
+second term as they do to the first, and `lambda = loss_weight * decay(step)`. The step log has the parts: `train/flow_loss`,
+`train/teacher_loss` (without lambda), `train/distill_loss` (with it) and `train/distill_lambda`. This is for every model but
 MOSS-Image (which has its own table above) and works with LoRA, LoKr, DoRA, OPLoRA and full fine-tuning,
 with one GPU, several, several nodes and any `pipeline_stages`. In a run with `[turbo]` the table means something else: which model is
 distilled, with `path` and `merge_adapters` as its only keys ([turbo.md](turbo.md#another-model-as-the-teacher)).
@@ -223,7 +225,7 @@ distilled, with `path` and `merge_adapters` as its only keys ([turbo.md](turbo.m
   all (it is switched off before anything is built). The teacher runs in bf16, also next to the student's
   `[fp8_training]`, unless that table sets `teacher = true` (the Linear layers inside the teacher's blocks run fp8,
   forward only; its attention stays bf16; the stock-Anima teacher is never converted). MOSS-Image with `cache_text_embeddings = false` encodes each caption once per
-  step: the teacher's text layer leaves the embedding on stage 0 and the student's takes it. Under `[fp8_training]` the teacher runs in bf16 (without `teacher = true`), and MOSS-Image's full
+  step, before the batch reaches either. Under `[fp8_training]` the teacher runs in bf16 (without `teacher = true`), and MOSS-Image's full
   fine-tune teacher (without `path`) is copied from the model before fp8 touches it.
 - Evaluation batches (`[eval_datasets]`) report the plain loss, without the distillation term. The step log has
   the combined `train/loss`.
@@ -286,6 +288,52 @@ same path add up. A plain path keeps meaning weight 1, so existing configs read 
   config is read, and is checked before the dataset is cached.
 - Everything is read the same on one GPU, several GPUs and several nodes: every rank merges its own copy.
 
+## Checkpointing only a part of the layers
+
+`activation_checkpointing = true` recomputes every block in the backward pass, which keeps little in VRAM and costs about one more
+forward. A GPU with VRAM to spare can leave a part of the blocks out:
+
+```toml
+activation_checkpointing = true
+activation_checkpointing_fraction = 0.5   # half of the blocks are recomputed, the other half keep their activations
+```
+
+The default is 1.0, every layer, as before. **Nothing gets faster until you set the key.** 0 is the same as
+`activation_checkpointing = false`. The weights a run ends with do not depend on it, up to rounding, so it can be changed on a resume. It
+works with each kind of checkpoint (`true`, `reentrant_activation_checkpointing`, `'unsloth'`), with `blocks_to_swap`, `pipeline_stages`,
+`[zero]`, `[fp8_training]`, `[teacher]`, `[rl]` and `[turbo]`. The last layers of each pipeline stage are the ones left out: they are the
+first the backward pass is done with, so their memory is free again before anything is recomputed. Each stage prints one line with how many
+it leaves out. For SDXL it is a fraction of the layers, not of the memory: those of a UNet differ in size.
+`python tools/check_partial_checkpointing.py` checks the gradients on your GPU with a small network; it needs no weights.
+
+MOSS-Image on an A100 40 GB, forward and backward of the transformer:
+
+| | 1.0 (all recomputed) | 0.5 | 0 (none) |
+| --- | --- | --- | --- |
+| 256 px, batch 4 | 559 ms, 20.1 GiB | 493 ms, 26.8 GiB | 431 ms, 33.8 GiB |
+| 512 px, batch 2 | 773 ms, 20.2 GiB | 684 ms, 29.1 GiB | out of memory |
+| 1024 px, batch 1 | 1381 ms, 21.0 GiB | 1215 ms, 36.8 GiB | out of memory |
+
+**How to pick it.** Time and memory both go in a straight line. Note the highest VRAM use of a normal run (`nvidia-smi`), set 0.9, run a few
+steps **of your largest size bucket**, and see how much the peak rose: every further 0.1 costs as much again. Keep 1 to 2 GB free. All
+buckets share the one fraction, so the largest decides; evaluation and previews do not store activations. With `pipeline_stages > 1` a stage
+holds the activations of as many micro batches as are in it at once, so count the rise that you see, not one batch.
+
+What a layer that is not checkpointed keeps besides its activations:
+
+- a bfloat16 copy of each of its weights, when they are float8 (`[model] transformer_dtype = 'float8'`) or float32 under the bfloat16
+  autocast (a full fine-tune in float32);
+- its quantized weights with `[fp8_training]`;
+- with `[zero] stage = 3`, a gathered weight that the model uses through a view (`x @ weight.T`); `nn.Linear` does not.
+
+Two more things to know:
+
+- `partition_method = 'memory'` counts weights, gradients and optimizer states, not activations. If the first stage runs out of memory, give
+  it less with `partition_extra_first_stage_gb`.
+- With `[optimizer] gradient_release`, `pipeline_stages > 1` and `gradient_accumulation_steps > 1` the key is ignored with a warning, and every
+  layer is checkpointed: weights are stepped while other micro batches are in the pipeline, and a layer that is not checkpointed still needs
+  the ones its forward used (AdamW's backward stops with "modified by an inplace operation"). One micro batch per step is fine.
+
 ## Writing a model's layers for `pipeline_stages > 1`
 
 DeepSpeed's pipeline engine runs backward on every floating tensor a stage sends on, and the last stage asserts that
@@ -304,8 +352,16 @@ between layers (a stage can start at any layer):
 
 With a reentrant checkpoint (`reentrant_activation_checkpointing = true`, or `activation_checkpointing = 'unsloth'`),
 `ManualPipelineModule.forward` also marks the first stage's floating inputs as requiring grad: such a checkpoint gives
-its outputs a graph only when an input requires grad, and DeepSpeed's own marking does not run because this repo hands
-the checkpointing options to the module instead of the DeepSpeed config.
+its outputs a graph only when an input requires grad. DeepSpeed 0.19.9 marks them too, but the engine of `[zero]` is not its
+pipeline engine and does not. A model's first layer has to mark its floating inputs or outputs itself as well, checkpoint or not:
+`blocks_to_swap` brings a block back in the backward hook of the one after it, and a block that trains nothing (left out by
+`exclude_modules`) has a backward only when its inputs require grad.
+
+The backward runs once per micro batch, from all of a stage's floating outputs together. DeepSpeed 0.19.9 runs it once per
+output on every stage but the last, which recomputes a checkpointed block for each output that leads to it (3 to 19 runs of a
+block instead of 2, by the model and the kind of checkpoint) and makes `[optimizer] gradient_release` step a weight on each part
+of its gradient. `utils/patches.py` (`single_backward_pass`) replaces that loop, and prints a warning instead when an installed
+DeepSpeed does it in a way it does not know. `test/test_stage_backward.py` checks it.
 
 `test/test_pipeline_stage_grads.py` pins the first rule for the models that needed it and the tie itself;
 `test/test_pipeline_engine.py` runs the second in real DeepSpeed process groups (a dropped tensor, a tensor the last stage
@@ -325,7 +381,7 @@ pipeline_stages = 1          # ZeRO and pipeline parallelism exclude each other:
 
 [zero]
 stage = 3                    # 2 or 3
-# overlap_comm = true                  # reduce the gradients while the backward pass runs
+# overlap_comm = false                 # reduce the gradients while the backward pass runs (default: false for stage 2, true for stage 3)
 # reduce_bucket_size_mb = 200          # MB of gradients (in the communication dtype) moved by one reduction
 # allgather_bucket_size_mb = 200
 # prefetch_bucket_size_mb = 100        # stage 3: parameters fetched ahead of the layer that needs them
@@ -342,6 +398,12 @@ are reduced in the dtype of the trained weights (the adapter's, or the model's f
 optimizer steps float32 master copies of them, so a bfloat16 full fine-tune accumulates its updates more precisely
 than the same run without ZeRO.
 
+`overlap_comm = true` with stage 2 sends a full bucket of gradients on a CUDA stream of its own while the backward pass goes on,
+instead of making the pass wait for it. The weights are the same. It takes a second buffer of `reduce_bucket_size_mb` on each GPU,
+and gains nothing with one GPU or with a LoRA whose gradients fit in one bucket. DeepSpeed switches the option off for a pipeline
+module, which every model here is, so until 2026-12-25 the default `true` did nothing in stage 2; now the default is `false`,
+what ran before, and `true` takes effect. `tools/zero_smoke_test.py --overlap` compares the two on your GPUs.
+
 `tools/zero_smoke_test.py` checks that it works on your machine in a few minutes, with random weights and no dataset:
 it trains the same small model without ZeRO and with stage 2 and 3, compares the losses and weights, resumes from a
 checkpoint, and prints the peak GPU memory of each. `deepspeed --num_gpus 2 tools/zero_smoke_test.py` (add `--full`
@@ -353,7 +415,7 @@ What it needs, and what it does with what cannot work:
 | | |
 | --- | --- |
 | `pipeline_stages` | ignored with a warning (1 is used): every GPU is a data-parallel rank. |
-| `[optimizer] type` | `adamw`, `adamw_optimi`, `sgd`, `adamw8bit`, `adamw8bitkahan` or `Lion` (any spelling of the name): ZeRO hands the optimizer slices of the flattened gradients, so a step that needs a parameter's shape or norm (Muon / `genericoptim`, `automagic`, `stableadamw`, Adafactor-like statistics, Prodigy) is refused with the list. The options of the accepted ones that act on a whole tensor (`percentile_clipping`, `max_unorm`, `use_gc`, `adanorm`) are ignored with a warning. `gradient_release` is ignored with a warning (ZeRO steps after the reduction). |
+| `[optimizer] type` | `adamw`, `adamw_optimi`, `sgd`, `adamw8bit`, `adamw8bitkahan` or `Lion` (any spelling of the name): ZeRO hands the optimizer slices of the flattened gradients, so a step that needs a parameter's shape or norm (Muon / `genericoptim`, `automagic`, `stableadamw`, Adafactor-like statistics, Prodigy) is refused with the list. The options of the accepted ones that act on a whole tensor (`percentile_clipping`, `max_unorm`, `use_gc`, `adanorm`, `stabilize`) are ignored with a warning. `gradient_release` is ignored with a warning (ZeRO steps after the reduction). |
 | `blocks_to_swap` | ignored with a warning (ZeRO shards the weights across the GPUs instead). |
 | `log_update_norm`, `[outlier_decay]`, `weight_decay_target` / `weight_decay_to_one`, `[adapter] oplora` | ignored with a warning: they read or edit the weights, which ZeRO keeps as shards of a float32 copy. |
 | `skip_nonfinite_steps` | ignored with a warning: ZeRO leaves out a step whose gradient has a NaN or inf in it by itself. `nonfinite_patience` (8) of them in a row stop the run, as without ZeRO. The loss of such a step is not in the logged averages. |

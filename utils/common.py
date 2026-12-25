@@ -86,6 +86,17 @@ class TensorCache:
         return values[key]
 
 
+_numbers = TensorCache()
+
+
+def numbers(tensor):
+    """tensor.tolist() of a small tensor the layers pass on (sizes, lengths, spans), read back from the GPU once per batch:
+    a read waits for all the work given to the GPU so far. Every layer gets the same list: do not change it."""
+    if torch.compiler.is_compiling():
+        return tensor.tolist()
+    return _numbers.get(tensor, 'numbers', tensor.tolist)
+
+
 class ComfyUtilsFallback(importlib.abc.MetaPathFinder):
     """ComfyUI's own modules import its top-level `utils` package (`from utils.json_util import ...` in
     comfy_extras/nodes_ideogram4.py and nodes_string.py, `utils.install_util` and others under app/). This repo has a
@@ -115,6 +126,17 @@ def get_rank():
 
 def is_main_process():
     return get_rank() == 0
+
+
+def max_over_ranks(values):
+    """The largest of each of these whole numbers over all ranks, a list. A collective."""
+    distributed = torch.distributed
+    if not distributed.is_available() or not distributed.is_initialized() or distributed.get_world_size() == 1:
+        return [int(value) for value in values]
+    device = torch.device('cuda', torch.cuda.current_device()) if distributed.get_backend() == 'nccl' else 'cpu'
+    values = torch.tensor([int(value) for value in values], dtype=torch.int64, device=device)
+    distributed.all_reduce(values, op=distributed.ReduceOp.MAX)
+    return values.tolist()
 
 
 _warned = set()
@@ -517,8 +539,10 @@ def all_ok(error):
         if error is not None:
             raise error
         return
+    from utils.step_timing import phase
     errors = [None] * torch_dist.get_world_size()
-    torch_dist.all_gather_object(errors, None if error is None else f'{type(error).__name__}: {error}')
+    with phase('other_gpus'):
+        torch_dist.all_gather_object(errors, None if error is None else f'{type(error).__name__}: {error}')
     failed = [f'rank {i}: {e}' for i, e in enumerate(errors) if e is not None]
     if failed:
         if error is not None:

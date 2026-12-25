@@ -14,7 +14,7 @@ import safetensors
 from accelerate import init_empty_weights
 from accelerate.utils import set_module_tensor_to_device
 
-from models.base import BasePipeline, make_contiguous
+from models.base import BasePipeline, longest_real, make_contiguous, zero_rows_after
 from utils import attention as attention_util
 from utils.common import AUTOCAST_DTYPE, load_state_dict
 
@@ -172,11 +172,13 @@ class Lumina2Pipeline(BasePipeline):
             prompt_masks = text_inputs.attention_mask
 
             device = self.text_encoder.device
+            length = longest_real(prompt_masks)
             prompt_embeds = self.text_encoder(
-                input_ids=text_input_ids.to(device),
-                attention_mask=prompt_masks.to(device),
+                input_ids=text_input_ids[:, :length].to(device),
+                attention_mask=prompt_masks[:, :length].to(device),
                 output_hidden_states=True,
             ).hidden_states[-2]
+            prompt_embeds = zero_rows_after(prompt_embeds, prompt_masks.shape[1])
             return {'prompt_embeds': prompt_embeds, 'prompt_masks': prompt_masks}
         return fn
 

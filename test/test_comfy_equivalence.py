@@ -61,7 +61,7 @@ def bare_pipeline(cls, diffusion_model, model_config=None):
     pipe.model_config = pipe.config['model']
     pipe.dtype = torch.float32
     pipe.diffusion_model = diffusion_model
-    pipe.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cpu'), False, debug=False)
+    pipe.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cpu'), debug=False)
     return pipe
 
 
@@ -568,12 +568,13 @@ def test_hunyuan_video_15_official_prompt_template():
     from models import hunyuan_video_15
     pipe, te, fn = hunyuan_video_15_text_pipeline({'prompt_template': 'official'})
     caption = 'a sign that says “OPEN” and "OPEN" and ‘closed’ and "sale"'
+    # The template of a kind is cut off by its own length, so each kind has a forward: videos, then images.
     fn([caption, caption], [False, True])
-    tokens = te.calls[-1]
+    video, tokens = te.calls
     qwen = te.tokenizer.qwen25_7b
     image_template = hunyuan_video_15.OFFICIAL_IMAGE_TEMPLATE.format(caption)
     video_template = hunyuan_video_15.OFFICIAL_VIDEO_TEMPLATE.format(caption)
-    for row, text in zip(tokens['qwen25_7b'], [image_template, video_template]):
+    for row, text in zip(tokens['qwen25_7b'] + video['qwen25_7b'], [image_template, video_template]):
         ids = [t for t, *_ in row if t != 151643]
         assert ids == [t for t, *_ in qwen.tokenize_with_weights(text, disable_weights=True)[0]]
     # In order of appearance, de-duplicated, without ‘...’: as the official pipeline extracts them.

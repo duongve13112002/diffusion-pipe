@@ -15,7 +15,7 @@ from accelerate.utils import set_module_tensor_to_device
 from loguru import logger
 
 from models.base import BasePipeline, PreprocessMediaFile, make_contiguous
-from utils.common import AUTOCAST_DTYPE, load_safetensors
+from utils.common import AUTOCAST_DTYPE, load_safetensors, numbers
 from utils.offloading import ModelOffloader
 from hyvideo.config import add_network_args, add_extra_models_args, add_denoise_schedule_args, add_inference_args, sanity_check_args
 from hyvideo.modules import load_model
@@ -225,8 +225,8 @@ class HunyuanVideoPipeline(BasePipeline):
     def __init__(self, config):
         self.config = config
         self.model_config = self.config['model']
-        self.offloader_double = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
-        self.offloader_single = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
+        self.offloader_double = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), debug=False)
+        self.offloader_single = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), debug=False)
 
         dtype = self.model_config['dtype']
 
@@ -406,36 +406,37 @@ class HunyuanVideoPipeline(BasePipeline):
             raise RuntimeError()
         def fn(caption, is_video):
             # args are lists
-            prompt_embeds, prompt_attention_masks = [], []
-            # need to use a loop because is_video might be different for each one
-            for caption, is_video in zip(caption, is_video):
-                if is_video:
-                    # This is tricky. The text encoder will crop off the prompt correctly based on the data_type, but the offical code only sets the max
-                    # length (which needs to be set accordingly to the prompt) once. So we have to do it here each time.
-                    if text_encoder_idx == 1:
-                        text_encoder.max_length = self.max_text_length_video
-                    data_type = 'video'
-                else:
-                    if text_encoder_idx == 1:
-                        text_encoder.max_length = self.max_text_length_image
-                    data_type = 'image'
+            # The LLM's template, and so its maximum length and the rows cut off in front, belong to the kind: one
+            # forward for the videos and one for the images. CLIP has no template.
+            if text_encoder_idx == 1:
+                kinds = [[i for i, video in enumerate(is_video) if bool(video) == kind] for kind in (True, False)]
+            else:
+                kinds = [list(range(len(caption)))]
+            prompt_embeds, prompt_attention_masks = [None] * len(caption), [None] * len(caption)
+            for rows in kinds:
+                if not rows:
+                    continue
+                video = is_video[rows[0]]
+                if text_encoder_idx == 1:
+                    # The official code sets the maximum length once, for one kind.
+                    text_encoder.max_length = self.max_text_length_video if video else self.max_text_length_image
                 (
-                    prompt_embed,
-                    negative_prompt_embed,
-                    prompt_mask,
-                    negative_prompt_mask,
+                    embeds,
+                    negative_prompt_embeds,
+                    masks,
+                    negative_prompt_masks,
                 ) = self.encode_prompt(
-                    caption,
+                    [caption[i] for i in rows],
                     device=next(text_encoder.parameters()).device,
                     num_videos_per_prompt=1,
                     do_classifier_free_guidance=False,
                     text_encoder=text_encoder,
-                    data_type=data_type,
+                    data_type='video' if video else 'image',
                 )
-                prompt_embeds.append(prompt_embed)
-                prompt_attention_masks.append(prompt_mask)
-            prompt_embeds = torch.cat(prompt_embeds)
-            prompt_attention_masks = torch.cat(prompt_attention_masks)
+                for i, embed, mask in zip(rows, embeds, masks):
+                    prompt_embeds[i], prompt_attention_masks[i] = embed, mask
+            prompt_embeds = torch.stack(prompt_embeds)
+            prompt_attention_masks = torch.stack(prompt_attention_masks)
             if text_encoder_idx == 1:
                 return {'prompt_embeds_1': prompt_embeds, 'prompt_attention_mask_1': prompt_attention_masks}
             elif text_encoder_idx == 2:
@@ -542,11 +543,9 @@ class HunyuanVideoPipeline(BasePipeline):
         )
 
         self.offloader_double = ModelOffloader(
-            'DoubleBlock', double_blocks, num_double_blocks, double_blocks_to_swap, True, torch.device('cuda'), self.config['reentrant_activation_checkpointing']
-        )
+            'DoubleBlock', double_blocks, num_double_blocks, double_blocks_to_swap, True, torch.device('cuda'))
         self.offloader_single = ModelOffloader(
-            'SingleBlock', single_blocks, num_single_blocks, single_blocks_to_swap, True, torch.device('cuda'), self.config['reentrant_activation_checkpointing']
-        )
+            'SingleBlock', single_blocks, num_single_blocks, single_blocks_to_swap, True, torch.device('cuda'))
         transformer.double_blocks = None
         transformer.single_blocks = None
         transformer.to('cuda')
@@ -665,7 +664,8 @@ class DoubleBlock(nn.Module):
         img, txt, vec, cu_seqlens, max_seqlen, freqs_cos, freqs_sin, txt_seq_len, img_seq_len, unpatchify_args = inputs
 
         self.offloader.wait_for_block(self.block_idx)
-        img, txt = self.block(img, txt, vec, cu_seqlens, cu_seqlens, max_seqlen.item(), max_seqlen.item(), (freqs_cos, freqs_sin))
+        longest = numbers(max_seqlen)
+        img, txt = self.block(img, txt, vec, cu_seqlens, cu_seqlens, longest, longest, (freqs_cos, freqs_sin))
         self.offloader.submit_move_blocks_forward(self.block_idx)
 
         return make_contiguous(img, txt, vec, cu_seqlens, max_seqlen, freqs_cos, freqs_sin, txt_seq_len, img_seq_len, unpatchify_args)
@@ -689,7 +689,8 @@ class SingleBlock(nn.Module):
         x, vec, cu_seqlens, max_seqlen, freqs_cos, freqs_sin, txt_seq_len, img_seq_len, unpatchify_args = inputs
 
         self.offloader.wait_for_block(self.block_idx)
-        x = self.block(x, vec, txt_seq_len.item(), cu_seqlens, cu_seqlens, max_seqlen.item(), max_seqlen.item(), (freqs_cos, freqs_sin))
+        longest = numbers(max_seqlen)
+        x = self.block(x, vec, numbers(txt_seq_len), cu_seqlens, cu_seqlens, longest, longest, (freqs_cos, freqs_sin))
         self.offloader.submit_move_blocks_forward(self.block_idx)
 
         return make_contiguous(x, vec, cu_seqlens, max_seqlen, freqs_cos, freqs_sin, txt_seq_len, img_seq_len, unpatchify_args)
@@ -705,10 +706,10 @@ class OutputLayer(nn.Module):
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
         x, vec, cu_seqlens, max_seqlen, freqs_cos, freqs_sin, txt_seq_len, img_seq_len, unpatchify_args = inputs
-        img = x[:, :img_seq_len.item(), ...]
+        img = x[:, :numbers(img_seq_len), ...]
 
         # ---------------------------- Final layer ------------------------------
         img = self.final_layer(img, vec)  # (N, T, patch_size ** 2 * out_channels)
 
-        tt, th, tw = (arg.item() for arg in unpatchify_args)
+        tt, th, tw = numbers(unpatchify_args)
         return self.transformer[0].unpatchify(img, tt, th, tw)

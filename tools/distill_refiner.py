@@ -55,11 +55,12 @@ from torch import nn
 from tqdm import tqdm
 from transformers import AutoTokenizer, T5TokenizerFast
 
+from models.base import longest_real, zero_rows_after
 from models.cosmos_predict2 import (get_dit_config, _tokenize as cosmos_tokenize,
                                     normalise_hidden_layer)
 from models.cosmos_predict2_modeling import MiniTrainDIT
 from models.text_refiner import ContextRefiner, extract_refiner_state_dict
-from utils import stop_signal
+from utils import delta_rule, stop_signal
 from utils.common import iterate_safetensors, load_state_dict
 from utils.caption_corpus import read_corpus
 # The batch fill keys mean the same thing here as in a dataset config and are validated by the
@@ -550,6 +551,7 @@ def build_student(config, dtype, device, model_dim):
     training pipeline derives it from the checkpoint -- a config that disagrees with the
     weights is a mistake, not an instruction.
     """
+    delta_rule.patch_transformers()
     llm_path = config['student']['llm_path']
     tokenizer = AutoTokenizer.from_pretrained(llm_path, local_files_only=True)
     llm_config = transformers.AutoConfig.from_pretrained(llm_path, local_files_only=True)
@@ -608,6 +610,9 @@ def build_student(config, dtype, device, model_dim):
 
 
 def encode(text_encoder, input_ids, attn_mask, hidden_layer):
+    full_length = input_ids.shape[1]
+    length = longest_real(attn_mask)
+    input_ids, attn_mask = input_ids[:, :length], attn_mask[:, :length]
     if hidden_layer is None:
         out = text_encoder(input_ids=input_ids, attention_mask=attn_mask).last_hidden_state
     else:
@@ -615,7 +620,7 @@ def encode(text_encoder, input_ids, attn_mask, hidden_layer):
             input_ids=input_ids, attention_mask=attn_mask, output_hidden_states=True
         ).hidden_states[hidden_layer].clone()
     out[~attn_mask.bool()] = 0
-    return out
+    return zero_rows_after(out, full_length)
 
 
 def _velocity(dit, x, t, cond_feats, uncond_feats, guidance_scale):

@@ -9,7 +9,7 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
-from models.base import BasePipeline, PreprocessMediaFile, make_contiguous, TensorCache
+from models.base import BasePipeline, PreprocessMediaFile, longest_real, make_contiguous, TensorCache, zero_rows_after
 from utils.common import AUTOCAST_DTYPE
 from ltx_video.pipelines.pipeline_ltx_video import LTXVideoPipeline as OriginalLTXVideoPipeline
 from ltx_video.models.transformers.symmetric_patchifier import SymmetricPatchifier
@@ -126,13 +126,18 @@ class LTXVideoPipeline(BasePipeline):
     def get_call_text_encoder_fn(self, text_encoder):
         def fn(caption, is_video):
             # args are lists
+            max_length = 256
+            mask = self.tokenizer(self._text_preprocessing(caption), truncation=True, max_length=max_length,
+                                  padding='max_length', return_tensors='pt').attention_mask
             (
                 prompt_embeds,
                 prompt_attention_mask,
                 negative_prompt_embeds,
                 negative_prompt_attention_mask,
-            ) = self.encode_prompt(caption, do_classifier_free_guidance=False, device=text_encoder.device)
-            return {'prompt_embeds': prompt_embeds, 'prompt_attention_mask': prompt_attention_mask}
+            ) = self.encode_prompt(caption, do_classifier_free_guidance=False, device=text_encoder.device,
+                                   text_encoder_max_tokens=longest_real(mask))
+            return {'prompt_embeds': zero_rows_after(prompt_embeds, max_length),
+                    'prompt_attention_mask': F.pad(prompt_attention_mask, (0, max_length - prompt_attention_mask.shape[1]))}
         return fn
 
     @property

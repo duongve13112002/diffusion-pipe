@@ -16,17 +16,26 @@ from collections import deque
 import torch
 from deepspeed import comm as dist
 from deepspeed.accelerator import get_accelerator
+from tensorboard.compat.proto.summary_pb2 import Summary
 
-from utils.patches import counts_in_norm
+from utils.patches import counts_in_norm, norms_of
+
+GROUP_BYTES = 256 << 20
 
 
-def step_timing(seconds, batch_size):
+def step_timing(seconds, batch_size, parts=None):
     """train/step_time and train/samples_per_sec of one step from its wall-clock seconds, which cover everything the
-    step does: reading the batches, the [teacher]'s forward and the student's train_batch. DeepSpeed's own `iter time`
-    / `samples/sec` line times only train_batch, so it leaves the teacher's forward out and reads higher than the
-    run's real speed while a [teacher] is on."""
+    step does, and the seconds of its parts: batch_time (reading the batches and what is encoded or prepared with them;
+    make_time with [rl] and [turbo]), teacher_time (the [teacher] on a pipeline) and train_time (train_batch)."""
     seconds = max(float(seconds), 1e-9)
-    return {'train/step_time': seconds, 'train/samples_per_sec': batch_size / seconds}
+    return {'train/step_time': seconds, **{f'train/{name}': value for name, value in sorted((parts or {}).items())},
+            'train/samples_per_sec': batch_size / seconds}
+
+
+def write_scalars(tb_writer, scalars, x_axis):
+    """Every scalar of a step in one Tensorboard event, where add_scalar writes an event for each."""
+    tb_writer.file_writer.add_summary(
+        Summary(value=[Summary.Value(tag=name, simple_value=float(value)) for name, value in scalars.items()]), x_axis)
 
 
 class StepStats:
@@ -47,6 +56,20 @@ class StepStats:
         if measure and self.log_update_norm:
             self.snapshot = [p.detach().clone() for p in self.params]
 
+    @staticmethod
+    def _groups(tensors):
+        """Which tensors to measure together: those on one device, GROUP_BYTES in float32 at the most (or a single larger one),
+        as the measuring keeps two float32 copies of them."""
+        groups, room = {}, {}
+        for i, tensor in enumerate(tensors):
+            size = 4 * tensor.numel()
+            if size > room.get(tensor.device, 0):
+                groups.setdefault(tensor.device, []).append([])
+                room[tensor.device] = GROUP_BYTES
+            groups[tensor.device][-1].append(i)
+            room[tensor.device] -= size
+        return [group for on_device in groups.values() for group in on_device]
+
     def after_step(self):
         stats = {}
         norm = self.engine.last_grad_norm
@@ -58,12 +81,13 @@ class StepStats:
         if self.snapshot is not None:
             snapshot, self.snapshot = self.snapshot, None
             sums = torch.zeros(2, dtype=torch.float64, device=get_accelerator().current_device_name())
-            for p, old in zip(self.params, snapshot):
-                old = old.float()
+            for group in self._groups(snapshot):
+                old = [snapshot[i].float() for i in group]
                 # A swapped block's weights may have moved to another device since.
-                new = p.detach().to(old.device, torch.float32)
-                sums[0] += (new - old).square().sum().to(sums)
-                sums[1] += old.square().sum().to(sums)
+                change = [self.params[i].detach().to(o.device, torch.float32, copy=True) for i, o in zip(group, old)]
+                torch._foreach_sub_(change, old)
+                for n, tensors in enumerate((change, old)):
+                    sums[n] += torch.stack(norms_of(tensors)).double().square().sum().to(sums)
             dist.all_reduce(sums, group=self.engine.grid.get_model_parallel_group())
             update, weight = sums.sqrt().tolist()
             stats['train/update_norm'] = update

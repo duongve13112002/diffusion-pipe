@@ -39,10 +39,11 @@ import re
 import torch
 
 from models.teacher_guidance import DECAYS, decay_at, is_anima_teacher, should_announce
-from utils import fp8_training
+from utils import fp8_training, kept_text
 from utils.adapter_merge import parse_merge_adapters
 from utils.common import ABOVE_THE_TABLES, all_ok, warn_ignored
 from utils.distillation import DistillConfig, distill_warnings
+from utils.stream_loss import StreamMetrics
 
 KEY = 'teacher'
 _KEYS = ('loss_weight', 'decay', 'decay_steps', 'path', 'merge_adapters')
@@ -138,6 +139,8 @@ class ModelTeacher:
         self.select = select
         self.device = device
         self.step = 1
+        # What the loss is made of, for the log (wrap_loss_fn). Every rank has it: averaging it is a collective.
+        self.metrics = StreamMetrics(['flow_loss', 'teacher_loss', 'distill_loss', 'distill_lambda'])
 
     def set_step(self, step):
         self.step = step
@@ -159,7 +162,7 @@ class ModelTeacher:
         x = tuple(t.to(self.device, copy=True) if torch.is_tensor(t) and self.device is not None else t for t in features)
         # The student's fp8 attention sites count the calls of its own blocks: the teacher's attention is plain bf16,
         # and so are its Linear layers unless [fp8_training] teacher = true converted them.
-        with fp8_training.teacher_run():
+        with fp8_training.teacher_run(), kept_text.for_student():
             for layer in self.layers:
                 x = layer(x)
         outputs = self.select(x)
@@ -401,7 +404,7 @@ class TeacherPipeline:
         engine.total_loss = None
         engine.total_additional_losses = None
         engine.reset_activation_shape()
-        with fp8_training.teacher_run():
+        with fp8_training.teacher_run(), kept_text.for_student():
             teacher_items = (None if items is None else
                              [(self.hooks.inputs(features, label), label) for features, label in items])
             outputs = engine.eval_batch(iter(teacher_items) if items is not None else None, compute_loss=False,
@@ -495,6 +498,10 @@ def wrap_loss_fn(inner, teacher):
         loss = inner(output, data_label)
         lam = teacher.lam()
         if lam == 0:
+            teacher.metrics.record({'flow_loss': loss, 'distill_lambda': 0.0})
             return loss
-        return loss + lam * inner(output, teacher_label)
+        distance = inner(output, teacher_label)
+        term = lam * distance
+        teacher.metrics.record({'flow_loss': loss, 'teacher_loss': distance, 'distill_loss': term, 'distill_lambda': lam})
+        return loss + term
     return loss_fn

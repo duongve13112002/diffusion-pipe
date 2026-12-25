@@ -13,7 +13,7 @@ from safetensors.torch import save_file
 from accelerate import init_empty_weights
 import peft
 
-from models.base import BasePipeline, make_contiguous
+from models.base import BasePipeline, longest_real, make_contiguous, zero_rows_after
 from utils.common import AUTOCAST_DTYPE, load_state_dict
 from utils.offloading import ModelOffloader
 from src.models.chroma.model import Chroma, chroma_params, modify_mask_to_attend_padding
@@ -139,8 +139,8 @@ class ChromaPipeline(BasePipeline):
     def __init__(self, config):
         self.config = config
         self.model_config = self.config['model']
-        self.offloader_double = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
-        self.offloader_single = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
+        self.offloader_double = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), debug=False)
+        self.offloader_single = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), debug=False)
 
         dtype = self.model_config['dtype']
         self.diffusers_pipeline = diffusers.FluxPipeline.from_pretrained(self.model_config['diffusers_path'], torch_dtype=dtype, transformer=None)
@@ -225,7 +225,10 @@ class ChromaPipeline(BasePipeline):
                     f" {max_sequence_length} tokens: {removed_text}"
                 )
             device = text_encoder.device
-            prompt_embeds = self.text_encoder_2(text_input_ids.to(device), text_inputs.attention_mask.to(device), output_hidden_states=False)[0]
+            # The transformer also reads the first padding token's row (modify_mask_to_attend_padding).
+            length = longest_real(text_inputs.attention_mask, extra=1)
+            prompt_embeds = self.text_encoder_2(text_input_ids[:, :length].to(device), text_inputs.attention_mask[:, :length].to(device), output_hidden_states=False)[0]
+            prompt_embeds = zero_rows_after(prompt_embeds, max_sequence_length)
             return {'t5_embed': prompt_embeds, 't5_attention_mask': text_inputs.attention_mask}
         return fn
 
@@ -313,11 +316,9 @@ class ChromaPipeline(BasePipeline):
         )
 
         self.offloader_double = ModelOffloader(
-            'DoubleBlock', double_blocks, num_double_blocks, double_blocks_to_swap, True, torch.device('cuda'), self.config['reentrant_activation_checkpointing']
-        )
+            'DoubleBlock', double_blocks, num_double_blocks, double_blocks_to_swap, True, torch.device('cuda'))
         self.offloader_single = ModelOffloader(
-            'SingleBlock', single_blocks, num_single_blocks, single_blocks_to_swap, True, torch.device('cuda'), self.config['reentrant_activation_checkpointing']
-        )
+            'SingleBlock', single_blocks, num_single_blocks, single_blocks_to_swap, True, torch.device('cuda'))
         transformer.double_blocks = None
         transformer.single_blocks = None
         transformer.to('cuda')

@@ -26,6 +26,8 @@ from contextlib import contextmanager
 
 import torch
 
+from utils.step_timing import host_wait
+
 ENABLE = 'skip_nonfinite_steps'
 PATIENCE = 'nonfinite_patience'
 DEFAULT_PATIENCE = 8
@@ -69,7 +71,8 @@ class NonFiniteGuard:
 
     @staticmethod
     def is_finite(norm):
-        return bool(torch.isfinite(norm).all())
+        with host_wait():
+            return bool(torch.isfinite(norm).all())
 
     @contextmanager
     def _no_step(self, optimizer):

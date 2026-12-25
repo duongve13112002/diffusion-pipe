@@ -63,20 +63,23 @@ def test_the_label_carries_t_and_the_teachers_tokens_only_with_several_stages_an
     one, *_ = _pipe(1)
     assert not one.teacher_in_pipeline() and one.own_teacher_config() is None
     _, label = one.prepare_inputs(_batch())
-    assert len(label) == 2
+    assert len(label) == 4      # mixed target, target, velocity, mask
 
 
 def test_the_teacher_layers_and_the_last_stages_mix_give_the_single_stage_target():
     single, *_ = _pipe(1)
     torch.manual_seed(7)
-    _, (expected, _) = single.prepare_inputs(_batch())
+    _, (expected, data, toward, _) = single.prepare_inputs(_batch())
 
     pipe, *_ = _pipe(2)
     torch.manual_seed(7)
     features, label = pipe.prepare_inputs(_batch())
     hooks = pipe.teacher_label_hooks()
     velocity = _chain_velocity(pipe, hooks, features, label)
-    mixed, mask = hooks.with_teacher(label, [velocity])
+    mixed, target, teacher_velocity, mask = hooks.with_teacher(label, [velocity])
+    assert target is label[0] and teacher_velocity is velocity
+    torch.testing.assert_close(target, data)
+    torch.testing.assert_close(velocity, toward, rtol=1e-4, atol=1e-5)
     torch.testing.assert_close(mixed, expected, rtol=1e-4, atol=1e-5)
     assert mask is label[-1] and hooks.without_teacher(label)[0] is label[0]
     # the teacher's weights are frozen and it is eval-mode
@@ -139,7 +142,7 @@ def _expected(finished):
         pipe.teacher_cfg = teacher_cfg(decay='linear', decay_steps=10)
         pipe._step_source = lambda: 100
     torch.manual_seed(7)
-    features, (target, mask) = pipe.prepare_inputs(_batch())
+    features, (target, *_, mask) = pipe.prepare_inputs(_batch())
     layers = build_layers(student, student_llm)
     losses = []
     for (f, _), start in zip(_split(features, (target, mask)), range(0, 2 * GAS, 2)):
@@ -156,7 +159,7 @@ def test_two_stage_loss_is_the_single_stage_loss_with_the_teacher_in_its_own_pip
     mp.spawn(_worker, args=(2, finished, str(tmp_path / 'init'), str(tmp_path)), nprocs=2)
     results = [json.loads((tmp_path / f'{r}.json').read_text()) for r in range(2)]
     expected = _expected(finished)
-    assert [r for r in results if r['stage'] == 1][0]['label_len'] == [2] * GAS
+    assert [r for r in results if r['stage'] == 1][0]['label_len'] == [2 if finished else 4] * GAS
     for r in results:
         assert r['loss'] == pytest.approx(expected, rel=1e-4, abs=1e-5)
 

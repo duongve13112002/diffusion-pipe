@@ -61,9 +61,15 @@ class FakeSizeBucket:
     def __len__(self):
         return int(len(self.iteration_order) * self.num_repeats)
 
-    def __getitem__(self, idx):
+    latent_dataset = None
+
+    def first_media(self, idx):
+        return None
+
+    def start_sample(self, idx):
+        yield []
         row = idx % len(self.iteration_order)
-        return {'latents_idx': row, 'mask': None, 'caption': f'{self.tag}{row}'}
+        yield {'latents_idx': row, 'mask': None, 'caption': f'{self.tag}{row}'}
 
 
 def build_bucket(sub_datasets, global_batch, world_size=1, rank=0, **fill):

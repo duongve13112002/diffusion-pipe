@@ -1,23 +1,27 @@
 """Immutable tensor references for caption/dataset configuration profiles."""
 
+import contextlib
 import hashlib
-import io
 import json
 import logging
 import os
 import socket
+from array import array
 from pathlib import Path
 import sqlite3
+import zipfile
 
 import datasets
 from datasets.fingerprint import Hasher
 import numpy as np
-import torch
 
-from utils.embedding_dtype import decode_row
+from utils.cache_rows import open_shard, read_rows, row_places
 
 
 logger = logging.getLogger(__name__)
+
+# What np.load raises for an .npz that is missing, cut off, empty or of another layout.
+UNREADABLE_NPZ = (OSError, KeyError, ValueError, EOFError, zipfile.BadZipFile)
 
 
 def row_key(row, columns):
@@ -79,7 +83,7 @@ class DigestIndex:
                 index = cls.__new__(cls)
                 index.keys, index.values = stored['keys'], stored['values']
                 return index
-        except (OSError, KeyError, ValueError):
+        except UNREADABLE_NPZ:
             return None
 
 
@@ -196,7 +200,7 @@ class ReadOnlyCache:
         self.__dict__.update(state)
 
     def _ensure_process(self):
-        # DataLoader workers must not share SQLite objects or seek offsets inherited by fork.
+        # DataLoader workers must not share SQLite objects inherited by fork.
         if self.pid != os.getpid():
             self.close()
             self.pid = os.getpid()
@@ -217,33 +221,19 @@ class ReadOnlyCache:
         if self._offset is not None:
             return
         self._ensure_reader()
-        shard = np.full(self.count, -1, dtype=np.int64)
-        shard_index = np.empty(self.count, dtype=np.int64)
-        cursor = self.con.execute('SELECT rowid, shard, shard_index FROM items')
-        while rows := cursor.fetchmany(1 << 20):
-            rows = np.asarray(rows, dtype=np.int64)
-            position = rows[:, 0] - 1
-            if position.min() < 0 or position.max() >= self.count:
-                raise ValueError(f'Non-contiguous item rows in {self.path}')
-            shard[position] = rows[:, 1]
-            shard_index[position] = rows[:, 2]
-        if (shard < 0).any():
+        if self.count and self.con.execute('SELECT MIN(rowid), MAX(rowid) FROM items').fetchone() != (1, self.count):
             raise ValueError(f'Non-contiguous item rows in {self.path}')
-        offset = np.empty(self.count, dtype=np.int64)
-        size = np.empty(self.count, dtype=np.int64)
-        for shard_id in np.unique(shard).tolist():
-            table = np.asarray(self.con.execute(
-                f'SELECT offset, size FROM shard_{int(shard_id)} ORDER BY rowid').fetchall(), dtype=np.int64)
-            selected = shard == shard_id
-            offset[selected] = table[shard_index[selected], 0]
-            size[selected] = table[shard_index[selected], 1]
-        self._shard, self._offset, self._size = shard.astype(np.int32), offset, size
+        self._shard, self._offset, self._size = row_places(self.con)
         self.close()  # Not needed any more; workers never reopen it.
 
     def __len__(self):
         return self.count
 
     def __getitem__(self, index):
+        return read_rows([(self, index)])[0]
+
+    def locate(self, index):
+        """Where the bytes of row `index` are: (open file, offset, size)."""
         if not 0 <= index < self.count:
             raise IndexError(index)
         if self._offset is not None:
@@ -255,11 +245,7 @@ class ReadOnlyCache:
                 'SELECT shard, shard_index FROM items WHERE rowid=?', (int(index) + 1,)).fetchone()
             offset, size = self.con.execute(
                 f'SELECT offset, size FROM shard_{int(shard)} WHERE rowid=?', (int(shard_index) + 1,)).fetchone()
-        if shard not in self.open_files:
-            self.open_files[shard] = open(self.path / f'shard_{shard}.bin', 'rb')
-        handle = self.open_files[shard]
-        handle.seek(offset)
-        return decode_row(torch.load(io.BytesIO(handle.read(size)), map_location='cpu'))
+        return open_shard(self.open_files, self.path, shard), offset, size
 
     def close(self):
         for handle in self.open_files.values():
@@ -293,12 +279,15 @@ class PrefixCache:
         return np.arange(self.total) < self.count
 
     def __getitem__(self, index):
+        return read_rows([(self, index)])[0]
+
+    def locate(self, index):
         index = int(index)
         if index < 0:
             index += self.total
         if not self.is_available(index):
             raise IndexError(f'row {index} is not cached')
-        return self.reader[index]
+        return self.reader.locate(index)
 
     def close(self):
         if self.reader is not None:
@@ -370,6 +359,9 @@ class IndexedCache:
         return np.ones(len(self._source), dtype=bool) if self.available is None else self.available
 
     def __getitem__(self, index):
+        return read_rows([(self, index)])[0]
+
+    def locate(self, index):
         index = int(index)
         if index < 0:
             index += len(self._source)
@@ -377,7 +369,7 @@ class IndexedCache:
             raise IndexError(index)
         if not self.is_available(index):
             raise IndexError(f'row {index} is not cached')
-        return self.sources[int(self._source[index])][int(self._index[index])]
+        return self.sources[int(self._source[index])].locate(int(self._index[index]))
 
     def close(self):
         for source in self.sources:
@@ -388,134 +380,136 @@ def _image_hash(image):
     return int.from_bytes(hashlib.blake2b(image.encode(), digest_size=8).digest(), 'little')
 
 
-class IndexedTextEmbeddingDataset:
-    """Persist image/caption lookup rather than materializing millions of Python lists."""
+_quoted = json.encoder.encode_basestring_ascii
 
-    def __init__(self, cache, metadata, path):
+
+def _image_text(image_spec):
+    """json.dumps of an image_spec, [tar or None, file], several times faster: it is made for every image of a dataset."""
+    tar, file = image_spec
+    return f'[{"null" if tar is None else _quoted(tar)}, {"null" if file is None else _quoted(file)}]'
+
+
+class IndexedTextEmbeddingDataset:
+    """A bucket's text embeddings, one row of `cache` per caption of `metadata` (the flattened captions), looked up by
+    image and by which of its captions it is.
+
+    The lookup is three arrays, one entry per run of neighbouring rows of one image: the 64-bit hash of the image, sorted,
+    the first row and the number of rows. About 20 bytes a run, which forked workers share, where a Python dict of lists
+    took 420 and was copied into every worker as it was read. An image whose rows are apart (a tar with a repeated member name) has
+    several runs, in the order of their rows. Two images that share a hash are found while it is built, and a dict then
+    takes its place.
+
+    With `path` the arrays are kept beside it, for this metadata's fingerprint."""
+
+    def __init__(self, cache, metadata, path=None):
         self.te_dataset = cache
         self.flattened_captions = metadata
-        path = Path(path)
-        self.path = path
-        self.pid = os.getpid()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        self.lookup = None
-        self._load_arrays(metadata)
-        if self._hashes is None:
-            self._build_table(metadata)
+        self._arrays_path = None if path is None else Path(path).with_name(Path(path).name + '.lookup.npz')
+        self._rows_by_image = None
+        if not self._load_arrays():
+            self._build_arrays()
 
-    def _build_table(self, metadata):
-        """The SQLite fallback, built only when the in-RAM arrays cannot be exact.
-
-        One INSERT per caption is slow on network storage, and every new caption profile
-        would pay it at startup although the arrays serve all reads.
-        """
-        self.lookup = sqlite3.connect(self.path)
-        self.lookup.execute('CREATE TABLE IF NOT EXISTS captions (image TEXT, number INTEGER, idx INTEGER, '
-                            'PRIMARY KEY(image, number))')
-        self.lookup.execute('CREATE TABLE IF NOT EXISTS complete (fingerprint TEXT)')
-        complete = self.lookup.execute('SELECT fingerprint FROM complete').fetchone()
-        if complete != (metadata._fingerprint,):
-            self.lookup.execute('DELETE FROM captions')
-            previous = None
-            number = 0
-            for index, row in enumerate(metadata.select_columns('image_spec')):
-                image = json.dumps(row['image_spec'])
-                number = number + 1 if image == previous else 0
-                self.lookup.execute('INSERT INTO captions VALUES (?, ?, ?)', (image, number, index))
-                previous = image
-            self.lookup.execute('DELETE FROM complete')
-            self.lookup.execute('INSERT INTO complete VALUES (?)', (metadata._fingerprint,))
-            self.lookup.commit()
-
-    def _load_arrays(self, metadata):
-        """Keep image -> first flattened row in RAM, so a sample costs no SQLite query.
-
-        Sorted 64-bit hashes of the image key, searched with numpy: about 20 bytes per image
-        instead of a Python dict. Every lookup comes from this metadata's own images, so the
-        mapping is exact unless two of them share a hash; that is checked here, and the
-        SQLite table is then built as the fallback. Persisted beside its path, keyed by fingerprint.
-        """
-        self._hashes = self._starts = self._counts = None
-        arrays_path = self.path.with_name(self.path.name + '.lookup.npz')
+    def _load_arrays(self):
+        if self._arrays_path is None:
+            return False
         try:
-            with np.load(arrays_path) as stored:
-                if str(stored['fingerprint']) == metadata._fingerprint:
-                    self._hashes, self._starts, self._counts = (
-                        stored['hashes'], stored['starts'], stored['counts'])
-                    return
-        except (OSError, KeyError, ValueError):
-            pass
-        hashes, starts, counts = [], [], []
+            with np.load(self._arrays_path) as stored:
+                if str(stored['fingerprint']) != self.flattened_captions._fingerprint:
+                    return False
+                self._hashes, self._starts, self._counts = stored['hashes'], stored['starts'], stored['counts']
+                return True
+        except UNREADABLE_NPZ:
+            return False
+
+    def _build_arrays(self):
+        hashes, starts, counts = array('Q'), array('q'), array('i')
         previous = None
         row = 0
-        for batch in metadata.select_columns('image_spec').iter(batch_size=100_000):
+        specs = self.flattened_captions.select_columns('image_spec')
+        for batch in specs.iter(batch_size=100_000):
             for image_spec in batch['image_spec']:
-                image = json.dumps(image_spec)
-                if image == previous:
+                if image_spec == previous:
                     counts[-1] += 1
                 else:
-                    hashes.append(_image_hash(image))
+                    hashes.append(_image_hash(_image_text(image_spec)))
                     starts.append(row)
                     counts.append(1)
-                previous = image
+                    previous = image_spec
                 row += 1
-        hashes = np.asarray(hashes, dtype=np.uint64)
+        hashes = np.array(hashes, dtype=np.uint64)
+        # Stable: the runs of one image stay in the order of their rows.
         order = np.argsort(hashes, kind='stable')
-        hashes = hashes[order]
-        if len(hashes) > 1 and (hashes[1:] == hashes[:-1]).any():
-            logger.warning('%s: image key hash collision; text embedding lookups use SQLite.', self.path)
+        self._hashes = hashes[order]
+        self._starts = np.array(starts, dtype=np.int64)[order]
+        self._counts = np.array(counts, dtype=np.int32)[order]
+        again = np.flatnonzero(self._hashes[1:] == self._hashes[:-1])
+        if len(again) and (specs[self._starts[again]]['image_spec'][:] != specs[self._starts[again + 1]]['image_spec'][:]):
+            logger.warning('%s: two images have the same hash; their text embeddings are looked up in a dict.',
+                           self._arrays_path or 'text embeddings')
+            self._rows_by_image = {}
+            for row, image_spec in enumerate(specs['image_spec']):
+                self._rows_by_image.setdefault(_image_text(image_spec), []).append(row)
             return
-        starts = np.asarray(starts, dtype=np.int64)[order]
-        counts = np.asarray(counts, dtype=np.int32)[order]
+        if self._arrays_path is not None:
+            self._save_arrays()
+
+    def _save_arrays(self):
         # Every rank of every node may build it at once when loading; pods started alike can share a pid.
-        temporary = arrays_path.with_name(f'{arrays_path.name}.{socket.gethostname()}-{os.getpid()}.tmp')
-        with open(temporary, 'wb') as handle:
-            np.savez(handle, fingerprint=np.asarray(metadata._fingerprint),
-                     hashes=hashes, starts=starts, counts=counts)
-        os.replace(temporary, arrays_path)
-        self._hashes, self._starts, self._counts = hashes, starts, counts
-
-    def __getstate__(self):
-        state = dict(self.__dict__)
-        state.update(lookup=None, pid=None)
-        return state
-
-    def __setstate__(self, state):
-        self.__dict__.update(state)
+        temporary = self._arrays_path.with_name(f'{self._arrays_path.name}.{socket.gethostname()}-{os.getpid()}.tmp')
+        try:
+            self._arrays_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(temporary, 'wb') as handle:
+                np.savez(handle, fingerprint=np.asarray(self.flattened_captions._fingerprint),
+                         hashes=self._hashes, starts=self._starts, counts=self._counts)
+            os.replace(temporary, self._arrays_path)
+        except OSError as error:
+            # A cache that is mounted read-only, or a full volume: the arrays in memory serve this run.
+            logger.warning('%s could not be written (%s); it is built again at the next start.', self._arrays_path, error)
+            with contextlib.suppress(OSError):
+                temporary.unlink()
 
     def _row(self, image_spec, caption_number):
-        if self._hashes is not None:
-            key = np.uint64(_image_hash(json.dumps(image_spec)))
-            position = int(np.searchsorted(self._hashes, key))
-            number = int(caption_number)
-            if (position == len(self._hashes) or self._hashes[position] != key
-                    or not 0 <= number < self._counts[position]):
-                raise KeyError((image_spec, caption_number))
-            return int(self._starts[position]) + number
-        if self.lookup is None or self.pid != os.getpid():
-            self.close()
-            self.lookup = sqlite3.connect(self.path.resolve().as_uri() + '?mode=ro', uri=True)
-            self.pid = os.getpid()
-        match = self.lookup.execute('SELECT idx FROM captions WHERE image=? AND number=?',
-                                    (json.dumps(image_spec), int(caption_number))).fetchone()
-        if match is None:
-            raise KeyError((image_spec, caption_number))
-        return match[0]
+        """The row of the image's caption `caption_number`; KeyError when there is none."""
+        text = _image_text(image_spec)
+        number = int(caption_number)
+        if number >= 0 and self._rows_by_image is not None:
+            rows = self._rows_by_image.get(text, ())
+            if number < len(rows):
+                return rows[number]
+        elif number >= 0:
+            key = np.uint64(_image_hash(text))
+            run = int(np.searchsorted(self._hashes, key))
+            while run < len(self._hashes) and self._hashes[run] == key:
+                if number < self._counts[run]:
+                    return int(self._starts[run]) + number
+                number -= int(self._counts[run])
+                run += 1
+        raise KeyError((image_spec, caption_number))
+
+    def place(self, image_spec, caption_number):
+        """(cache, row) of the embeddings of the image's caption `caption_number`."""
+        return self.te_dataset, self._row(image_spec, caption_number)
 
     def get_text_embeddings(self, image_spec, caption_number):
         return self.te_dataset[self._row(image_spec, caption_number)]
 
-    def has_text_embeddings(self, image_spec, caption_number):
-        return self.te_dataset.is_available(self._row(image_spec, caption_number))
+    def has_text_embeddings(self, image_specs, caption_numbers):
+        """Which of many captions, given as two lists, have their embeddings in the cache: a boolean array."""
+        rows = np.empty(len(image_specs), dtype=np.int64)
+        found = np.zeros(len(rows), dtype=bool)
+        if self._rows_by_image is None and len(self._hashes):
+            hashes = np.fromiter((_image_hash(_image_text(spec)) for spec in image_specs), dtype=np.uint64, count=len(rows))
+            numbers = np.asarray(caption_numbers, dtype=np.int64)
+            runs = np.minimum(np.searchsorted(self._hashes, hashes), len(self._hashes) - 1)
+            found = (self._hashes[runs] == hashes) & (numbers >= 0) & (numbers < self._counts[runs])
+            rows = self._starts[runs] + numbers
+        for n in np.flatnonzero(~found).tolist():
+            rows[n] = self._row(image_specs[n], caption_numbers[n])
+        return self.te_dataset.available_mask()[rows]
 
     def get_caption(self, image_spec, caption_number):
         """The text these embeddings were encoded from."""
         return self.flattened_captions[self._row(image_spec, caption_number)]['caption']
-
-    def close(self):
-        if self.lookup is not None:
-            self.lookup.close()
-            self.lookup = None
 
 
 def tensor_profile(metadata, map_fn, path, columns, identity, sources, map_cache, *,

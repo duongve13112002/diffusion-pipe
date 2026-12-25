@@ -13,6 +13,7 @@ import tarfile
 import time
 from pathlib import Path
 
+import torch
 from PIL import Image
 
 from utils import table_source
@@ -98,7 +99,7 @@ def read_or_find_broken(read, files, reopen=None):
     volume that went away leaves stale."""
     try:
         return read()
-    except BrokenMedia:
+    except (BrokenMedia, torch.OutOfMemoryError):
         raise
     except Exception:  # noqa: BLE001
         broken = find_broken(files)

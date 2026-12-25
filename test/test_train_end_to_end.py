@@ -81,6 +81,43 @@ def test_a_mixed_run_with_a_teacher_and_a_broken_picture_trains_and_resumes(tmp_
     assert {'epoch1', 'epoch2'} <= {p.name for p in run.iterdir()}
 
 
+def test_a_pipeline_stage_that_waits_for_the_batch_does_not_look_busy(tmp_path):
+    options = {'teacher': {'loss_weight': 0.5}, 'model': {'cache_latents': False, 'cache_text_embeddings': False}, 'data': 'plain',
+               'pipeline_stages': 3, 'eval_before_first_step': False, 'slow_vae': 2, 'log_step_timing': 4}
+    texts = launch(tmp_path / 'run', options, ranks=3)
+    first, middle, last = [json.loads(re.search(r'TIME OF THIS RANK (.*)', text)[1]) for text in texts]
+    # The report covers two steps, in which one more batch is read. The first stage alone runs the VAE: the last one waits for its
+    # latents and the middle one for the teacher to begin.
+    assert first['vae'] > 900
+    for waiting in (middle, last):
+        assert waiting['other_gpus'] > 900
+        assert all(ms < 500 for name, ms in waiting.items() if name not in ('other_gpus', 'host_wait')), waiting
+    # The teacher encodes the captions, in the first stage; every stage runs its part of the teacher and of the student.
+    assert first['text_encoder'] > 0 and middle['text_encoder'] == 0
+    assert all(stage[name] > 0 for stage in (first, middle, last) for name in ('teacher', 'forward', 'backward', 'optimizer'))
+    assert re.search(r'^step 4 time, .*vae 1.*teacher \S+ \(all 3 stages \S+\)', texts[0], re.M)
+
+
+@pytest.mark.parametrize('generic', [False, True], ids=['moss', 'other models'])
+@pytest.mark.parametrize('stages', [1, 2])
+def test_the_log_shows_the_loss_toward_the_teacher_and_the_parts_of_the_step(tmp_path, generic, stages):
+    options = {'teacher': {'loss_weight': 0.5}, 'generic_teacher': generic, 'data': 'plain', 'pipeline_stages': stages,
+               'steps_per_print': 2, 'logging_steps': 2}
+    text = launch(tmp_path / 'run', options, ranks=2)[0]
+    lines = steps(text)
+    assert [line['step'] for line in lines] == [2, 4][:len(lines)] and lines
+    for line in lines:
+        assert line['distill_lambda'] == 0.5
+        assert line['distill_loss'] == pytest.approx(0.5 * line['teacher_loss'], rel=2e-3)
+        assert line['loss'] == pytest.approx(line['flow_loss'] + line['distill_loss'], rel=2e-3)
+        assert line['teacher_loss'] > 0
+        parts = ['batch_time', 'train_time'] + ['teacher_time'] * (stages > 1)
+        assert ('teacher_time' in line) == (stages > 1)
+        assert 0.5 * line['step_time'] < sum(line[part] for part in parts) <= 1.001 * line['step_time']
+    # One speed, that of the whole step; DeepSpeed's line for the learning rates stays.
+    assert 'iter time' not in text and len(re.findall(r'step=\d+, skipped=0, lr=\[', text)) == len(lines)
+
+
 @pytest.mark.parametrize('stage', [2, 3])
 def test_a_step_that_deepspeed_leaves_out_is_not_in_the_averages(tmp_path, stage):
     text = launch(tmp_path / 'run', {'zero': {'stage': stage}, 'poisoned_step': 1}, ranks=2)[0]
@@ -261,11 +298,16 @@ def test_sigterm_to_one_rank_during_a_preview_saves_the_step_before_it(stages, t
 
 
 def test_swapped_blocks_make_the_same_steps(tmp_path):
+    """Also when a part of them runs without a checkpoint beside reentrant ones."""
     runs, keys = [], {'eval_before_first_step': False, 'adapter': {'type': 'lora', 'rank': 4, 'dtype': 'float32'}}
-    for swapped in ({}, {'blocks_to_swap': 1}):
+    part = {'blocks_to_swap': 1, 'activation_checkpointing_fraction': 0.5, 'reentrant_activation_checkpointing': True}
+    for swapped in ({}, {'blocks_to_swap': 1}, part):
         # The same folder: the order of the pictures goes by their paths.
         [text] = launch(tmp_path / 'run', {**keys, **swapped})
         runs.append(steps(text))
         shutil.rmtree(tmp_path / 'run/out')
         assert ('SWAPPED' in text) == bool(swapped)
-    assert len(runs[0]) > 2 and [line['loss'] for line in runs[0]] == pytest.approx([line['loss'] for line in runs[1]], rel=1e-3)
+        assert ('stage 0 recomputes 2 of its 4 checkpointable layers' in text) == (swapped is part)
+    assert len(runs[0]) > 2
+    for run in runs[1:]:
+        assert [line['loss'] for line in runs[0]] == pytest.approx([line['loss'] for line in run], rel=1e-3)

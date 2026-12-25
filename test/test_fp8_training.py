@@ -2060,12 +2060,14 @@ def test_the_loader_converts_the_text_encoders_it_loads_after_the_caching_run(te
     """TextEncodingOnTheFly loads its encoders at the first batch, after caching: that is where
     [fp8_training] text_encoder converts the ones a model encodes captions with in the loader."""
     import types
+    from models.base import ModelWrapper
     from utils.text_encoding import TextEncodingOnTheFly
     settings(text_encoder=True)
     first, second = ToyEncoder(), ToyEncoder()
     loader = object.__new__(TextEncodingOnTheFly)
     loader.model = types.SimpleNamespace(model_config={'dtype': torch.bfloat16})
-    loader.text_encoders, loader.encoders_loaded = [first, second], False
+    # The second is a ComfyUI one, there only once it is loaded.
+    loader.text_encoders, loader.encoders_loaded = [first, ModelWrapper(lambda: second)], False
     loader._load_encoders()
     for encoder in (first, second):
         assert isinstance(encoder.layers[0].q, fp8_training.Fp8Linear)
@@ -2122,19 +2124,6 @@ def test_models_that_encode_in_their_first_layer_name_the_encoder_unless_embeddi
         assert cls.fp8_text_encoders(model) == []
 
 
-def test_moss_image_names_its_comfyui_encoder_unless_embeddings_are_cached():
-    import types
-    cls = model_class('models.moss_image', 'MossImagePipeline')
-    moss = types.SimpleNamespace(text_encoders=['wrapper'], cache_text_embeddings=False, has_references=False)
-    moss.layer_encodes_text = lambda: cls.layer_encodes_text(moss)
-    assert cls.fp8_text_encoders(moss) == [('text_encoder', 'wrapper')]
-    # With reference images the loader encodes the captions, and prepares its encoder itself.
-    moss.has_references = True
-    assert cls.fp8_text_encoders(moss) == []
-    moss.cache_text_embeddings, moss.has_references = True, False
-    assert cls.fp8_text_encoders(moss) == []
-
-
 @pytest.mark.parametrize('path, expected', [
     ('models/hidream.py', "return [('text_encoder_4', self.text_encoder_4)]"),
     ('models/wan/wan.py', "return [] if self.cache_text_embeddings else [('text_encoder', self.text_encoder.model)]"),
@@ -2162,15 +2151,6 @@ def test_the_check_tool_checks_the_teacher(check_tool):
     assert [ok for _, ok in report.records] == [True], report.lines
     assert 'teacher: 8 layers converted, 8 of 8 calls ran fp8; output vs float32' in report.lines[0]
     assert '(a bf16 teacher:' in report.lines[0]
-
-
-def test_moss_image_converts_its_comfyui_encoder_after_it_loads():
-    """MOSS-Image's encoder is loaded by ComfyUI at the first caption (TextEncoderLayer.encode), which
-    cannot run here: the conversion must follow load_model_if_needed() and come before the first encode."""
-    source = (ROOT / 'models/moss_image.py').read_text()
-    encode = source[source.index('    def encode(self, ids, lengths, device):'):]
-    load, convert = encode.index('te.load_model_if_needed()'), encode.index('fp8_training.prepare_text_encoder(te,')
-    assert load < convert < encode.index('encode_tokens(te,')
 
 
 def test_iris_with_outside_blocks_keeps_the_shared_modulation_cores_its_blocks_reach_by_identity(te, tmp_path):

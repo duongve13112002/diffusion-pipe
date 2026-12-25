@@ -12,7 +12,7 @@ import safetensors
 from accelerate import init_empty_weights
 from accelerate.utils import set_module_tensor_to_device
 
-from models.base import BasePipeline, PreprocessMediaFile, make_contiguous
+from models.base import BasePipeline, PreprocessMediaFile, longest_real, make_contiguous, zero_rows_after
 from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, get_t_distribution, slice_t_distribution, sample_t, load_state_dict
 from utils.offloading import ModelOffloader
 from utils.text_encoding import free_text_encoder_off_first_stage
@@ -24,7 +24,7 @@ from .model import (
 )
 from .clip import CLIPModel
 from .attention import FLASH_ATTN_2_AVAILABLE
-from utils import attention as attention_util
+from utils import attention as attention_util, kept_text
 from . import configs as wan_configs
 
 KEEP_IN_HIGH_PRECISION = ['norm', 'bias', 'patch_embedding', 'text_embedding', 'time_embedding', 'time_projection', 'head', 'modulation']
@@ -89,7 +89,7 @@ class WanPipeline(BasePipeline):
     def __init__(self, config):
         self.config = config
         self.model_config = self.config['model']
-        self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
+        self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), debug=False)
         self.cache_text_embeddings = self.model_config.get('cache_text_embeddings', True)
         self.t_dist = get_t_distribution(self.model_config).to('cuda')
         attention_util.note_if_unused('Wan', 'flash-attn 2' if FLASH_ATTN_2_AVAILABLE else 'PyTorch SDPA')
@@ -434,7 +434,7 @@ class WanPipeline(BasePipeline):
             mask = mask.to(p.device)
             seq_lens = mask.gt(0).sum(dim=1).long()
             with torch.autocast(device_type=p.device.type, dtype=p.dtype):
-                text_embeddings = text_encoder(ids, mask)
+                text_embeddings = encode_text(text_encoder, ids, mask)
                 return {'text_embeddings': text_embeddings, 'seq_lens': seq_lens}
         return fn
 
@@ -500,8 +500,7 @@ class WanPipeline(BasePipeline):
             blocks_to_swap <= num_blocks - 2
         ), f'Cannot swap more than {num_blocks - 2} blocks. Requested {blocks_to_swap} blocks to swap.'
         self.offloader = ModelOffloader(
-            'TransformerBlock', blocks, num_blocks, blocks_to_swap, True, torch.device('cuda'), self.config['reentrant_activation_checkpointing']
-        )
+            'TransformerBlock', blocks, num_blocks, blocks_to_swap, True, torch.device('cuda'))
         transformer.blocks = None
         transformer.to('cuda')
         transformer.blocks = blocks
@@ -518,6 +517,11 @@ class WanPipeline(BasePipeline):
             self.offloader.disable_block_swap()
         self.offloader.set_forward_only(True)
         self.offloader.prepare_block_devices_before_forward()
+
+
+def encode_text(text_encoder, ids, mask):
+    length = longest_real(mask)
+    return zero_rows_after(text_encoder(ids[:, :length], mask[:, :length]), ids.shape[1])
 
 
 class InitialLayer(nn.Module):
@@ -554,15 +558,15 @@ class InitialLayer(nn.Module):
             # Frozen, so never in train mode: DeepSpeed's train() would turn its dropout on (the cached embeddings
             # are made in eval), and the student and a [teacher], which share this module, would draw different masks.
             self.text_encoder.eval()
-            with torch.no_grad():
-                context = self.text_encoder(text_embeddings_or_ids, seq_lens_or_text_mask)
+            context = kept_text.encode(self.text_encoder, text_embeddings_or_ids, seq_lens_or_text_mask,
+                                       lambda ids, mask: encode_text(self.text_encoder, ids, mask))
             context.requires_grad_(True)
             text_seq_lens = seq_lens_or_text_mask.gt(0).sum(dim=1).long()
         else:
             context = text_embeddings_or_ids
             text_seq_lens = seq_lens_or_text_mask
 
-        context = [emb[:length] for emb, length in zip(context, text_seq_lens)]
+        context = [emb[:length] for emb, length in zip(context, text_seq_lens.flatten().tolist())]
 
         device = self.patch_embedding.weight.device
         if self.freqs.device != device:

@@ -513,6 +513,8 @@ All model files are the ComfyUI versions. LoRAs are saved in ComfyUI format.
   `“...”` in order of appearance, without repeats, not `‘...’`, at most 256 byT5 tokens). ComfyUI's
   node encodes prompts the ComfyUI way, so to sample with these embeddings you need a pipeline that
   encodes the official way (the official repo, diffusers). Changing it rebuilds the text cache.
+  A text cache built before 2026-12-25 with this template, `caching_batch_size` above 1 and a directory holding
+  both images and videos has wrong embeddings: build it again with `--regenerate_cache`.
 
 The official pipeline keeps at most 1000 prompt tokens; ComfyUI and training keep the whole
 caption, and training prints a warning when a caption is longer.
@@ -1022,8 +1024,9 @@ alone or mixed with text to image: see [Reference images](#reference-images-moss
 
 Captions are encoded on the fly by default (`cache_text_embeddings = false`): only the latents
 are cached, and the Qwen3.5-9B encoder (about 18 GB in bf16, frozen, never trained or saved)
-stays on the GPU and encodes each step's captions inside the pipeline, one caption per forward
-as when caching, so the embeddings are the same. Caption shuffling, tag dropout and caption
+stays on the GPU and encodes each step's captions together when the batch is loaded (see
+[Text embeddings: cached or on the fly](../README.md#text-embeddings-cached-or-on-the-fly)); the embeddings equal the
+cached ones up to rounding. Caption shuffling, tag dropout and caption
 dropout then change every step, and layout captions are rewritten for their bucket as usual. A
 cached embedding is about 8 KB per token, which for millions of captions is terabytes;
 `cache_text_embeddings = true` caches them once anyway and frees the encoder before training.
@@ -1031,14 +1034,14 @@ On the fly, every GPU of the first pipeline stage loads the encoder onto itself 
 starts, which costs each of them 18 GB that `partition_method = 'parameters'` does not see (the
 encoder is not one of the layers' parameters). On 141 GB GPUs this fits; if stage 0 runs out of memory
 with `pipeline_stages` above 1, use `partition_method = 'memory'` (it counts the encoder) or move blocks off it
-with `partition_method = 'manual'` and `partition_split`. The pipeline's layers are the text encoder layer (a pass-through when
-embeddings are cached; it is there either way so checkpoints keep one layout), the input layer,
+with `partition_method = 'manual'` and `partition_split`. The pipeline's layers are a pass-through layer (it encoded the
+captions once, and stays so that checkpoints keep one layout), the input layer,
 the 42 blocks and the output layer, 45 in all. For a full fine-tune `'parameters'` splits at
 `[22]` over two stages (20 blocks on stage 0) and `[11, 22, 33]` over four (9 blocks on stage 0,
 as the input layer's 325M parameters weigh as much as three blocks). Each block moved frees about
 1 GB of weights, gradients and optimizer state plus its activations, and makes the stage it moves
 to slower, so moving blocks makes up only part of the 18 GB: `[18]` over two stages moves four,
-`[9, 20, 31]` over four moves two. Encoding adds a forward of the 9B model per caption, small next to a
+`[9, 20, 31]` over four moves two. Encoding adds a forward of the 9B model per group of captions, small next to a
 training step for short captions and noticeable for long layout captions; eval encodes each
 caption once and reuses it for every timestep quantile (up to 2 GiB of embeddings per GPU, about
 260k tokens; captions past that are encoded again). A caption over 4096 tokens is reported
@@ -1233,8 +1236,8 @@ rather than loaded with layers' weights in their neighbours.
   per micro-batch) and a full fine-tune keeps a frozen copy of the starting model on the GPU (about 10 GB in
   bf16). With `pipeline_stages > 1` the teacher is a frozen copy split over the stages as a second, forward-only pipeline. It
   runs in the text-encoder layer so activation checkpointing does not repeat it, for training batches only;
-  refused with `compile`, `blocks_to_swap` and unknown keys. The step log gets `train/distill_loss` and
-  `train/distill_lambda`. No image-quality benefit has been measured.
+  refused with `compile`, `blocks_to_swap` and unknown keys. The step log gets `train/flow_loss`,
+  `train/teacher_loss`, `train/distill_loss` and `train/distill_lambda`. No image-quality benefit has been measured.
 - float16 compute, as in the MOSS-Image-heal card's run (fp32 master weights, fp16 compute). `dtype` is how the
   weights are stored and `compute_dtype` what the layers compute in (default: `dtype`); every layer casts its
   weight to the compute dtype per call, so a full fine-tune stores `dtype = 'float32'` and computes in
@@ -1352,9 +1355,8 @@ models on the CPU; nothing here has run on a GPU or with the released weights ye
   with many of them, or a lower `max_reference_tokens`.
 - Caption dropout keeps the pictures: a dropped caption is the empty prompt with its pictures, which is what the node's
   negative prompt is.
-- Text embeddings: with references in any dataset (eval included) and `cache_text_embeddings = false`, captions are encoded
-  where a batch is loaded instead of in the first pipeline layer, and the encoder is loaded with its vision tower (about
-  0.9 GB more). `text_encoder_path` must then be a complete Qwen3.5-9B. `cache_text_embeddings = true` caches them, for the
+- Text embeddings: with references in any dataset (eval included) and `cache_text_embeddings = false`, the encoder
+  is loaded with its vision tower (about 0.9 GB more), and prompts with and without pictures are encoded together. `text_encoder_path` must then be a complete Qwen3.5-9B. `cache_text_embeddings = true` caches them, for the
   directories with references under a cache key of their own; the caches of the others stay as they are.
 - `cache_latents` works either way. `random_flip` is ignored in a directory with references.
 - `[teacher]`: a batch with references has no teacher term, since the released model cannot follow references. The loss of
@@ -1526,10 +1528,11 @@ All `[model]` options:
 | `repa_projector_path` | — | Initial projector weights (`.safetensors`). Without it, a `repa.*` projector stored in the base checkpoint is used, then a `repa_projector.safetensors` beside it (what a full fine-tune here saves), else a fresh one. |
 | `repa_variant`, `repa_teacher_source`, `repa_teacher_hub`, `repa_teacher`, `repa_teacher_weights`, `repa_teacher_dim`, `repa_proj_hidden_dim`, `repa_teacher_image_size`, `repa_teacher_patch_size`, `repa_teacher_match_student`, `repa_spatial_norm_gamma` | Iris `RepaConfig` defaults (DINOv2 ViT-B/14 via torch hub) | Passed through to `iris3b.repa.REPALoss`. Rank 0 downloads the teacher first, the other ranks then load it from the cache. Training stops with an error if the teacher cannot be loaded. |
 
-Top-level `dataloader_workers` (default 1) sets the training DataLoader worker count; with the
-default on-the-fly pixels, 4 or more keeps image decoding off the critical path. It is per GPU
-process: the machine runs `dataloader_workers` x GPUs workers in total. The noise and the padded captions are made on the
-GPU ([README](../README.md#where-a-batch-is-prepared)), not by the workers.
+With the default on-the-fly pixels, a DataLoader worker decodes the images of a batch in
+`media_decode_threads` threads (top level; default: the CPUs per GPU process less one, divided by
+`dataloader_workers`, 8 at most). Top-level `dataloader_workers` (default 1) sets how many such
+workers each GPU process has; more of them help where one worker's 8 threads are too few. The noise and
+the padded captions are made on the GPU ([README](../README.md#where-a-batch-is-prepared)), not by the workers.
 
 Starting from an Anima dataset cache: Iris keeps its own cache in `<path>/cache/iris/` (under `cache_path` when set), so its
 first run scans the dataset again (every file, image header and caption). On a very large

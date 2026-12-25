@@ -30,7 +30,7 @@ class ZImagePipeline(ComfyPipeline):
         super().__init__(*args, **kwargs)
         self.refuse_unsupported_checkpoint()
         self.latent_format = comfy.latent_formats.Flux()
-        self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
+        self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), debug=False)
 
     def unsupported_checkpoint(self, shapes, metadata):
         # As comfy.model_detection tells these apart from Z-Image (a NextDiT of width 3840).
@@ -119,8 +119,7 @@ class ZImagePipeline(ComfyPipeline):
             blocks_to_swap <= num_blocks - 2
         ), f'Cannot swap more than {num_blocks - 2} blocks. Requested {blocks_to_swap} blocks to swap.'
         self.offloader = ModelOffloader(
-            'TransformerBlock', blocks, num_blocks, blocks_to_swap, True, torch.device('cuda'), self.config['reentrant_activation_checkpointing']
-        )
+            'TransformerBlock', blocks, num_blocks, blocks_to_swap, True, torch.device('cuda'))
         diffusion_model.layers = None
         diffusion_model.to('cuda')
         diffusion_model.layers = blocks

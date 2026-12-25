@@ -20,7 +20,9 @@ from torch import nn
 
 from utils.batch_device import comfy_results_on, to_device
 from utils.broken_media import read_or_find_broken
-from utils.common import all_ok
+from utils.comfy_loader import resident_models
+from utils.common import all_ok, warn_ignored
+from utils.step_timing import phase
 
 # Put into each sample by the dataset for TextEncodingOnTheFly, which takes them out of the batch
 # again before it reaches the model.
@@ -31,6 +33,91 @@ CONTROL_FILE_KEY = '_text_encoder_control_file'
 EVAL_CACHE_BYTES = 2 << 30
 # What the first stage sends the last when it could not encode, instead of the rows.
 ERROR_KEY = '_text_encoder_error'
+# What one forward of a text encoder may hold: captions, and tokens with the padding. CommonPipeline.text_batch_tokens
+# lowers the second for a model whose encoder returns a lot per token.
+MAX_CAPTIONS = 32
+MAX_TOKENS = 8192
+# What one more forward costs, in tokens (Qwen3.5-9B on an A100: 14 to 80 ms against 0.12 ms per token).
+FORWARD_TOKENS = 512
+
+
+def length_groups(lengths, max_rows, max_tokens):
+    """Splits captions of these token counts into the forwards that cost the least, each padded to its longest: lists of
+    indices, the longest caption first. A caption longer than max_tokens goes alone."""
+    order = sorted(range(len(lengths)), key=lambda i: -lengths[i])
+    # best[n]: the cost of the n longest captions and where their last group starts.
+    best = [(0, 0)]
+    for end in range(1, len(order) + 1):
+        choices = []
+        for start in range(end - 1, max(end - max_rows, 0) - 1, -1):
+            padded = lengths[order[start]] * (end - start)
+            if padded > max_tokens and end - start > 1:
+                break
+            choices.append((best[start][0] + FORWARD_TOKENS + padded, start))
+        best.append(min(choices))
+    groups, end = [], len(order)
+    while end:
+        start = best[end][1]
+        groups.append(order[start:end])
+        end = start
+    return groups[::-1]
+
+
+def check_text_encoder_batch_size(config):
+    size = config.get('text_encoder_batch_size', 1)
+    if type(size) is not int or size < 1:
+        raise ValueError(f'text_encoder_batch_size must be a whole number of 1 or more, got {size!r}')
+
+
+def text_encoding_for(model, config):
+    """A TextEncodingOnTheFly for a run whose captions are encoded where the batches are loaded, else None."""
+    if encodes_text_in_loader(model):
+        return TextEncodingOnTheFly(model, config.get('text_encoder_batch_size'))
+    if 'text_encoder_batch_size' in config:
+        cached = config['model'].get('cache_text_embeddings', True)
+        warn_ignored('text_encoder_batch_size is ignored: ' + (
+            'the text embeddings are cached ([model] cache_text_embeddings), where caching_batch_size applies.' if cached else
+            'this model encodes the captions of a micro batch in its first layer, all together.'))
+    return None
+
+
+class CaptionGroups:
+    """Runs a text encoder over captions of any number and length in groups (length_groups) of max_rows at most, None for
+    as many as the tokens allow. A group the GPU has no room for is tried again in halves, and the groups after it stay as
+    small."""
+
+    def __init__(self, max_rows=None, max_tokens=MAX_TOKENS):
+        self.max_rows = max_rows
+        self.max_tokens = max_tokens
+
+    def run(self, encode, lengths):
+        """encode(indices) gives a row for each of these captions; the rows of all of them, in order."""
+        rows = [None] * len(lengths)
+        left = list(range(len(lengths)))
+        while left:
+            for group in length_groups([lengths[i] for i in left], self.max_rows or len(left), self.max_tokens):
+                group = [left[i] for i in group]
+                encoded = None
+                try:
+                    encoded = encode(group)
+                except torch.OutOfMemoryError:
+                    if len(group) == 1:
+                        raise
+                if encoded is None:
+                    # Out of the except block: the traceback held the tensors of the failed forward.
+                    self._halve(len(group), lengths[group[0]])
+                    break
+                for i, row in zip(group, encoded):
+                    rows[i] = row
+            left = [i for i in left if rows[i] is None]
+        return rows
+
+    def _halve(self, rows, longest):
+        from utils.model_teacher import free_gpu_cache
+        free_gpu_cache()
+        self.max_tokens = rows * longest // 2
+        print(f'WARNING: out of GPU memory encoding {rows} captions together. From here on a forward of the text encoder '
+              f'gets {self.max_tokens} tokens at most.', flush=True)
 
 
 def encodes_text_in_loader(model):
@@ -79,22 +166,22 @@ def _batched(features):
 
 
 class TextEncodingOnTheFly:
-    """Encodes the captions of a batch with every text encoder of the model.
+    """Encodes the captions of a batch, which is a whole step's (micro batch x gradient_accumulation_steps), with every
+    text encoder of the model.
 
-    Captions go to the encoder in groups of caching_batch_size, as caching sends them; each row is
-    then split out and the rows batched as the cache's rows are. At the default of 1 every caption
-    is encoded alone, so a batch holds exactly what the cache would; a larger group pads a caption
-    to the longest one of its group, which is a group of the batch here and of the caption files'
-    order when caching. The text encoders move to the GPU at the first batch and stay there.
+    Captions of similar length go through an encoder together, up to text_encoder_batch_size of them (default
+    MAX_CAPTIONS) and MAX_TOKENS tokens, and equal ones once. Each row is then split out and the rows batched as the
+    cache's rows are: they equal the rows of captions encoded alone up to rounding, and exactly with
+    text_encoder_batch_size = 1. The text encoders move to the GPU at the first batch and stay there.
     """
 
-    def __init__(self, model, caching_batch_size=1):
+    def __init__(self, model, text_encoder_batch_size=None):
         self.model = model
         model.text_encoded_in_loader = True
         self.text_encoders = list(model.get_text_encoders())
         self.call_fns = [model.get_call_text_encoder_fn(text_encoder) for text_encoder in self.text_encoders]
         self.takes_control_file = [len(signature(fn).parameters) == 3 for fn in self.call_fns]
-        self.caching_batch_size = caching_batch_size
+        self.groups = CaptionGroups(text_encoder_batch_size or MAX_CAPTIONS, getattr(model, 'text_batch_tokens', MAX_TOKENS))
         self.loaded = False
         self.encoders_loaded = False
         self.eval_cache = {}
@@ -139,11 +226,13 @@ class TextEncodingOnTheFly:
         return None
 
     def _send(self, value):
-        torch_dist.send_object_list([value], dst=self.relay[1], device=self._object_device())
+        with phase('other_gpus'):
+            torch_dist.send_object_list([value], dst=self.relay[1], device=self._object_device())
 
     def _receive(self):
         received = [None]
-        torch_dist.recv_object_list(received, src=self.relay[1], device=self._object_device())
+        with phase('other_gpus'):
+            torch_dist.recv_object_list(received, src=self.relay[1], device=self._object_device())
         return received[0]
 
     def _load_encoders(self):
@@ -190,8 +279,7 @@ class TextEncodingOnTheFly:
             self._send({ERROR_KEY: f'{type(error).__name__}: {error}'})
 
     def _encode_eval(self, *args):
-        """_encode for an eval batch, which comes back at every timestep quantile. Kept as a whole batch: with
-        caching_batch_size above 1 a row depends on the captions it was padded with."""
+        """_encode for an eval batch, which comes back at every timestep quantile."""
         key = repr(args)
         rows = self.eval_cache.get(key)
         if rows is None:
@@ -231,26 +319,38 @@ class TextEncodingOnTheFly:
         batch.update(encoded)
         return batch
 
+    def _tokens(self, caption, control_file):
+        """About how many tokens the caption is for the text encoders, its reference images included."""
+        files = [control_file] if isinstance(control_file, (str, Path)) else control_file or ()
+        pictures = len(files) * getattr(self.model, 'text_encoder_picture_tokens', 0) if any(self.takes_control_file) else 0
+        # Template and a third of the bytes: prose has fewer tokens, JSON and Chinese about as many.
+        return max(64 + len(caption.encode()) // 3, getattr(self.model, 'text_encoder_min_tokens', 0)) + pictures
+
     def _encode(self, captions, is_video, control_files, device=None):
-        """One dict per caption, holding each text encoder's results for it."""
-        rows = [{} for _ in captions]
+        """One dict per caption, holding each text encoder's results for it. Equal captions share theirs."""
+        keys = [repr(row) for row in zip(captions, is_video, control_files or [None] * len(captions))]
+        first = {key: i for i, key in reversed(list(enumerate(keys)))}
+        distinct = sorted(first.values())
+        lengths = [self._tokens(captions[i], control_files and control_files[i]) for i in distinct]
+        rows = {i: {} for i in distinct}
         copy_row = _row_to_cpu if device is None else _row_own
         # Caching runs with no autocast; the training step may have one active.
-        with torch.autocast('cuda', enabled=False), comfy_results_on(device):
+        with torch.autocast('cuda', enabled=False), resident_models(), comfy_results_on(device):
             for call_fn, takes_control_file in zip(self.call_fns, self.takes_control_file):
-                for start in range(0, len(captions), self.caching_batch_size):
-                    end = min(start + self.caching_batch_size, len(captions))
-                    args = [captions[start:end], is_video[start:end]]
+                def encode(group):
+                    group = [distinct[i] for i in group]
+                    args = [[captions[i] for i in group], [is_video[i] for i in group]]
+                    files = []
                     if takes_control_file:
-                        args.append(None if control_files is None else control_files[start:end])
-                    files = [] if not takes_control_file or control_files is None else [
-                        (None, str(file)) for row in control_files[start:end]
-                        for file in ([row] if isinstance(row, (str, Path)) else row or ())]
+                        args.append(control_files and [control_files[i] for i in group])
+                        files = [(None, str(file)) for row in args[2] or ()
+                                 for file in ([row] if isinstance(row, (str, Path)) else row or ())]
                     result = read_or_find_broken(lambda: call_fn(*args), files)
-                    for key, value in result.items():
-                        for i in range(end - start):
-                            rows[start + i][key] = copy_row(value[i])
-        return rows
+                    return [{key: copy_row(value[n]) for key, value in result.items()} for n in range(len(group))]
+
+                for i, encoded in zip(distinct, self.groups.run(encode, lengths)):
+                    rows[i].update(encoded)
+        return [rows[first[key]] for key in keys]
 
 
 def free_text_encoder_off_first_stage(text_encoder, engine):

@@ -34,8 +34,8 @@ def resolve_optimizer_class(optim_config):
         # klass = deepspeed.ops.adam.FusedAdam
         klass = torch.optim.AdamW
     elif optim_type_lower == 'adamw8bit':
-        import bitsandbytes
-        klass = bitsandbytes.optim.AdamW8bit
+        from optimizers import adamw_8bit
+        klass = adamw_8bit.AdamW8bit
     elif optim_type_lower == 'adamw_optimi':
         import optimi
         klass = optimi.AdamW

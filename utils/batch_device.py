@@ -1,7 +1,6 @@
 """Where a batch becomes the inputs of a step: on the GPU, so that the step does not wait for the CPU to draw the noise, to
 mix it with the latents and to stack and pad the text."""
 
-import collections
 import contextlib
 import sys
 
@@ -71,10 +70,9 @@ def spare_memory(device):
 
 
 def drain(items):
-    """The items one after the other, each let go of when the next one is asked for. The caller must not keep the list."""
-    items = collections.deque(items)
+    """Takes the items out of the list one after the other, each when it is asked for."""
     while items:
-        yield items.popleft()
+        yield items.pop(0)
 
 
 class HostNoise(TorchFunctionMode):

@@ -21,6 +21,22 @@ Models supported: SDXL, Flux, LTX-Video, HunyuanVideo (t2v), Cosmos, Lumina Imag
   - A batch is prepared on the GPU (noise, noisy latents, padded captions), in the step that trains on it, for every model: `prepare_inputs_on = 'gpu'`, the default. `'cpu'` prepares it on the CPU. See [Where a batch is prepared](#where-a-batch-is-prepared). The noise of training now comes from the GPU's random numbers; it was never seeded.
   - The decay of Anima's teacher follows the step it is in. It was one step late, because the batch was prepared in the step before. For the same reason the teacher of `[teacher]` ran for a batch or two more after its `decay` had ended.
   - Fixed: LTX-Video stopped on any mask; LTX-Video with `first_frame_conditioning_p` and `pipeline_stages > 1` could leave out of the loss a first frame it had noised, or the other way round; a MiniMax-H3 sample without audio, in a batch with one that has it, got whatever was in memory as its audio; `--nan_check` named the batch after the one that failed; all micro batches of a step stayed in memory until its end.
+  - The step log says what the loss is made of with a `[teacher]`, for every model: `flow_loss` (toward the data), `teacher_loss` (toward the teacher), `distill_loss` (that times lambda) and `distill_lambda`; before, only MOSS-Image logged any of it. It also splits `step_time` into `batch_time`, `teacher_time` and `train_time`, and DeepSpeed's `steps: ... iter time ... samples/sec` line, which timed only the last of them and so gave a second, higher speed, is gone. See [Step metrics](#step-metrics).
+  - A batch reads its cached rows together, in `cache_read_threads` threads (top level, default 16), instead of one after the other: on a network volume a batch then waits about as long as for one row. Rows are also taken apart faster than by `torch.load`. With `[model] cache_latents = false` (and Iris), the pictures of a batch are decoded in `media_decode_threads` threads, and no longer converted to floats and back. Both work with one dataloader worker, samples and random draws stay the same, and existing caches stay valid. Large datasets take less memory in each dataloader worker.
+  - Fixed: with `reuse_metadata_cache = false`, caption dropout and `dataloader_workers` of 2 or more, workers could read each other's rows and stop; a tar with a repeated member name stopped the start-up with `UNIQUE constraint failed`.
+  - Text encoders that pad every caption to a fixed length (256, 512 or 1024 tokens) now run on the longest caption of the batch only, when caching and on the fly: Wan, Iris, Cosmos, Cosmos-Predict2 / Anima (its refiner, teacher and tools too), AuraFlow, LTX-Video, LTX-2, Lumina 2, OmniGen2 and Chroma. The rows the diffusion model reads are the same up to rounding, so existing caches stay valid. See [text embeddings: cached or on the fly](#text-embeddings-cached-or-on-the-fly).
+  - Wan, Iris, Cosmos-Predict2 / Anima and HiDream, whose text encoder runs inside the model during training, no longer encode the same caption again in every step and guidance branch of an `[rl]` or `[turbo]` rollout or a preview, at every noise level of an eval, or for the student after the `[teacher]`.
+  - HunyuanVideo encodes a batch of captions with one forward for its videos and one for its images, instead of one for each caption.
+  - Fixed: HunyuanVideo 1.5 with `prompt_template = 'official'` and `caching_batch_size > 1` cached wrong text embeddings for a directory with both images and videos (each batch was cut by the template of its first caption). Such a cache has to be built again with `--regenerate_cache`; all others stay valid. Cosmos could not encode captions with transformers 5. Cosmos-Predict2 with `cache_text_embeddings = false` trained on embeddings made with the T5's dropout on.
+  - `log_step_timing` (default every 100 steps, `0` = off): the terminal and Tensorboard (`time/...`) show where the time of a step goes, for every model, engine and method, Iris-3B Turbo LoRA included. See [Where the time of a step goes](#where-the-time-of-a-step-goes).
+  - Less waiting around a step, with the same training results up to rounding: the blocks of Wan, HunyuanVideo, HunyuanImage-2.1, MiniMax-H3, MiniMax-H3-Image, P-H3-Image and Qwen-Image-2.1 read sizes back from the GPU once per batch, not once per block; `adamw8bit`, `AdamW8bitKahan` and `GenericOptim` wait for the GPU once or twice per step, not once per parameter; captions and latents encoded on the fly no longer empty the CUDA cache before every encode when nothing has to be loaded and memory is free; the rollouts of `[turbo]` and `[rl]` collect garbage only with block swap; the ranks agree on the epoch, signals and saves in one collective per step. `tools/check_step_costs.py` checks and times the parts that need a GPU; none of this was timed on one yet.
+  - Changed: `[zero] overlap_comm` did nothing with `stage = 2`, as DeepSpeed switches it off for every model here. `true` now takes effect there, and the default is `false` for stage 2 (what ran before) and `true` for stage 3 (as before). `tools/zero_smoke_test.py --overlap` compares the two. With `[zero]`, DeepSpeed's timer no longer waits for the GPU twice per micro batch.
+  - Fixed: `stabilize = true` of `AdamW8bitKahan` divided by the codes of its 8-bit state, which made the steps zero; it now scales by the real values. It is ignored with a warning under `[zero]`, where the optimizer sees slices of the parameters.
+  - A `save`, `save_quit` or `save_restart` file is looked for once a second at the most. `train/repa_loss` and the stream penalty numbers of MOSS-Image are averaged over the GPUs on logged steps only.
+  - Captions encoded during training (`cache_text_embeddings = false`) go through the text encoder together: those of a whole step (`micro_batch_size_per_gpu` x `gradient_accumulation_steps`), sorted by length into groups, equal captions once. For every model but Wan, Cosmos-Predict2 / Anima, Iris and SDXL, which always encoded their micro batch at once. The rows equal those of captions encoded alone up to rounding, no longer bit for bit; `text_encoder_batch_size = 1` (new, top level) encodes one caption per forward. `caching_batch_size` no longer counts here. See [text embeddings: cached or on the fly](#text-embeddings-cached-or-on-the-fly).
+  - MOSS-Image, MiniMax H3 image and P-H3-Image encode captions with reference images together too, during training and when caching with `caching_batch_size` above 1; existing caches stay valid. MOSS-Image's captions are now encoded where a batch is loaded, as other models' are, not in its first layer. Checkpoints resume as before.
+  - The Qwen3.5 text encoders (MOSS-Image, Anima's `llm_path` with transformers below 5.17) solve a triangular system where they ran a loop of 63 steps per 64 tokens. On an A100 the encoder of MOSS-Image takes 398 ms instead of 477 ms for 16 captions of 200 tokens in one forward, 1322 ms instead of 3296 ms one at a time.
+  - Fixed: a text encoder that failed left its tokenizer padding every later caption to that batch's length; running out of GPU memory while encoding reference images was reported as a broken picture; with `[fp8_training] text_encoder = true` and MOSS-Image's `[teacher]` in bf16, the model trained on the teacher's bf16 embeddings.
 - 2026-12-24
   - `[model] packed_attention` (default `true`), for every model: a batch whose captions (and reference images) have several lengths runs in one attention call without a mask, on PyTorch's flash kernel, FlashAttention-3 / -4 or fp8 attention, and masks that hide nothing are dropped. MOSS-Image no longer runs one call per caption length. `'split'` and `false` are the fallbacks. No cache is made again. Not timed on a GPU yet: `tools/check_packed_attention.py`. See [Batches of several caption lengths](#batches-of-several-caption-lengths-packed-attention).
   - `[fp8_training] attention_recipe = 'mxfp8'` now also takes calls with a padding mask, packed calls and sequence lengths that are no multiple of 128: they are padded to one. A small one is first compared with PyTorch's attention on the GPU; when it is off by more than 15%, those calls run without fp8, as before, and a warning says so.
@@ -129,7 +145,7 @@ Models supported: SDXL, Flux, LTX-Video, HunyuanVideo (t2v), Cosmos, Lumina Imag
   - `resolutions`, `min_ar`, `max_ar` and `num_ar_buckets` set only on a `[[directory]]` no longer fail with a `KeyError` when the top level leaves them out; a setting missing from both is named in the error.
   - Aspect ratio buckets from the images: with `enable_ar_bucket = true` and no `ar_buckets`, a `min_ar` or `max_ar` set neither on the `[[directory]]` nor at the top level is the narrowest or widest image of that directory, and a missing `num_ar_buckets` is the fewest buckets that crop no image by more than `max_ar_crop` (new, default 0.1: 10% of its width or height). Before, all three were required. See [aspect ratio buckets from the images](#aspect-ratio-buckets-from-the-images).
 - 2026-10-24
-  - `cache_text_embeddings = false` works for every model: the latents stay cached and each batch's captions are encoded during training with the model's own text encoders, giving the same embeddings the cache would (at the default `caching_batch_size = 1`). Before, models other than Wan, Cosmos-Predict2/Anima, Iris and MOSS-Image ignored the setting and cached anyway. See [text embeddings: cached or on the fly](#text-embeddings-cached-or-on-the-fly).
+  - `cache_text_embeddings = false` works for every model: the latents stay cached and each batch's captions are encoded during training with the model's own text encoders. Before, models other than Wan, Cosmos-Predict2/Anima, Iris and MOSS-Image ignored the setting and cached anyway. See [text embeddings: cached or on the fly](#text-embeddings-cached-or-on-the-fly).
   - Fixed AuraFlow's UMT5 and HunyuanImage-2.1's ByT5 text encoders running in train mode: their dropout (0.1) noised every cached embedding. Their text embedding caches are rebuilt on the next run (latents are kept). AuraFlow also no longer encodes an unused negative prompt per caption.
   - Fixed `size_buckets`: media were matched to a bucket by an index into the sorted, deduplicated aspect ratios, so unless the buckets were listed in increasing aspect ratio (each ratio once), images went to a bucket of another aspect ratio, and with image and video buckets together every image was dropped. Datasets whose buckets were affected rebuild their metadata and latent caches on the next run, `--trust_cache` included, and `tools/inherit_metadata_cache.py` refuses to copy metadata grouped before the fix.
   - Dataset caching on several nodes: the nodes take directories (metadata), then buckets (latents and text embeddings), from pools they share until none are left. See [multi-node training](#multi-node-training).
@@ -457,9 +473,10 @@ If you enabled checkpointing, you can resume training from the latest checkpoint
 Please note that resuming from checkpoint uses the **config file on the command line**, not the config file saved into the output directory. You are responsible for making sure that the config file you pass in matches what was previously used.
 
 ### Stopping a run
-- **By hand**: create an empty file `save_quit` in the run directory (`touch <run dir>/save_quit`). After the step under way
-  the run saves a training checkpoint and quits. `save` instead of `save_quit` saves and goes on; `save_restart` saves and
-  quits with SIGTERM's exit code, which counts as a failure, so that a job with a restart policy starts again.
+- **By hand**: create an empty file `save_quit` in the run directory (`touch <run dir>/save_quit`). The run looks for it
+  once a second at the most, between two steps; it saves a training checkpoint and quits. `save` instead of `save_quit`
+  saves and goes on; `save_restart` saves and quits with SIGTERM's exit code, which counts as a failure, so that a job with
+  a restart policy starts again.
 - **SIGTERM**, which is how Kubernetes, Slurm and the spot markets take a machine back: the same, on every rank and node,
   even when only one process got the signal. The exit code is 143, so a job with a restart policy starts again; keep
   `--resume_from_checkpoint` in its command. `save_on_sigterm = false` at the top level restores the immediate end.
@@ -567,11 +584,17 @@ Every `logging_steps` steps Tensorboard (and wandb) get, besides `train/loss`, t
 - `train/loss_avg_reference` and `train/loss_avg_no_reference`: the same average for the steps with reference (control)
   images and for those without, each over its own last `loss_average_steps` steps. Only in a run that has both. The two
   losses are not on one level, so `train/loss_avg` also moves with the mix of the steps.
-- `train/step_time` and `train/samples_per_sec`: the wall-clock seconds of the whole step (reading the batches, the
-  `[teacher]`'s forward, the student's step) and the samples per second they make. DeepSpeed's own `steps: ... iter
-  time (s) ... samples/sec` line times only `train_batch`: with a `[teacher]` on a pipeline it leaves the teacher's
-  forward out, and with a MOSS-Image teacher it also leaves out the captions' text encoder pass, which the student
-  reuses from the teacher's. When the teacher ends, `iter time` therefore goes up while `step_time` goes down.
+- `train/step_time` and `train/samples_per_sec`: the wall-clock seconds of the whole step and the samples per second they
+  make. `train/batch_time`, `train/teacher_time` and `train/train_time` are its parts: getting the batches (reading them and
+  whatever is encoded and prepared with them in the loader: captions, images, the `[teacher]` with one pipeline stage), the
+  `[teacher]`'s forward with `pipeline_stages` above 1 (a MOSS-Image teacher encodes the captions in it, which the student
+  reuses), and the student's forward, backward and optimizer step. With `[rl]` and `[turbo]` the first is `train/make_time`: the
+  rollout with its rewards. They are rank 0's clock: GPU work that nobody waits for before the student starts counts in `train_time`.
+- `train/flow_loss`, `train/teacher_loss`, `train/distill_loss`, `train/distill_lambda`, with a `[teacher]`, for every model: the
+  student's loss toward the data, its loss toward the teacher (how far the two are apart), that times lambda, and lambda.
+  `train/loss` is `flow_loss + distill_loss`. anima_refiner's stock-Anima teacher mixes the two targets instead: it has
+  `flow_loss`, `teacher_loss` and `teacher_lambda`, and `train/loss` is the loss toward the mixed target. Once lambda has
+  decayed to 0 the teacher no longer runs and `teacher_loss` ends.
 - `train/grad_norm`: the norm of the whole model's gradient before clipping, over every pipeline stage. This is
   the number `gradient_clipping` is compared with.
 - `train/grad_clipped`: 1 on the steps that were clipped, 0 otherwise (with `gradient_clipping` above 0), so
@@ -584,6 +607,40 @@ Every `logging_steps` steps Tensorboard (and wandb) get, besides `train/loss`, t
   dtype. Measuring it keeps a copy of the trained weights through the step: `log_update_norm` is on by default
   when training an adapter and off for a full fine-tune, where the copy is as large as the model.
 - `train/lr`: the first parameter group's learning rate.
+
+### Where the time of a step goes
+Every `log_step_timing` steps (100 by default, and once after the first 10) the console gets a line such as
+```
+step 200 time, ms per step over the last 100: data 3.1  text_encoder 41  forward 260  backward 610  optimizer 9.4 ...  | sum 931, CPU waiting for the GPU 820
+```
+and Tensorboard and wandb get the same numbers as `time/<phase>`. `log_step_timing = 0` turns it off. The numbers are rank 0's, in
+milliseconds per step (all micro batches together); where another GPU needs more than 1.2 times as long, its time stands behind them.
+With `pipeline_stages` above 1, `teacher`, `make`, `forward` and `backward` are this stage's part, and the parts of all stages together
+stand behind them (`teacher 900 (all 8 stages 7200)`, `time/teacher_all_stages`): that is how long one micro batch takes to get through.
+The first two steps, evals, previews and saves are left out. The phases add up to the time of the step:
+
+| Phase | What it holds |
+|---|---|
+| `data` | waiting for the dataloader workers. More than a few ms: raise `num_dataloader_workers`, or look at the disk |
+| `text_encoder`, `vae` | encoding captions and images on the fly, the captions a `[teacher]` or a rollout encodes included |
+| `inputs` | noise, timesteps and the copy to the GPU |
+| `teacher` | the forwards of the `[teacher]`, without its captions |
+| `make` | the rollout of `[rl]` or `[turbo]`, with rewards and the auxiliary network; its batches count as `data`, `text_encoder` and `vae` |
+| `forward`, `backward`, `optimizer` | the training itself |
+| `other_gpus` | sending to and waiting for other GPUs. With `pipeline_stages` above 1 a stage waits here while the first one loads and encodes the batch and while the others run the teacher and the student, so a large number is normal: look at what the other phases say |
+| `reduce` | averaging the gradients and the loss over the GPUs |
+| `after_step`, `ema` | what follows the step: projections and decays, `log_update_norm`, the average of the weights |
+| `rest` | everything else in the loop, such as logging |
+
+`train/batch_time`, `train/teacher_time` and `train/train_time` ([Step metrics](#step-metrics)) are the same step on rank 0's clock, by what the
+loop was in: `batch_time` is `data`, `vae`, `inputs` and the captions encoded in the loader; `teacher_time` ends when the last stage has the
+teacher's output, so it holds the captions the teacher encodes and, in `other_gpus`, the wait for the other stages.
+
+CPU work that is done while the GPU is still busy costs nothing and is counted nowhere; work the GPU has to wait for counts in the phase
+that did it. Nothing waits for the GPU to be measured. `time/host_wait` is how long the CPU stood still for the GPU (reading the loss, the
+check of `skip_nonfinite_steps`, the last EMA update): when it is near 0 the GPU is probably waiting for the CPU. The lines under the first
+report name what else a phase holds in this run: with `activation_checkpointing` the second forward is part of `backward`, with `[zero]` most
+of the averaging is, and with `compile = true` a text encoder that is part of the model's first layer counts as `forward`.
 
 ## FlashAttention
 `[model] attention` picks the attention kernel for training, for every model:
@@ -708,7 +765,7 @@ Linear layers: every `nn.Linear` inside the model's transformer blocks (the clas
 - `weights`: base weights stored in fp8 (`transformer_dtype = 'float8'`, ComfyUI `float8_e4m3fn` checkpoints) or another quantized format are turned into the model dtype at load with `'dequantize'`. `'direct'` (adapters only) gives an e4m3 weight with one scale per tensor to the fp8 GEMM as it is, without quantizing it again and keeping its memory at 1 byte per weight; those layers use `'current'` whatever `recipe` says. Other formats (mxfp8, nvfp4, int8, e5m2) are dequantized either way: the layers that run fp8 train from the dequantized weights, whichever recipe. A layer whose size does not fit the recipe stays bf16 with its stored weight as it is, and `'mxfp8'` leaves more layers there (those that are a multiple of 16 but not of 32).
 - `cache_frozen_weights = true` (adapters only, not with `blocks_to_swap`): the fp8 copy of each frozen base weight is made once and kept, instead of at every call. Faster, and it costs GPU memory for the copy: one byte per base weight for a layer whose input needs no gradient, about two where it does (TE keeps a second copy of the weight for the input-gradient GEMM: a transposed one with `'current'` on Hopper, a column-wise one with `'block'` and with `'mxfp8'`, whose scales run along another dimension; read from TE's source, not measured; with `'current'` on Blackwell the transposed copy is not needed).
 - `outside_blocks = true`: the Linear layers of the diffusion model outside its transformer blocks too (patch / image embedder, text and context projections, final projection; `exclude` and the model's own kept layers still apply). They run fp8 only for calls of 128 or more tokens (`SMALL_CALL_TOKENS` in `utils/fp8_training.py`): a per-sample layer such as the timestep embedding has one token per sample, which would pad to 16 or 32 and cost the quantization for a GEMM too small to gain, so those calls run bf16 and are counted (`calls of fewer than 128 tokens`). The 128 is a guess, not measured; the layers that are left are small next to the blocks, so expect a small gain. A layer whose size does not fit the recipe (with `'mxfp8'` a final projection of 16 outputs; one of 64 fits) stays bf16 and is listed at startup, as is a layer whose weights TE cannot take (bitsandbytes int8 / uint8). Iris keeps its `modulation_cores` (shared by the blocks) as they are. Off by default.
-- `text_encoder = true`: the Linear layers inside the layer stacks of the text encoders that run in the training process: every `nn.ModuleList` of two or more layers of one class (the attention and MLP projections of a Qwen, Llama, T5 or CLIP; the embeddings, the output head and a final projection stay as they are), with the same 128-token rule and the same `recipe`, `exclude` and `weights`. Which encoders: SDXL's two (trained, so backward too), HiDream's Llama, and, with `cache_text_embeddings = false`, Wan's T5, Cosmos-Predict2's, Iris's and MOSS-Image's, and for every other model the encoders its loader runs per batch (`cache_text_embeddings = false`). Not the caching: embeddings written to the cache are made in bf16 as before, so a cache stays the same whichever way you train. Where the embeddings are cached and no encoder runs in training the key is ignored with a warning. Encoders that are stored in fp8 are left as they are (dequantizing them would give each layer a second copy twice its size) unless `weights = 'direct'`, which runs them from the stored e4m3 weights (the startup line names it); `cache_frozen_weights` adds an fp8 copy of the frozen encoder weights, as for the model. Calls of fewer than 128 tokens stay bf16 and are counted apart in the report (`text encoder Linear calls`): SDXL's 77-token prompts at micro-batch 1, or one short caption at `caching_batch_size = 1`, never reach fp8, so for SDXL it pays at larger micro-batches. The teacher copies stay bf16 whatever `teacher` says: Cosmos-Predict2's teacher-guidance LLM and SDXL's `[teacher]` encoders; the encoders the teachers of Wan and MOSS-Image share with the student are converted, as the student's, and run fp8 inside the teacher's forward only where `teacher = true` applies (otherwise the teacher's forward is bf16 throughout). `exclude` matches the encoder's prefix as `text_encoder`, `text_encoder_2`, `text_encoder_4` or `text_encoder_<n>`; the vision towers of VL encoders that sit in a layer stack are converted too. fp8 changes the embeddings the model is conditioned on a little (LLM hidden states have large outliers: `'block'` and `'mxfp8'` have a scale for each block of values and cope with them better than `'current'`); the speed gain is real only where the encoder runs every step, and the 7B to 24B encoders of on-the-fly runs are where that is. Not run on a GPU; ComfyUI-loaded encoders (the `cond_stage_model` behind a lazy wrapper) are converted after they load, and whether ComfyUI's own weight moving (partial loads) works with the replaced layers has not been tried: `tools/check_fp8_training.py` section 2b runs a stand-in encoder, not a ComfyUI one. Off by default.
+- `text_encoder = true`: the Linear layers inside the layer stacks of the text encoders that run in the training process: every `nn.ModuleList` of two or more layers of one class (the attention and MLP projections of a Qwen, Llama, T5 or CLIP; the embeddings, the output head and a final projection stay as they are), with the same 128-token rule and the same `recipe`, `exclude` and `weights`. Which encoders: SDXL's two (trained, so backward too), HiDream's Llama, and, with `cache_text_embeddings = false`, Wan's T5, Cosmos-Predict2's and Iris's, and for every other model the encoders its loader runs per batch (`cache_text_embeddings = false`). Not the caching: embeddings written to the cache are made in bf16 as before, so a cache stays the same whichever way you train. Where the embeddings are cached and no encoder runs in training the key is ignored with a warning. Encoders that are stored in fp8 are left as they are (dequantizing them would give each layer a second copy twice its size) unless `weights = 'direct'`, which runs them from the stored e4m3 weights (the startup line names it); `cache_frozen_weights` adds an fp8 copy of the frozen encoder weights, as for the model. Calls of fewer than 128 tokens stay bf16 and are counted apart in the report (`text encoder Linear calls`): SDXL's 77-token prompts at micro-batch 1, or one short caption encoded alone (also by an encoder that pads to a fixed length, such as Wan's T5: it runs on the longest caption of the batch), never reach fp8, so for SDXL it pays at larger micro-batches. The teacher copies stay bf16 whatever `teacher` says: Cosmos-Predict2's teacher-guidance LLM and SDXL's `[teacher]` encoders; the encoder the teacher of Wan shares with the student is converted, as the student's, and runs fp8 inside the teacher's forward only where `teacher = true` applies (otherwise the teacher's forward is bf16 throughout). Where the captions are encoded per batch by the loader, MOSS-Image's included, student and teacher read the same embeddings, fp8 ones with `text_encoder = true`. With the recipe `'current'`, which has one scale per tensor, a caption's embedding then also depends a little on the captions encoded with it; `text_encoder_batch_size = 1` avoids that. `exclude` matches the encoder's prefix as `text_encoder`, `text_encoder_2`, `text_encoder_4` or `text_encoder_<n>`; the vision towers of VL encoders that sit in a layer stack are converted too. fp8 changes the embeddings the model is conditioned on a little (LLM hidden states have large outliers: `'block'` and `'mxfp8'` have a scale for each block of values and cope with them better than `'current'`); the speed gain is real only where the encoder runs every step, and the 7B to 24B encoders of on-the-fly runs are where that is. Not run on a GPU; ComfyUI-loaded encoders (the `cond_stage_model` behind a lazy wrapper) are converted after they load, and whether ComfyUI's own weight moving (partial loads) works with the replaced layers has not been tried: `tools/check_fp8_training.py` section 2b runs a stand-in encoder, not a ComfyUI one. Off by default.
 - `teacher = true`: the Linear layers inside the blocks of the frozen `[teacher]` (distillation toward a copy of the starting model or another checkpoint) run fp8 too, forward only (no gradients, eval mode). Without it the teacher is bf16 as before (in a `[turbo]` run a teacher that is no second model runs as the model does). The blocks are converted as the student's are (`recipe`, `exclude`, the model's kept layers such as MiniMax's `adaln`); a stored fp8 weight stays as it is unless `weights = 'direct'`, and `cache_frozen_weights` keeps an fp8 copy of the teacher's weights (dropped when the teacher is freed). `outside_blocks` does not reach the teacher, and neither does `text_encoder`: the teacher's layers outside its blocks can hold a text encoder (the student's own in Wan's, HiDream's and Cosmos-Predict2's first layers, or a copy of one in SDXL's and the stock Anima teacher), and `text_encoder` is what decides those. The teacher's attention stays bf16 (the fp8 attention call sites belong to the student's blocks), so with `attention = true` only the Linear layers of the teacher change. The stock-Anima `[teacher]` (`anima_refiner` / Cosmos-Predict2 with `transformer_path` or `llm_path`) is never converted, with one pipeline stage or several, and says so with a warning. MOSS-Image's own teacher is converted wherever it runs: the frozen copy (a full fine-tune's, or one made from `path`) is, and with an adapter and no `path` the teacher runs the student's own blocks with the adapter off, so those layers run fp8 inside the teacher when the key is on. Every Linear call made while the teacher runs, whichever module it belongs to (a student layer MOSS-Image's teacher runs, an encoder a teacher layer holds), is counted on the report's own `teacher Linear calls` line. `exclude` is matched against the teacher's names as `<index>.<name>`, the index counting the teacher's module layers; with MOSS-Image the names are those of the diffusion model with one pipeline stage and of the layer chain with several, so prefer an unanchored regex such as `adaLN`. The startup line names the teacher's layers, and `tools/check_fp8_training.py` section 2c prints the output error of an fp8 teacher next to a bf16 teacher's. The teacher's output is the target the student is pulled toward, so fp8 noise in it moves the target a little: how much has not been measured on a GPU; run section 2c first, and keep it off if the distillation loss matters more than the speed. Ignored with a warning where the config has no `[teacher]`, where `loss_weight` is 0 or missing, and for the stock-Anima teacher. Off by default; not run on a GPU.
 - `exclude`: layers whose full name matches one of the regexes stay bf16 (`'adaLN'`, `'modulation'`, final projections, ... when a model trains worse with them in fp8). Some models keep layers out of fp8 on their own, whatever `exclude` says: MiniMax H3 and P-H3-Image their adaLN projections (`adaln`), which ComfyUI runs in the checkpoint's precision; startup prints how many.
 
@@ -746,6 +803,9 @@ The [wan_14b_min_vram.toml](./examples/wan_14b_min_vram.toml) example file has a
   - I've seen this help a lot when training on video with multiple aspect ratio buckets.
   - On my system, sometimes this causes random CUDA failures. If training gets through a few steps though, it will train indefinitely without failures. Very weird.
 - Use unsloth activation checkpointing: ```activation_checkpointing = 'unsloth'```
+
+The other way round, with VRAM to spare: `activation_checkpointing_fraction = 0.5` recomputes only half of the blocks (about 12% faster for
+MOSS-Image). It is 1 unless you set it. [How to pick it](docs/training-options.md#checkpointing-only-a-part-of-the-layers).
 
 ## Parallelism
 This code uses hybrid data- and pipeline-parallelism. Set the ```--num_gpus``` flag appropriately for your setup. Set ```pipeline_stages``` in the config file to control the degree of pipeline parallelism. Then the data parallelism degree will automatically be set to use all GPUs (number of GPUs must be divisible by pipeline_stages). For example, with 4 GPUs and pipeline_stages=2, you will run two instances of the model, each divided across two GPUs.
@@ -928,28 +988,32 @@ comes from the metadata cache, so an edited caption file is picked up the same w
 `true` (see [Pre-caching](#pre-caching)); only re-encoding is saved. How the captions are encoded
 depends on the model:
 
-| Model | How captions are encoded with `false` | What `caching_batch_size` does |
+| Model | How captions are encoded with `false` | `text_encoder_batch_size` |
 |---|---|---|
-| Wan, Cosmos-Predict2 / Anima, Iris, MOSS-Image | Inside the model's own pipeline: the whole batch (see below) is tokenized and encoded at once on the GPU. Iris and MOSS-Image default to `false`. MOSS-Image with reference images encodes as the models of the next row do. | Latent caching only. |
-| SDXL | Always encoded inside its pipeline (its text encoders can be trained); text embeddings are never cached. | Latent caching only. |
-| Every other model (Flux, Flux2, Chroma, HiDream, SD3, Lumina 2, OmniGen2, Cosmos, LTX-Video, LTX-2, HunyuanVideo, HunyuanVideo-1.5, HunyuanImage, Qwen-Image, Qwen-Image-2.1, AuraFlow, Z-Image, ERNIE-Image, Ideogram4, Ideogram 4.6, Krea2, MiniMax H3) | Each batch is encoded before the model sees it, with the same functions that fill the cache (`utils/text_encoding.py`). | Latent caching, and how many captions are encoded together: a batch is split into groups of `caching_batch_size` (a value above the batch size encodes the whole batch at once). |
+| Wan, Cosmos-Predict2 / Anima, Iris | In the model's first layer: each micro batch is encoded at once on the GPU. Iris defaults to `false`. | Ignored with a warning. |
+| SDXL | Always encoded inside its pipeline (its text encoders can be trained); text embeddings are never cached. | Ignored with a warning. |
+| Every other model (Flux, Flux2, Chroma, HiDream, SD3, Lumina 2, OmniGen2, Cosmos, LTX-Video, LTX-2, HunyuanVideo, HunyuanVideo-1.5, HunyuanImage, Qwen-Image, Qwen-Image-2.1, AuraFlow, Z-Image, ERNIE-Image, Ideogram4, Ideogram 4.6, Krea2, MiniMax H3, P-H3-Image, MOSS-Image) | Each batch is encoded before the model sees it, with the same functions that fill the cache (`utils/text_encoding.py`). MOSS-Image defaults to `false`. | The most captions in one forward, 32 unless set. |
 
 The "batch" encoded per step is `micro_batch_size_per_gpu` x `gradient_accumulation_steps`
-captions on each GPU. For example, with a micro batch of 16 (and no gradient accumulation) and
-`caching_batch_size = 4`, each text encoder runs 4 times per step on 4 captions, and the results
-are put back together as 16.
+captions on each GPU for the models of the last row, so a micro batch of 1 with 16 accumulation steps encodes 16 captions
+together. They are sorted by length and split into the forwards that cost the least: long and short captions
+go apart where the padding would cost more than another forward. A forward gets `text_encoder_batch_size` captions at most (a
+top-level key, 32 unless set) and 8192 tokens with the padding (2048 for LTX-2, whose encoder returns every layer),
+the pictures an encoder looks at included; a longer caption goes alone. The token counts are estimates from the text and the
+number of pictures. A forward the GPU has no room for is tried again in halves, with a warning, and later ones stay that
+small. Equal captions of a batch (repeats, dropped captions) are encoded once.
+`caching_batch_size` has no part in this.
 
 Where the text encoders live with `pipeline_stages > 1`: the first stage encodes. For the models of
 the last row, whose captions are encoded before the model (`utils/text_encoding.py`), the last stage
 also reads every batch (it needs the label), so it used to load the text encoders and encode every
 caption a second time; now the first stage sends its encoded rows to the last stage, which holds no
 text encoder, and the stages between hold none either (they empty the weights the model loaded; a ComfyUI
-encoder is never loaded there). Wan, Cosmos-Predict2 / Anima, Iris, SDXL and
-MOSS-Image encode in their first layer, so only the first stage's GPU holds the encoder; Wan, Cosmos-Predict2,
-Iris and SDXL (both encoders) free its weights from the other stages' host memory once the pipeline is built
-(MOSS-Image never loads it there). HiDream's Llama is its first layer too and is freed from the other stages the same way. MOSS-Image's `[teacher]` copy of a full fine-tune is made when the teacher pipeline is built, one
+encoder is never loaded there). Wan, Cosmos-Predict2 / Anima, Iris and SDXL
+encode in their first layer, so only the first stage's GPU holds the encoder; Wan, Cosmos-Predict2,
+Iris and SDXL (both encoders) free its weights from the other stages' host memory once the pipeline is built. HiDream's Llama is its first layer too and is freed from the other stages the same way. MOSS-Image's `[teacher]` copy of a full fine-tune is made when the teacher pipeline is built, one
 rank at a time, not when the model loads. The `parameters` partition counts parameters by number (frozen ones too, dtype ignored) and does not see an encoder
-that is not one of the layers' parameters (the data loader's, Iris's and MOSS-Image's own), so the first stage has
+that is not one of the layers' parameters (the data loader's, Iris's own), so the first stage has
 as many blocks as the others plus that encoder. Two ways to move blocks off stage 0: `partition_method = 'manual'` with
 `partition_split`, or `partition_method = 'memory'`, which balances the stages by the bytes their layers hold:
 every parameter and buffer counts at its own dtype (a block kept in fp8 weighs half a bfloat16 one), frozen weights
@@ -959,24 +1023,39 @@ yet is taken from the size of its files). Whatever the tool cannot see, and the 
 holds most of, can be added as `partition_extra_first_stage_gb`. The chosen stages and their sizes are printed at
 startup; check them against `nvidia-smi` on the first run and adjust. A component whose learning rate is 0 (Iris, MOSS-Image,
 ...) is frozen only after the partition, so it still counts as trainable there. The `[teacher]`'s own pipeline is
-balanced by its own layers' bytes, a text encoder shared with the student included. A checkpoint records its stage
+balanced by its own layers' bytes, a text encoder in its first layer that it shares with the student included. A checkpoint records its stage
 boundaries, because the optimizer state is per stage: resuming under other boundaries (the dtype or these keys
 changed under `'memory'`) stops with the `partition_split` that keeps the old ones, unless `--reset_optimizer`.
 The partition covers the diffusion model's layers (the pipeline); the VAE is not in them (latents are cached before
 training).
 
-Padding, for the models of the last row: each caption is padded to the longest one of its group,
-as caching does with the same `caching_batch_size`, except that the group is taken from the
-training batch instead of the caption files' order. So:
+Padding, for the models of the last row: each caption is padded to the longest one of its group. No model gets to see
+that padding: the text encoders pad to a fixed length whatever the group, or the model cuts what the group added before
+the batch reaches it. The embeddings equal those of the caption encoded alone, which are the cache's at
+`caching_batch_size = 1`, up to rounding, not bit for bit:
 
-- `caching_batch_size = 1` (the default): every caption is encoded alone, and a batch holds
-  exactly the embeddings the cache would hold at its default.
-- A larger value is faster and pads captions as caching with that value would, which no model gets to
-  see (apart from bf16 rounding): the text encoders pad to a fixed length whatever the group, or the
-  model cuts what the group added before the batch reaches it.
+- ComfyUI's text encoders compute in float32: a difference of about 1e-6 of the embedding (3e-6 at most in the tests).
+- The encoders of transformers run in bfloat16 where the model loads them so: up to 2e-2, less than the same encoder in
+  bfloat16 is off from itself in float32.
+- `text_encoder_batch_size = 1` encodes one caption per forward, padded to nothing: exactly the cache's embeddings.
 
 With `pipeline_stages` above 1 only the first stage runs the text encoders (see above); the others free the weights
 of the ones the model loaded on every rank.
+
+How long a caption an encoder runs on, with `true` and `false` alike: Wan, Iris, Cosmos, Cosmos-Predict2 / Anima,
+AuraFlow, LTX-Video, LTX-2, Lumina 2, OmniGen2 and Chroma tokenize to a fixed length, and their encoder runs on the
+longest caption of the batch (rounded up to 8 tokens). What follows it is filled with zeros up to the fixed length, so the
+model sees tensors of the same shape as before; LTX-2's rows are stored without padding, which makes its text cache
+smaller. The model never reads the filled rows: it masks them, or cuts them off (Chroma reads one row of padding, which is
+encoded). A cache written before holds other values there and is as good. These encoders keep their fixed length, because
+the padding counts: the T5 of Flux and SD3 (it gets no mask, so padding changes the caption's own rows), FLUX.2 Klein and
+HiDream's Llama (the model reads the rows of the padding), and CLIP (all 77 rows are read).
+
+The encoders inside the model's own first layer (Wan, Iris, Cosmos-Predict2 / Anima, HiDream's Llama) keep the captions
+they have just encoded, in host memory (at most 2 GB for each process), so they run once for a caption where they ran for every forward:
+over the steps and guidance branches of a preview or of an `[rl]` / `[turbo]` rollout and the training on it, over the noise
+levels of an eval, and for the student after the `[teacher]`. Ordinary training keeps nothing: its first step after a
+preview or an eval drops what they left. MOSS-Image has a store of its own for this.
 Switching between `true` and `false` keeps the latent caches; the text embedding cache is only
 written and read with `true`.
 
@@ -989,8 +1068,11 @@ encodes each batch during training. Text embeddings are chosen separately
 **`true`** (the default): the latents are encoded once, stored on disk, and the VAE is freed before
 training.
 
-**`false`**: nothing is cached for the VAE. The DataLoader workers (`dataloader_workers`, raise it
-from the default of 1 if the GPU waits for images) decode and resize the pixels exactly as the
+**`false`**: nothing is cached for the VAE. The DataLoader worker decodes and resizes the pictures of
+a batch side by side in `media_decode_threads` threads (top level; the default takes the CPUs of the
+machine divided by its GPU processes, less one, 8 at most; `1` decodes one after the other). Each
+thread holds one full-size picture. Videos are decoded one at a time in a worker, as their frames
+take gigabytes: raise `dataloader_workers` (default 1) for those. The pixels are made exactly as the
 caching run would (the bucket's crop, the control images of an edit dataset, the audio of
 MiniMax-H3), and hand them over as uint8, which loses nothing: every pixel the preprocessing makes
 is a multiple of 1/255. The training process then runs the model's own VAE function on them,

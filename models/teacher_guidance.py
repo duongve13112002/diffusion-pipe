@@ -415,7 +415,8 @@ class AnimaLabelHooks:
     (target, t, source_ids, source_mask, t5_ids, t5_mask, mask), which the loader broadcasts from the first stage
     to the last. The teacher pipeline reads the noisy latent from the features and (t, the teacher's own tokens)
     from the label, and the last stage mixes the teacher's velocity into the target with this step's lambda,
-    leaving the label (mixed target, mask) the loss function reads as ever.
+    leaving the label (mixed target, target, teacher's velocity, mask): the loss function trains on the first and only
+    reports its distance to the other two.
     """
     keep_float32 = False
 
@@ -437,7 +438,7 @@ class AnimaLabelHooks:
     def with_teacher(self, label, teacher_outputs):
         target, t, mask = label[0], label[1], label[-1]
         lam = lambda_at(t.to(target.device, torch.float32), self.current_step(), self.cfg)
-        return (blend_target(target, teacher_outputs[0], lam), mask)
+        return (blend_target(target, teacher_outputs[0], lam), target, teacher_outputs[0], mask)
 
     def without_teacher(self, label):
         return (label[0], label[-1])

@@ -21,6 +21,7 @@ from comfy_extras import nodes_moss_image
 
 import utils.dataset as dataset_util
 from models import moss_image as mi
+from models.base import vision_tokens
 from test.packed_workers import packed_if_asked
 from test.test_distillation import cfg, distilling_pipeline
 from test.test_moss_image import (SAMPLE_CASES, TINY_TEXT, bare_pipeline, diffusers_dir, forward_inputs, make_pipeline,
@@ -119,13 +120,13 @@ def test_the_cut_takes_the_caption_and_never_a_picture(encoders):
     tokens = pipe.tokenize('word ' * 6000, ours.tokenizer, pictures)['qwen35_9b'][0]
     images = [t[0]['data'] for t in tokens if isinstance(t[0], dict)]
     assert [id(i) for i in images] == [id(p) for p in pictures]
-    assert len(tokens) - 3 + sum(map(mi.vision_tokens, pictures)) == mi.MAX_TEXT_TOKENS
+    assert len(tokens) - 3 + sum(map(vision_tokens, pictures)) == mi.MAX_TEXT_TOKENS
     assert ours.tokenizer.last_untruncated_length > mi.MAX_TEXT_TOKENS
 
 
 def test_the_largest_number_of_pictures_leaves_room_for_a_caption():
     # The most vision tokens a picture of VISION_PIXELS can have, whatever its shape.
-    most = max(mi.vision_tokens(torch.empty(1, max(1, round(384 * r)), max(1, round(384 / r)), 3))
+    most = max(vision_tokens(torch.empty(1, max(1, round(384 * r)), max(1, round(384 / r)), 3))
                for r in np.linspace(0.2, 5, 400))
     assert mi.REFERENCE_IMAGE_LIMIT * (most + 6) < mi.MAX_TEXT_TOKENS - 200
 
@@ -227,6 +228,33 @@ def rows_by_name(batch, key):
     return {spec[1].rsplit('/', 1)[-1]: batch[key][i] for i, spec in enumerate(batch['image_spec'])}
 
 
+@pytest.mark.parametrize('cache_text', [True, False], ids=['caching', 'on the fly'])
+def test_prompts_with_and_without_pictures_go_through_the_encoder_together(encoders, tmp_path, monkeypatch, cache_text):
+    ours, _, _ = encoders
+    files = [write_image(tmp_path / f'{i}.png', size, i) for i, size in enumerate([(300, 200), (90, 160), (128, 128)])]
+    pipe = text_pipeline(ours)
+    pipe.cache_text_embeddings, pipe.drops_reference_captions = cache_text, True
+    captions = ['make the sky red', 'a caption without a picture, longer than the others are', 'put the first into the second']
+    paths = [files[0], None, files[1:]]
+    alone = [pipe.encode_prompt(ours, caption, [mi.load_vision_picture(path) for path in names])
+             for caption, names in zip(captions, [files[:1], [], files[1:]])]
+    calls = []
+    encode = ours.cond_stage_model.encode_token_weights
+    monkeypatch.setattr(ours.cond_stage_model, 'encode_token_weights',
+                        lambda tokens: calls.append(len(tokens['qwen35_9b'])) or encode(tokens))
+    result = pipe.get_call_text_encoder_fn(ours)(captions, [False] * 3, paths)
+    # Caching keeps what a dropped caption leaves too: its pictures.
+    assert calls == ([3, 3] if cache_text else [3]) and ('empty_prompt_embeds' in result) is cache_text
+    if cache_text:
+        empty = pipe.encode_prompt(ours, '', [mi.load_vision_picture(path) for path in files[1:]])
+        got = result['empty_prompt_embeds'][2]
+        assert got.shape == empty.shape and (got - empty).float().norm() < 1e-5 * empty.float().norm()
+    for got, expected in zip(result['prompt_embeds'], alone, strict=True):
+        assert got.shape == expected.shape and (got - expected).float().norm() < 1e-5 * expected.float().norm()
+        # A row of its own, not a view of the whole batch.
+        assert got.untyped_storage().nbytes() == got.nbytes
+
+
 @pytest.mark.parametrize('cache_latents', [True, False], ids=['cached latents', 'VAE on the fly'])
 @pytest.mark.parametrize('cache_text', [True, False], ids=['cached text', 'text on the fly'])
 def test_a_mixed_dataset_gives_text_to_image_and_reference_batches(encoders, tmp_path, monkeypatch, on_cpu, cache_text, cache_latents):
@@ -304,16 +332,15 @@ def test_only_a_directory_with_references_gets_another_text_cache(encoders, tmp_
     assert dropping[False] == before and all(key.endswith('|pictures-v2|147456|empty-prompt') for key in dropping[True])
 
 
-def test_a_run_without_references_keeps_encoding_in_the_layer(tmp_path, encoders, monkeypatch):
+def test_the_loader_encodes_the_captions_with_references_or_without(tmp_path, encoders, monkeypatch):
     make_data(tmp_path)
     mixed = mixed_config(tmp_path)
     alone = {**mixed, 'directory': mixed['directory'][:1]}
     pipe = run_pipeline(encoders[0], alone, monkeypatch, cache_text_embeddings=False)
-    assert pipe.layer_encodes_text() and pipe.encodes_text_on_the_fly and pipe.get_text_encoders() == []
-    assert not encodes_text_in_loader(pipe) and not pipe.drops_reference_captions
+    assert encodes_text_in_loader(pipe) and not pipe.has_references and not pipe.drops_reference_captions
     # An eval dataset with references is enough to need the pictures.
     pipe.prepare_for_datasets([alone, mixed])
-    assert not pipe.layer_encodes_text() and encodes_text_in_loader(pipe) and pipe.fp8_text_encoders() == []
+    assert encodes_text_in_loader(pipe) and pipe.has_references and pipe.fp8_text_encoders() == []
 
 
 def test_the_number_of_references_is_checked(tmp_path):

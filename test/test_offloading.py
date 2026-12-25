@@ -15,6 +15,7 @@ from torch.utils.checkpoint import checkpoint
 
 from models import moss_image as mi
 from utils.offloading import ModelOffloader
+from utils.unsloth_utils import unsloth_checkpoint
 
 from test.test_moss_image import loaded_pipeline, single_process, text_batch, tiny_reference  # noqa: F401
 
@@ -38,24 +39,28 @@ class TrackedOffloader(ModelOffloader):
         self.moves.append((to_cpu, to_cuda))
 
 
-def swapping_pipeline(num_layers, blocks_to_swap, reentrant=False):
+def swapping_pipeline(num_layers, blocks_to_swap):
     pipe = loaded_pipeline(tiny_reference(num_layers=num_layers))
     pipe.offloader = TrackedOffloader('Block', pipe.diffusion_model.layers, num_layers, blocks_to_swap, True,
-                                      torch.device('cpu'), reentrant)
+                                      torch.device('cpu'))
     pipe.offloader.prepare_block_devices_before_forward()
     return pipe, pipe.to_layers()
 
 
-def step(pipe, layers, lengths, mode):
-    """One forward and backward, each block with a check that it is on the GPU when it runs. The moves of the backward."""
+def step(pipe, layers, lengths, mode, plain=0):
+    """One forward and backward, each block with a check that it is on the GPU when it runs. The last `plain` blocks run without a
+    checkpoint. The moves of the backward."""
     offloader = pipe.offloader
     _, (text, mask) = text_batch(lengths)
     values = (torch.randn(len(lengths), 128, 4, 6), torch.linspace(0.1, 0.9, len(lengths)), text, mask)
     handles = [block.register_forward_pre_hook(lambda *_, i=i: check_on_gpu(offloader, i))
                for i, block in enumerate(pipe.diffusion_model.layers)]
+    first_plain = len(pipe.diffusion_model.layers) - plain
     for layer in layers:
-        if mode == 'none' or not isinstance(layer, mi.TransformerLayer):
+        if mode == 'none' or not isinstance(layer, mi.TransformerLayer) or layer.block_idx >= first_plain:
             values = layer(values)
+        elif mode == 'unsloth':
+            values = unsloth_checkpoint(lambda *v, layer=layer: layer(v), *values)
         else:
             values = checkpoint(lambda *v, layer=layer: layer(v), *values, use_reentrant=mode == 'reentrant')
     forward_moves = len(offloader.moves)
@@ -69,16 +74,55 @@ def check_on_gpu(offloader, i):
     assert offloader.on_gpu[i], f'block {i} runs while its weights are on the CPU'
 
 
-@pytest.mark.parametrize('mode', ['none', 'not reentrant', 'reentrant'])
+@pytest.mark.parametrize('mode', ['none', 'not reentrant', 'reentrant', 'unsloth'])
 @pytest.mark.parametrize('lengths', [[6], [6, 6], [5, 9], [5, 9, 7]])
 @pytest.mark.parametrize('num_layers,blocks_to_swap', [(3, 1), (5, 2), (6, 4)])
 def test_one_swap_per_layer_and_backward_pass(num_layers, blocks_to_swap, lengths, mode):
-    pipe, layers = swapping_pipeline(num_layers, blocks_to_swap, reentrant=mode == 'reentrant')
+    pipe, layers = swapping_pipeline(num_layers, blocks_to_swap)
     start = list(pipe.offloader.on_gpu)
     for _ in range(2):
         moves = step(pipe, layers, lengths, mode)
         assert len(moves) == len(set(moves)) == blocks_to_swap
         # The next step finds every block where the first one did.
+        assert pipe.offloader.on_gpu == start
+
+
+@pytest.mark.parametrize('mode', ['not reentrant', 'reentrant', 'unsloth'])
+@pytest.mark.parametrize('blocks_to_swap', [1, 3, 4])
+@pytest.mark.parametrize('plain', [1, 2, 4, 6])
+def test_blocks_without_a_checkpoint_beside_checkpointed_ones_are_swapped(plain, blocks_to_swap, mode):
+    """With an evaluation between two steps, which leaves the blocks elsewhere."""
+    pipe, layers = swapping_pipeline(6, blocks_to_swap)
+    offloader = pipe.offloader
+    start = list(offloader.on_gpu)
+    for _ in range(2):
+        moves = step(pipe, layers, [5, 9], mode, plain)
+        assert len(moves) == len(set(moves)) == blocks_to_swap
+        assert offloader.on_gpu == start
+        offloader.set_forward_only(True)
+        _, (text, mask) = text_batch([5])
+        values = (torch.randn(1, 128, 4, 6), torch.tensor([0.5]), text, mask)
+        with torch.no_grad():
+            for layer in layers:
+                if isinstance(layer, mi.TransformerLayer):
+                    assert offloader.on_gpu[layer.block_idx]
+                values = layer(values)
+        offloader.set_forward_only(False)
+        offloader.prepare_block_devices_before_forward()
+
+
+@pytest.mark.parametrize('mode', ['none', 'not reentrant'])
+@pytest.mark.parametrize('blocks_to_swap', [1, 3, 4])
+def test_blocks_that_train_nothing_are_swapped_back_too(blocks_to_swap, mode):
+    """[adapter] exclude_modules can leave the first blocks out: they have a backward only when their inputs need a gradient."""
+    pipe, layers = swapping_pipeline(6, blocks_to_swap)
+    for p in pipe.diffusion_model.parameters():
+        p.requires_grad_(False)
+    for block in pipe.diffusion_model.layers[3:]:
+        block.requires_grad_(True)
+    start = list(pipe.offloader.on_gpu)
+    for _ in range(2):
+        assert len(step(pipe, layers, [5, 9], mode, plain=2)) == blocks_to_swap
         assert pipe.offloader.on_gpu == start
 
 
@@ -123,7 +167,7 @@ class SlowOffloader(ModelOffloader):
 def after_forward_only(monkeypatch):
     """The offloader as evaluation, a preview or a rollout leaves it: the swaps of the last blocks are still to run."""
     from utils import offloading
-    offloader = SlowOffloader('Block', [torch.nn.Linear(2, 2) for _ in range(4)], 4, 2, True, torch.device('cpu'), False)
+    offloader = SlowOffloader('Block', [torch.nn.Linear(2, 2) for _ in range(4)], 4, 2, True, torch.device('cpu'))
     monkeypatch.setattr(offloading, 'weights_to_device', lambda *_: offloader.log.append('place'))
     offloader.set_forward_only(True)
     for i in range(4):

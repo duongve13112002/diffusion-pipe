@@ -29,7 +29,7 @@ from PIL import Image
 from utils.table_source import open_media
 from tqdm import tqdm
 
-from models.base import PreprocessMediaFile, convert_to_rgb
+from models.base import PreprocessMediaFile, RowsOfAnyLength, convert_to_rgb
 from models.minimax_h3 import MinimaxH3Pipeline, InitialLayer, TransformerLayer, FinalLayer, pack_references
 from models.minimax_h3_image import control_key
 from utils.common import AUTOCAST_DTYPE
@@ -61,7 +61,7 @@ REFUSED_MODEL_KEYS = {
 }
 
 
-class PH3ImageClipModel(comfy.text_encoders.minimax.PH3ImageClipModel):
+class PH3ImageClipModel(RowsOfAnyLength, comfy.text_encoders.minimax.PH3ImageClipModel):
     # Attention masks on, as models/minimax_h3.py turns them on for H3: a batch of captions is
     # padded to its longest, and training needs to know where each caption ends.
     def __init__(self, *args, **kwargs):
@@ -79,7 +79,7 @@ def size_within_area(width, height, pixels):
     return tuple(max(CANVAS_MULTIPLE, round(side * scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE) for side in (width, height))
 
 
-def load_within_area(path, pixels):
+def load_within_area(path, pixels, as_uint8=False):
     """The image ([1, H, W, 3] in 0..1) scaled as ComfyUI's _resize_to scales it for a pixel area (down only, the aspect
     ratio kept up to the sides being a multiple of 32, the whole image stretched with lanczos, untouched when already
     there). Decoded as the dataset decodes the same file (convert_to_rgb: no EXIF rotation, transparency onto white), so
@@ -87,6 +87,10 @@ def load_within_area(path, pixels):
     ComfyUI's LoadImage gives."""
     with Image.open(open_media(path)) as img:
         img = convert_to_rgb(img)
+        if as_uint8:
+            # common_upscale's lanczos is this resize of the 8-bit picture.
+            size = size_within_area(img.width, img.height, pixels)
+            return torch.from_numpy(np.array(img if img.size == size else img.resize(size, Image.Resampling.LANCZOS)))[None]
         image = torch.from_numpy(np.array(img).astype(np.float32) / 255.0)[None]
     size = size_within_area(image.shape[2], image.shape[1], pixels)
     if (image.shape[2], image.shape[1]) == size:
@@ -101,13 +105,13 @@ def load_vision_image(path):
 
 
 class ImagePreprocess(PreprocessMediaFile):
-    def preprocess_control(self, path, size_bucket, index=0):
+    def preprocess_control(self, path, size_bucket, index=0, centering=(0.5, 0.5), as_uint8=False):
         """Reference `index` (0: control_path) of a sample whose target has the size bucket (width, height, frames). The
         first is cropped to the bucket, as the target is, so the edit stays aligned with it. The others are scaled within the
         target's pixel area with their own aspect ratio, as ComfyUI sizes the images after the first. [3, H, W] in 0..1."""
         if index == 0:
-            return self((None, path), None, size_bucket)[0][0]
-        return load_within_area(path, size_bucket[0] * size_bucket[1])[0].movedim(-1, 0)
+            return self((None, path), None, size_bucket, centering, as_uint8)[0][0]
+        return load_within_area(path, size_bucket[0] * size_bucket[1], as_uint8)[0].movedim(-1, 0)
 
 
 def edit_prompt(caption):
@@ -254,30 +258,16 @@ class PH3ImagePipeline(MinimaxH3Pipeline):
                 result = batched(captions, is_video)
                 result[f'token_tags_{te_idx}'] = torch.ones_like(result[f'attention_mask_{te_idx}'], dtype=torch.long)
                 return result
-            # Edit: one caption at a time with its control image, as ComfyUI encodes it. The vision
-            # blocks of a batch differ in length, so the rows are a list.
-            embeds, masks, tags = [], [], []
+            # Edit: each caption with its control images, as ComfyUI encodes it.
+            prompts = []
             for caption, paths in zip(captions, control_file):
                 # one path, or the list of a sample's reference images
                 paths = [] if paths is None else [paths] if isinstance(paths, str) else list(paths)
                 images = [load_vision_image(path) for path in paths]
                 if images and self.edit_prompt_prefix:
                     caption = edit_prompt(caption)
-                tokens = text_encoder.tokenize(caption, images=images)
-                cond, extra = text_encoder.encode_from_tokens_scheduled(tokens)[0]
-                assert cond.shape[0] == 1, cond.shape
-                n = cond.shape[1]
-                token_tags = extra.get('minimax_token_tags')
-                token_tags = torch.ones(n, dtype=torch.long) if token_tags is None else token_tags.view(-1).long()
-                assert token_tags.shape[0] == n, (token_tags.shape, n)
-                embeds.append(cond[0].to(self.dtype))
-                masks.append(torch.ones(n, dtype=torch.int64))
-                tags.append(token_tags)
-            return {
-                f'text_embeds_{te_idx}': embeds,
-                f'attention_mask_{te_idx}': masks,
-                f'token_tags_{te_idx}': tags,
-            }
+                prompts.append(text_encoder.tokenize(caption, images=images))
+            return self.encode_edits(text_encoder, te_idx, prompts)
 
         return self.with_empty_captions(fn)
 

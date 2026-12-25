@@ -17,7 +17,7 @@ if not hasattr(transformers, 'AutoModelForVision2Seq'):
     transformers.AutoModelForVision2Seq = transformers.AutoModelForImageTextToText
 
 from models.base import BasePipeline, make_contiguous
-from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, iterate_safetensors, is_main_process
+from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, iterate_safetensors, is_main_process, numbers
 from utils.offloading import ModelOffloader
 from models.hunyuan_image_modeling import MMDoubleStreamBlock, MMSingleStreamBlock
 from hyimage.models.vae import HunyuanVAE2D
@@ -63,8 +63,8 @@ class HunyuanImagePipeline(BasePipeline):
     def __init__(self, config):
         self.config = config
         self.model_config = self.config['model']
-        self.offloader_double = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
-        self.offloader_single = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
+        self.offloader_double = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), debug=False)
+        self.offloader_single = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), debug=False)
         dtype = self.model_config['dtype']
 
         self.vae = self.load_vae(self.vae_dtypes.encode)
@@ -356,11 +356,9 @@ class HunyuanImagePipeline(BasePipeline):
         )
 
         self.offloader_double = ModelOffloader(
-            'DoubleBlock', double_blocks, num_double_blocks, double_blocks_to_swap, True, torch.device('cuda'), self.config['reentrant_activation_checkpointing']
-        )
+            'DoubleBlock', double_blocks, num_double_blocks, double_blocks_to_swap, True, torch.device('cuda'))
         self.offloader_single = ModelOffloader(
-            'SingleBlock', single_blocks, num_single_blocks, single_blocks_to_swap, True, torch.device('cuda'), self.config['reentrant_activation_checkpointing']
-        )
+            'SingleBlock', single_blocks, num_single_blocks, single_blocks_to_swap, True, torch.device('cuda'))
         transformer.double_blocks = None
         transformer.single_blocks = None
         transformer.to('cuda')
@@ -473,7 +471,7 @@ class DoubleBlock(nn.Module):
         img, txt, vec, freqs_cos, freqs_sin, text_mask, cu_seqlens, max_s, img_seq_len, txt_seq_len, th, tw = inputs
 
         self.offloader.wait_for_block(self.block_idx)
-        img, txt = self.block(img, txt, vec, (freqs_cos, freqs_sin), text_mask, cu_seqlens, max_s.item())
+        img, txt = self.block(img, txt, vec, (freqs_cos, freqs_sin), text_mask, cu_seqlens, numbers(max_s))
         self.offloader.submit_move_blocks_forward(self.block_idx)
 
         return make_contiguous(img, txt, vec, freqs_cos, freqs_sin, text_mask, cu_seqlens, max_s, img_seq_len, txt_seq_len, th, tw)
@@ -497,7 +495,7 @@ class SingleBlock(nn.Module):
         x, vec, freqs_cos, freqs_sin, text_mask, cu_seqlens, max_s, img_seq_len, txt_seq_len, th, tw = inputs
 
         self.offloader.wait_for_block(self.block_idx)
-        x = self.block(x, vec, txt_seq_len, (freqs_cos, freqs_sin), text_mask, cu_seqlens, max_s.item())
+        x = self.block(x, vec, numbers(txt_seq_len), (freqs_cos, freqs_sin), text_mask, cu_seqlens, numbers(max_s))
         self.offloader.submit_move_blocks_forward(self.block_idx)
 
         return make_contiguous(x, vec, freqs_cos, freqs_sin, text_mask, cu_seqlens, max_s, img_seq_len, txt_seq_len, th, tw)
@@ -511,7 +509,7 @@ class OutputLayer(nn.Module):
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
         x, vec, freqs_cos, freqs_sin, text_mask, cu_seqlens, max_s, img_seq_len, txt_seq_len, th, tw = inputs
-        img = x[:, :img_seq_len.item(), ...]
+        img = x[:, :numbers(img_seq_len), ...]
         img = self.final_layer(img, vec)
-        img = self.transformer[0].unpatchify_2d(img, th.item(), tw.item())
+        img = self.transformer[0].unpatchify_2d(img, numbers(th), numbers(tw))
         return img

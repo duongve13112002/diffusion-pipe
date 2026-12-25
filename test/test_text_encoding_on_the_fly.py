@@ -157,11 +157,11 @@ def run_caching(model, ds, config):
     return manager
 
 
-def batches(model, config, caching_batch_size=1):
+def batches(model, config, text_encoder_batch_size=1):
     ds = dataset_util.Dataset(config, model)
     manager = run_caching(model, ds, config)
     ds.post_init(0, 1, {None: 3}, 1, {None: 3})
-    encoder = TextEncodingOnTheFly(model, caching_batch_size) if encodes_text_in_loader(model) else None
+    encoder = TextEncodingOnTheFly(model, text_encoder_batch_size) if encodes_text_in_loader(model) else None
     result = []
     for k in range(len(ds)):
         batch = ds[k]
@@ -200,22 +200,100 @@ def test_a_batch_encoded_on_the_fly_is_the_cached_batch(tmp_path, reuse_metadata
         assert_same(a, b)
     # Captions of different lengths: rows of different shapes stay a list, as cached.
     assert isinstance(on_the_fly[0]['emb1'], list)
-    # Every caption encoded alone, by each encoder, at caching_batch_size = 1; and the empty
+    # Every caption encoded alone, by each encoder, at text_encoder_batch_size = 1; and the empty
     # caption once per encoder, for model.uncond_dict.
     assert sorted(len(captions) for _, captions in model.calls) == [1] * 14
     assert [captions for _, captions in model.calls].count(['']) == 2
 
 
-def test_the_group_size_follows_caching_batch_size(tmp_path):
+def on_the_fly_batch(captions, is_video=None, files=None):
+    return {'caption': list(captions), IS_VIDEO_KEY: is_video or [False] * len(captions),
+            CONTROL_FILE_KEY: files or [None] * len(captions)}
+
+
+@pytest.mark.parametrize('size, groups', [(None, [6]), (4, [2, 4]), (1, [1] * 6)])
+def test_the_captions_of_a_step_go_through_an_encoder_together(size, groups):
     model = Model(cache_text_embeddings=False)
-    batches(model, dataset_config(make_images(tmp_path / 'images', CAPTIONS)), caching_batch_size=2)
-    calls = [captions for _, captions in model.calls if captions != ['']]
-    assert sorted(len(captions) for captions in calls) == [1, 1, 1, 1, 2, 2, 2, 2]
+    encoder = TextEncodingOnTheFly(model, size)
+    encoder(on_the_fly_batch(['first']))
+    model.calls.clear()
+    batch = encoder(on_the_fly_batch(CAPTIONS))
+    for number in (1, 2):
+        assert sorted(len(captions) for n, captions in model.calls if n == number) == groups
+        for i, caption in enumerate(CAPTIONS):
+            assert batch[f'emb{number}'][i][:len(caption), 0].tolist() == [ord(ch) for ch in caption]
+
+
+def test_equal_captions_are_encoded_once():
+    model = Model(cache_text_embeddings=False, control=True)
+    encoder = TextEncodingOnTheFly(model)
+    encoder(on_the_fly_batch(['first']))
+    model.calls.clear()
+    batch = encoder(on_the_fly_batch(['ab', 'cd', 'ab', 'ab', 'ab'], [False, False, False, True, False],
+                                     ['x.png', 'x.png', 'x.png', 'x.png', 'y.png']))
+    # The second is a repeat of the first; a video or another picture makes another row.
+    (_, plain), (_, captions, files) = model.calls
+    assert sorted(plain) == sorted(captions) == ['ab', 'ab', 'ab', 'cd'] and sorted(files) == ['x.png'] * 3 + ['y.png']
+    assert batch['emb1'][:, :, 0].tolist() == [[ord(ch) for ch in c] for c in ['ab', 'cd', 'ab', 'ab', 'ab']]
+    assert batch['emb1'][:, 0, 1].tolist() == [1.0, 1.0, 1.0, 11.0, 1.0]
+    assert batch['control_name'] == ['x.png'] * 4 + ['y.png']
+
+
+def test_reference_images_count_as_tokens():
+    for tokens, groups in [(100, [4]), (5000, [1] * 4)]:
+        model = Model(cache_text_embeddings=False, control=True)
+        model.text_encoder_picture_tokens = tokens
+        encoder = TextEncodingOnTheFly(model)
+        encoder(on_the_fly_batch(['first']))
+        model.calls.clear()
+        encoder(on_the_fly_batch(['a', 'b', 'c', 'd'], files=['x.png'] * 4))
+        assert sorted(len(call[1]) for call in model.calls if call[0] == 2) == groups
+
+
+def test_a_group_the_gpu_has_no_room_for_is_not_the_pictures_fault(monkeypatch, capsys):
+    """The files are not decoded again, the smaller groups stay, and the rows are the same."""
+    from utils import broken_media
+    monkeypatch.setattr(broken_media, 'find_broken', lambda files: pytest.fail('looked for a broken picture'))
+    model = Model(cache_text_embeddings=False, control=True)
+    encoder = TextEncodingOnTheFly(model)
+    encoder(on_the_fly_batch(['first']))
+    fn = encoder.call_fns[1]
+    model.calls.clear()
+
+    def small_gpu(captions, is_video, control_file):
+        if len(captions) > 2:
+            model.calls.append('full')
+            raise torch.OutOfMemoryError('CUDA out of memory')
+        return fn(captions, is_video, control_file)
+    encoder.call_fns[1] = small_gpu
+    for step in range(2):
+        batch = encoder(on_the_fly_batch(CAPTIONS, files=[f'{i}.png' for i in range(6)]))
+        assert [row[:len(c), 0].tolist() for row, c in zip(batch['emb2'], CAPTIONS)] == [[ord(ch) for ch in c] for c in CAPTIONS]
+        assert batch['control_name'] == [f'{i}.png' for i in range(6)]
+    assert model.calls.count('full') == 2 and capsys.readouterr().out.count('out of GPU memory') == 2
+
+
+def test_the_training_config_key(capsys):
+    text_encoding.check_text_encoder_batch_size({'text_encoder_batch_size': 8})
+    for value in (0, 2.0, True, 'all'):
+        with pytest.raises(ValueError, match='text_encoder_batch_size must be a whole number of 1 or more'):
+            text_encoding.check_text_encoder_batch_size({'text_encoder_batch_size': value})
+    model = Model(cache_text_embeddings=False)
+    config = {**model.config, 'text_encoder_batch_size': 8}
+    assert text_encoding.text_encoding_for(model, config).groups.max_rows == 8
+    assert text_encoding.text_encoding_for(Model(cache_text_embeddings=False), model.config).groups.max_rows == 32
+    assert 'ignored' not in capsys.readouterr().out
+    assert text_encoding.text_encoding_for(Model(), Model().config) is None and not capsys.readouterr().out
+    assert text_encoding.text_encoding_for(Model(), {**config, **Model().config}) is None
+    assert 'text_encoder_batch_size is ignored: the text embeddings are cached' in capsys.readouterr().out
+    model.encodes_text_on_the_fly = True
+    assert text_encoding.text_encoding_for(model, config) is None
+    assert 'text_encoder_batch_size is ignored: this model encodes the captions' in capsys.readouterr().out
 
 
 def test_rows_of_one_shape_are_stacked_and_copied_out_of_the_group():
     model = Model(cache_text_embeddings=False)
-    encoder = TextEncodingOnTheFly(model, caching_batch_size=4)
+    encoder = TextEncodingOnTheFly(model)
     batch = {'caption': ['ab', 'cd', 'ef'], IS_VIDEO_KEY: [False, True, False], CONTROL_FILE_KEY: [None] * 3}
     batch = encoder(batch)
     assert IS_VIDEO_KEY not in batch and CONTROL_FILE_KEY not in batch
@@ -544,13 +622,13 @@ def test_an_eval_batch_is_encoded_once_for_every_quantile(monkeypatch):
         assert batch['embed'][:, 0].tolist() == [len(c) for c in captions]
         return len(calls)
 
-    assert run(['a', 'bb'], evaluating=True) == 2 and run(['a', 'bb'], evaluating=True) == 0
+    assert run(['a', 'bb'], evaluating=True) == 1 and run(['a', 'bb'], evaluating=True) == 0
     # The pictures count, not the captions alone.
-    assert run(['a', 'bb'], [['x.png'], ['y.png']], evaluating=True) == 2
-    assert run(['a', 'bb'], [['x.png'], ['z.png']], evaluating=True) == 2
+    assert run(['a', 'bb'], [['x.png'], ['y.png']], evaluating=True) == 1
+    assert run(['a', 'bb'], [['x.png'], ['z.png']], evaluating=True) == 1
     # Training neither reads nor fills it, and frees it.
-    assert run(['a', 'bb']) == 2 and not encoding.eval_cache and encoding.eval_cache_bytes == 0
-    assert run(['a', 'bb'], evaluating=True) == 2 and encoding.eval_cache_bytes == 2 * 4 * 4
+    assert run(['a', 'bb']) == 1 and not encoding.eval_cache and encoding.eval_cache_bytes == 0
+    assert run(['a', 'bb'], evaluating=True) == 1 and encoding.eval_cache_bytes == 2 * 4 * 4
     # Past its size batches are encoded every time.
     monkeypatch.setattr(text_encoding, 'EVAL_CACHE_BYTES', 40)
     assert run(['ccc'], evaluating=True) == 1 and run(['ccc'], evaluating=True) == 1

@@ -304,7 +304,7 @@ def test_anima_refiner(tmp_path, monkeypatch, method):
     from test.test_preview_models import bare
     dit = build_dit()
     pipe = bare(CosmosPredict2Pipeline, {'type': 'anima_refiner', 'min_t': 0.2}, cache_text_embeddings=True, use_context_refiner=True, teacher=None,
-                name='anima', transformer=dit, offloader=ModelOffloader('dummy', [], 0, 0, True, torch.device('cpu'), False, debug=False))
+                name='anima', transformer=dit, offloader=ModelOffloader('dummy', [], 0, 0, True, torch.device('cpu'), debug=False))
     pipe.to_layers = lambda: build_layers(dit)
 
     def words(n):

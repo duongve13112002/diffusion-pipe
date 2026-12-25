@@ -193,6 +193,9 @@ class LTX2Pipeline(ComfyPipeline):
     turbo_head_pixels = 1
     preview_defaults = {'cfg': 3.0, 'shift': 10.7}
     official_max_text_tokens = 1024
+    text_encoder_min_tokens = 1024
+    # The states of all 49 layers of Gemma 3 are kept.
+    text_batch_tokens = 2048
     checkpointable_layers = ['TransformerLayer']
     adapter_target_modules = ['BasicAVTransformerBlock']
     # TODO: first 2 and last 2 layers like in fp8 checkpoint?
@@ -231,7 +234,7 @@ class LTX2Pipeline(ComfyPipeline):
             return comfy.sd.load_clip(ckpt_paths=[self.model_config['text_encoder'], self.model_config['diffusion_model']], clip_type=comfy.sd.CLIPType.LTXV)
         self.text_encoders = [ModelWrapper(load_fn)]
 
-        self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), False, debug=False)
+        self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), debug=False)
 
     def text_encoder_file_bytes(self):
         # One encoder file ([model] text_encoder); the diffusion checkpoint it is read together with is not counted.
@@ -322,6 +325,21 @@ class LTX2Pipeline(ComfyPipeline):
         layers.append(FinalLayer(diffusion_model))
         return layers
 
+    def get_call_text_encoder_fn(self, text_encoder):
+        encode = super().get_call_text_encoder_fn(text_encoder)
+
+        def fn(captions, is_video):
+            tokenizer = getattr(text_encoder.tokenizer, text_encoder.tokenizer.clip)
+            # The tokenizer pads to 1024 on the left, and the connector reads the real tokens only (see
+            # connector_forward). Without its minimum, `encode` pads to the longest caption.
+            min_length, tokenizer.min_length = tokenizer.min_length, 1
+            try:
+                return encode(captions, is_video)
+            finally:
+                tokenizer.min_length = min_length
+
+        return fn
+
     def prepare_inputs(self, inputs, timestep_quantile=None):
         latents = inputs['latents'].float()
         text_embeds = inputs['text_embeds_0']
@@ -389,8 +407,7 @@ class LTX2Pipeline(ComfyPipeline):
             blocks_to_swap <= num_blocks - 2
         ), f'Cannot swap more than {num_blocks - 2} blocks. Requested {blocks_to_swap} blocks to swap.'
         self.offloader = ModelOffloader(
-            'TransformerBlock', blocks, num_blocks, blocks_to_swap, True, torch.device('cuda'), self.config['reentrant_activation_checkpointing']
-        )
+            'TransformerBlock', blocks, num_blocks, blocks_to_swap, True, torch.device('cuda'))
         diffusion_model.transformer_blocks = None
         diffusion_model.to('cuda')
         diffusion_model.transformer_blocks = blocks

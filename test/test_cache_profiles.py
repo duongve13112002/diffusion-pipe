@@ -2,11 +2,13 @@
 
 import gc
 import hashlib
+import io
 import json
 import pickle
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
 import types
 import queue
 from concurrent.futures import ThreadPoolExecutor
@@ -524,7 +526,6 @@ def test_training_reads_use_in_memory_indexes(tmp_path, monkeypatch):
     flat = shuffled.map(lambda b: {'caption': [c for cs in b['caption'] for c in cs]}, batched=True,
                         keep_in_memory=True)
     text = profiles.IndexedTextEmbeddingDataset(profile, flat, tmp_path / 'index.sqlite')
-    assert text._hashes is not None
     monkeypatch.setattr(profiles.sqlite3, 'connect', lambda *a, **k: pytest.fail('SQLite opened on read'))
     for i, row in enumerate(shuffled):
         stem = int(Path(row['image_spec'][1]).stem)
@@ -536,17 +537,137 @@ def test_training_reads_use_in_memory_indexes(tmp_path, monkeypatch):
         text.get_text_embeddings(tuple(shuffled[0]['image_spec']), 1)
     monkeypatch.undo()
 
-    # A hash collision between two images falls back to the exact SQLite lookup.
-    text.close()
-    monkeypatch.setattr(profiles, '_image_hash', lambda image: 1)
-    path = tmp_path / 'index.sqlite.lookup.npz'
-    path.unlink()
-    fallback = profiles.IndexedTextEmbeddingDataset(profile, flat, tmp_path / 'index.sqlite')
-    assert fallback._hashes is None
-    assert all(fallback.get_text_embeddings(tuple(row['image_spec']), 0)['latents'].item()
-               == int(Path(row['image_spec'][1]).stem) for row in shuffled)
-    fallback.close()
     profile.close()
+
+
+def image_of(name, tar=None):
+    return [tar, f'/images/{name}.png']
+
+
+def every_lookup(text, specs):
+    """The row of every caption of every image, as a dict of lists gives them; and KeyError past an image's last one."""
+    expected = {}
+    for row, spec in enumerate(specs):
+        expected.setdefault(tuple(spec), []).append(row)
+    for spec, rows in expected.items():
+        assert [text.get_text_embeddings(spec, number) for number in range(len(rows))] == rows
+        for number in (len(rows), -1):
+            with pytest.raises(KeyError):
+                text.get_text_embeddings(spec, number)
+    with pytest.raises(KeyError):
+        text.get_text_embeddings((None, 'missing.png'), 0)
+    return expected
+
+
+def test_an_image_whose_rows_are_apart_is_found(tmp_path):
+    """A tar with a repeated member name has an image twice, not one after the other."""
+    from utils.cache_profiles import IndexedTextEmbeddingDataset
+
+    names = np.random.default_rng(0).integers(0, 300, 1000)
+    specs = [image_of(f'\u00e9"{name}', None if name % 3 else 'a\\b.tar') for name in names for _ in range(name % 3 + 1)]
+    flat = datasets.Dataset.from_dict({'image_spec': specs, 'caption': [str(row) for row in range(len(specs))]})
+    text = IndexedTextEmbeddingDataset(range(len(specs)), flat, tmp_path / 'index.sqlite')
+    expected = every_lookup(text, specs)
+    apart = [rows for rows in expected.values() if rows[-1] - rows[0] >= len(rows)]
+    assert len(apart) > 200 and len(text._hashes) > len(expected)
+    assert text.get_caption(tuple(specs[-1]), len(expected[tuple(specs[-1])]) - 1) == str(len(specs) - 1)
+
+    again = IndexedTextEmbeddingDataset(range(len(specs)), flat, tmp_path / 'index.sqlite')
+    every_lookup(again, specs)
+
+
+def test_two_images_with_one_hash_are_told_apart(tmp_path, monkeypatch, caplog):
+    from utils import cache_profiles
+
+    specs = [image_of(name) for name in 'aabcbdd']
+    flat = datasets.Dataset.from_dict({'image_spec': specs, 'caption': list('1234567')})
+    monkeypatch.setattr(cache_profiles, '_image_hash', lambda text: 1 if '/a' in text or '/b' in text else hash(text) % 2 ** 60)
+    text = cache_profiles.IndexedTextEmbeddingDataset(range(7), flat, tmp_path / 'index.sqlite')
+    every_lookup(text, specs)
+    assert 'same hash' in caplog.text and not list(tmp_path.iterdir())
+    # The same hash because it is the same image: nothing to tell apart.
+    caplog.clear()
+    monkeypatch.setattr(cache_profiles, '_image_hash', lambda text: len(text) + ord(text[-7]))
+    every_lookup(cache_profiles.IndexedTextEmbeddingDataset(range(7), flat, tmp_path / 'index.sqlite'), specs)
+    assert not caplog.text
+
+
+def test_the_lookup_an_earlier_version_kept_is_read(tmp_path, monkeypatch):
+    """The arrays IndexedTextEmbeddingDataset wrote before images with rows apart were allowed."""
+    from utils import cache_profiles
+
+    specs = [image_of(name, tar) for name in 'abcd' for tar in (None, 't.tar') for _ in range(ord(name) % 3 + 1)]
+    flat = datasets.Dataset.from_dict({'image_spec': specs, 'caption': ['x'] * len(specs)})
+    images = list(dict.fromkeys(json.dumps(spec) for spec in specs))
+    rows = [json.dumps(spec) for spec in specs]
+    hashes = np.array([int.from_bytes(hashlib.blake2b(image.encode(), digest_size=8).digest(), 'little') for image in images],
+                      dtype=np.uint64)
+    order = np.argsort(hashes)
+    old = {'fingerprint': np.asarray(flat._fingerprint), 'hashes': hashes[order],
+           'starts': np.array([rows.index(image) for image in images], dtype=np.int64)[order],
+           'counts': np.array([rows.count(image) for image in images], dtype=np.int32)[order]}
+    path = tmp_path / 'index.sqlite.lookup.npz'
+    np.savez(path, **old)
+    built = cache_profiles.IndexedTextEmbeddingDataset(range(len(specs)), flat, tmp_path / 'other.sqlite')
+    with np.load(tmp_path / 'other.sqlite.lookup.npz') as new:
+        assert sorted(new) == sorted(old) and all(np.array_equal(new[key], old[key]) and new[key].dtype == old[key].dtype
+                                                  for key in old)
+    every_lookup(built, specs)
+    monkeypatch.setattr(cache_profiles.IndexedTextEmbeddingDataset, '_build_arrays', lambda self: pytest.fail('built again'))
+    every_lookup(cache_profiles.IndexedTextEmbeddingDataset(range(len(specs)), flat, tmp_path / 'index.sqlite'), specs)
+
+
+@pytest.mark.parametrize('damage', ['another fingerprint', 'cut off', 'empty', 'garbage', 'cannot be written'])
+def test_a_lookup_file_that_does_not_serve_is_built_again(tmp_path, monkeypatch, caplog, damage):
+    from utils import cache_profiles
+
+    specs = [image_of(name) for name in 'aabccd']
+    flat = datasets.Dataset.from_dict({'image_spec': specs, 'caption': ['x'] * 6})
+    path = tmp_path / 'index.sqlite.lookup.npz'
+    make = lambda: cache_profiles.IndexedTextEmbeddingDataset(range(6), flat, tmp_path / 'index.sqlite')  # noqa: E731
+    make()
+    good = path.read_bytes()
+    if damage == 'another fingerprint':
+        other = datasets.Dataset.from_dict({'image_spec': specs[::-1], 'caption': ['x'] * 6})
+        cache_profiles.IndexedTextEmbeddingDataset(range(6), other, tmp_path / 'index.sqlite')
+        assert path.read_bytes() != good
+    elif damage == 'cannot be written':
+        path.unlink()
+        monkeypatch.setattr(cache_profiles.os, 'replace', lambda *_: (_ for _ in ()).throw(OSError(30, 'Read-only file system')))
+    else:
+        path.write_bytes({'cut off': good[:-40], 'empty': b'', 'garbage': b'x' * 300}[damage])
+    every_lookup(make(), specs)
+    if damage == 'cannot be written':
+        assert 'could not be written' in caplog.text and not list(tmp_path.iterdir())
+    else:
+        assert path.read_bytes() == good and [p.name for p in tmp_path.iterdir()] == [path.name]
+
+
+def test_a_tar_with_a_repeated_member_trains(tmp_path):
+    """The scan lists such an image twice, apart. The default reuse_metadata_cache = true stopped at start-up."""
+    from test import test_caption_filter_dropout as directory
+
+    for reuse in (True, False):
+        root = tmp_path / str(reuse)
+        root.mkdir()
+        with tarfile.open(root / 'a.tar', 'w') as tar:
+            for number in (*range(6), 2):
+                picture = io.BytesIO()
+                Image.new('RGB', (64, 64), (number, 0, 0)).save(picture, 'PNG')
+                member = tarfile.TarInfo(f'{number}.png')
+                member.size = picture.tell()
+                tar.addfile(member, io.BytesIO(picture.getvalue()))
+        (root / 'captions.json').write_text(json.dumps({f'{number}.png': [f'caption {number}'] for number in range(6)}))
+        ds = directory.build_directory(root, None, global_settings={'reuse_metadata_cache': reuse, 'shuffle_metadata': False})
+        leaf = directory.prepare(ds, encoders=1)
+        listed = [spec[1] for spec in leaf.metadata_dataset['image_spec']]
+        assert sorted(listed) == sorted([f'{number}.png' for number in (*range(6), 2)])
+        first = listed.index('2.png')
+        assert listed.index('2.png', first + 1) > first + 1
+        assert len(leaf) == 7
+        for sample in map(leaf.__getitem__, range(7)):
+            assert_embedding(sample, sample['caption'])
+        close_directory(ds)
 
 
 class CountingConnection:

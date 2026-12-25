@@ -13,7 +13,7 @@ from test.test_moss_image import loaded_pipeline, split_run, tiny_reference
 from test.test_moss_reference import (BATCHES, CHECKPOINTS, SIZES, comfy_forward, latents_of, loss_weight, many_inputs,
                                       reference_gradients, run_checkpointed, trainable_pipeline, with_references)
 from test.test_packed_attention import fake_varlen_attn
-from utils import attention
+from utils import attention, common
 from utils.stream_loss import StreamLayout, parse_stream_loss
 
 ALL = {**BATCHES, 'one length, one without any': ([6, 6], [[(2, 4)], []]), 'text only': ([5, 9, 3], None), 'text only, one length': ([6, 6], None)}
@@ -278,10 +278,11 @@ def test_the_blocks_and_their_recomputation_make_the_agreed_calls(packed, monkey
             torch.testing.assert_close(p.grad, expected[name], rtol=1e-3, atol=1e-5, msg=lambda m, n=name: f'{n}: {m}')
 
 
-def test_lengths_and_sizes_are_read_once_per_batch(packed):
+def test_lengths_and_sizes_are_read_once_per_batch(packed, monkeypatch):
     pipe = loaded_pipeline(tiny_reference())
-    read, get = [], pipe.layer_state._numbers.get
-    pipe.layer_state._numbers.get = lambda tensor, key, build: get(tensor, key, lambda: read.append(tensor.shape) or build())
+    read, get = [], common._numbers.get
+    monkeypatch.setattr(common._numbers, 'get',
+                        lambda tensor, key, build: get(tensor, key, lambda: read.append(tensor.shape) or build()))
     with torch.no_grad():
         pipe.pipeline_model(with_references(many_inputs([5, 8]), latents_of(SIZES)))
     assert len(read) == 3, 'the text lengths, the sizes of the pictures and of the references, not once per block'
