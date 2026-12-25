@@ -600,9 +600,10 @@ def test_hunyuan_video_15_names_the_caches_that_were_made_wrong(monkeypatch, cap
     monkeypatch.setattr(ComfyPipeline, '__init__', load)
     monkeypatch.setattr(cls, 'refuse_unsupported_checkpoint', lambda self: None)
     monkeypatch.setattr(hunyuan_video_15, 'is_main_process', lambda: True)
-    for template, batch, said in (('official', 4, True), ('official', 1, False), ('comfyui', 4, False)):
-        cls({'model': {'prompt_template': template}, 'caching_batch_size': batch})
-        assert ('build it again once with --regenerate_cache' in capsys.readouterr().out) is said
+    # The cache may be from a run with another caching_batch_size than this one's.
+    for template, cached, batch, said in (('official', True, 4, True), ('official', True, 1, True), ('official', False, 4, False), ('comfyui', True, 4, False)):
+        cls({'model': {'prompt_template': template, 'cache_text_embeddings': cached}, 'caching_batch_size': batch})
+        assert ('build that one again once with --regenerate_cache' in capsys.readouterr().out) is said
 
 
 def test_hunyuan_video_15_official_byt5_is_cut_at_256_tokens():

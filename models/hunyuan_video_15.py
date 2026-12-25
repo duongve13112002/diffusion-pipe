@@ -63,9 +63,9 @@ class HunyuanVideo15Pipeline(ComfyPipeline):
             raise ValueError(f"[model] prompt_template must be 'comfyui' or 'official', got {prompt_template!r}")
         super().__init__(config, *args, **kwargs)
         self.refuse_unsupported_checkpoint()
-        if self.official_prompt_template() and config.get('caching_batch_size', 1) > 1 and is_main_process():
-            print("With prompt_template = 'official', a text embedding cache of a directory with both images and videos that was made "
-                  'before 2026-12-25 with caching_batch_size > 1 holds wrong embeddings: build it again once with --regenerate_cache.')
+        if self.official_prompt_template() and config['model'].get('cache_text_embeddings', True) and is_main_process():
+            print("With prompt_template = 'official', a text embedding cache of a directory with both images and videos holds wrong "
+                  'embeddings if it was made before 2026-12-25 with caching_batch_size > 1: build that one again once with --regenerate_cache.')
         self.latent_format = comfy.latent_formats.HunyuanVideo15()
         self.offloader = ModelOffloader('dummy', [], 0, 0, True, torch.device('cuda'), debug=False)
 
