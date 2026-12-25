@@ -40,6 +40,7 @@ from models.teacher_guidance import (
 )
 from utils.common import load_state_dict, AUTOCAST_DTYPE, is_main_process, iterate_safetensors, all_ok, serialized_per_node
 from utils.offloading import ModelOffloader
+from utils.step_timing import phase
 from utils.text_encoding import free_text_encoder_off_first_stage
 from models.wan.vae2_1 import WanVAE_, decode_wan_latents
 
@@ -1243,8 +1244,9 @@ class CosmosPredict2Pipeline(BasePipeline):
             if float(lam.max()) > 0:
                 self._ensure_teacher_device()
                 device = self.teacher.device
-                teacher_v = self.teacher.velocity(
-                    noisy_latents.to(device), t.to(device), captions)
+                with phase('teacher'):
+                    teacher_v = self.teacher.velocity(
+                        noisy_latents.to(device), t.to(device), captions)
                 target = blend_target(target, teacher_v.to(target.device), lam)
             elif not self._teacher_decay_announced:
                 self._teacher_decay_announced = True
@@ -1601,10 +1603,11 @@ class InitialLayer(nn.Module):
                     input_ids, attn_mask = prompt_embeds_or_batch_encoding
                 else:
                     input_ids, attn_mask, t5_input_ids, t5_attn_mask = prompt_embeds_or_batch_encoding
-                crossattn_emb = _compute_text_embeddings(
-                    self.text_encoder, input_ids, attn_mask,
-                    hidden_layer=self.llm_hidden_layer,
-                )
+                with phase('text_encoder'):
+                    crossattn_emb = _compute_text_embeddings(
+                        self.text_encoder, input_ids, attn_mask,
+                        hidden_layer=self.llm_hidden_layer,
+                    )
 
         padding_mask = torch.zeros(x_B_C_T_H_W.shape[0], 1, x_B_C_T_H_W.shape[3], x_B_C_T_H_W.shape[4], dtype=x_B_C_T_H_W.dtype, device=x_B_C_T_H_W.device)
         x_B_T_H_W_D, rope_emb_L_1_1_D, extra_pos_emb_B_T_H_W_D_or_T_H_W_B_D = self.model[0].prepare_embedded_sequence(

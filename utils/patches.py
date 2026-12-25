@@ -1,7 +1,7 @@
 from typing import Optional
 import sys
 import os.path
-from functools import reduce
+from functools import reduce, wraps
 from operator import mul
 sys.path.insert(0, os.path.join(os.path.abspath(os.path.dirname(__file__)), '../submodules/HunyuanVideo'))
 sys.path.insert(0, os.path.join(os.path.abspath(os.path.dirname(__file__)), '../submodules/ComfyUI'))
@@ -28,6 +28,7 @@ except ModuleNotFoundError:
 from deepspeed.accelerator import get_accelerator
 
 from . import reduction
+from .step_timing import phase
 import hyvideo.text_encoder
 from hyvideo.constants import PRECISION_TO_TYPE, TEXT_ENCODER_PATH
 
@@ -508,6 +509,19 @@ def single_stream_forward(self, x: Tensor, vec: Tensor, pe: Tensor, attn_mask=No
     return x
 
 
+PHASE_OF_INSTRUCTION = {
+    LoadMicroBatch: 'inputs', ForwardPass: 'forward', BackwardPass: 'backward', SendActivation: 'stages', RecvActivation: 'stages',
+    SendGrad: 'stages', RecvGrad: 'stages', ReduceTiedGrads: 'reduce', ReduceGrads: 'reduce', OptimizerStep: 'optimizer'}
+
+
+def _timed(function, name):
+    @wraps(function)
+    def run(*args, **kwargs):
+        with phase(name):
+            return function(*args, **kwargs)
+    return run
+
+
 def apply_patches():
     # Prevent PEFT from downcasting LoRA weights to fp8 only for this script to upcast them again.
     # TODO: probably should send a PR to PEFT. Default behavior looks like a mistake to me.
@@ -542,6 +556,12 @@ def apply_patches():
     # DeepSpeed 0.19.9 and newer do this themselves (PipelineEngine defines its own), and no longer have _scale_wrt_gas.
     if '_backward_prologue_per_tensor' not in vars(PipelineEngine):
         PipelineEngine._backward_prologue_per_tensor = _pipeline_backward_prologue_per_tensor
+
+    # Where the time of a step goes (utils/step_timing.py).
+    if not hasattr(PipelineEngine._aggregate_total_loss, '__wrapped__'):
+        PipelineEngine._INSTRUCTION_MAP = {instruction: _timed(function, PHASE_OF_INSTRUCTION[instruction])
+                                           for instruction, function in PipelineEngine._INSTRUCTION_MAP.items()}
+        PipelineEngine._aggregate_total_loss = _timed(PipelineEngine._aggregate_total_loss, 'reduce')
 
     # Efficiently send Tensors across Queues and Pipes when using the third-party multiprocess library.
     reduction.init_reductions()

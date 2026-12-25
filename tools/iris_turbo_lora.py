@@ -65,7 +65,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'submodules' / 'iris-3b' / 'src'))
 sys.path.insert(0, str(ROOT))
 
-from utils import stop_signal  # noqa: E402
+from utils import step_timing, stop_signal  # noqa: E402
+from utils.step_timing import phase, suspended  # noqa: E402
 
 FORMAT_VERSION = 1
 CHECKPOINT_RE = re.compile(r'^step_(\d{8})\.pt$')
@@ -125,6 +126,7 @@ class LoraDistillConfig:
     keep_last: int = 2         # training checkpoints kept; the exported adapters are all kept
     save_dtype: str = 'bfloat16'
     log_every: int = 10
+    log_step_timing: int = step_timing.DEFAULT_EVERY  # the time per phase, every this many student updates; 0: off
     sample_every: int = 100
     sample_prompts: list = field(default_factory=list)
     sample_size: list = field(default_factory=lambda: [1024, 1024])
@@ -150,7 +152,7 @@ class LoraDistillConfig:
         for name in ('batch_size', 'gradient_accumulation_steps', 'max_steps', 'save_every', 'log_every'):
             if getattr(self, name) < 1:
                 problems.append(f'{name} must be >= 1')
-        for name in ('fake_updates', 'sample_every', 'keep_last'):
+        for name in ('fake_updates', 'sample_every', 'keep_last', 'log_step_timing'):
             if getattr(self, name) < 0:
                 problems.append(f'{name} must be >= 0')
         if self.fake_updates < 1:
@@ -182,7 +184,7 @@ class LoraDistillConfig:
 # Settings a resume may change: where things are, how often to save, log and preview, the step
 # sizes (written into the restored optimizers), the run length and memory placement.
 RESUME_MUTABLE = {'teacher', 'prompts_file', 'output_dir', 'max_steps', 'save_every', 'keep_last', 'log_every',
-                  'sample_every', 'sample_prompts', 'sample_size', 'sample_seed', 'learning_rate',
+                  'log_step_timing', 'sample_every', 'sample_prompts', 'sample_size', 'sample_seed', 'learning_rate',
                   'fake_learning_rate', 'max_grad_norm', 'init_from', 'text_encoder', 'activation_checkpointing',
                   'save_dtype', 'nccl_timeout_minutes'}
 
@@ -712,7 +714,9 @@ class LoraDistiller:
         finite = torch.isfinite(value.detach()).all().to(dtype=torch.int32, device=self.device)
         if self.world > 1:
             torch.distributed.all_reduce(finite, op=torch.distributed.ReduceOp.MIN)
-        if not finite.item():
+        with step_timing.host_wait():
+            finite = finite.item()
+        if not finite:
             raise FloatingPointError(f'non-finite {label} on at least one rank; no update was applied. Lower the '
                                      'learning rates or resume from an earlier checkpoint.')
 
@@ -723,23 +727,21 @@ class LoraDistiller:
             # the same on every rank: the graph does not depend on the data
             raise RuntimeError(f'{missing} adapter parameters got no gradient: some target_modules are not '
                                'used by the forward pass')
-        grads = [p.grad for p in params]
         if self.world > 1:
-            flat = torch.cat([g.reshape(-1) for g in grads])
-            torch.distributed.all_reduce(flat)
-            flat /= self.world
-            offset = 0
-            for p, g in zip(params, grads):
-                p.grad = flat[offset:offset + g.numel()].view_as(g)
-                offset += g.numel()
-        else:
-            for p, g in zip(params, grads):
-                p.grad = g
-        norm = torch.nn.utils.clip_grad_norm_(params, self.cfg.max_grad_norm if self.cfg.max_grad_norm > 0
-                                              else float('inf'))
-        self.require_finite(norm, 'gradient norm')
-        optimizer.step()
-        optimizer.zero_grad(set_to_none=True)
+            with phase('reduce'):
+                flat = torch.cat([p.grad.reshape(-1) for p in params])
+                torch.distributed.all_reduce(flat)
+                flat /= self.world
+                offset = 0
+                for p in params:
+                    p.grad = flat[offset:offset + p.numel()].view_as(p)
+                    offset += p.numel()
+        with phase('optimizer'):
+            norm = torch.nn.utils.clip_grad_norm_(params, self.cfg.max_grad_norm if self.cfg.max_grad_norm > 0
+                                                  else float('inf'))
+            self.require_finite(norm, 'gradient norm')
+            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
         return norm.detach()
 
     def student_update(self, batches):
@@ -747,23 +749,25 @@ class LoraDistiller:
         accum = len(batches)
         totals = {}
         for conditioning in batches:
-            generated, sigma, state, sigma_next = self.generate(conditioning, differentiable=True)
-            result = tdm_generator_loss(
-                generated, state, sigma, sigma_next,
-                self.model_fn(conditioning, None),
-                self.model_fn(conditioning, None, uncond=True),
-                self.model_fn(conditioning, 'fake'),
-                self._dmd(), prediction=self.prediction, num_train_timesteps=self.num_train_timesteps,
-                generator=self.generator)
+            with phase('make'):
+                generated, sigma, state, sigma_next = self.generate(conditioning, differentiable=True)
+            with phase('forward'):
+                result = tdm_generator_loss(
+                    generated, state, sigma, sigma_next,
+                    self.model_fn(conditioning, None),
+                    self.model_fn(conditioning, None, uncond=True),
+                    self.model_fn(conditioning, 'fake'),
+                    self._dmd(), prediction=self.prediction, num_train_timesteps=self.num_train_timesteps,
+                    generator=self.generator)
             self.require_finite(result.loss, 'student loss')
             self.model.train(True)
-            with adapter('student'):
+            with phase('backward'), adapter('student'):
                 (result.loss / accum).backward()
             for key, value in {'generator_loss': result.loss, **result.metrics}.items():
                 totals[key] = totals.get(key, 0.0) + value.detach() / accum
         totals['generator_grad_norm'] = self.apply(self.student, self.optimizer)
         if self.ema is not None:
-            with torch.no_grad():
+            with phase('ema'), torch.no_grad():
                 torch._foreach_lerp_(self.ema, self.student, 1.0 - self.cfg.ema_decay)
         self.step += 1
         return totals
@@ -773,14 +777,16 @@ class LoraDistiller:
         accum = len(batches)
         total = 0.0
         for conditioning in batches:
-            generated, sigma, state, sigma_next = self.generate(conditioning, differentiable=False)
-            loss = tdm_fake_loss(
-                generated, state, sigma, sigma_next, self.model_fn(conditioning, 'fake', train=True),
-                self._dmd(), prediction=self.prediction, num_train_timesteps=self.num_train_timesteps,
-                generator=self.generator)
+            with phase('make'):
+                generated, sigma, state, sigma_next = self.generate(conditioning, differentiable=False)
+            with phase('forward'):
+                loss = tdm_fake_loss(
+                    generated, state, sigma, sigma_next, self.model_fn(conditioning, 'fake', train=True),
+                    self._dmd(), prediction=self.prediction, num_train_timesteps=self.num_train_timesteps,
+                    generator=self.generator)
             self.require_finite(loss, 'fake loss')
             self.model.train(True)
-            with adapter('fake'):
+            with phase('backward'), adapter('fake'):
                 (loss / accum).backward()
             total = total + loss.detach() / accum
         norm = self.apply(self.fake, self.fake_optimizer)
@@ -799,13 +805,18 @@ class LoraDistiller:
         groups = 1 + cfg.fake_updates
         prompts = [self.prompts.take(n, self.rank, self.world) for _ in range(groups * accum)]
         if cfg.text_encoder == 'offload':
-            embeddings, mask = self.encode([p for batch in prompts for p in batch])
+            with phase('text_encoder'):
+                embeddings, mask = self.encode([p for batch in prompts for p in batch])
             encoded = [(embeddings[i * n:(i + 1) * n], mask[i * n:(i + 1) * n]) for i in range(len(prompts))]
         else:
             encoded = None
 
         def batch(i):
-            e, m = encoded[i] if encoded is not None else self.encode(prompts[i])
+            if encoded is not None:
+                e, m = encoded[i]
+            else:
+                with phase('text_encoder'):
+                    e, m = self.encode(prompts[i])
             return self.conditioning(e, m)
 
         metrics = self.student_update([batch(i) for i in range(accum)])
@@ -817,6 +828,7 @@ class LoraDistiller:
 
     # -- previews --
     @torch.no_grad()
+    @suspended()
     def preview(self, step):
         cfg = self.cfg
         if not cfg.sample_prompts:
@@ -902,6 +914,7 @@ class LoraDistiller:
             if tmp.exists():
                 shutil.rmtree(tmp, ignore_errors=True)
 
+    @suspended()
     def save(self):
         """The exported adapter first, then the training checkpoint: a checkpoint never exists
         without its adapter, so a restart never has to re-export one."""
@@ -970,7 +983,9 @@ class LoraDistiller:
     # -- loop --
     def train(self):
         cfg = self.cfg
-        rows, started, start_step = [], time.time(), self.step
+        started, start_step = time.time(), self.step
+        step_timing.start(cfg.log_step_timing, step_timing.reading_notes(
+            {'activation_checkpointing': cfg.activation_checkpointing != 'none'}))
         while self.step < cfg.max_steps:
             metrics = self.cycle()
             terminated = stop_signal.requested()
@@ -980,6 +995,8 @@ class LoraDistiller:
                 torch.distributed.all_reduce(values)
                 values /= self.world
             step = self.step
+            step_timing.step_done()
+            step_timing.report(step)
             if self.rank == 0 and (step % cfg.log_every == 0 or step == 1 or step == cfg.max_steps):
                 elapsed = time.time() - started
                 per_step = elapsed / max(step - start_step, 1)

@@ -326,6 +326,7 @@ from utils import tag_balance
 from utils import table_source
 from utils.text_encoding import CONTROL_FILE_KEY, IS_VIDEO_KEY, encodes_text_in_loader
 from utils.vae_on_the_fly import AUDIO_KEY, CONTROL_KEY, PIXELS_KEY, encodes_vae_in_loader, pixels_to_uint8
+from utils.step_timing import phase
 
 
 def size_bucket_matching_is_current(metadata_dir, suffix):
@@ -5817,17 +5818,25 @@ class PipelineDataLoader:
 
     def _pull_batches_from_dataloader(self):
         both_kinds = getattr(self.dataset, 'has_both_kinds', lambda: False)()
-        for batch in self.dataloader:
+        batches = iter(self.dataloader)
+        while True:
+            with phase('data'):
+                batch = next(batches, None)
+            if batch is None:
+                return
             self._pulled_kind = self.dataset.batch_kind(self.num_batches_pulled) if both_kinds else None
             # For models whose training noise levels follow an epoch schedule (MOSS-Image's
             # clean_end_share); eval batches are prepared with a quantile instead.
             if self.eval_quantile is None and hasattr(self.model, 'set_training_epoch'):
                 self.model.set_training_epoch(self.epoch)
             if self.text_encoding is not None:
-                batch = self.text_encoding(batch, evaluating=self.eval_quantile is not None)
+                with phase('text_encoder'):
+                    batch = self.text_encoding(batch, evaluating=self.eval_quantile is not None)
             if self.vae_encoding is not None:
-                batch = self.vae_encoding(batch)
-            features, label = self.model.prepare_inputs(batch, timestep_quantile=self.eval_quantile)
+                with phase('vae'):
+                    batch = self.vae_encoding(batch)
+            with phase('inputs'):
+                features, label = self.model.prepare_inputs(batch, timestep_quantile=self.eval_quantile)
             *target_list, mask = label
             # The target depends on the noise, so we must broadcast it from the first stage to the last.
             # NOTE: I had to patch the pipeline parallel TrainSchedule so that the LoadMicroBatch commands
@@ -5861,10 +5870,11 @@ class PipelineDataLoader:
         assert dest_rank in grid.pp_group
         target = target.to(_broadcast_device())  # must be on GPU to broadcast
 
-        if model_engine.is_first_stage():
-            dist.send(target, dest_rank)
-        else:
-            dist.recv(target, src_rank)
+        with phase('stages'):
+            if model_engine.is_first_stage():
+                dist.send(target, dest_rank)
+            else:
+                dist.recv(target, src_rank)
         return target
 
     def _teacher_targets(self, features, label, target_list):
@@ -5885,7 +5895,8 @@ class PipelineDataLoader:
             return teacher_targets
         columns = None
         for micro_features, _ in self._micro_batches(features, label):
-            outputs = self.teacher.run(micro_features)
+            with phase('teacher'):
+                outputs = self.teacher.run(micro_features)
             if len(outputs) != len(target_list):
                 raise RuntimeError(f'[teacher]: the teacher gives {len(outputs)} output tensors and the label has '
                                    f'{len(target_list)} targets')

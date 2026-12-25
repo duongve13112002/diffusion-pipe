@@ -93,6 +93,7 @@ The keys keep their diffusion-pipe names where one exists:
 | `max_steps` | Student updates. Turbo has no epochs. |
 | `save_every_n_steps` | How often to export an adapter and save a training checkpoint. |
 | `steps_per_print` | Log every this many updates. |
+| `log_step_timing` | LoRA only: every this many updates (default 100) a line with the time per phase of an update, as in [the README](../README.md#where-the-time-of-a-step-goes). `make` is the student's sampling, `forward` the teacher, the fake network and the loss. 0: off. |
 | `save_dtype` | LoRA only: the dtype of the exported adapter files. |
 | `[model] type`, `transformer_path` | `'iris'`, and the model to distill (the teacher). |
 | `[model] dtype` | LoRA only: the frozen base the adapters sit on. Full Turbo keeps Iris's FP32 weights with bf16 autocast. |

@@ -18,6 +18,7 @@ import torch.distributed as dist
 from deepspeed.runtime.engine import DeepSpeedEngine
 
 from utils.common import ABOVE_THE_TABLES, warn_ignored
+from utils.step_timing import phase
 
 ZERO_STAGES = (2, 3)
 KEY = 'zero'
@@ -130,15 +131,19 @@ class ZeroEngine(DeepSpeedEngine):
         total = None
         steps = self.gradient_accumulation_steps()
         for _ in range(steps):
-            inputs, labels = self._load_micro_batch(next(data_iter))
-            outputs = self(inputs)
-            loss = self.module.loss_fn(outputs, labels)
+            with phase('inputs'):
+                inputs, labels = self._load_micro_batch(next(data_iter))
+            with phase('forward'):
+                outputs = self(inputs)
+                loss = self.module.loss_fn(outputs, labels)
             if not isinstance(loss, torch.Tensor):
                 raise TypeError(f'the loss function returned {type(loss).__name__}, a tensor is needed with ZeRO')
             total = loss.detach().float() if total is None else total + loss.detach().float()
-            self.backward(loss)
-            self.step()
-        with torch.no_grad():
+            with phase('backward'):
+                self.backward(loss)
+            with phase('optimizer'):
+                self.step()
+        with torch.no_grad(), phase('reduce'):
             return self._mean_over_data_parallel(total / steps)
 
     def eval_batch(self, data_iter, return_logits=False, compute_loss=True, reduce_output='avg', bcast_loss=True,

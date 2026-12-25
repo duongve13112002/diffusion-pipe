@@ -15,6 +15,7 @@ from accelerate.utils import set_module_tensor_to_device
 from models.base import BasePipeline, PreprocessMediaFile, make_contiguous
 from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, get_t_distribution, slice_t_distribution, sample_t, load_state_dict
 from utils.offloading import ModelOffloader
+from utils.step_timing import phase
 from utils.text_encoding import free_text_encoder_off_first_stage
 from .t5 import T5EncoderModel
 from .vae2_1 import Wan2_1_VAE, decode_wan_latents
@@ -554,7 +555,7 @@ class InitialLayer(nn.Module):
             # Frozen, so never in train mode: DeepSpeed's train() would turn its dropout on (the cached embeddings
             # are made in eval), and the student and a [teacher], which share this module, would draw different masks.
             self.text_encoder.eval()
-            with torch.no_grad():
+            with phase('text_encoder'), torch.no_grad():
                 context = self.text_encoder(text_embeddings_or_ids, seq_lens_or_text_mask)
             context.requires_grad_(True)
             text_seq_lens = seq_lens_or_text_mask.gt(0).sum(dim=1).long()

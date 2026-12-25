@@ -47,6 +47,7 @@ from torch import nn
 from utils import fp8_training, stop_signal
 from utils.common import all_ok, empty_cuda_cache, is_main_process, wait_until_visible, warn_ignored, write_atomic
 from utils.isolate_rng import isolate_rng
+from utils.step_timing import suspended
 
 KEY = 'preview'
 WHEN_KEYS = ('every_n_steps', 'every_n_epochs', 'before_first_step')
@@ -881,6 +882,7 @@ class Previews(StageForwards, Decoding):
         # Any other error ends the run, and the other GPUs may not get here: restore() waits for them.
         swap.restore()
 
+    @suspended()
     def make(self, step, x_axis=None):
         """Sample, decode and save. Returns False when SIGTERM cut it short. Nothing in here changes the training: not the
         weights, not the random state."""

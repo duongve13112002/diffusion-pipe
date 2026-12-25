@@ -67,6 +67,7 @@ from utils.distillation import distill_loss, distill_warnings, parse_distill_con
 from utils.model_teacher import LabelHooks
 from utils.offloading import ModelOffloader
 from utils.placement import DEFAULT_PLACEMENT, data_rank_of_rank, stage_of_rank
+from utils.step_timing import phase
 from utils.stream_loss import StreamLayout, StreamMetrics, channel_energy, check_width, parse_stream_loss
 from utils.table_source import open_media
 from utils.zero_engine import zero_stage
@@ -2463,8 +2464,9 @@ class TextEncoderLayer(nn.Module):
         if torch.is_floating_point(ids):
             text, mask = ids, lengths
         else:
-            lengths = lengths.tolist()
-            embeds = self.encode(ids, lengths, x.device)
+            with phase('text_encoder'):
+                lengths = lengths.tolist()
+                embeds = self.encode(ids, lengths, x.device)
             text = embeds[0].new_zeros((len(embeds), max(lengths), self.text_dim))
             mask = torch.zeros((len(embeds), max(lengths)), dtype=torch.bool, device=x.device)
             for i, e in enumerate(embeds):
@@ -2475,7 +2477,8 @@ class TextEncoderLayer(nn.Module):
         # has nothing to say about their targets (prepare_inputs leaves the noise level out of such a label as well).
         if (self.teacher and (self.teacher[0].references or not references) and self.training
                 and torch.is_grad_enabled() and not self.state.sampling):
-            outputs = make_contiguous(*outputs, self.teacher[0].velocity(x, sigma, text, mask, *references))
+            with phase('teacher'):
+                outputs = make_contiguous(*outputs, self.teacher[0].velocity(x, sigma, text, mask, *references))
         if references:
             outputs = make_contiguous(*outputs, *references)
         # Marked here, in a layer that is never checkpointed, as Iris does: a stage that ends with

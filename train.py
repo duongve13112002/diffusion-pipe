@@ -28,6 +28,7 @@ from utils import fp8_training
 from utils import startup_timing
 from utils import stop_signal
 from utils import preview
+from utils import step_timing as step_timeline
 from utils import common
 from utils.common import is_main_process, get_rank, DTYPE_MAP, empty_cuda_cache, all_ok, serialized_per_node, warn_ignored
 import utils.saver
@@ -67,7 +68,8 @@ from utils.lora_plus import NAME as LORA_PLUS, apply_lora_plus_config_defaults, 
 from utils.param_groups import check_resumed_param_groups, group_names, split_2d_param_groups
 from utils.ema import GatheredParameterEMA, ParameterEMA, apply_ema_config_defaults, load_ema_checkpoint, load_ema_weights
 from utils.optimizer_factory import resolve_optimizer_class
-from utils.step_stats import LossAverage, StepStats, step_timing
+from utils.step_stats import LossAverage, StepStats, step_timing, write_scalars
+from utils.step_timing import phase
 from utils.pipeline_optim import (DummyOptimizer, check_pipeline_optimizer, check_prodigy_learning_rates,
                                   pipeline_collective, sync_prodigy)
 
@@ -248,6 +250,7 @@ def set_config_defaults(config):
     # [fp8_training]: fp8 GEMMs (and optionally attention) through Transformer Engine (utils/fp8_training.py).
     fp8_training.apply_fp8_training_config_defaults(config)
     config.setdefault('x_axis_examples', False)
+    step_timeline.check_setting(config)
     # [zero] stage = 2 or 3: DeepSpeed ZeRO (utils/zero_engine.py). Last: it ignores what the others set up and cannot work with.
     zero_engine.apply_zero_config_defaults(config)
 
@@ -352,6 +355,7 @@ def _evaluate(model_engine, eval_dataloaders, tb_writer, step, eval_gradient_acc
         pbar.close()
 
 
+@step_timeline.suspended()
 def evaluate(model, model_engine, eval_dataloaders, tb_writer, step, eval_gradient_accumulation_steps, disable_block_swap):
     if len(eval_dataloaders) == 0:
         return
@@ -1658,6 +1662,7 @@ if __name__ == '__main__':
     empty_cuda_cache()
     final_model_name = None
     already_complete = training_is_complete(epoch, step, config)
+    step_timeline.start(config[step_timeline.KEY], step_timeline.reading_notes(config))
     # Nothing is trained here, so nothing is saved either, but for the model of a run that was cut off before it.
     saved = checkpointed = already_complete
     if already_complete and is_main_process():
@@ -1674,14 +1679,17 @@ if __name__ == '__main__':
             # The teacher engine runs over this step's micro batches first, on every rank, and the last stage's
             # labels carry its output (model_teacher.TeacherPipeline); lambda's step is set before.
             teacher.set_step(step)
-            items = teacher_pipeline.attach(get_micro_batches_for_step(train_dataloader, model_engine))
+            items = get_micro_batches_for_step(train_dataloader, model_engine)
+            with phase('teacher'):
+                items = teacher_pipeline.attach(items)
             iterator = None if items is None else iter(items)
         elif maker is not None:
             if nan_check is not None:
                 # A NaN in the forwards of the rollouts is of this step too.
                 nan_check.before_step(step)
             try:
-                items = maker.next_step()
+                with phase('make'):
+                    items = maker.next_step()
             except preview.Interrupted:
                 # In the middle of making images: the last finished step is what there is to save.
                 saver.quit_if_terminated(step - 1, examples - global_batch_size)
@@ -1705,7 +1713,10 @@ if __name__ == '__main__':
             weight_decay_target.before_step()
         skipped_before = model_engine.skipped_steps
         with fp8_training.step_scope(training=True):
-            loss = model_engine.train_batch(iterator).item()
+            loss = model_engine.train_batch(iterator)
+            with step_timeline.host_wait():
+                loss = loss.item()
+        step_timeline.step_done()
         left_out = zero_skips is not None and model_engine.skipped_steps > skipped_before
         if zero_skips is not None:
             zero_skips.count(left_out)
@@ -1734,22 +1745,25 @@ if __name__ == '__main__':
             (zero_skips if left_out else nonfinite_guard).check_patience()
         else:
             loss_average.add(loss, train_dataloader.kind)
-        if oplora_projector is not None and not step_skipped:
-            oplora_projector.project()
-        if outlier_decay is not None and not step_skipped:
-            outlier_decay.apply(step)
-        if weight_decay_target is not None and not step_skipped:
-            weight_decay_target.apply(step)
-        # After the projection and the decay, which are part of what the step changes.
-        stats = step_stats.after_step() if logged_step else {}
+        with phase('after_step'):
+            if oplora_projector is not None and not step_skipped:
+                oplora_projector.project()
+            if outlier_decay is not None and not step_skipped:
+                outlier_decay.apply(step)
+            if weight_decay_target is not None and not step_skipped:
+                weight_decay_target.apply(step)
+            # After the projection and the decay, which are part of what the step changes.
+            stats = step_stats.after_step() if logged_step else {}
         if stats and optimizer.param_groups:
             stats['train/lr'] = optimizer.param_groups[0]['lr']
         if logged_step:
             stats = {'train/loss_avg': loss_average.average(),
                      **(loss_average.averages_by_kind() if train_dataloader.kind else {}), **stats}
         if ema is not None and not step_skipped:
-            ema.update(step)
-        maker_scalars = maker.after_step() if maker is not None else {}
+            with phase('ema'):
+                ema.update(step)
+        with phase('after_step'):
+            maker_scalars = maker.after_step() if maker is not None else {}
         train_dataloader.sync_epoch()
         step_seconds = time.monotonic() - step_started
 
@@ -1790,19 +1804,22 @@ if __name__ == '__main__':
             if 'train/grad_norm' not in stats and hasattr(optimizer, '_grad_norm'):
                 # Gradient release: GenericOptim's own norm, the only one there is.
                 stats['train/grad_norm'] = optimizer._grad_norm
-            tb_writer.add_scalar(f'train/loss', loss, x_axis)
-            for name, value in {**stats, **extra_scalars}.items():
-                tb_writer.add_scalar(name, value, x_axis)
+            scalars = {'train/loss': loss, **stats, **extra_scalars}
             if wandb_enable:
-                wandb.log({'train/loss': loss, **stats, **extra_scalars, 'step': x_axis})
+                wandb.log({**scalars, 'step': x_axis})
             if optimizer.__class__.__name__ == 'Prodigy':
-                prodigy_d = get_prodigy_d(optimizer)
-                tb_writer.add_scalar(f'train/prodigy_d', prodigy_d, x_axis)
+                scalars['train/prodigy_d'] = get_prodigy_d(optimizer)
+            write_scalars(tb_writer, scalars, x_axis)
             if optimizer.__class__.__name__ in ('Automagic', 'GenericOptim'):
                 lrs, avg_lr = _get_automagic_lrs(optimizer)
                 if avg_lr > 0:
                     tb_writer.add_histogram(f'train/automagic_lrs', lrs, x_axis)
                     tb_writer.add_scalar(f'train/automagic_avg_lr', avg_lr, x_axis)
+
+        if time_per_phase := step_timeline.report(step):
+            write_scalars(tb_writer, time_per_phase, x_axis)
+            if wandb_enable:
+                wandb.log({**time_per_phase, 'step': x_axis})
 
         eval_due = ((config['eval_every_n_steps'] and step % config['eval_every_n_steps'] == 0)
                     or utils.saver.last_due(config['eval_every_n_epochs'], finished_epochs) is not None)

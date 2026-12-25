@@ -14,6 +14,7 @@ from utils import memory_partition, stop_signal
 from utils.checkpoint_layout import PARAM_GROUPS_FILE
 from utils.dora import saved_key, saved_value
 from utils.ema import EMA_SUBDIR, save_ema_checkpoint
+from utils.step_timing import suspended
 from utils.zero_engine import gathered
 
 
@@ -457,6 +458,7 @@ class Saver:
             return {name: value for name, value in values.items() if value is not None}
         self._save(name, ema, collect, self.model.save_model)
 
+    @suspended()
     def save_model(self, name):
         if is_main_process():
             print(f'Saving model to directory {name}')
@@ -465,6 +467,7 @@ class Saver:
         if self.ema is not None:
             save(name, ema=True)
 
+    @suspended()
     def save_checkpoint(self, step, examples):
         if self.model_engine.checkpoint_engine.is_decoupled():
             # Its files are written after save_checkpoint returns, so `latest` would come first.
@@ -541,6 +544,7 @@ class Saver:
         all_ok(error)
         self.checkpointed_step = step
 
+    @suspended()
     def prune(self, step):
         prune_all_checkpoint_kinds(self.config, self.save_root, step, self.train_dataloader.epoch - 1)
 

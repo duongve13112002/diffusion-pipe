@@ -294,7 +294,8 @@ def test_the_turbo_lora_loop_saves_and_leaves(installed, monkeypatch):
         [cls] = [c for c in vars(lora).values() if isinstance(c, type) and hasattr(c, 'cycle') and hasattr(c, 'train')]
         trainer = cls.__new__(cls)
     saved = []
-    trainer.cfg = types.SimpleNamespace(max_steps=10, log_every=100, save_every=100, sample_every=0)
+    trainer.cfg = types.SimpleNamespace(max_steps=10, log_every=100, save_every=100, sample_every=0, log_step_timing=0,
+                                        activation_checkpointing='none')
     trainer.world, trainer.rank, trainer.device, trainer.step = 1, 0, 'cpu', 0
     trainer.prompts = types.SimpleNamespace(cursor=0)
 

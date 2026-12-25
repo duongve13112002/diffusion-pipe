@@ -43,6 +43,7 @@ from utils.adapter_merge import parse_merge_adapters
 from utils.common import AUTOCAST_DTYPE, is_main_process, iterate_safetensors, warn_ignored, zero_first
 from utils.offloading import ModelOffloader
 from utils.memory_partition import module_weight_bytes
+from utils.step_timing import phase
 from utils.text_encoding import free_text_encoder_off_first_stage
 from utils.vae_on_the_fly import cache_latents_setting
 
@@ -1269,7 +1270,7 @@ class TextEncoderLayer(nn.Module):
                 te.to(x.device)
             # Outside the layer's autocast, like Iris's trainer and like caching / --test_sample:
             # the encoder runs in its own text_encoder_dtype.
-            with torch.no_grad(), torch.autocast('cuda', enabled=False):
+            with phase('text_encoder'), torch.no_grad(), torch.autocast('cuda', enabled=False):
                 y, y_mask = te(text_a, text_b)
         outputs = make_contiguous(x, t, y, y_mask, *extra)
         # Marked here, in the one layer that is never checkpointed, so InitialLayer's inputs

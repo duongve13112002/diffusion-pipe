@@ -581,6 +581,34 @@ Every `logging_steps` steps Tensorboard (and wandb) get, besides `train/loss`, t
   when training an adapter and off for a full fine-tune, where the copy is as large as the model.
 - `train/lr`: the first parameter group's learning rate.
 
+### Where the time of a step goes
+Every `log_step_timing` steps (100 by default, and once after the first 10) the console gets a line such as
+```
+step 200 time, ms per step over the last 100: data 3.1  text_encoder 41  forward 260  backward 610  optimizer 9.4 ...  | sum 931, CPU waiting for the GPU 820
+```
+and Tensorboard and wandb get the same numbers as `time/<phase>`. `log_step_timing = 0` turns it off. The numbers are rank 0's, in
+milliseconds per step (all micro batches together); where another GPU needs more than 1.2 times as long, its time stands behind them.
+The first two steps, evals, previews and saves are left out. The phases add up to the time of the step:
+
+| Phase | What it holds |
+|---|---|
+| `data` | waiting for the dataloader workers. More than a few ms: raise `num_dataloader_workers`, or look at the disk |
+| `text_encoder`, `vae` | encoding captions and images on the fly |
+| `inputs` | noise, timesteps and the copy to the GPU |
+| `teacher` | the forwards of the `[teacher]` |
+| `make` | the rollout of `[rl]` or `[turbo]`, with rewards and the auxiliary network; its batches count as `data`, `text_encoder` and `vae` |
+| `forward`, `backward`, `optimizer` | the training itself |
+| `stages` | with `pipeline_stages` above 1: sending to and waiting for the other stages |
+| `reduce` | averaging the gradients and the loss over the GPUs |
+| `after_step`, `ema` | what follows the step: projections and decays, `log_update_norm`, the average of the weights |
+| `rest` | everything else in the loop: logging, agreeing with the other GPUs |
+
+CPU work that is done while the GPU is still busy costs nothing and is counted nowhere; work the GPU has to wait for counts in the phase
+that did it. Nothing waits for the GPU to be measured. `time/host_wait` is how long the CPU stood still for the GPU (reading the loss, the
+check of `skip_nonfinite_steps`, the last EMA update): when it is near 0 the GPU is probably waiting for the CPU. The lines under the first
+report name what else a phase holds in this run: with `activation_checkpointing` the second forward is part of `backward`, with `[zero]` most
+of the averaging is, and with `compile = true` a text encoder that is part of the model's first layer counts as `forward`.
+
 ## FlashAttention
 `[model] attention` picks the attention kernel for training, for every model:
 ```

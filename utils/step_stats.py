@@ -16,6 +16,7 @@ from collections import deque
 import torch
 from deepspeed import comm as dist
 from deepspeed.accelerator import get_accelerator
+from tensorboard.compat.proto.summary_pb2 import Summary
 
 from utils.patches import counts_in_norm
 
@@ -27,6 +28,13 @@ def step_timing(seconds, batch_size):
     run's real speed while a [teacher] is on."""
     seconds = max(float(seconds), 1e-9)
     return {'train/step_time': seconds, 'train/samples_per_sec': batch_size / seconds}
+
+
+
+def write_scalars(tb_writer, scalars, x_axis):
+    """Every scalar of a step in one Tensorboard event, where add_scalar writes an event for each."""
+    tb_writer.file_writer.add_summary(
+        Summary(value=[Summary.Value(tag=name, simple_value=float(value)) for name, value in scalars.items()]), x_axis)
 
 
 class StepStats:

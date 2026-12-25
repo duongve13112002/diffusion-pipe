@@ -15,6 +15,7 @@ from safetensors.torch import save_file
 from models.base import BasePipeline, make_contiguous
 from utils.dora import DORA_SCALE, check_init_matches, has_dora_scale, kohya_module_name, saved_key
 from utils.common import AUTOCAST_DTYPE, is_main_process, numbers
+from utils.step_timing import phase
 from utils.text_encoding import free_text_encoder_off_first_stage
 
 
@@ -834,7 +835,8 @@ class InitialLayer(nn.Module):
         #         prompt_embeds = prompt_embeds.hidden_states[-(self.clip_skip + 2)]
         #     prompt_embeds_list.append(prompt_embeds)
         # encoder_hidden_states = torch.concat(prompt_embeds_list, dim=-1)
-        encoder_hidden_states, pooled_prompt_embeds = self.get_text_conditioning(input_ids, input_ids_2)
+        with phase('text_encoder'):
+            encoder_hidden_states, pooled_prompt_embeds = self.get_text_conditioning(input_ids, input_ids_2)
 
         add_time_ids = add_time_ids.to(pooled_prompt_embeds.dtype)
         add_text_embeds = pooled_prompt_embeds

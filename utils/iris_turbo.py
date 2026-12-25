@@ -22,7 +22,8 @@ Key mapping (docs/iris_turbo.md lists every key):
     gradient_clipping           -> max_grad_norm
     activation_checkpointing    -> true = 'full', false = 'none', or a policy name
     max_steps                   -> student updates; save_every_n_steps -> save_every;
-                                   steps_per_print -> log_every; save_dtype -> the adapter files
+                                   steps_per_print -> log_every; save_dtype -> the adapter files;
+                                   log_step_timing -> the same (LoRA only)
     [model] transformer_path    -> the teacher; [model] dtype -> the frozen base's dtype (LoRA)
     [adapter] rank / alpha / dropout / target_modules, plus fake_rank / fake_alpha
     [optimizer] lr / betas / weight_decay, plus fake_lr for the fake network
@@ -55,6 +56,7 @@ TOP_LEVEL = {
     'max_steps': 'max_steps',
     'save_every_n_steps': 'save_every',
     'steps_per_print': 'log_every',
+    'log_step_timing': 'log_step_timing',
 }
 # Read here, not passed on.
 TOP_LEVEL_OWN = {'dataset', 'pipeline_stages', 'model', 'adapter', 'optimizer', 'turbo', 'monitoring'}
@@ -69,7 +71,7 @@ ELSEWHERE = {
     'save_on_sigterm': {'lora': 'a Turbo LoRA run always saves on SIGTERM',
                         'full': 'full Turbo goes on from its last save_every_n_steps'},
 }
-LORA_ONLY_TOP = {'gradient_accumulation_steps', 'save_dtype'}
+LORA_ONLY_TOP = {'gradient_accumulation_steps', 'save_dtype', 'log_step_timing'}
 
 TURBO_COMMON = {'sigmas', 'cfg_scale', 'sigma_min', 'resolutions', 'fake_updates', 'ema_decay', 'seed',
                 'init_from', 'keep_last', 'nccl_timeout_minutes'}
@@ -138,6 +140,9 @@ def translate(config):
             notes.append('save_dtype: full Turbo saves training checkpoints; pick the dtype when exporting '
                          '(export_distilled.py --dtype)')
             unknown = [k for k in unknown if k != 'save_dtype']
+        if 'log_step_timing' in config:
+            notes.append('log_step_timing: full Turbo runs Iris\'s own trainer, which does not measure it')
+            unknown = [k for k in unknown if k != 'log_step_timing']
     if unknown:
         problems.append(f'not used by Turbo distillation: {", ".join(unknown)}. Turbo counts student updates '
                         '(max_steps, save_every_n_steps), not epochs, and has no eval set or warmup')
