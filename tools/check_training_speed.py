@@ -22,7 +22,7 @@ What it measures, always next to a control:
              prepared on the GPU (prepare_inputs_on), and what dataloader_pin_memory saves and costs. Control: the CPU's way twice;
   data       (with --data-dir) cached rows and pictures read by 1 to 16 threads. Control: one after the other, twice.
 
-"SLOWER" means that the new way took 3% longer or more in the median, and that chance rarely puts so many of its runs above those of its
+"SLOWER" means that the new way took 3% and 0.5 ms longer or more in the median, and that chance rarely puts so many of its runs above those of its
 control (1 time in 20, and so again when repeated; the data is measured once, there 1 in 100; part "step" compares two means, twice). "NOT
 CLEAR" means 10% or more in the median while the runs vary too much to say. The report ends with a list of both, after Ctrl-C too. Exit
 status 1 when a check failed, 130 after Ctrl-C. --cpu only tries the script itself, on tiny networks.
@@ -148,9 +148,12 @@ def chance(way, control):
     return sum(n for u, n in enumerate(counts) if u >= above) / sum(counts)
 
 
+TOO_SMALL = 0.5e-3      # seconds that no step of hundreds of milliseconds shows; the times themselves are in the report
+
+
 def is_slower(way, control, by_chance=0.05):
     apart = min(way) > max(control) or chance(way, control) <= by_chance
-    return apart and statistics.median(way) > 1.03 * statistics.median(control)
+    return apart and statistics.median(way) > max(1.03 * statistics.median(control), statistics.median(control) + TOO_SMALL)
 
 
 def compared(what, name, way, control_name, control):
@@ -166,7 +169,7 @@ def tell(report, kind, line):
 
 
 def not_clear(way, control):
-    return statistics.median(way) >= 1.1 * statistics.median(control)
+    return statistics.median(way) >= max(1.1 * statistics.median(control), statistics.median(control) + TOO_SMALL)
 
 
 def runs_vary(way, control):

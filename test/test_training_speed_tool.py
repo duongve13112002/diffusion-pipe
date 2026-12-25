@@ -65,6 +65,9 @@ class TestSlower:
         assert not speed.is_slower([1.1, 1.0, 1.15], [1.0, 1.02, 0.9])      # one run was as fast
         assert not speed.is_slower([1.01, 1.02, 1.01], [1.0, 1.0, 1.0])     # less than 3%
         assert not speed.is_slower([0.5, 0.6], [1.0, 1.1])
+        # 0.2 ms of a step are nothing, 0.6 ms are listed.
+        assert not speed.is_slower([0.0066, 0.0067], [0.0064, 0.0065]) and not speed.not_clear([0.0012], [0.001])
+        assert speed.is_slower([0.0071, 0.0072], [0.0064, 0.0065]) and speed.not_clear([0.0017], [0.001])
 
     def test_chance_is_that_of_every_order_of_the_runs(self):
         draw = random.Random(0)
