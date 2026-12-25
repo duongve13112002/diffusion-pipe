@@ -109,7 +109,9 @@ def test_zero_shards_and_trains_as_plain_replicas_do(runs, method, stage):
 @pytest.mark.parametrize('method', SCALARS)
 def test_a_lora_goes_on_from_a_checkpoint_as_if_nothing_had_happened(runs, method):
     """On two replicas, with an average of the weights and nothing cached."""
-    keys = {**LORA, 'ema_decay': 0.5, 'model': FLY, 'checkpoint_every_n_steps': 2, 'save_every_n_steps': 4, 'lr_scheduler': 'constant'}
+    # Groups of captions follow from measured times, so they differ between runs, by rounding.
+    keys = {**LORA, 'ema_decay': 0.5, 'model': FLY, 'text_encoder_batch_size': 1, 'checkpoint_every_n_steps': 2,
+            'save_every_n_steps': 4, 'lr_scheduler': 'constant'}
     whole, part = f'{method}_whole', f'{method}_part'
     first = steps(runs.go(whole, runs.options(method, 4, **keys), ranks=2))
     runs.go(part, runs.options(method, 2, **keys), ranks=2)
