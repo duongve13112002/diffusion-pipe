@@ -31,7 +31,7 @@ from utils.dora import DORA_SCALE, check_dora_matches_model, saved_key
 import torch
 
 FLOAT8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
-from utils import vae_dtype as vae_dtype_lib
+from utils import delta_rule, vae_dtype as vae_dtype_lib
 # torchaudio is required, and not only for the one resample call further down. The vendored
 # ComfyUI imports it at module scope in several places -- comfy.sd pulls in
 # comfy.ldm.lightricks.vae.audio_vae, which does -- so the `import comfy.sd` below needs it
@@ -1252,6 +1252,7 @@ def encode_token_weights(self, token_weight_pairs):
 
 # Handle batch of different prompts.
 comfy.sd1_clip.ClipTokenWeightEncoder.encode_token_weights = encode_token_weights
+delta_rule.patch_comfyui()
 
 
 class ModelWrapper:

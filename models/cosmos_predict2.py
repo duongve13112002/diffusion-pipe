@@ -38,6 +38,7 @@ from models.teacher_guidance import (
     teacher_warnings,
     validate_teacher_config,
 )
+from utils import delta_rule
 from utils.common import load_state_dict, AUTOCAST_DTYPE, is_main_process, iterate_safetensors, all_ok, serialized_per_node
 from utils.offloading import ModelOffloader
 from utils.text_encoding import free_text_encoder_off_first_stage
@@ -464,6 +465,7 @@ class CosmosPredict2Pipeline(BasePipeline):
                     if p.ndim == 2 and not ('shared' in name or 'relative_attention_bias' in name):
                         p.data = p.data.to(torch.float8_e4m3fn)
         elif 'llm_path' in self.model_config:
+            delta_rule.patch_transformers()
             llm_path = self.model_config['llm_path']
             if os.path.isdir(llm_path):
                 # generic Transformers LLM
