@@ -157,6 +157,7 @@ def run_stage(monkeypatch, inputs, forward=stage_output, mark=False, last=False)
     torch.nn.Module.__init__(stage)
     stage.mark_first_stage_inputs = mark
     monkeypatch.setattr(PipelineModule, 'forward', lambda self, x: forward(x))
+    stage.keep_used_weights = False
     monkeypatch.setattr(ManualPipelineModule, 'is_last_stage', lambda self: last)
     return stage.forward(inputs)
 
