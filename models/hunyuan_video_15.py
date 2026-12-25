@@ -9,7 +9,7 @@ from torch import nn
 import torch.nn.functional as F
 
 from models.base import ComfyPipeline, make_contiguous, pad_text_rows, PreprocessMediaFile
-from utils.common import AUTOCAST_DTYPE, get_lin_function, is_main_process, time_shift
+from utils.common import AUTOCAST_DTYPE, get_lin_function, is_main_process, time_shift, numbers, sizes_tensor
 from utils.offloading import ModelOffloader
 import comfy.ldm.common_dit
 from comfy.ldm.flux.layers import timestep_embedding
@@ -358,7 +358,7 @@ class InitialLayer(nn.Module):
         txt_byt5 = context_byt5
         txt_byt5_mask = attention_mask_byt5
 
-        initial_shape = torch.tensor(img.shape, device=img.device)
+        initial_shape = sizes_tensor(list(img.shape), img.device)
         img = self.img_in(img)
         vec = self.time_in(timestep_embedding(timesteps, 256, time_factor=1.0).to(img.dtype))
 
@@ -428,7 +428,7 @@ class FinalLayer(nn.Module):
     @torch.compiler.disable
     def forward(self, inputs):
         img, txt, vec, pe, attn_mask, initial_shape = inputs
-        initial_shape = initial_shape.tolist()
+        initial_shape = numbers(initial_shape)
         img = self.final_layer(img, vec, modulation_dims=None)  # (N, T, patch_size ** 2 * out_channels)
 
         shape = initial_shape[-len(self.patch_size):]

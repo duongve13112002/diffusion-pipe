@@ -13,7 +13,7 @@ from einops import rearrange
 import safetensors
 
 from models.base import BasePipeline, PreprocessMediaFile, longest_real, make_contiguous, zero_rows_after
-from utils.common import load_state_dict, AUTOCAST_DTYPE, is_main_process
+from utils.common import load_state_dict, AUTOCAST_DTYPE, is_main_process, numbers, sizes_tensor
 from cosmos1.models.diffusion.inference.inference_utils import load_model_by_config
 from cosmos1.models.autoregressive.tokenizer.modules import EncoderFactorized, DecoderFactorized, CausalConv3d
 
@@ -406,7 +406,7 @@ class InitialLayer(nn.Module):
         if extra_pos_emb_B_T_H_W_D_or_T_H_W_B_D is not None:
             extra_pos_emb_B_T_H_W_D_or_T_H_W_B_D.requires_grad_(True)
 
-        original_shape = torch.tensor(original_shape, device=x.device)
+        original_shape = sizes_tensor(list(original_shape), x.device)
         return make_contiguous(
             x,
             x_t,
@@ -462,7 +462,7 @@ class FinalLayer(nn.Module):
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
         x, x_t, affline_emb_B_D, crossattn_emb, rope_emb_L_1_1_D, adaln_lora_B_3D, extra_pos_emb_B_T_H_W_D_or_T_H_W_B_D, original_shape, sigma = inputs
-        original_shape = original_shape.tolist()
+        original_shape = numbers(original_shape)
 
         x_B_T_H_W_D = rearrange(x, "T H W B D -> B T H W D")
         output = self.decoder_head(

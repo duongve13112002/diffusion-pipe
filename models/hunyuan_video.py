@@ -15,7 +15,7 @@ from accelerate.utils import set_module_tensor_to_device
 from loguru import logger
 
 from models.base import BasePipeline, PreprocessMediaFile, make_contiguous
-from utils.common import AUTOCAST_DTYPE, load_safetensors, numbers
+from utils.common import AUTOCAST_DTYPE, load_safetensors, numbers, sizes_tensor
 from utils.offloading import ModelOffloader
 from hyvideo.config import add_network_args, add_extra_models_args, add_denoise_schedule_args, add_inference_args, sanity_check_args
 from hyvideo.modules import load_model
@@ -607,7 +607,7 @@ class InitialLayer(nn.Module):
             oh // self.transformer[0].patch_size[1],
             ow // self.transformer[0].patch_size[2],
         )
-        unpatchify_args = torch.tensor([tt, th, tw], device=x.device)
+        unpatchify_args = sizes_tensor([tt, th, tw], x.device)
 
         # diffusion-pipe makes all input tensors have a batch dimension, but Hunyuan code wants these to not have batch dim
         assert freqs_cos.ndim == 3
@@ -650,9 +650,9 @@ class InitialLayer(nn.Module):
         cu_seqlens = get_cu_seqlens(text_mask, img_seq_len)
 
         # Everything passed between layers needs to be a CUDA tensor for Deepspeed pipeline parallelism.
-        txt_seq_len = torch.tensor(txt_seq_len, device=img.device)
-        img_seq_len = torch.tensor(img_seq_len, device=img.device)
-        max_seqlen = img_seq_len + txt_seq_len
+        txt_seq_len = sizes_tensor(txt_seq_len, img.device)
+        img_seq_len = sizes_tensor(img_seq_len, img.device)
+        max_seqlen = sizes_tensor(txt.shape[1] + img.shape[1], img.device)
 
         return make_contiguous(img, txt, vec, cu_seqlens, max_seqlen, freqs_cos, freqs_sin, txt_seq_len, img_seq_len, unpatchify_args)
 

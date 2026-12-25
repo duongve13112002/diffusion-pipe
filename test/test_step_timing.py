@@ -284,17 +284,20 @@ def test_the_wait_for_another_gpu_is_no_work_whatever_it_is_part_of(monkeypatch)
     weight = torch.nn.Parameter(torch.ones(2))
     weight.grad = torch.ones(2)
     weight.ds_pipe_replicated = False
+    from utils import pipeline_optim
+    monkeypatch.setattr(pipeline_optim, 'dist', types.SimpleNamespace(all_reduce=wait, ReduceOp=torch.distributed.ReduceOp))
     works = [('vae', lambda: VaeOnTheFly._receive(relay('vae'))), ('vae', lambda: VaeOnTheFly._send(relay('vae'), None)),
              ('text_encoder', lambda: TextEncodingOnTheFly._receive(relay('text'))),
              ('teacher', lambda: all_ok(None)), ('make', lambda: all_ok(None)),
+             ('optimizer', lambda: pipeline_optim._all_reduce_prodigy_sums(torch.zeros(2), None)),
              ('optimizer', lambda: patches.grad_norm([weight], mpu=types.SimpleNamespace(
                  get_model_parallel_group=lambda: None, get_model_parallel_rank=lambda: 0)))]
-    for name, work in works:
+    for i, (name, work) in enumerate(works):
         begin()
         with phase(name):
             CLOCK.spend(1)
             work()
-        assert report() == {name: 1, 'other_gpus': 10 if name == 'optimizer' else 5, 'host_wait': 0}
+        assert report() == {name: 1, 'other_gpus': 10 if i == len(works) - 1 else 5, 'host_wait': 0}
 
 
 def relay(kind):

@@ -10,16 +10,18 @@ import torch.nn.functional as F
 import safetensors
 from accelerate import init_empty_weights
 from accelerate.utils import set_module_tensor_to_device
-import transformers
 
+from models.base import BasePipeline, make_contiguous
+from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, iterate_safetensors, is_main_process, numbers, sizes_tensor
+from utils.offloading import ModelOffloader
+from models.hunyuan_image_modeling import MMDoubleStreamBlock, MMSingleStreamBlock
+
+# After models.base: ComfyUI, which that imports, can leave another module object under this name.
+import transformers
 if not hasattr(transformers, 'AutoModelForVision2Seq'):
     # Its name since transformers 5; the submodule imports the old one.
     transformers.AutoModelForVision2Seq = transformers.AutoModelForImageTextToText
 
-from models.base import BasePipeline, make_contiguous
-from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, iterate_safetensors, is_main_process, numbers
-from utils.offloading import ModelOffloader
-from models.hunyuan_image_modeling import MMDoubleStreamBlock, MMSingleStreamBlock
 from hyimage.models.vae import HunyuanVAE2D
 from hyimage.models.text_encoder import PROMPT_TEMPLATE
 import hyimage.models.hunyuan.modules.hunyuanimage_dit
@@ -444,11 +446,11 @@ class InitialLayer(nn.Module):
 
         # Calculate cu_seqlens and max_s for flash attention
         cu_seqlens, max_s = get_cu_seqlens(text_mask, img_seq_len)
-        max_s = torch.tensor(max_s, device=img.device)
-        txt_seq_len = torch.tensor(txt_seq_len, device=img.device)
-        img_seq_len = torch.tensor(img_seq_len, device=img.device)
-        th = torch.tensor(th, device=img.device)
-        tw = torch.tensor(tw, device=img.device)
+        max_s = sizes_tensor(max_s, img.device)
+        txt_seq_len = sizes_tensor(txt_seq_len, img.device)
+        img_seq_len = sizes_tensor(img_seq_len, img.device)
+        th = sizes_tensor(th, img.device)
+        tw = sizes_tensor(tw, img.device)
 
         outputs = make_contiguous(img, txt, vec, freqs_cos, freqs_sin, text_mask, cu_seqlens, max_s, img_seq_len, txt_seq_len, th, tw)
 

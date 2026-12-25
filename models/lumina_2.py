@@ -16,7 +16,7 @@ from accelerate.utils import set_module_tensor_to_device
 
 from models.base import BasePipeline, longest_real, make_contiguous, zero_rows_after
 from utils import attention as attention_util
-from utils.common import AUTOCAST_DTYPE, load_state_dict
+from utils.common import AUTOCAST_DTYPE, load_state_dict, numbers, sizes_tensor
 
 from Lumina_2.models import model as lumina_2_model
 from Lumina_2.models.model import NextDiT_2B_GQA_patch2_Adaln_Refiner
@@ -263,8 +263,8 @@ class InitialLayer(nn.Module):
         adaln_input = t
         cap_feats = self.cap_embedder(cap_feats)
         x, mask, img_size, cap_size, freqs_cis = self.patchify_and_embed(x, cap_feats, cap_mask, t)
-        img_size = torch.tensor(img_size).to(x.device)
-        cap_size = torch.tensor(cap_size).to(x.device)
+        img_size = sizes_tensor(img_size, x.device)
+        cap_size = sizes_tensor(cap_size, x.device)
         freqs_cis = freqs_cis.to(x.device)
         return make_contiguous(x, mask, freqs_cis, adaln_input, img_size, cap_size)
 
@@ -385,6 +385,5 @@ class FinalLayer(nn.Module):
     def forward(self, inputs):
         x, mask, freqs_cis, adaln_input, img_size, cap_size = inputs
         x = self.final_layer(x, adaln_input)
-        img_size = [(row[0].item(), row[1].item()) for row in img_size]
-        cap_size = [row.item() for row in cap_size]
+        img_size, cap_size = numbers(img_size), numbers(cap_size)
         return self.unpatchify(x, img_size, cap_size, return_tensor=True)

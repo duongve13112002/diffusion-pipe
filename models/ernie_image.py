@@ -7,7 +7,7 @@ from torch import nn
 import torch.nn.functional as F
 
 from models.base import ComfyPipeline, make_contiguous, pad_text_rows
-from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift
+from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, numbers, sizes_tensor
 from utils.offloading import ModelOffloader
 import comfy.ldm.common_dit
 import comfy.quant_ops
@@ -230,7 +230,7 @@ class InitialLayer(nn.Module):
             :, None, None, :
         ]
 
-        sizes = torch.tensor([H, W, p, Hp, Wp, N_img], device=device)
+        sizes = sizes_tensor([H, W, p, Hp, Wp, N_img], device)
 
         outputs = make_contiguous(hidden_states, attention_mask, rotary_pos_emb, c, sizes, *temb)
         # Needed to make reentrant activation checkpointing work, and also compile + non-reentrant (default) checkpointing.
@@ -272,7 +272,7 @@ class FinalLayer(nn.Module):
     def forward(self, inputs):
         hidden_states, attention_mask, rotary_pos_emb, c, sizes, *temb = inputs
         B = hidden_states.shape[0]
-        H, W, p, Hp, Wp, N_img = sizes
+        H, W, p, Hp, Wp, N_img = numbers(sizes)
         hidden_states = self.final_norm(hidden_states, c).type_as(hidden_states)
         patches = self.final_linear(hidden_states)[:, :N_img, :]
         output = (

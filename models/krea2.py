@@ -9,7 +9,7 @@ from einops import rearrange
 import peft
 
 from models.base import ComfyPipeline, make_contiguous, pad_text_rows, PreprocessMediaFile
-from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, is_main_process
+from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, is_main_process, numbers, sizes_tensor
 from utils.offloading import ModelOffloader
 import comfy.latent_formats
 from comfy.ldm.flux.layers import timestep_embedding
@@ -207,7 +207,7 @@ class InitialLayer(nn.Module):
         img_mask = torch.ones((bs, imglen), dtype=torch.bool, device=attention_mask.device)
         attention_mask = torch.cat((attention_mask, img_mask), dim=1).view(bs, 1, 1, -1)
 
-        sizes = torch.tensor([txtlen, imglen, h_, w_, H_orig, W_orig, b5, t5], device=combined.device)
+        sizes = sizes_tensor([txtlen, imglen, h_, w_, H_orig, W_orig, b5, t5], combined.device)
 
         # Position ids: text at 0, image at (0, h_idx, w_idx).
         device = combined.device
@@ -259,7 +259,7 @@ class FinalLayer(nn.Module):
     @torch.compiler.disable
     def forward(self, inputs):
         combined, t, tvec, freqs, attention_mask, sizes = inputs
-        txtlen, imglen, h_, w_, H_orig, W_orig, b5, t5 = sizes
+        txtlen, imglen, h_, w_, H_orig, W_orig, b5, t5 = numbers(sizes)
         final = self.last(combined, t)
         out = final[:, txtlen:txtlen + imglen, :]
         patch = self.patch

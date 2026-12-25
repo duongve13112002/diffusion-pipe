@@ -97,6 +97,15 @@ def numbers(tensor):
     return _numbers.get(tensor, 'numbers', tensor.tolist)
 
 
+def sizes_tensor(values, device, dtype=None):
+    """torch.tensor(values) of sizes that a first layer knows on the CPU, for layers that take them with numbers(): on this
+    GPU they need no read at all."""
+    tensor = torch.tensor(values, device=device, dtype=dtype)
+    if not torch.compiler.is_compiling():
+        _numbers.get(tensor, 'numbers', torch.tensor(values, device='cpu', dtype=dtype).tolist)
+    return tensor
+
+
 class ComfyUtilsFallback(importlib.abc.MetaPathFinder):
     """ComfyUI's own modules import its top-level `utils` package (`from utils.json_util import ...` in
     comfy_extras/nodes_ideogram4.py and nodes_string.py, `utils.install_util` and others under app/). This repo has a

@@ -13,7 +13,7 @@ import safetensors
 
 from models.base import ComfyPipeline, TensorCache, make_contiguous, ModelWrapper, PreprocessMediaFile
 from utils.adapter_merge import adapter_file, parse_merge_adapters
-from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, is_main_process, one_at_a_time
+from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, is_main_process, one_at_a_time, numbers, sizes_tensor
 from utils.offloading import ModelOffloader
 import comfy.ldm.common_dit
 import comfy.latent_formats
@@ -591,7 +591,7 @@ class InitialLayer(nn.Module):
         v_timestep, a_timestep, av_ca_audio_scale_shift_timestep, av_ca_video_scale_shift_timestep, av_ca_a2v_gate_noise_timestep, av_ca_v2a_gate_noise_timestep, v_prompt_timestep, a_prompt_timestep, v_embedded_timestep, a_embedded_timestep = tmp
 
         device = vx.device
-        orig_shape = torch.tensor(additional_args['orig_shape'], device=device)
+        orig_shape = sizes_tensor(list(additional_args['orig_shape']), device)
 
         outputs = make_contiguous(
             vx, ax, v_context, a_context, attention_mask, v_timestep, a_timestep, v_freq_cis, a_freq_cis, av_cross_video_freq_cis, av_cross_audio_freq_cis,
@@ -674,5 +674,5 @@ class FinalLayer(nn.Module):
             [vx, ax],
             [v_embedded_timestep, a_embedded_timestep],
             keyframe_idxs=None,
-            orig_shape=orig_shape.tolist(),
+            orig_shape=numbers(orig_shape),
         )

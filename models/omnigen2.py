@@ -12,7 +12,7 @@ from einops import rearrange
 from deepspeed.utils.logging import logger
 
 from models.base import BasePipeline, longest_real, make_contiguous, zero_rows_after
-from utils.common import AUTOCAST_DTYPE
+from utils.common import AUTOCAST_DTYPE, numbers, sizes_tensor
 
 from omnigen2.pipelines.omnigen2.pipeline_omnigen2 import OmniGen2Pipeline as OriginalOmniGen2Pipeline
 from omnigen2.models.transformers.transformer_omnigen2 import OmniGen2Transformer2DModel
@@ -330,9 +330,9 @@ class InitialLayer(nn.Module):
 
         hidden_states = joint_hidden_states
 
-        img_sizes = torch.tensor(img_sizes, device=device)
-        l_effective_img_len = torch.tensor(l_effective_img_len, device=device)
-        seq_lengths = torch.tensor(seq_lengths, device=device)
+        img_sizes = sizes_tensor(img_sizes, device)
+        l_effective_img_len = sizes_tensor(l_effective_img_len, device)
+        seq_lengths = sizes_tensor(seq_lengths, device)
 
         return make_contiguous(hidden_states, attention_mask, rotary_emb, temb, img_sizes, l_effective_img_len, seq_lengths)
 
@@ -367,7 +367,7 @@ class FinalLayer(nn.Module):
 
         p = self.config.patch_size
         output = []
-        for i, (img_size, img_len, seq_len) in enumerate(zip(img_sizes, l_effective_img_len, seq_lengths)):
+        for i, (img_size, img_len, seq_len) in enumerate(zip(numbers(img_sizes), numbers(l_effective_img_len), numbers(seq_lengths))):
             height, width = img_size
             output.append(rearrange(hidden_states[i][seq_len - img_len:seq_len], '(h w) (p1 p2 c) -> c (h p1) (w p2)', h=height // p, w=width // p, p1=p, p2=p))
         output = torch.stack(output, dim=0)

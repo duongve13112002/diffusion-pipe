@@ -7,7 +7,7 @@ from torch import nn
 import torch.nn.functional as F
 
 from models.base import ComfyPipeline, TensorCache, make_contiguous, pad_text_rows
-from utils.common import AUTOCAST_DTYPE, get_lin_function, is_main_process, time_shift, warn_ignored
+from utils.common import AUTOCAST_DTYPE, get_lin_function, is_main_process, time_shift, warn_ignored, numbers, sizes_tensor
 from utils.offloading import ModelOffloader
 import comfy.latent_formats
 import comfy.ldm.common_dit
@@ -344,7 +344,7 @@ class InitialLayer(nn.Module):
         # float mask. A float constant in the tuple would reach a stage's backward without a graph (pipeline_stages > 1).
         freqs_cis.requires_grad_(True)
 
-        sizes = torch.tensor([L_cond, gh, gw], device=h.device)
+        sizes = sizes_tensor([L_cond, gh, gw], h.device)
 
         return make_contiguous(h, attn_mask, adaln_input, sizes, freqs_cis)
 
@@ -386,7 +386,7 @@ class FinalLayer(nn.Module):
     def forward(self, inputs):
         h, attn_mask, adaln_input, sizes, freqs_cis = inputs
         out = self.final_layer(h, adaln_input)
-        L_cond, gh, gw = sizes
+        L_cond, gh, gw = numbers(sizes)
         out = -self._tokens_to_img(out[:, L_cond:], gh, gw)
         return out
 

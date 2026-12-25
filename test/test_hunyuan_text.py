@@ -3,7 +3,6 @@ of the two kinds have different lengths, and what is cut off in front of a capti
 two encoders give each caption of a batch what it gets alone."""
 
 import sys
-import types
 from pathlib import Path
 from unittest.mock import MagicMock
 

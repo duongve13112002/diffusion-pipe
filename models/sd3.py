@@ -6,7 +6,7 @@ from torch import nn
 import torch.nn.functional as F
 
 from models.base import BasePipeline, make_contiguous
-from utils.common import AUTOCAST_DTYPE
+from utils.common import AUTOCAST_DTYPE, numbers, sizes_tensor
 
 
 KEEP_IN_HIGH_PRECISION = ['pos_embed', 'time_text_embed', 'context_embedder', 'norm_out', 'proj_out']
@@ -201,7 +201,7 @@ class InitialLayer(nn.Module):
         hidden_states, timestep, encoder_hidden_states, pooled_projections = inputs
 
         height, width = hidden_states.shape[-2:]
-        latent_size = torch.tensor([height, width]).to(hidden_states.device)
+        latent_size = sizes_tensor([height, width], hidden_states.device)
 
         hidden_states = self.pos_embed(hidden_states)  # takes care of adding positional embeddings too.
         temb = self.time_text_embed(timestep, pooled_projections)
@@ -243,8 +243,7 @@ class FinalLayer(nn.Module):
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
         hidden_states, temb, latent_size, *_ = inputs
-        height = latent_size[0].item()
-        width = latent_size[1].item()
+        height, width = numbers(latent_size)
 
         hidden_states = self.norm_out(hidden_states, temb)
         hidden_states = self.proj_out(hidden_states)

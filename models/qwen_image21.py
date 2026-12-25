@@ -7,7 +7,7 @@ from torch import nn
 import torch.nn.functional as F
 
 from models.base import ComfyPipeline, make_contiguous, pad_text_rows
-from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, numbers
+from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, numbers, sizes_tensor
 from utils.offloading import ModelOffloader
 import comfy.latent_formats
 from comfy.ldm.modules.attention import AttentionTensorContainer, optimized_attention
@@ -54,7 +54,7 @@ def segment_attention(segments, transformer_options, block_index):
 
 
 def pack_segments(segments, device):
-    endpoints = torch.tensor([row[:2] for row in segments], device=device)
+    endpoints = sizes_tensor([row[:2] for row in segments], device)
     masks = [row[2] for row in segments]
     masks = [m if m is not None else torch.tensor([], dtype=bool, device=device) for m in masks]
     masks = [m if m is not CAUSAL else torch.ones(1, dtype=torch.bool, device=device) for m in masks]
@@ -273,7 +273,7 @@ class InitialLayer(nn.Module):
         image_slots = []
 
         hidden_states, pe, segments = self.build_sequence(x, context, context_mask, ref_latents, image_slots)
-        sizes = torch.tensor([hidden_states.shape[1], H, W], device=hidden_states.device)
+        sizes = sizes_tensor([hidden_states.shape[1], H, W], hidden_states.device)
 
         # pipeline rounds t*1000 and t to the compute dtype; text and reference tokens modulate from t = 0
         t = ((timesteps * 1000).to(dtype) / 1000).to(dtype)

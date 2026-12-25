@@ -9,7 +9,7 @@ import torch.nn.functional as F
 from torch.nn.utils.rnn import pad_sequence
 
 from models.base import ComfyPipeline, make_contiguous, pad_text_rows, checkpoint_transformer_config
-from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift
+from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, numbers, sizes_tensor
 from utils.offloading import ModelOffloader
 import comfy.ldm.common_dit
 
@@ -168,8 +168,8 @@ class InitialLayer(nn.Module):
         cap_feats = self.cap_embedder(cap_feats)  # (N, L, D)  # todo check if able to batchify w.o. redundant compute
 
         x, mask, img_size, cap_size, freqs_cis = self.patchify_and_embed(x, cap_feats, cap_mask, t)
-        img_size = torch.tensor(img_size).to(x.device)
-        cap_size = torch.tensor(cap_size).to(x.device)
+        img_size = sizes_tensor(img_size, x.device)
+        cap_size = sizes_tensor(cap_size, x.device)
         # freqs_cis must be same dtype as x, or training hangs but only when pipeline_stages>=3. (???)
         freqs_cis = freqs_cis.to(x.device, x.dtype)
         freqs_cis.requires_grad_(True)
@@ -267,8 +267,7 @@ class FinalLayer(nn.Module):
     @torch.compiler.disable
     def forward(self, inputs):
         x, mask, freqs_cis, adaln_input, img_size, cap_size = inputs
-        img_size = [(row[0].item(), row[1].item()) for row in img_size]
-        cap_size = [row.item() for row in cap_size]
+        img_size, cap_size = numbers(img_size), numbers(cap_size)
         x = self.final_layer(x, adaln_input)
         h, w = img_size[0]  # same for all items in batch
         x = self.unpatchify(x, img_size, cap_size, return_tensor=True)[:,:,:h,:w]

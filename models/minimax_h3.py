@@ -11,7 +11,7 @@ import comfy_kitchen as ck
 
 from models.base import (ComfyPipeline, make_contiguous, pad_text_rows, PreprocessMediaFile, ModelWrapper, RowsOfAnyLength,
                          checkpoint_transformer_config, prompt_length)
-from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, numbers, one_at_a_time, round_down_to_multiple, warn_ignored
+from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, numbers, one_at_a_time, round_down_to_multiple, warn_ignored, sizes_tensor
 from utils.offloading import ModelOffloader
 from utils.text_encoding import CaptionGroups
 import comfy.latent_formats
@@ -678,7 +678,17 @@ def pad_sequences(h_list, attention_mask_list, rope_freqs_list, segments_list):
             attention_mask_list[i] = torch.cat([attention_mask_list[i], attention_mask_list[i].new_zeros(pad)])
             identity = torch.eye(2, dtype=rope_freqs_list[i].dtype, device=h.device).expand(1, pad, 1, *rope_freqs_list[i].shape[3:])
             rope_freqs_list[i] = torch.cat([rope_freqs_list[i], identity], dim=1)
-            segments_list[i] = torch.cat([segments_list[i], segments_list[i].new_tensor([[h.shape[0], length, 0]])])
+            segments_list[i] = [*segments_list[i], (h.shape[0], length, 0)]
+
+
+def segments_tensor(segments_list, device):
+    """The modulation segments (start, stop, row) of a batch: one list [segments, 3] when all samples have the same, else one for
+    each sample [batch, segments, 3], the shorter ones padded with empty segments (start = stop), which modulate nothing."""
+    first = segments_list[0]
+    if any(segments != first for segments in segments_list[1:]):
+        longest = max(map(len, segments_list))
+        first = [[*segments, *[(segments[-1][1], segments[-1][1], 0)] * (longest - len(segments))] for segments in segments_list]
+    return sizes_tensor(first, device, torch.int32)
 
 
 class InitialLayer(nn.Module):
@@ -870,9 +880,7 @@ class InitialLayer(nn.Module):
         # A sample without audio has no audio segment (ComfyUI's layout stopped adding an empty one): the audio
         # head then reads an empty span.
         audio_seg = next(((a, b, kind_row["audio"]) for a, b, k in layout.segments if k == "audio"), (video_seg[0], video_seg[0], kind_row["audio"]))
-        # pack these as ints so we can pass as tensor between pipeline parallel layers
-        mod_segments = torch.tensor(mod_segments, dtype=torch.int32, device=h.device)
-        extra_ints = torch.tensor([*video_seg, *audio_seg, latent_t, lat_h, lat_w], dtype=torch.int32, device=h.device)
+        extra_ints = [*video_seg, *audio_seg, latent_t, lat_h, lat_w]
 
         return h, attention_mask, t_emb, mod_segments, rope_freqs, extra_ints
 
@@ -894,16 +902,7 @@ class InitialLayer(nn.Module):
             rope_freqs_list.append(rope_freqs)
 
         pad_sequences(h_list, attention_mask_list, rope_freqs_list, segments_list)
-        if all(s.shape == segments_list[0].shape and (s == segments_list[0]).all() for s in segments_list[1:]):
-            mod_segments = segments_list[0]
-        else:
-            # Samples whose segments differ get one list each, [batch, segments, 3]; the shorter ones
-            # are padded with empty segments (start = stop), which modulate nothing.
-            n = max(s.shape[0] for s in segments_list)
-            mod_segments = torch.zeros((len(segments_list), n, 3), dtype=segments_list[0].dtype, device=segments_list[0].device)
-            for i, s in enumerate(segments_list):
-                mod_segments[i, :s.shape[0]] = s
-                mod_segments[i, s.shape[0]:, :2] = s[-1, 1]
+        mod_segments = segments_tensor(segments_list, h_list[0].device)
 
         h = torch.stack(h_list, dim=0)
         attention_mask = torch.stack(attention_mask_list, dim=0)[:, None, None, :]  # 4D bool for SDPA
@@ -913,9 +912,11 @@ class InitialLayer(nn.Module):
         # [video span, audio span, latent shape] of the first sample; the spans of the others follow when they differ
         # (references of another size in front of the target): FinalLayer then reads one span per sample.
         extra_ints = ints_list[0]
-        assert all(torch.equal(i[6:], extra_ints[6:]) for i in ints_list[1:]), 'the target of every sample has one size'
-        if any(not torch.equal(i[:6], extra_ints[:6]) for i in ints_list[1:]):
-            extra_ints = torch.cat([extra_ints, *(i[:6] for i in ints_list[1:])])
+        assert all(i[6:] == extra_ints[6:] for i in ints_list[1:]), 'the target of every sample has one size'
+        if any(i[:6] != extra_ints[:6] for i in ints_list[1:]):
+            extra_ints = [*extra_ints, *(n for i in ints_list[1:] for n in i[:6])]
+        # Ints as a tensor, which the pipeline passes from layer to layer.
+        extra_ints = sizes_tensor(extra_ints, h.device, torch.int32)
         outputs = make_contiguous(h, attention_mask, t_emb, mod_segments, rope_freqs, extra_ints)
         for item in outputs:
             if torch.is_floating_point(item):

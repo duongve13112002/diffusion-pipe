@@ -35,9 +35,9 @@ from utils.table_source import open_media
 from tqdm import tqdm
 
 from models.base import PreprocessMediaFile, convert_to_rgb, make_contiguous
-from models.minimax_h3 import MinimaxH3Pipeline, TransformerLayer, pack_references, pad_sequences
+from models.minimax_h3 import MinimaxH3Pipeline, TransformerLayer, pack_references, pad_sequences, segments_tensor
 from utils import minimax_h3_weights as weights
-from utils.common import AUTOCAST_DTYPE, is_main_process, warn_ignored
+from utils.common import AUTOCAST_DTYPE, is_main_process, warn_ignored, numbers, sizes_tensor
 import comfy.model_management
 import comfy.sd
 import comfy.text_encoders.minimax
@@ -645,12 +645,11 @@ class ImageInitialLayer(nn.Module):
         rope_freqs = rope_rotation_table(self.rope_freqs(position_ids, device), dtype)
 
         va, vb, _ = layout.segments[-1]  # the target image is the last segment
-        mod_segments = torch.tensor(mod_segments, dtype=torch.int32, device=device)
         head = 0
         if self.pdd_grid is not None:
             # the interval [grid[k + 1], grid[k]] holds the noise level; the last interval takes the end point
             head = sum(1 for g in self.pdd_grid[1:-1] if float(t.flatten()[0]) <= g + GRID_TOLERANCE)
-        extra_ints = torch.tensor([kind_row['video'], latent_t, lat_h, lat_w, va, vb, head], dtype=torch.int32, device=device)
+        extra_ints = [kind_row['video'], latent_t, lat_h, lat_w, va, vb, head]
         return h, attention_mask, t_emb, mod_segments, rope_freqs, extra_ints
 
     def make_layer_inputs(self, video_x, t, context, context_mask, token_tags, *refs):
@@ -664,8 +663,8 @@ class ImageInitialLayer(nn.Module):
             else:
                 # the target image of every sample has the same size (a size bucket); only its position in the sequence
                 # and the references before it differ
-                assert (extra_ints[:4] == shared_ints).all()
-            per_sample.append(extra_ints[4:])
+                assert extra_ints[:4] == shared_ints
+            per_sample += extra_ints[4:]
             segments_list.append(mod_segments)
             h_list.append(h)
             attention_mask_list.append(attention_mask)
@@ -673,23 +672,14 @@ class ImageInitialLayer(nn.Module):
             rope_freqs_list.append(rope_freqs)
 
         pad_sequences(h_list, attention_mask_list, rope_freqs_list, segments_list)
-        if all(s.shape == segments_list[0].shape and (s == segments_list[0]).all() for s in segments_list[1:]):
-            mod_segments = segments_list[0]
-        else:
-            # Samples whose segments differ get one list each, [batch, segments, 3]; the shorter ones are padded
-            # with empty segments (start = stop), which modulate nothing.
-            n = max(s.shape[0] for s in segments_list)
-            mod_segments = torch.zeros((len(segments_list), n, 3), dtype=segments_list[0].dtype, device=segments_list[0].device)
-            for i, s in enumerate(segments_list):
-                mod_segments[i, :s.shape[0]] = s
-                mod_segments[i, s.shape[0]:, :2] = s[-1, 1]
+        mod_segments = segments_tensor(segments_list, h_list[0].device)
 
         h = torch.stack(h_list, dim=0)
         attention_mask = torch.stack(attention_mask_list, dim=0)[:, None, None, :]  # 4D bool for SDPA
         t_emb = torch.stack(t_emb_list)
         rope_freqs = torch.cat(rope_freqs_list, dim=0)
         # the shared layout, then each sample's target span and PDD head
-        extra_ints = torch.cat([shared_ints, *per_sample])
+        extra_ints = sizes_tensor([*shared_ints, *per_sample], h.device, torch.int32)
         outputs = make_contiguous(h, attention_mask, t_emb, mod_segments, rope_freqs, extra_ints)
         for item in outputs:
             if torch.is_floating_point(item):
@@ -721,7 +711,7 @@ class ImageFinalLayer(nn.Module):
     @torch.compiler.disable
     def forward(self, inputs):
         h, attention_mask, t_emb, mod_segments, rope_freqs, extra_ints = inputs
-        row, latent_t, lat_h, lat_w, *spans = extra_ints.tolist()
+        row, latent_t, lat_h, lat_w, *spans = numbers(extra_ints)
         spans = [spans[i:i + 3] for i in range(0, len(spans), 3)]
         heads = [head for _, _, head in spans]
         final = self.final_layer

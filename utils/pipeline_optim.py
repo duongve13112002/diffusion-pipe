@@ -14,6 +14,7 @@ from deepspeed import comm as dist
 from deepspeed.accelerator import get_accelerator
 
 from utils.common import is_main_process
+from utils.step_timing import phase
 
 # Step size estimated from sums over all parameters, with no way to share them between stages
 # here: each stage would train at its own rate. Prodigy is synchronised instead (sync_prodigy).
@@ -52,7 +53,8 @@ class DummyOptimizer(torch.optim.Optimizer):
     def step(self, closure=None):
         if self.collective == 'genericoptim':
             norm = get_accelerator().FloatTensor([0.0])
-            dist.all_reduce(norm, op=dist.ReduceOp.SUM, group=self.group)
+            with phase('other_gpus'):
+                dist.all_reduce(norm, op=dist.ReduceOp.SUM, group=self.group)
             # The whole model's gradient norm, logged from global rank 0 like GenericOptim's.
             self._grad_norm = norm[0].item() ** 0.5
         elif self.collective == 'prodigy':
@@ -73,7 +75,8 @@ class DummyOptimizer(torch.optim.Optimizer):
 
 def _all_reduce_prodigy_sums(sums, group):
     sums = sums.float()
-    dist.all_reduce(sums, op=dist.ReduceOp.SUM, group=group)
+    with phase('other_gpus'):
+        dist.all_reduce(sums, op=dist.ReduceOp.SUM, group=group)
     return sums
 
 
@@ -95,8 +98,9 @@ def _share_prodigy_state(groups, group):
     else:
         largest = torch.full((4,), -math.inf, dtype=torch.float64, device=device)
         total = torch.zeros(1, dtype=torch.float64, device=device)
-    dist.all_reduce(largest, op=dist.ReduceOp.MAX, group=group)
-    dist.all_reduce(total, op=dist.ReduceOp.SUM, group=group)
+    with phase('other_gpus'):
+        dist.all_reduce(largest, op=dist.ReduceOp.MAX, group=group)
+        dist.all_reduce(total, op=dist.ReduceOp.SUM, group=group)
     if not groups:
         return
     d, d_max, most, least = largest.tolist()

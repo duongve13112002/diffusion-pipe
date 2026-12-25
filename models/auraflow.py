@@ -9,7 +9,7 @@ from accelerate import init_empty_weights
 from accelerate.utils import set_module_tensor_to_device
 
 from models.base import BasePipeline, longest_real, make_contiguous, zero_rows_after
-from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, iterate_safetensors, load_state_dict
+from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, iterate_safetensors, load_state_dict, numbers, sizes_tensor
 from utils.offloading import ModelOffloader
 
 
@@ -234,7 +234,7 @@ class InitialLayer(nn.Module):
             [self.register_tokens.repeat(encoder_hidden_states.size(0), 1, 1), encoder_hidden_states], dim=1
         )
 
-        height_width = torch.tensor([height, width], device=hidden_states.device)
+        height_width = sizes_tensor([height, width], hidden_states.device)
 
         return make_contiguous(hidden_states, encoder_hidden_states, temb, height_width)
 
@@ -261,7 +261,7 @@ def concat_hidden_states(inputs):
     hidden_states, encoder_hidden_states, temb, height_width = inputs
     encoder_seq_len = encoder_hidden_states.size(1)
     combined_hidden_states = torch.cat([encoder_hidden_states, hidden_states], dim=1)
-    return make_contiguous(combined_hidden_states, temb, height_width, torch.tensor(encoder_seq_len, device=hidden_states.device))
+    return make_contiguous(combined_hidden_states, temb, height_width, sizes_tensor(encoder_seq_len, hidden_states.device))
 
 
 class SingleTransformerLayer(nn.Module):
@@ -295,13 +295,12 @@ class FinalLayer(nn.Module):
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
         combined_hidden_states, temb, height_width, encoder_seq_len = inputs
-        hidden_states = combined_hidden_states[:, encoder_seq_len.item():]
+        hidden_states = combined_hidden_states[:, numbers(encoder_seq_len):]
         hidden_states = self.norm_out(hidden_states, temb)
         hidden_states = self.proj_out(hidden_states)
 
         # unpatchify
-        height = height_width[0].item()
-        width = height_width[1].item()
+        height, width = numbers(height_width)
         patch_size = self.config.patch_size
         out_channels = self.config.out_channels
         height = height // patch_size

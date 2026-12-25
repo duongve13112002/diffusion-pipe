@@ -16,6 +16,8 @@ from transformers.utils.versions import require_version
 from deepspeed import comm as dist
 from deepspeed.accelerator import get_accelerator
 
+from utils.step_timing import phase
+
 
 NS_STEPS = 5
 SINKHORN_ITERATIONS = 5
@@ -597,7 +599,8 @@ class GenericOptim(Optimizer):
         total_norm = sum(norm ** 2 for norm in torch.stack(norms).tolist()) if norms else 0.0
         total_norm_cuda = get_accelerator().FloatTensor([total_norm])
         if self.mpu is not None:
-            dist.all_reduce(total_norm_cuda, op=dist.ReduceOp.SUM, group=self.mpu.get_model_parallel_group())
+            with phase('other_gpus'):
+                dist.all_reduce(total_norm_cuda, op=dist.ReduceOp.SUM, group=self.mpu.get_model_parallel_group())
         self._grad_norm = total_norm_cuda[0].item()**(0.5)
 
         return loss

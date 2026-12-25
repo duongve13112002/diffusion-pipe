@@ -14,7 +14,7 @@ from einops import repeat
 import diffusers
 
 from models.base import BasePipeline, make_contiguous, shallow_clone
-from utils.common import AUTOCAST_DTYPE, empty_cuda_cache
+from utils.common import AUTOCAST_DTYPE, empty_cuda_cache, numbers, sizes_tensor
 from utils.text_encoding import free_text_encoder_off_first_stage
 from utils.offloading import ModelOffloader
 from hi_diffusers import HiDreamImagePipeline, HiDreamImageTransformer2DModel
@@ -529,7 +529,7 @@ class TransformerWrapper(nn.Module):
 
 def concatenate_hidden_states(inputs):
     hidden_states, initial_encoder_hidden_states, llama_encoder_hidden_states, adaln_input, rope = inputs
-    image_tokens_seq_len = torch.tensor(hidden_states.shape[1], device=hidden_states.device)
+    image_tokens_seq_len = sizes_tensor(hidden_states.shape[1], hidden_states.device)
     hidden_states = torch.cat([hidden_states, initial_encoder_hidden_states], dim=1)
     return hidden_states, llama_encoder_hidden_states, adaln_input, rope, image_tokens_seq_len
 
@@ -574,5 +574,5 @@ class OutputLayer(nn.Module):
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
         hidden_states, llama_encoder_hidden_states, adaln_input, rope, image_tokens_seq_len = inputs
-        hidden_states = hidden_states[:, :image_tokens_seq_len.item(), ...]
+        hidden_states = hidden_states[:, :numbers(image_tokens_seq_len), ...]
         return self.final_layer(hidden_states, adaln_input)

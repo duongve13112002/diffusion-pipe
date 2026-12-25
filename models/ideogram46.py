@@ -126,8 +126,8 @@ class ImagePreprocess(PreprocessMediaFile):
 def drop_assistant_tokens(embeds, masks):
     """Each sample's text without the template's trailing generation prompt (3 tokens), as lists of the real tokens."""
     kept_embeds, kept_masks = [], []
-    for embed, mask in zip(embeds, masks):
-        n = int(mask.sum())
+    lengths = torch.stack([mask.sum() for mask in masks]).tolist()
+    for embed, mask, n in zip(embeds, masks, map(int, lengths)):
         n = n - ASSISTANT_PROMPT_TOKENS if n > ASSISTANT_PROMPT_TOKENS else n
         kept_embeds.append(embed[:n])
         kept_masks.append(mask[:n])

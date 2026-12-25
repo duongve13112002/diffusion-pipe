@@ -1,6 +1,7 @@
 """A layer that reads a number back from the GPU waits for all the work queued there. What the blocks need of a batch (sizes,
 lengths, spans) is read once per batch, not once per block and again in every recomputation."""
 
+import contextlib
 import importlib
 import importlib.util
 import re
@@ -116,9 +117,11 @@ def minimax_h3_uncond(monkeypatch):
 BUILD = {name: lambda monkeypatch, case=case, name=name: case(LENGTHS.get(name, [9, 4]))[:2] for name, case in CASES.items()}
 BUILD.update(wan=wan, hunyuan_video=hunyuan_video, hunyuan_image=hunyuan_image, minimax_h3_uncond=minimax_h3_uncond,
              minimax_h3_image=partial(h3_image, 'minimax_h3_image'), p_h3_image=partial(h3_image, 'p_h3_image'))
-# The tensors the blocks of a model read, 0 for the others.
+# The tensors the blocks of a model read on a later pipeline stage, which got them from another GPU; 0 for the others.
 READ = {'wan': 1, 'hunyuan_video': 2, 'hunyuan_image': 4, 'minimax_h3': 1, 'minimax_h3_uncond': 2, 'minimax_h3_image': 1,
         'p_h3_image': 1, 'qwen_image21': 2}
+# On the first stage, whose first layer knows its sizes: the lengths of the captions only.
+READ_ON_THE_FIRST_STAGE = {'wan': 1, 'hunyuan_image': 2}
 
 
 class Reads(TorchFunctionMode):
@@ -145,8 +148,9 @@ def checkpoints(kind):
     return unsloth_checkpoint if kind == 'unsloth' else partial(checkpoint, use_reentrant=kind == 'reentrant')
 
 
-def step(layers, inputs, run, everywhere=False):
-    """(outputs, gradients, reads of the blocks or of all layers) of a step whose blocks run in checkpoints."""
+def step(layers, inputs, run, everywhere=False, later_stage=False):
+    """(outputs, gradients, reads of the blocks or of all layers) of a step whose blocks run in checkpoints. later_stage: the
+    blocks get copies of what the first layers made."""
     blocks = [i for i, layer in enumerate(layers) if any(name in type(layer).__name__ for name in ('Transformer', 'Block'))]
     assert len(blocks) >= 2
     parameters = [p for layer in layers if isinstance(layer, torch.nn.Module) for p in layer.parameters()]
@@ -161,6 +165,8 @@ def step(layers, inputs, run, everywhere=False):
             return layer(args)
 
     for i, layer in enumerate(layers):
+        if later_stage and i == blocks[0]:
+            x = tuple(t.clone() for t in x)
         x = run(partial(block, layer), *x) if i in blocks else block(layer, *x) if everywhere else layer(x)
     x = [t for t in (x if isinstance(x, (tuple, list)) else (x,)) if t.numel()]
     sum((t.float() * noise(*t.shape)).sum() for t in x).backward()
@@ -169,24 +175,38 @@ def step(layers, inputs, run, everywhere=False):
 
 @pytest.mark.parametrize('kind', ['non-reentrant', 'reentrant', 'unsloth'])
 @pytest.mark.parametrize('name', BUILD)
-def test_the_blocks_read_a_batch_once(clean, importable, monkeypatch, name, kind):
+@pytest.mark.parametrize('later_stage', [False, True], ids=['first-stage', 'later-stage'])
+def test_the_blocks_read_a_batch_once(clean, importable, monkeypatch, name, kind, later_stage):
     from comfy.ldm.flux import layers as flux_layers
     monkeypatch.setattr(flux_layers.DoubleStreamBlock, 'forward', patches.double_stream_forward)  # as in training
     monkeypatch.setattr(flux_layers.SingleStreamBlock, 'forward', patches.single_stream_forward)
     torch.manual_seed(0)
     layers, inputs = BUILD[name](monkeypatch)
-    out, grads, seen, blocks = step(layers, inputs, checkpoints(kind))
-    assert len(seen) == READ.get(name, 0), seen
+    run = partial(step, layers, inputs, checkpoints(kind), later_stage=later_stage)
+    out, grads, seen, blocks = run()
+    assert len(seen) == (READ if later_stage else READ_ON_THE_FIRST_STAGE).get(name, 0), seen
     # The next batch has its own numbers.
-    assert len(step(layers, inputs, checkpoints(kind))[2]) == len(seen)
+    assert len(run()[2]) == len(seen)
 
     monkeypatch.setattr(common.TensorCache, 'get', lambda self, tensor, key, build: build())
-    want, want_grads, every_time, _ = step(layers, inputs, checkpoints(kind))
+    want, want_grads, every_time, _ = run()
     if name in READ:
         assert len(every_time) >= 2 * blocks, 'what the blocks would read without it'
     for a, b in zip([*out, *grads], [*want, *want_grads]):
         assert (a is None and b is None) or torch.equal(a, b)
     assert sum(g is not None and bool(g.any()) for g in grads) > len(grads) // 3
+
+
+@pytest.mark.parametrize('name', [name for name in BUILD if name not in ('flux', 'qwen_image')])
+def test_the_last_layer_waits_for_nothing(clean, importable, monkeypatch, name):
+    """The sizes it reads are the first layer's own. A read there would hold the loss and the backward back until the GPU is
+    through with all the blocks."""
+    layers, x = BUILD[name](monkeypatch)
+    reads = Reads()
+    for layer in layers:
+        with reads if layer is layers[-1] else contextlib.nullcontext():
+            x = layer(x)
+    assert not reads.seen
 
 
 def with_flash_attn(name, monkeypatch, lengths):

@@ -10,7 +10,7 @@ from einops import rearrange
 import safetensors
 
 from models.base import ComfyPipeline, make_contiguous
-from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, one_at_a_time
+from utils.common import AUTOCAST_DTYPE, get_lin_function, time_shift, one_at_a_time, numbers, sizes_tensor
 from utils.offloading import ModelOffloader
 import comfy.ldm.common_dit
 from comfy.ldm.flux.layers import timestep_embedding, ModulationOut
@@ -160,8 +160,8 @@ class Flux2Pipeline(ComfyPipeline):
         prepends zeros up to 512 tokens instead, which the model attends to as well. Captions
         longer than 512 tokens are kept whole, as ComfyUI keeps them."""
         embeds = []
-        for u, m in zip(inputs['text_embeds_0'], inputs['attention_mask_0']):
-            n = int(m.sum())
+        lengths = torch.stack([m.sum() for m in inputs['attention_mask_0']]).tolist()
+        for u, n in zip(inputs['text_embeds_0'], map(int, lengths)):
             if self.is_32b:
                 u = F.pad(u[:n], (0, 0, max(512 - n, 0), 0))
             else:
@@ -323,7 +323,7 @@ class InitialLayer(nn.Module):
                 f"Control image sequence length {control_img_len} doesn't match noisy image {img.shape[1]}"
             )
 
-        img_len = torch.tensor(img.shape[1], dtype=torch.int64, device=device)
+        img_len = sizes_tensor(img.shape[1], device)
 
         txt_ids = torch.zeros((bs, txt.shape[1], len(self.params.axes_dim)), device=device, dtype=torch.float32)
 
@@ -377,8 +377,8 @@ class InitialLayer(nn.Module):
         ids = torch.cat((txt_ids, img_ids), dim=1)
         pe = self.pe_embedder(ids)
         pe.requires_grad_(True)  # work around pipeline parallelism issue
-        txt_len = torch.tensor(txt.shape[1], dtype=torch.int64, device=device)
-        hw = torch.tensor([h_orig, w_orig], dtype=torch.int64, device=device)
+        txt_len = sizes_tensor(txt.shape[1], device)
+        hw = sizes_tensor([h_orig, w_orig], device)
 
         return make_contiguous(img, txt, pe, attn_mask, txt_len, img_len, hw, vec_orig, *vec)
 
@@ -468,14 +468,13 @@ class FinalLayer(nn.Module):
         img, pe, attn_mask, txt_len, img_len, hw, vec_orig, *vec = inputs
 
         # Extract image portion (after text)
-        img = img[:, txt_len.item():, ...]
+        img = img[:, numbers(txt_len):, ...]
         # Only process the noisy image portion (control image was concatenated after if present)
-        img = img[:, :img_len.item(), ...]
+        img = img[:, :numbers(img_len), ...]
 
         out = self.final_layer(img, vec_orig)
-        out = out[:, :img_len.item()]
-        h_orig = hw[0].item()
-        w_orig = hw[1].item()
+        out = out[:, :numbers(img_len)]
+        h_orig, w_orig = numbers(hw)
         patch_size = self.patch_size
         h_len = ((h_orig + (patch_size // 2)) // patch_size)
         w_len = ((w_orig + (patch_size // 2)) // patch_size)

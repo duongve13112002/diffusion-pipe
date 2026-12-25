@@ -14,7 +14,7 @@ from safetensors.torch import save_file
 
 from models.base import BasePipeline, make_contiguous, shallow_clone
 from utils.dora import check_init_matches, has_dora_scale
-from utils.common import AUTOCAST_DTYPE, is_main_process, load_state_dict
+from utils.common import AUTOCAST_DTYPE, is_main_process, load_state_dict, numbers
 from utils.offloading import ModelOffloader
 
 NUM_DOUBLE_BLOCKS = 19
@@ -623,7 +623,7 @@ class OutputWrapper(nn.Module):
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
         hidden_states, encoder_hidden_states, temb, freqs_cos, freqs_sin, img_seq_len = inputs
-        img_seq_len = img_seq_len[0].item()
+        img_seq_len = numbers(img_seq_len)[0]
         hidden_states = hidden_states[:, :img_seq_len, ...]
         hidden_states = self.norm_out(hidden_states, temb)
         return self.proj_out(hidden_states)
