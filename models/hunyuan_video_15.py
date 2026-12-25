@@ -118,12 +118,31 @@ class HunyuanVideo15Pipeline(ComfyPipeline):
             tokenizer = getattr(text_encoder.tokenizer, text_encoder.tokenizer.clip)
             byt5_tokenizer = getattr(text_encoder.tokenizer, 'byt5')
             original_min_length = tokenizer.min_length, byt5_tokenizer.min_length
+            # The official templates of the two kinds have different lengths and ComfyUI cuts the template off by the
+            # first row's: one forward for each kind.
+            kinds = [[i for i, video in enumerate(is_video) if bool(video) == kind] for kind in (True, False)]
+            kinds = [rows for rows in kinds if rows]
             try:
-                return encode(captions, is_video, tokenizer, byt5_tokenizer)
+                if not official or len(kinds) == 1:
+                    return encode(captions, is_video, tokenizer, byt5_tokenizer)
+                outputs = [encode([captions[i] for i in rows], [is_video[i] for i in rows], tokenizer, byt5_tokenizer)
+                           for rows in kinds]
+                return in_caption_order(outputs, kinds)
             finally:
                 # Left at this batch's longest, the next batch would count this one's padding as
                 # its captions' length: byT5 padding rows would be unmasked.
                 tokenizer.min_length, byt5_tokenizer.min_length = original_min_length
+
+        def in_caption_order(outputs, kinds):
+            result = {}
+            for key in outputs[0]:
+                longest = max(output[key].shape[1] for output in outputs)
+                rows = {}
+                for output, indices in zip(outputs, kinds):
+                    for i, row in zip(indices, output[key]):
+                        rows[i] = F.pad(row, (0, 0) * (row.ndim - 1) + (0, longest - row.shape[0]))
+                result[key] = torch.stack([rows[i] for i in range(len(rows))])
+            return result
 
         def encode(captions, is_video, tokenizer, byt5_tokenizer):
             bs = len(captions)
