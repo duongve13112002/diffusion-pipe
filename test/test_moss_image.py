@@ -345,7 +345,7 @@ def test_on_the_fly_text_encoding_matches_cached_embeddings(monkeypatch):
     # '' for uncond_dict, then the captions of the batch together.
     assert encoder.encodes == 2 and encoder.loader_encodes == 0
     # Fully loaded once; later steps leave ComfyUI's memory manager alone.
-    assert loads == [([clip.patcher], {'force_full_load': True})] and mi.fully_loaded(clip.patcher)
+    assert loads == [([clip.patcher], {'memory_required': 0, 'force_full_load': True})] and mi.fully_loaded(clip.patcher)
     caption_batch(on_the_fly)
     assert len(loads) == 1 and encoder.encodes == 3
     out = layers[0](inputs)
