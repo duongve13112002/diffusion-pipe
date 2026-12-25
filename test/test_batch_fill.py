@@ -443,11 +443,11 @@ class TestEveryLossFunctionIgnoresPadding:
     CASES = [
         ('models.base', 'BasePipeline', {}, {}),
         ('models.base', 'ComfyPipeline', {}, {}),
-        ('models.cosmos_predict2', 'CosmosPredict2Pipeline', {'multiscale_loss_weight': None}, {}),
+        ('models.cosmos_predict2', 'CosmosPredict2Pipeline', {'multiscale_loss_weight': None, 'teacher_metrics': None}, {}),
         # 128 latent gives side_length 1024, above the 921.6 threshold, so the multiscale
         # branch actually runs. At the default 8 it does not, and this case would pass without
         # ever reaching the code it exists to cover.
-        ('models.cosmos_predict2', 'CosmosPredict2Pipeline', {'multiscale_loss_weight': 0.5},
+        ('models.cosmos_predict2', 'CosmosPredict2Pipeline', {'multiscale_loss_weight': 0.5, 'teacher_metrics': None},
          {'spatial': 128}),
         ('models.cosmos', 'CosmosPipeline', {}, {'weights_per_sigma': True}),
         ('models.sdxl', 'SDXLPipeline',
