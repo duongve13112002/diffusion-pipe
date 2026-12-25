@@ -45,6 +45,7 @@ import torch.distributed as torch_dist
 from torch import nn
 
 from utils import fp8_training, stop_signal
+from utils.batch_device import HostNoise, input_device, to_device
 from utils.common import all_ok, empty_cuda_cache, is_main_process, wait_until_visible, warn_ignored, write_atomic
 from utils.isolate_rng import isolate_rng
 
@@ -222,7 +223,8 @@ def sampling_noise_levels(model):
 
 class Denoiser:
     """One sample's x = a x0 + b n, target = c x0 + d n, read off model.prepare_inputs. States and predictions are
-    float32 on the CPU, in the layout of the batch's latents."""
+    float32 on the CPU, in the layout of the batch's latents. The layers' inputs are made on the GPU the layers are on
+    (model.layer_inputs_device, once there is an engine), from a copy of the batch that is gone after each forward."""
 
     def __init__(self, model, batches):
         self.model = model
@@ -232,10 +234,13 @@ class Denoiser:
         self._levels = {}
         self._target = None
 
-    def _prepare(self, state, alpha, beta, quantile, branch='cond'):
+    def _prepare(self, state, alpha, beta, quantile, branch='cond', device=None):
         batch = dict(self.batches[branch])
-        batch['latents'] = self.model.preview_latents(state)
-        with _noise(alpha, beta, len(state)):
+        batch['latents'] = state
+        if device is not None:
+            batch = to_device(batch, device)
+        batch['latents'] = self.model.preview_latents(batch['latents'])
+        with _noise(alpha, beta, len(state)), contextlib.nullcontext() if device is None else HostNoise():
             return self.model.prepare_inputs(batch, timestep_quantile=quantile)
 
     def level(self, quantile):
@@ -258,7 +263,8 @@ class Denoiser:
         from utils.dataset import split_batch
         a, b, _, _ = self.level(quantile)
         # Latents x / (a + b) with that same tensor as the noise: a and b times it add up to x, however it is packed.
-        features, label = self._prepare(x / (a + b), 1.0, 0.0, min(max(float(quantile), 0.0), 1 - 1e-6), branch)
+        features, label = self._prepare(x / (a + b), 1.0, 0.0, min(max(float(quantile), 0.0), 1 - 1e-6), branch,
+                                        getattr(self.model, 'layer_inputs_device', None))
         return split_batch((features, label), 1)[0][0]
 
     def _open_target(self):
@@ -536,6 +542,7 @@ class StageForwards:
     def _attach(self, engine, pipeline_model):
         from utils.zero_engine import ZeroEngine, is_partitioned
         self.engine, self.pipeline_model = engine, pipeline_model
+        self.model.layer_inputs_device = input_device(engine, getattr(self.model, 'config', None) or {})
         grid = engine.grid
         self.replica, self.replicas = grid.get_data_parallel_rank(), grid.get_data_parallel_world_size()
         self.stages = engine.num_stages
@@ -590,7 +597,8 @@ class StageForwards:
         with self._branch(*command):
             if self.stages == 1:
                 run = self.engine if self.zero_engine else self.pipeline_model
-                output = run(tuple(f.to(self.engine.device) for f in features))
+                # Always a copy, as the engine makes one for a training step: a layer may write into its input.
+                output = run(tuple(f.to(self.engine.device, copy=True) for f in features))
                 return self._prediction(output)
             return self._pipeline_forward(features)
 

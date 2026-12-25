@@ -19,8 +19,9 @@ import torch
 import torch.distributed as torch_dist
 from torch import nn
 
+from utils.batch_device import comfy_results_on, spare_memory, tensor_bytes, to_device
 from utils.common import all_ok, warn_ignored
-from utils.text_encoding import _batched, _row_to_cpu
+from utils.text_encoding import _batched, _row_own, _row_to_cpu
 
 # Put into each sample by the dataset for VaeOnTheFly, which takes them out of the batch again before it
 # reaches the model.
@@ -61,22 +62,29 @@ def pixels_to_uint8(tensor):
     return scaled.to(torch.uint8)
 
 
-def pixels_from_uint8(tensor):
+def pixels_from_uint8(tensor, device=None):
     """What the preprocessing produced: float32 in 0..1 (the same division ToTensor does). A list of
-    samples (the batch of a bucket whose images differ in size) is stacked."""
+    samples (the batch of a bucket whose images differ in size) is stacked. device: moved there first, as uint8."""
     if isinstance(tensor, (list, tuple)):
         tensor = torch.stack(list(tensor))
     if torch.is_tensor(tensor) and tensor.dtype == torch.uint8:
-        return tensor.float().div(255)
+        if device is None:
+            return tensor.float().div(255)
+        # By a tensor on the GPU: CUDA multiplies by the reciprocal of a number, which rounds differently.
+        return to_device(tensor, device).float().div(torch.tensor(255.0, device=device))
     return tensor
 
 
-def _control_from_uint8(control):
+def _control_from_uint8(control, device=None):
     if control is None:
         return None
     if torch.is_tensor(control):
-        return pixels_from_uint8(control)
-    return [_control_from_uint8(c) for c in control]
+        return pixels_from_uint8(control, device)
+    return [_control_from_uint8(c, device) for c in control]
+
+
+def _shapes(value):
+    return tuple(value.shape) if torch.is_tensor(value) else tuple(map(_shapes, value)) if value is not None else None
 
 
 class VaeOnTheFly:
@@ -94,6 +102,8 @@ class VaeOnTheFly:
         self.takes_audio = 'audio' in signature(self.call_fn).parameters
         self.caching_batch_size = caching_batch_size
         self.loaded = False
+        # The sizes of pixels that were encoded before.
+        self.encoded_shapes = set()
         # None: this process encodes and nobody else needs the rows. ('send', rank): it encodes and sends
         # each batch's rows to the last stage. ('recv', rank): it takes them from the first stage.
         self.relay = None
@@ -151,7 +161,8 @@ class VaeOnTheFly:
             self.vae.load_model_if_needed()
 
     @torch.no_grad()
-    def __call__(self, batch):
+    def __call__(self, batch, device=None):
+        """device: the GPU the batch will be prepared on, where the latents then stay; None gives them on the CPU."""
         pixels = batch.pop(PIXELS_KEY)
         control = batch.pop(CONTROL_KEY, None)
         audio = batch.pop(AUDIO_KEY, None)
@@ -163,7 +174,7 @@ class VaeOnTheFly:
             return batch
         try:
             self._load()
-            encoded = self._encode(pixels, control, audio)
+            encoded = self._encode(pixels, control, audio, device)
         except Exception as e:  # noqa: BLE001
             if self.relay is not None:
                 # The last stage is waiting for these rows: tell it, so it fails now and not at its timeout.
@@ -172,28 +183,45 @@ class VaeOnTheFly:
         if self.relay is not None:
             # With the mask: the last stage's loss needs the one of the sample these latents are of, which another
             # sample's may have replaced (SizeBucketDataset._read_media).
-            self._send({**encoded, 'mask': batch.get('mask')})
+            self._send(to_device({**encoded, 'mask': batch.get('mask')}, 'cpu'))
         batch.update(encoded)
         return batch
 
-    def _encode(self, pixels, control, audio):
+    def _pixels_device(self, pixels, control, device):
+        """Where these pixels become the float32 the VAE's functions take. Converted on the GPU, they lie there while the
+        VAE runs, which on the CPU they do not: so only in memory that nothing has needed, the encoding of pixels of this
+        size included."""
+        if device is None:
+            return None
+        shapes = _shapes(pixels), _shapes(control)
+        if shapes not in self.encoded_shapes:
+            self.encoded_shapes.add(shapes)
+            return None
+        # As uint8, and four times that as float32.
+        return device if 5 * (tensor_bytes(pixels) + tensor_bytes(control)) <= spare_memory(device) else None
+
+    def _encode(self, pixels, control, audio, device=None):
         """The VAE's results for the batch, batched as the cache's rows are."""
         from utils import attention, fp8_training
         count = len(pixels)
         rows = [{} for _ in range(count)]
         audio = None if audio is None else list(audio)
+        copy_row = _row_to_cpu if device is None else _row_own
         # Caching runs with PyTorch's own attention, no autocast and no fp8: the training step has all three.
-        with torch.autocast('cuda', enabled=False), attention.bypass(), fp8_training.disabled():
+        with torch.autocast('cuda', enabled=False), attention.bypass(), fp8_training.disabled(), \
+                comfy_results_on(device, self.vae):
             for start in range(0, count, self.caching_batch_size):
                 end = min(start + self.caching_batch_size, count)
-                args = [pixels_from_uint8(pixels[start:end])]
+                group, group_control = pixels[start:end], None if control is None else control[start:end]
+                place = self._pixels_device(group, group_control, device)
+                args = [pixels_from_uint8(group, place)]
                 if control is not None:
-                    args.append(_control_from_uint8(control[start:end]))
+                    args.append(_control_from_uint8(group_control, place))
                 kwargs = {}
                 if self.takes_audio:
                     kwargs['audio'] = [None] * (end - start) if audio is None else audio[start:end]
                 result = self.call_fn(*args, **kwargs)
                 for key, value in result.items():
                     for i in range(end - start):
-                        rows[start + i][key] = _row_to_cpu(value[i])
+                        rows[start + i][key] = copy_row(value[i])
         return {key: _batched([row[key] for row in rows]) for key in rows[0]}

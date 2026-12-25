@@ -337,6 +337,7 @@ def _relay_worker(rank, world, init_file, out_dir):
 
     class Prepared:
         def prepare_inputs(self, batch, timestep_quantile=None):
+            result['features'].append([batch[key].float().tolist() for key in ('emb1', 'emb2')])
             return (batch['emb1'], batch['emb2']), (torch.full((len(batch['caption']),), float(rank)), None)
 
     encoder = TextEncodingOnTheFly(model)
@@ -345,8 +346,7 @@ def _relay_worker(rank, world, init_file, out_dir):
     result = {'encoders': len(encoder.text_encoders), 'calls': 0, 'features': [], 'targets': []}
     if rank == 0 or rank == world - 1:
         for _ in RELAY_BATCHES:
-            features, label = next(loader)
-            result['features'].append([f.float().tolist() for f in features])
+            _, label = next(loader)
             result['targets'].append(label[0].tolist())
     result['calls'] = len(model.calls)
     result['uncond'] = None if not hasattr(model, 'uncond_dict') else {

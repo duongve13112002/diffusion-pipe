@@ -84,8 +84,12 @@ class RowLoader(PipelineDataLoader):
                 batch['mask'] = None
             batch.setdefault('mask', None)
             self.num_batches_pulled += 1
-            yield self._item({'batch': batch, 'null': {**batch, **empty}, 'size': size, 'references': files, 'names': names,
-                              'edits': self.dataset.batch_kind(index) == 'reference'})
+            yield None, self._item({'batch': batch, 'null': {**batch, **empty}, 'size': size, 'references': files,
+                                    'names': names, 'edits': self.dataset.batch_kind(index) == 'reference'})
+
+    def _prepare(self, item):
+        # The run makes its own noise levels and labels from the item.
+        return [item]
 
     def _item(self, item):
         return item
@@ -118,7 +122,6 @@ class RowLoader(PipelineDataLoader):
         state = self._marked
         self.release()
         self.iter_called = False
-        self.next_micro_batch = None
         self.load_state_dict(state)
 
     def state_dict(self):

@@ -18,6 +18,7 @@ import torch
 import torch.distributed as torch_dist
 from torch import nn
 
+from utils.batch_device import comfy_results_on, to_device
 from utils.broken_media import read_or_find_broken
 from utils.common import all_ok
 
@@ -48,6 +49,15 @@ def _row_to_cpu(value):
         return value.to('cpu', copy=True)
     if isinstance(value, (list, tuple)):
         return [_row_to_cpu(x) for x in value]
+    return value
+
+
+def _row_own(value):
+    # A copy where the value is, for a batch that is prepared there.
+    if torch.is_tensor(value):
+        return value.clone()
+    if isinstance(value, (list, tuple)):
+        return [_row_own(x) for x in value]
     return value
 
 
@@ -193,7 +203,8 @@ class TextEncodingOnTheFly:
         return rows
 
     @torch.no_grad()
-    def __call__(self, batch, evaluating=False):
+    def __call__(self, batch, evaluating=False, device=None):
+        """device: the GPU the batch will be prepared on, where the rows then stay; None gives them on the CPU."""
         if not evaluating and self.eval_cache:
             self.eval_cache.clear()
             self.eval_cache_bytes = 0
@@ -209,21 +220,23 @@ class TextEncodingOnTheFly:
             batch.update(self._received())
             return batch
         try:
-            rows = (self._encode_eval if evaluating else self._encode)(captions, is_video, control_files)
+            rows = (self._encode_eval(captions, is_video, control_files) if evaluating else
+                    self._encode(captions, is_video, control_files, device))
         except Exception as e:  # noqa: BLE001
             self._send_error(e)
             raise
         encoded = {key: _batched([row[key] for row in rows]) for key in rows[0]}
         if self.relay is not None:
-            self._send(encoded)
+            self._send(to_device(encoded, 'cpu'))
         batch.update(encoded)
         return batch
 
-    def _encode(self, captions, is_video, control_files):
+    def _encode(self, captions, is_video, control_files, device=None):
         """One dict per caption, holding each text encoder's results for it."""
         rows = [{} for _ in captions]
+        copy_row = _row_to_cpu if device is None else _row_own
         # Caching runs with no autocast; the training step may have one active.
-        with torch.autocast('cuda', enabled=False):
+        with torch.autocast('cuda', enabled=False), comfy_results_on(device):
             for call_fn, takes_control_file in zip(self.call_fns, self.takes_control_file):
                 for start in range(0, len(captions), self.caching_batch_size):
                     end = min(start + self.caching_batch_size, len(captions))
@@ -236,7 +249,7 @@ class TextEncodingOnTheFly:
                     result = read_or_find_broken(lambda: call_fn(*args), files)
                     for key, value in result.items():
                         for i in range(end - start):
-                            rows[start + i][key] = _row_to_cpu(value[i])
+                            rows[start + i][key] = copy_row(value[i])
         return rows
 
 

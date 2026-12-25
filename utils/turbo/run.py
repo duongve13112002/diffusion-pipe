@@ -350,7 +350,7 @@ class TurboRun(Rollouts):
         with self.model.turbo_teacher_branch(*command), fp8_training.teacher_run():
             if self.stages > 1:
                 return self._pipeline_forward(features, engine=self.teacher_engine)
-            x = tuple(f.to(self.engine.device) for f in features)
+            x = tuple(f.to(self.engine.device, copy=True) for f in features)
             for layer in self.teacher.layers:
                 x = layer(x)
             return self._prediction(x)
