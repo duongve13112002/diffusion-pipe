@@ -1,4 +1,4 @@
-# Training options: step guard, weight decay target, LoRA+, cosine floor, distillation, ZeRO
+# Training options: step guard, weight decay target, LoRA+, cosine floor, distillation, checkpointing, ZeRO
 
 Five opt-in settings ported from KohakuMossTrainer. Four work for every model; distillation is
 MOSS-Image's. All are off unless the config turns them on, so a config that does not mention them trains
@@ -13,6 +13,7 @@ exactly as before. Where each came from, and what was decided along the way, is 
 | [`lr_scheduler_min_ratio`](#cosine-and-linear-floor) | top level | all | all |
 | [`[teacher]`](#distillation-toward-the-starting-model-moss-image) | top level table | MOSS-Image | LoRA, LoKr, OPLoRA, full fine-tune |
 | [`[teacher]`](#distillation-toward-a-teacher-every-other-model) | top level table | every other model | LoRA, LoKr, DoRA, OPLoRA, full fine-tune |
+| [`activation_checkpointing_fraction`](#checkpointing-only-a-part-of-the-layers) | top level | all (not `[turbo]` of Iris-3B) | all |
 | [`[zero]`](#zero-2-and-zero-3) | top level table | all (the standard training path) | full fine-tune, LoRA, OPLoRA, LoKr, DoRA |
 
 Each setting is written to run the same on one GPU, several GPUs and several nodes, and the CPU tests
@@ -286,6 +287,52 @@ same path add up. A plain path keeps meaning weight 1, so existing configs read 
   config is read, and is checked before the dataset is cached.
 - Everything is read the same on one GPU, several GPUs and several nodes: every rank merges its own copy.
 
+## Checkpointing only a part of the layers
+
+`activation_checkpointing = true` recomputes every block in the backward pass, which keeps little in VRAM and costs about one more
+forward. A GPU with VRAM to spare can leave a part of the blocks out:
+
+```toml
+activation_checkpointing = true
+activation_checkpointing_fraction = 0.5   # half of the blocks are recomputed, the other half keep their activations
+```
+
+The default is 1.0, every layer, as before. **Nothing gets faster until you set the key.** 0 is the same as
+`activation_checkpointing = false`. The weights a run ends with do not depend on it, up to rounding (one exception below), so it can be
+changed on a resume. It works with each kind of checkpoint (`true`, `reentrant_activation_checkpointing`, `'unsloth'`), with
+`blocks_to_swap`, `pipeline_stages`, `[zero]`, `[fp8_training]`, `[teacher]`, `[rl]` and `[turbo]`. The last layers of each pipeline
+stage are the ones left out: they are the first the backward pass is done with, so their memory is free again before anything is
+recomputed. Each stage prints one line with how many it leaves out. For SDXL it is a fraction of the layers, not of the memory: those of a
+UNet differ in size.
+
+MOSS-Image on an A100 40 GB, forward and backward of the transformer:
+
+| | 1.0 (all recomputed) | 0.5 | 0 (none) |
+| --- | --- | --- | --- |
+| 256 px, batch 4 | 559 ms, 20.1 GiB | 493 ms, 26.8 GiB | 431 ms, 33.8 GiB |
+| 512 px, batch 2 | 773 ms, 20.2 GiB | 684 ms, 29.1 GiB | out of memory |
+| 1024 px, batch 1 | 1381 ms, 21.0 GiB | 1215 ms, 36.8 GiB | out of memory |
+
+**How to pick it.** Time and memory both go in a straight line. Note the highest VRAM use of a normal run (`nvidia-smi`), set 0.9, run a few
+steps **of your largest size bucket**, and see how much the peak rose: every further 0.1 costs as much again. Keep 1 to 2 GB free. All
+buckets share the one fraction, so the largest decides; evaluation and previews do not store activations. With `pipeline_stages > 1` a stage
+holds the activations of as many micro batches as are in it at once, so count the rise that you see, not one batch.
+
+What a layer that is not checkpointed keeps besides its activations:
+
+- a bfloat16 copy of each of its weights, when they are float8 (`[model] transformer_dtype = 'float8'`) or float32 under the bfloat16
+  autocast (a full fine-tune in float32);
+- its quantized weights with `[fp8_training]`;
+- with `[zero] stage = 3`, a gathered weight that the model uses through a view (`x @ weight.T`); `nn.Linear` does not.
+
+Two more things to know:
+
+- `partition_method = 'memory'` counts weights, gradients and optimizer states, not activations. If the first stage runs out of memory, give
+  it less with `partition_extra_first_stage_gb`.
+- `[optimizer] gradient_release` with `pipeline_stages > 1` and gradient accumulation steps the weights while other micro batches are in the
+  pipeline. A recomputed layer sees the new weights and one that is not checkpointed keeps activations of the old ones, so there the fraction
+  changes the result a little (1e-4 in the weights of a small network). Neither is exact, and a warning says so.
+
 ## Writing a model's layers for `pipeline_stages > 1`
 
 DeepSpeed's pipeline engine runs backward on every floating tensor a stage sends on, and the last stage asserts that
@@ -304,8 +351,10 @@ between layers (a stage can start at any layer):
 
 With a reentrant checkpoint (`reentrant_activation_checkpointing = true`, or `activation_checkpointing = 'unsloth'`),
 `ManualPipelineModule.forward` also marks the first stage's floating inputs as requiring grad: such a checkpoint gives
-its outputs a graph only when an input requires grad, and DeepSpeed's own marking does not run because this repo hands
-the checkpointing options to the module instead of the DeepSpeed config.
+its outputs a graph only when an input requires grad. DeepSpeed 0.19.9 marks them too, but the engine of `[zero]` is not its
+pipeline engine and does not. A model's first layer has to mark its floating inputs or outputs itself as well, checkpoint or not:
+`blocks_to_swap` brings a block back in the backward hook of the one after it, and a block that trains nothing (left out by
+`exclude_modules`) has a backward only when its inputs require grad.
 
 The backward runs once per micro batch, from all of a stage's floating outputs together. DeepSpeed 0.19.9 runs it once per
 output on every stage but the last, which recomputes a checkpointed block for each output that leads to it (3 to 19 runs of a

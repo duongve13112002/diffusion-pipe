@@ -36,7 +36,7 @@ from utils.text_encoding import TextEncodingOnTheFly, encodes_text_in_loader
 from utils.vae_on_the_fly import VaeOnTheFly, encodes_vae_in_loader
 from utils.patches import apply_patches
 from utils.unsloth_utils import unsloth_checkpoint
-from utils.pipeline import ManualPipelineModule
+from utils.pipeline import ManualPipelineModule, apply_checkpointing_fraction_defaults
 from utils import memory_partition
 from utils.placement import DEFAULT_PLACEMENT, check_placement, stage_of_rank, straddling_note
 from utils.placement import local_world_size as gpus_per_node
@@ -250,6 +250,8 @@ def set_config_defaults(config):
     config.setdefault('x_axis_examples', False)
     # [zero] stage = 2 or 3: DeepSpeed ZeRO (utils/zero_engine.py). Last: it ignores what the others set up and cannot work with.
     zero_engine.apply_zero_config_defaults(config)
+    # After it, which can change pipeline_stages and gradient_release.
+    apply_checkpointing_fraction_defaults(config)
 
 
 def steps_of_examples(key, examples, global_batch_size):
@@ -1018,6 +1020,7 @@ if __name__ == '__main__':
             'activation_checkpoint_interval': 1,
             'checkpointable_layers': model.checkpointable_layers,
             'activation_checkpoint_func': checkpoint_func,
+            'checkpoint_fraction': config['activation_checkpointing_fraction'],
             # a reentrant checkpoint (unsloth's included) gives its outputs a graph only when an input requires grad
             'mark_first_stage_inputs': bool(config['reentrant_activation_checkpointing']) or activation_checkpointing == 'unsloth',
         })

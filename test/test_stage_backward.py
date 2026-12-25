@@ -95,6 +95,8 @@ def expected(micro_batches, **kwargs):
 CASES = {f'{way}-{what}': dict(way=way, **options)
          for way in (None, 'non-reentrant', 'reentrant', 'unsloth')
          for what, options in {'full': {}, 'adapter': {'adapter': True}, 'tied': {'tied': True}}.items()}
+# The last block of each stage without a checkpoint.
+CASES |= {f'{way}-part of the blocks': dict(way=way, fraction=0.5) for way in ('non-reentrant', 'reentrant', 'unsloth')}
 CASES['one micro batch'] = dict(way='non-reentrant', micro_batches=1)
 CASES['released'] = dict(way='non-reentrant', micro_batches=1, release=True)
 CASES['released, two micro batches'] = dict(way='reentrant', release=True)
@@ -104,7 +106,7 @@ CASES['DeepSpeed, reentrant'] = dict(way='reentrant', deepspeed=True)
 CASES['DeepSpeed, released'] = dict(way='non-reentrant', micro_batches=1, release=True, deepspeed=True)
 
 
-def _run_case(way, micro_batches=2, release=False, deepspeed=False, **kwargs):
+def _run_case(way, micro_batches=2, release=False, deepspeed=False, fraction=1.0, **kwargs):
     import deepspeed as ds
     from deepspeed.runtime.pipe.engine import PipelineEngine
     from deepspeed.runtime.pipe.schedule import BackwardPass, ReduceGrads
@@ -115,7 +117,7 @@ def _run_case(way, micro_batches=2, release=False, deepspeed=False, **kwargs):
     if way is not None:
         func = unsloth_checkpoint if way == 'unsloth' else partial(torch.utils.checkpoint.checkpoint, use_reentrant=way == 'reentrant')
         checkpointing = dict(activation_checkpoint_interval=1, activation_checkpoint_func=func, checkpointable_layers=['Joint'],
-                             mark_first_stage_inputs=way != 'non-reentrant')
+                             mark_first_stage_inputs=way != 'non-reentrant', checkpoint_fraction=fraction)
     layers = build(**kwargs)
     pipe = ManualPipelineModule(layers=layers, num_stages=2, loss_fn=loss_fn, partition_method='manual', manual_partition_split=[CUT],
                                 dynamic_shape=True, **checkpointing)
@@ -160,6 +162,15 @@ def _worker(rank, folder):
     from utils.patches import apply_patches
     apply_patches()
     apply_patches()  # the second time changes nothing
+    # An engine makes some seven groups, each with threads of its own: every engine gets the same ones here.
+    make, made = deepspeed.comm.new_group, {}
+
+    def group_of(ranks):
+        key = tuple(sorted(ranks))
+        if key not in made:
+            made[key] = make(list(key))
+        return made[key]
+    deepspeed.comm.new_group = group_of
     torch.save({name: _run_case(**case) for name, case in CASES.items()}, f'{folder}/{rank}.pt')
 
 
@@ -169,7 +180,7 @@ def results(tmp_path_factory):
     mp.spawn(_worker, args=(str(folder),), nprocs=2)
     ranks = [torch.load(folder / f'{rank}.pt') for rank in range(2)]
     return {name: {'weights': ranks[0][name]['weights'] | ranks[1][name]['weights'], 'steps': ranks[0][name]['steps'],
-                   'runs': ranks[0][name]['runs']} for name in CASES}
+                   'runs': ranks[0][name]['runs'] + ranks[1][name]['runs']} for name in CASES}
 
 
 def off(name, got):
@@ -183,13 +194,14 @@ def off(name, got):
 def test_the_step_is_that_of_one_process_and_a_block_is_recomputed_once(results, name):
     assert off(name, results[name]['weights']) < 1e-6
     case = CASES[name]
-    assert results[name]['runs'] == [case.get('micro_batches', 2) * (1 if case['way'] is None else 2)] * 3
+    once = [1] * 6 if case['way'] is None else [2, 2, 1] * 2 if 'fraction' in case else [2] * 6
+    assert results[name]['runs'] == [case.get('micro_batches', 2) * n for n in once]
 
 
 def test_deepspeeds_own_method_recomputes_a_block_once_per_output(results):
     assert off('DeepSpeed', results['DeepSpeed']['weights']) < 1e-6
-    assert results['DeepSpeed']['runs'] == [6, 6, 6]
-    assert min(results['DeepSpeed, reentrant']['runs']) > 6
+    assert results['DeepSpeed']['runs'] == [6, 6, 6, 4, 4, 4]
+    assert min(results['DeepSpeed, reentrant']['runs'][:3]) > 6
 
 
 def test_gradient_release_steps_a_weight_once_per_micro_batch(results):
