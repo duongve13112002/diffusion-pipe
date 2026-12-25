@@ -15,6 +15,7 @@ safetensors
 bitsandbytes
 imageio[ffmpeg]
 einops
+attrs
 accelerate
 loguru
 omegaconf

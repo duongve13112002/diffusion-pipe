@@ -56,6 +56,16 @@ def _hidream_attention(query, key, value):
 hidream_attention_processor.attention = _hidream_attention
 
 
+def _gate_init(self, *args, original=MoEGate.__init__, **kwargs):
+    """Without the load balancing loss: no training here adds it to its loss, and HiDream keeps that of every forward in a list
+    that nothing empties, with what its backward would need: GPU memory that grows with every step."""
+    original(self, *args, **kwargs)
+    self.alpha = 0.0
+
+
+MoEGate.__init__ = _gate_init
+
+
 def _moe_forward(self, x, original=MOEFeedForwardSwiGLU.forward):
     """MOEFeedForwardSwiGLU.forward in training, which looks up the tokens of each expert with a mask, twice: eight waits for
     the GPU per block with four experts. Here the tokens are sorted by expert, and their counts are read once."""
