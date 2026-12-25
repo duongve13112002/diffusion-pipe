@@ -353,12 +353,12 @@ def image_block(image_u8, noisy=None):
     return tokens_to_vit_input(xt, h, w), x0[0], (h, w)
 
 
-def target_weights(sigma, count, weight):
+def target_weights(sigma, count, weight, device=None):
     """Loss weight of each token of a target: weight / (max(sigma_grid, 0.05)^2 * count), zero where sigma is 0 or 1."""
     if not 0.0 < sigma < 1.0:
-        return torch.zeros(count)
+        return torch.zeros(count, device=device)
     floor = max(grid_sigma(sigma), SIGMA_LOSS_FLOOR)
-    return torch.full((count,), weight / (floor * floor * count))
+    return torch.full((count,), weight / (floor * floor * count), device=device)
 
 
 def generation_item(enc, image_u8, caption, settings, sigma, rng):
@@ -368,7 +368,8 @@ def generation_item(enc, image_u8, caption, settings, sigma, rng):
     instruction = bs.resolve_instruction(settings.instruction, rng)
     seq = bs.generation(enc, caption, grid, instruction=instruction, cfg_drop=drop)
     rows, x0, _ = image_block(image_u8, (sigma, noise_scale(grid[0] * grid[1], settings)))
-    return Item(seq, [rows], [sigma * 1000.0], 0, x0, target_weights(sigma, x0.shape[0], settings.diff_weight))
+    weights = target_weights(sigma, x0.shape[0], settings.diff_weight, x0.device)
+    return Item(seq, [rows], [sigma * 1000.0], 0, x0, weights)
 
 
 def edit_items(caption, references):
@@ -407,7 +408,7 @@ def editing_item(enc, target_u8, reference_u8, caption, settings, sigma, rng):
     item.times.extend([sigma * 1000.0, 0.0])
     item.gen = len(item.pixels) - 2
     item.x0 = x0
-    item.weights = target_weights(sigma, x0.shape[0], settings.edit_weight)
+    item.weights = target_weights(sigma, x0.shape[0], settings.edit_weight, x0.device)
     return item
 
 
@@ -520,7 +521,9 @@ def collate(items):
     ce = torch.full((count, length), -100, dtype=torch.long)
     patches = max(sum(rows.shape[0] for rows in item.pixels) for item in items)
     blocks = max(len(item.seq.blocks) for item in items)
-    pixels = torch.zeros(count, patches, 768)
+    # The images' patches stay where the images are; what describes the sequence is built from Python lists, on the CPU.
+    device = next((rows.device for item in items for rows in item.pixels if rows.numel()), None)
+    pixels = torch.zeros(count, patches, 768, device=device)
     grid = torch.zeros(count, blocks, 3, dtype=torch.long)
     times = torch.full((count, blocks), -1.0)
     gen_idx, gen_hw, gen_block = [], torch.zeros(count, 2, dtype=torch.long), torch.full((count,), -1, dtype=torch.long)

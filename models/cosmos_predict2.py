@@ -1278,8 +1278,8 @@ class CosmosPredict2Pipeline(BasePipeline):
     def _ensure_teacher_device(self):
         """Move the teacher to the training device once, on first use.
 
-        prepare_inputs runs in the main process on CPU tensors -- the engine moves them later --
-        so the teacher has to be placed explicitly. Done lazily rather than at load time because
+        prepare_inputs runs outside the engine, and with prepare_inputs_on = 'cpu' on CPU tensors, so
+        the teacher has to be placed explicitly. Done lazily rather than at load time because
         load_diffusion_model runs before DeepSpeed has taken the student anywhere, and putting
         the teacher on the GPU first would count against the memory the student is about to be
         partitioned into.

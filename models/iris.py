@@ -891,8 +891,8 @@ class IrisPipeline(BasePipeline):
             prompt_embeds = list(prompt_embeds)
         bs = len(prompt_embeds)
         first = prompt_embeds[0]
-        y = torch.zeros((bs, self.max_text_length, *first.shape[1:]), dtype=first.dtype)
-        y_mask = torch.zeros((bs, self.max_text_length), dtype=torch.int64)
+        y = torch.zeros((bs, self.max_text_length, *first.shape[1:]), dtype=first.dtype, device=first.device)
+        y_mask = torch.zeros((bs, self.max_text_length), dtype=torch.int64, device=first.device)
         for i, emb in enumerate(prompt_embeds):
             n = emb.shape[0]
             y[i, :n] = emb
