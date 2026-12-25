@@ -329,3 +329,9 @@ def test_numbers_in_a_compiled_block():
     for sizes in ([4, 3], [2, 5], [4, 3]):
         torch.testing.assert_close(compiled(x, torch.tensor(sizes)), x[:, :sizes[0]] * sizes[1])
     assert torch._dynamo.explain(block)(x, torch.tensor([4, 3])).graph_break_count == 0
+
+
+def test_sizes_known_on_the_cpu_are_what_a_read_would_give():
+    for values, dtype in (((3, 4), torch.int32), (torch.Size([2, 5]), None), (7, None), (True, None), ([[1, 2.5]], torch.int64)):
+        tensor = common.sizes_tensor(values, 'cpu', dtype)
+        assert common.numbers(tensor) == tensor.tolist() and type(common.numbers(tensor)) is type(tensor.tolist())
