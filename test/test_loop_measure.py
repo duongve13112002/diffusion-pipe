@@ -418,6 +418,23 @@ def test_what_the_search_keeps_and_says(one_process, monkeypatch, capsys):
     measuring.search(earlier, write)
     lines = [line for line in capsys.readouterr().out.splitlines() if 'segments from' in line]
     assert lines[0].endswith(f'after 10.0 minutes, at most {20 * (count - 2)} more')
+    clock[0] = 0.0
+    measuring.search({}, write)
+    assert f'1 of {count} starts after 20.0 minutes, at most {20 * (count - 2)} more' in capsys.readouterr().out
+    # What is left are the others: of rank 0 all were measured. Those that cannot be made take no time.
+    made, clock[0] = measuring.looped, 0.0
+    measuring.search({key: result for key, result in done.items() if key.endswith(':r0')}, write)
+    assert f'1 of {count} starts after 10.0 minutes, at most {10 * (count - 2)} more' in capsys.readouterr().out
+
+    def of_one_rank(plan, matrices=None):
+        if any(e.rank for executions in plan.stacks.values() for e in executions):
+            raise ValueError('no such model')
+        return made(plan, matrices)
+    monkeypatch.setattr(measuring, 'looped', of_one_rank)
+    clock[0] = 0.0
+    measuring.search({}, lambda choice, result: result['error'] is None or write(choice, result))
+    assert f'1 of {count} starts after 10.0 minutes, at most {20 * (count - 2)} more' in capsys.readouterr().out
+    monkeypatch.setattr(measuring, 'looped', made)
     # The starts are shared out.
     begun = []
     monkeypatch.setattr(measure, '_in_turn', lambda count, turn: [n for n in range(count) if n % 2])
