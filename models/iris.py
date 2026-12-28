@@ -1019,13 +1019,17 @@ class IrisPipeline(BasePipeline):
         dtype = self.model_config['dtype']
         layers = [TextEncoderLayer(text_encoder), InitialLayer(transformer, dtype)]
         num_double = transformer.cfg.dual_depth
+        repa_placed = self.repa is None
         for i, block in enumerate(transformer.blocks):
             if i < num_double:
                 layers.append(TransformerLayer(transformer, block, i, self.offloader_double))
             else:
                 layers.append(TransformerLayer(transformer, block, i - num_double, self.offloader_single))
-            if self.repa is not None and i + 1 == self.repa_layer:
+            # repa_layer counts the blocks of the original, which a block of a looped model ([loop], utils/loop) says it reaches.
+            reached = getattr(block, 'loop_until', i)
+            if not repa_placed and reached is not None and reached + 1 >= self.repa_layer:
                 layers.append(RepaLayer(self.repa, self))
+                repa_placed = True
         if transformer.pixel_blocks is not None:
             layers.append(PixelEmbedLayer(transformer))
             for block in transformer.pixel_blocks:

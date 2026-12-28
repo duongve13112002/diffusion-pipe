@@ -514,7 +514,8 @@ class TransformerWrapper(nn.Module):
         super().__init__()
         self.block = block
         self.block_idx = block_idx
-        self.global_block_idx = global_block_idx
+        # A block of a looped model ([loop], utils/loop) reads the text layer of its place in the original.
+        self.global_block_idx = getattr(block, 'loop_position', global_block_idx)
         self.offloader = offloader
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
@@ -549,7 +550,8 @@ class SingleTransformerWrapper(nn.Module):
         super().__init__()
         self.block = block
         self.block_idx = block_idx
-        self.global_block_idx = global_block_idx
+        # A block of a looped model ([loop], utils/loop) reads the text layer of its place in the original.
+        self.global_block_idx = getattr(block, 'loop_position', global_block_idx)
         self.offloader = offloader
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)

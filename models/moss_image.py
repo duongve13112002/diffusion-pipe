@@ -173,6 +173,14 @@ LR_PARTS = {
     'embed_head': re.compile(r'(video_embedder|final_norm_video|final_linear_video|turbo_head)\.'),
 }
 BLOCK_INDEX = re.compile(r'layers\.(\d+)\.')
+
+
+def number_in_original(p):
+    """The name of a parameter that the learning rate settings read: in a looped model ([loop]) with the number its block has in
+    the original."""
+    return getattr(p, 'loop_name', p.original_name)
+
+
 COSINE_ETA_MIN = 1e-6
 
 
@@ -245,6 +253,9 @@ class LearningRates:
 
     def place(self, name):
         """(part, block range label or None, learning rate) of a parameter."""
+        if name.endswith('.loop_pass'):
+            # What [loop] adds to the modulation of one pass of a block.
+            name = name.replace('loop_embedding.loop_pass', 'norm1.weight')
         part = next((part for part, pattern in LR_PARTS.items() if pattern.match(name)), None)
         if part is None:
             raise RuntimeError(f'MOSS-Image parameter {name} belongs to no learning rate part')
@@ -297,7 +308,7 @@ class LearningRates:
         """
         grouped = OrderedDict()
         for p in parameters:
-            part, label, lr = self.place(p.original_name)
+            part, label, lr = self.place(number_in_original(p))
             grouped.setdefault((part, label), (lr, []))[1].append(p)
         param_groups = []
         for (part, label), (lr, params) in grouped.items():
@@ -1660,7 +1671,7 @@ class MossImagePipeline(ComfyPipeline):
         self.layer_state = self.new_layer_state(self.diffusion_model)
         if self.stream_spec is not None:
             check_width(self.stream_spec, self.diffusion_model.layers[0].norm1.weight.shape[0])
-            self.layer_state.stream = StreamLayout(self.stream_spec, len(self.diffusion_model.layers))
+            self.blocks_replaced()
         if self.stream_spec is not None or self.distill is not None:
             # Every rank builds it: the reduction in get_extra_log_scalars is a collective.
             names = self.layer_state.stream.metric_names() if self.stream_spec is not None else ['flow_loss']
@@ -1675,6 +1686,11 @@ class MossImagePipeline(ComfyPipeline):
         if self.distill is not None and self.distill.path is None and (
                 not self.teacher_in_pipeline() and 'adapter' not in self.config and self.on_first_stage()):
             self.teacher_snapshot = copy.deepcopy(self.diffusion_model)
+
+    def blocks_replaced(self):
+        """The stream loss has a slot for every block that runs ([loop] changes how many do)."""
+        if self.stream_spec is not None:
+            self.layer_state.stream = StreamLayout(self.stream_spec, len(self.diffusion_model.layers))
 
     def new_layer_state(self, model):
         return LayerState(model.rope, self.compute_dtype, self.fp16_fold, same_calls=zero_stage(self.config) == 3)
@@ -1981,7 +1997,7 @@ class MossImagePipeline(ComfyPipeline):
             return super().get_param_groups(parameters)
         # Checked against the whole model: under pipeline parallelism `parameters` is one stage's.
         # A parameter this frozen on an earlier call still counts as trainable.
-        trainable = [p.original_name for p in self.diffusion_model.parameters()
+        trainable = [number_in_original(p) for p in self.diffusion_model.parameters()
                      if p.requires_grad or getattr(p, '_moss_lr_frozen', False)]
         rates.check_used(trainable)
         # Each pipeline stage has its own parameters: the first data-parallel rank of every stage
@@ -2118,7 +2134,7 @@ class MossImagePipeline(ComfyPipeline):
 
     def _skip_set(self, key):
         layers = self.sample_setting(key) or []
-        num_layers = len(self.diffusion_model.layers)
+        num_layers = len(self.diffusion_model.layers) if self.loop_plan is None else self.loop_plan.counts['layers']
         for layer in layers:
             if type(layer) is not int or not 0 <= layer < num_layers:
                 raise ValueError(f'{key} entries must be block indices in [0, {num_layers}), got {layer!r}')
@@ -2736,6 +2752,8 @@ class TransformerLayer(nn.Module):
         super().__init__()
         self.block = block
         self.block_idx = block_idx
+        # The place in the original of a block of a looped model ([loop], utils/loop): what the skip layers count.
+        self.position = getattr(block, 'loop_position', block_idx)
         self.offloader = offloader
         self.state = state
         self.transformer_options = {'total_blocks': num_blocks, 'block_type': 'single', 'block_index': block_idx}
@@ -2760,6 +2778,8 @@ class TransformerLayer(nn.Module):
 
     def _gates_of(self, mod):
         """MOSSImage._forward's mod: six (batch, 1, dim) tensors, the two write gates folded as the stream is."""
+        if hasattr(self.block, 'loop_embedding'):
+            mod = self.block.loop_embedding(mod.flatten(1)).view_as(mod)
         gates = mod.unsqueeze(2).unbind(1)
         if self.state.fold is not None:
             # The stream is carried at `fold` times its size: so is what the writes add to it.
@@ -2822,7 +2842,7 @@ class TransformerLayer(nn.Module):
         if layout is not None and not extra:
             raise RuntimeError('stream_loss is on but the stream vector did not reach this layer')
         self.offloader.wait_for_block(self.block_idx)
-        skipped = self.block_idx in self.state.skip_layers
+        skipped = self.position in self.state.skip_layers
         kvs = {}
         if not skipped or references is not None:
             height, width, *calls = numbers(sizes)

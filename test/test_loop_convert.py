@@ -1,0 +1,224 @@
+"""The core of [loop] (utils/loop): the plan of executions, and turning every model into a looped one."""
+import warnings
+
+import pytest
+import torch
+from torch import nn
+
+from tools import training_speed_models as M
+from utils.loop import convert as C
+from utils.loop import stacks as S
+from utils.loop.layers import LoopLinear, PassEmbedding
+from utils.loop.plan import LoopPlan, Segment, stack_executions
+
+warnings.filterwarnings('ignore')
+# One of each kind of network; the others differ in size only.
+NETS = [name for name in M.MODELS if name not in (
+    'sdxl', 'wan t2v 14B', 'wan i2v 14B', 'wan flf2v 14B', 'cosmos_predict2 14B', 'flux2 klein 4B', 'flux2 klein 9B')]
+
+
+def model_type(name):
+    return 'flux2' if name.startswith('flux2') else name.split()[0]
+
+
+@pytest.fixture(autouse=True)
+def training_attention():
+    M.as_in_training('cpu')
+
+
+def run(net, layers):
+    torch.manual_seed(0)
+    x = tuple(t.clone() if torch.is_tensor(t) else t for t in net.inputs)
+    for layer in layers:
+        x = layer(x)
+    return (x if torch.is_tensor(x) else x[0]).float()
+
+
+def plan_of(pipe, kind, segment, keep=lambda n: None, pass_embedding=True):
+    counts = C.block_counts(pipe, kind)
+    return LoopPlan(kind, counts, {name: stack_executions(n, keep(n), [(0, segment(n))]) for name, n in counts.items()}, pass_embedding)
+
+
+
+def parameters(pipe, kind):
+    return [p for root in C.roots_of(pipe, kind) for p in root.parameters()]
+
+
+@pytest.mark.parametrize('name', NETS)
+def test_every_model_loops(name, monkeypatch):
+    """At full rank the looped model is the original; without LoRAs it is its block run again; what the passes share is one
+    Parameter that gets all their gradients; and the original comes back untouched."""
+    net, kind = M.build_net(name), model_type(name)
+    pipe, stacks = net.pipe, S.stacks_of(kind)
+    fixed = any(s.fixed_last for s in stacks)
+    bf16 = any(p.dtype == torch.bfloat16 for s in stacks for b in s.get(pipe) for p in b.parameters())
+    tolerance = 2e-2 if bf16 else 5e-5     # rounding every weight alone moves the bf16 ones by up to 8e-3
+    before = {id(p): p.detach().clone() for p in parameters(pipe, kind)}
+    with torch.no_grad():
+        reference = run(net, pipe.to_layers())
+
+    monkeypatch.setattr(C, 'WORTH_SHARING', 10**9)
+    whole = plan_of(pipe, kind, lambda n: Segment(0, 0, n - fixed, 10**6), lambda n: [0, n - 1] if fixed else [0])
+    originals = C.convert(pipe, whole)
+    assert pipe.loop_plan is whole
+    assert any(isinstance(m, LoopLinear) for _, _, b in C.looped_blocks(pipe, kind) for m in b.modules())
+    with torch.no_grad():
+        out = run(net, pipe.to_layers())
+    assert (out - reference).norm() <= tolerance * reference.norm()
+    C.restore(pipe, kind, originals)
+
+    # The same Parameter objects at every pass, against the same blocks put there by hand.
+    for s in stacks:
+        blocks = s.get(pipe)
+        s.put(pipe, [blocks[0], blocks[0], *blocks[1:]])
+    if not any(s.own or s.offset for s in stacks) and kind != 'chroma':
+        with torch.no_grad():
+            by_hand = run(net, pipe.to_layers())
+    else:
+        by_hand = None      # a pass there reads something of its own
+    for s in stacks:
+        s.put(pipe, originals[s.name])
+    C.convert(pipe, plan_of(pipe, kind, lambda n: Segment(0, 0, 2, 0)))
+    names = [p.original_name for p in parameters(pipe, kind)]
+    assert len(set(names)) == len(names)
+    for s in stacks:
+        first, second = s.get(pipe)[:2]
+        first, second = dict(first.named_parameters()), dict(second.named_parameters())
+        for key in first:
+            assert (first[key] is second[key]) == (key not in s.own and not key.endswith('loop_pass')), key
+    if by_hand is not None:
+        with torch.no_grad():
+            assert torch.equal(run(net, pipe.to_layers()), by_hand)
+    out = run(net, pipe.to_layers())
+    embeddings = [p for p in parameters(pipe, kind) if p.original_name.endswith('loop_pass')]
+    assert len(embeddings) == 2 * sum(bool(s.condition) for s in stacks)
+    out.pow(2).mean().backward()
+    assert all(p.grad is not None and p.grad.any() for p in embeddings)
+    C.restore(pipe, kind, originals)
+    assert pipe.loop_plan is None
+    assert all(torch.equal(p, before[id(p)]) for p in parameters(pipe, kind)) and len(before) == len(parameters(pipe, kind))
+    with torch.no_grad():
+        assert torch.equal(run(net, pipe.to_layers()), reference)
+
+
+@pytest.mark.parametrize('name', ['flux', 'moss_image'])
+def test_shared_gradient_is_the_sum_over_the_passes(name):
+    net, kind = M.build_net(name), model_type(name)
+    C.convert(net.pipe, plan_of(net.pipe, kind, lambda n: Segment(0, 0, 3, 0), lambda n: [0]))
+    stack = S.stacks_of(kind)[-1]
+    run(net, net.pipe.to_layers()).pow(2).mean().backward()
+    blocks = stack.get(net.pipe)
+    key = next(n for n, m in blocks[0].named_modules() if isinstance(m, nn.Linear)) + '.weight'
+    together = dict(blocks[0].named_parameters())[key].grad.clone()
+    # The same network with a copy of the matrix at every pass.
+    for root in C.roots_of(net.pipe, kind):
+        root.zero_grad()
+    copies = []
+    for block in blocks:
+        copies.append(nn.Parameter(dict(block.named_parameters())[key].detach().clone()))
+        C.set_parameter(block, key, copies[-1])
+    run(net, net.pipe.to_layers()).pow(2).mean().backward()
+    assert torch.allclose(sum(c.grad for c in copies), together, rtol=1e-4, atol=1e-7)
+
+
+def test_moss_layers_go_by_the_original_block():
+    net = M.build_net('moss_image')
+    pipe = net.pipe
+    pipe.layer_state.skip_layers = {1}
+    C.convert(pipe, plan_of(pipe, 'moss_image', lambda n: Segment(0, 0, n, 10**6), lambda n: [0]))
+    layers = [layer for layer in pipe.to_layers() if type(layer).__name__ == 'TransformerLayer']
+    assert [layer.position for layer in layers] == [0, 1, 2]
+    assert [p.loop_name.split('.')[1] for p in (next(iter(layer.block.norm1.parameters())) for layer in layers)] == ['0', '1', '2']
+
+
+def test_shared_blocks_have_to_be_alike():
+    net = M.build_net('sd3')
+    with pytest.raises(ValueError, match='last block'):
+        C.convert(net.pipe, plan_of(net.pipe, 'sd3', lambda n: Segment(0, 0, n, 4), lambda n: [0]))
+    net = M.build_net('flux')
+    net.pipe.transformer.transformer_blocks[1].extra = nn.Linear(2, 2)
+    with pytest.raises(ValueError, match='built differently'):
+        C.convert(net.pipe, plan_of(net.pipe, 'flux', lambda n: Segment(0, 0, n, 4), lambda n: [0]))
+
+
+def test_quantized_weights_are_refused():
+    net = M.build_net('flux')
+    block = net.pipe.transformer.transformer_blocks[0]
+    for p in block.parameters():
+        p.requires_grad_(False)
+        p.data = p.data.to(torch.int8)
+    with pytest.raises(ValueError, match='not quantized'):
+        C.convert(net.pipe, plan_of(net.pipe, 'flux', lambda n: Segment(0, 0, 2, 0)))
+
+
+def test_low_rank_is_the_best_approximation():
+    torch.manual_seed(0)
+    matrix = torch.randn(96, 80) @ torch.diag(0.9 ** torch.arange(80.)) @ torch.randn(80, 80)
+    s = torch.linalg.svdvals(matrix)
+    for rank in (4, 60):
+        up, down = C.low_rank(matrix, rank)
+        assert up.shape == (96, rank) and down.shape == (rank, 80)
+        best = s[rank:].square().sum().sqrt()
+        assert (matrix - up @ down).norm() <= best * 1.01 + 1e-3
+        assert torch.allclose(up.square().sum(0), down.square().sum(1), rtol=1e-3)
+
+
+def test_a_lora_with_nothing_to_correct_can_learn():
+    up, down = C._start_of_lora(torch.zeros(8, 6), 2, seed=1)
+    assert not up.any() and down.any()
+
+
+# plan
+
+def blocks(executions):
+    return [e.block for e in executions]
+
+
+def test_the_released_looped_ideogram():
+    """Block 0, one block 13 times in place of 1 to 13, blocks 14 to 33 (tanmaypatil.com/looped-diffusion)."""
+    executions = stack_executions(34, [0, 1, *range(14, 34)], [(0, Segment(1, 1, 13, 512))])
+    assert blocks(executions) == [0] + [1] * 13 + list(range(14, 34))
+    assert [e.source for e in executions] == list(range(34))
+    assert [e.rank for e in executions] == [0] + [512] * 13 + [0] * 20
+
+
+def test_segments_that_share_a_block():
+    """46 blocks, 16 kept, 2-4 three times, 4-6 twice, 13-15 three times."""
+    keep = list(range(0, 46, 3))
+    executions = stack_executions(46, keep, [(0, Segment(2, 4, 3)), (1, Segment(4, 6, 2)), (2, Segment(13, 15, 3))])
+    kept = [0, 1] + [2, 3, 4] * 3 + [4, 5, 6] * 2 + list(range(7, 13)) + [13, 14, 15] * 3
+    assert blocks(executions) == [keep[k] for k in kept]
+    assert next(e for e in executions if e.block == 12).turns == 5
+    sources = [e.source for e in executions]
+    assert sources == sorted(sources) and executions[-1].until == 45
+
+
+def test_order_each():
+    executions = stack_executions(9, [0, 1, 2], [(0, Segment(0, 2, 3, 0, 'each'))])
+    assert blocks(executions) == [0, 0, 0, 1, 1, 1, 2, 2, 2]
+    assert [e.source for e in executions] == list(range(9))
+    assert [e.ends_group for e in executions] == [False, False, True] * 3
+    group = stack_executions(9, [0, 1, 2], [(0, Segment(0, 2, 3))])
+    assert blocks(group) == [0, 1, 2] * 3
+
+
+@pytest.mark.parametrize('keep, segments, message', [
+    ([], [], 'empty'),
+    ([1, 0], [], 'increasing'),
+    ([0, 9], [], 'has blocks 0 to 5'),
+    ([0, 1], [Segment(0, 2, 2)], 'past the last kept block'),
+    (None, [Segment(0, 4, 2), Segment(1, 2, 2)], 'inside the other'),
+])
+def test_plans_that_make_no_sense(keep, segments, message):
+    with pytest.raises(ValueError, match=message):
+        stack_executions(6, keep, list(enumerate(segments)))
+
+
+def test_a_plan_survives_its_file():
+    executions = stack_executions(6, [0, 1, 4, 5], [(0, Segment(1, 1, 3, 8))])
+    plan = LoopPlan('flux', {'double': 6}, {'double': executions}, True)
+    again = LoopPlan.from_json(plan.to_json())
+    assert again == plan and not plan.differences(again)
+    other = LoopPlan('flux', {'double': 6}, {'double': stack_executions(6, None, [])}, True)
+    assert 'double' in plan.differences(other)[0]
+    assert plan.describe() == ['double: 6 blocks in the original, 4 kept, 6 executions: 0, (1) x3 rank 8, 4, 5']

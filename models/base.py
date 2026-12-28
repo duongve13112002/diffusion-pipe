@@ -371,6 +371,8 @@ class CommonPipeline:
     padded_captions = ()
 
     framerate = None
+    # The LoopPlan (utils/loop/plan.py) of a model whose blocks [loop] has made to run several times.
+    loop_plan = None
     # True for a model that encodes its captions itself during training (in its layers, when
     # cache_text_embeddings = false or always). Any other model with cache_text_embeddings =
     # false has each batch's captions encoded by utils/text_encoding.py with its text encoders.

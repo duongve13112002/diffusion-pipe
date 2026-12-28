@@ -420,6 +420,8 @@ class TransformerWrapper(nn.Module):
         super().__init__()
         self.block = block
         self.idx = idx
+        # The place in the original of a block of a looped model ([loop], utils/loop), whose modulation it takes.
+        self.mod_idx = getattr(block, 'loop_position', idx)
         self.offloader = offloader
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
@@ -439,8 +441,8 @@ class TransformerWrapper(nn.Module):
 
     @torch.compiler.disable
     def _get_mods(self, mod_vectors):
-        img_mod_spec = modulation_distribute_dict[f"double_blocks.{self.idx}.img_mod.lin"]
-        txt_mod_spec = modulation_distribute_dict[f"double_blocks.{self.idx}.txt_mod.lin"]
+        img_mod_spec = modulation_distribute_dict[f"double_blocks.{self.mod_idx}.img_mod.lin"]
+        txt_mod_spec = modulation_distribute_dict[f"double_blocks.{self.mod_idx}.txt_mod.lin"]
         img_mod = [
             ModulationOut(
                 shift=mod_vectors[:, spec.shift, :],
@@ -471,6 +473,8 @@ class SingleTransformerWrapper(nn.Module):
         super().__init__()
         self.block = block
         self.idx = idx
+        # The place in the original of a block of a looped model ([loop], utils/loop), whose modulation it takes.
+        self.mod_idx = getattr(block, 'loop_position', idx)
         self.offloader = offloader
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
@@ -488,7 +492,7 @@ class SingleTransformerWrapper(nn.Module):
 
     @torch.compiler.disable
     def _get_mods(self, mod_vectors):
-        single_mod_spec = modulation_distribute_dict[f"single_blocks.{self.idx}.modulation.lin"]
+        single_mod_spec = modulation_distribute_dict[f"single_blocks.{self.mod_idx}.modulation.lin"]
         single_mod = ModulationOut(
             shift=mod_vectors[:, single_mod_spec.shift, :],
             scale=mod_vectors[:, single_mod_spec.scale, :],
