@@ -477,7 +477,7 @@ def omnigen2(build, notes):
     model = build.make(module.OmniGen2Transformer2DModel, patch_size=2, in_channels=16, num_layers=build.depth(32), dtype=BF16,
                        **build.pick(tiny, real))
     from omnigen2.models.attention_processor import OmniGen2AttnProcessor
-    if not any('flash_attn' in name for name in sys.modules):
+    if 'flash_attn' not in sys.modules:     # DeepSpeed and HunyuanImage have modules of that name, too
         for part in model.modules():
             if hasattr(part, 'processor'):
                 part.processor = OmniGen2AttnProcessor()
