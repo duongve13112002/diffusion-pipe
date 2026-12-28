@@ -1129,6 +1129,8 @@ if __name__ == '__main__':
         if is_main_process():
             print('--nan_check: every layer output, gradient and weight is checked (slow)')
     parameters_to_train = [p for p in pipeline_model.parameters() if p.requires_grad]
+    if loop is not None:
+        parameters_to_train = loop.stepped_here(parameters_to_train)
 
     if config['compile']:
         pipeline_model.compile(dynamic=True)
@@ -1208,8 +1210,10 @@ if __name__ == '__main__':
                   f'overflows, doubles after {loss_scaler.growth_interval} clean steps')
     if loop is not None:
         loop.attach(ds_config['gradient_accumulation_steps'], loss_scaler,
-                    teacher.finished if teacher is not None else
-                    model.distill_finished if getattr(model, 'distill', None) is not None else lambda: True)
+                    (lambda: (teacher.step, teacher.config)) if teacher is not None else
+                    (lambda: (model.training_step, model.distill)) if getattr(model, 'distill', None) is not None else None,
+                    # MOSS-Image's own teacher leaves the batches with reference images out unless [teacher] references says otherwise.
+                    every_batch=teacher is not None or getattr(getattr(model, 'distill', None), 'references', True))
     startup_timing.mark('pipeline layers and DeepSpeed engine')
     global_batch_size = (ds_config['train_micro_batch_size_per_gpu'] * ds_config['gradient_accumulation_steps']
                          * pipeline_model.mpu().get_data_parallel_world_size())
@@ -1414,6 +1418,8 @@ if __name__ == '__main__':
     except Exception as e:
         error = e
     all_ok(error)
+    if loop is not None:
+        loop.after_optimizer()
     if zero:
         model_engine.param_group_layout = zero_layout
     # With ZeRO the engine's optimizer is DeepSpeed's sharding wrapper; the schedulers and the param-group edits below

@@ -107,9 +107,10 @@ class ManualPipelineModule(PipelineModule):
         if torch.is_grad_enabled() and isinstance(out, tuple) and not self.is_last_stage():
             # The next stage sends a gradient back for every floating tensor, and this one runs backward from it: a tensor
             # that nothing trained is in (what a LoRA's frozen embedders make of a constant) would have no graph for that.
-            for t in out:
-                if torch.is_tensor(t) and torch.is_floating_point(t) and not t.requires_grad:
-                    t.requires_grad_(True)
+            # Another tensor of the same memory is marked: a checkpointed layer that was given this one saves other tensors when it
+            # runs again and finds that its input needs a gradient now, which torch refuses.
+            out = tuple(t.detach().requires_grad_(True) if torch.is_tensor(t) and torch.is_floating_point(t) and not t.requires_grad
+                        else t for t in out)
         return out
 
     def get_tied_weights_and_groups(self):

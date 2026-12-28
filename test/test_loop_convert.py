@@ -1,4 +1,5 @@
 """The core of [loop] (utils/loop): the plan of executions, and turning every model into a looped one."""
+import sys
 import warnings
 
 import pytest
@@ -129,6 +130,42 @@ def test_moss_layers_go_by_the_original_block():
     layers = [layer for layer in pipe.to_layers() if type(layer).__name__ == 'TransformerLayer']
     assert [layer.position for layer in layers] == [0, 1, 2]
     assert [p.loop_name.split('.')[1] for p in (next(iter(layer.block.norm1.parameters())) for layer in layers)] == ['0', '1', '2']
+
+
+RATES = {
+    'cosmos_predict2 2B': ('self_attn_lr', 'cross_attn_lr', 'mlp_lr', 'mod_lr'), 'anima': ('self_attn_lr', 'mlp_lr', 'llm_adapter_lr'),
+    'anima_refiner': ('base_lr', 'self_attn_lr', 'refiner_lr'), 'beers': ('language_model_lr', 'vision_lr', 'head_lr'),
+    'iris': ('text_adapter_lr', 'pixel_head_lr'), 'minimax_h3_image': ('blocks_lr', 'token_refiner_lr', 'head_lr'),
+    'moss_image': ('attn_lr', 'mlp_lr', 'norm_lr'), 'ideogram4': (), 'ideogram46': ()}
+
+
+@pytest.mark.parametrize('name', RATES)
+def test_a_lora_has_the_learning_rate_of_its_matrix(name, monkeypatch):
+    net, kind = M.build_net(name), model_type(name)
+    for module in [m for n, m in sys.modules.items() if n.startswith('models.') and hasattr(m, 'is_main_process')]:
+        monkeypatch.setattr(module, 'is_main_process', lambda: False)
+    keys = RATES[name] or tuple(getattr(net.pipe, 'LR_COMPONENTS', ()))
+    net.pipe.model_config.update({key: 1e-5 * (i + 2) for i, key in enumerate(keys)})
+    C.convert(net.pipe, plan_of(net.pipe, kind, lambda n: Segment(0, 0, 2, 2)))
+    if name == 'moss_image':
+        from models.moss_image import LearningRates
+        net.pipe.learning_rates = LearningRates(net.pipe.model_config, {'lr': 1e-4})
+    weights = parameters(net.pipe, kind)
+    groups = net.pipe.get_param_groups(weights)
+    rates = {}
+    for group in groups:
+        for p in group['params']:
+            assert p.original_name not in rates
+            rates[p.original_name] = group.get('lr', 1e-4)
+    assert set(rates) == {p.original_name for p in weights}
+    pairs = 0
+    for s in S.stacks_of(kind):
+        for block in s.get(net.pipe):
+            for m in block.modules():
+                if isinstance(m, LoopLinear):
+                    assert rates[m.loop_down.original_name] == rates[m.loop_up.original_name] == rates[m.weight.original_name]
+                    pairs += 1
+    assert pairs and len(set(rates.values())) > 1
 
 
 def test_shared_blocks_have_to_be_alike():

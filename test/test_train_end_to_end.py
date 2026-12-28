@@ -346,3 +346,10 @@ def test_weights_stepped_between_the_micro_batches_of_a_pipeline_train_to_the_en
     assert 'activation_checkpointing_fraction is ignored with [optimizer] gradient_release' in texts[0]
     lines = steps(texts[0])
     assert lines and all(line['loss'] == line['loss'] for line in lines)
+
+
+def test_a_lora_with_references_trains_wherever_the_stages_are_cut(tmp_path):
+    """The stage's last output that nothing trains is in passes its checkpointed blocks untouched: marking it as in need of a
+    gradient must not change what the blocks find when they run again."""
+    launch(tmp_path / 'run', {'data': 'edit', 'adapter': {'type': 'lora', 'rank': 4, 'dtype': 'float32'}, 'pipeline_stages': 2,
+                              'partition_method': 'manual', 'partition_split': [3]}, ranks=2)

@@ -14,6 +14,8 @@ from utils.loop.taps import feature_loss
 
 WIDTH, BLOCKS, GAS, STEPS, LR = 6, 4, 2, 3, 0.05
 FEATURE_WEIGHT, DATA_WEIGHT, LAM = 0.3, 0.5, 0.7
+# The teacher fades: its last step has none of it.
+DECAY_STEPS = 2
 
 
 class Block(nn.Module):
@@ -87,10 +89,10 @@ def worker(rank, world, stages, init_file, out_dir):
     from utils.loop import run as loop_module
     from utils.loop.stacks import Stack
     from utils.pipeline import ManualPipelineModule
+    from utils.pipeline_optim import DummyOptimizer
     loop_module.stacks_of = lambda kind: [Stack('blocks', 'blocks')]
     loop = loop_run(stages)
-    teacher = model_teacher.ModelTeacher(model_teacher.ModelTeacherConfig(LAM, 'none', 0, None), select=lambda out: (out,), device=torch.device('cpu'))
-    teacher.set_step(1)
+    teacher = model_teacher.ModelTeacher(model_teacher.ModelTeacherConfig(LAM, 'linear', DECAY_STEPS, None), select=lambda out: (out,), device=torch.device('cpu'))
     teacher.layers = original()
     for layer in teacher.layers:
         layer.requires_grad_(False).eval()
@@ -99,10 +101,13 @@ def worker(rank, world, stages, init_file, out_dir):
     pipe = ManualPipelineModule(layers=loop.add_taps(student()), num_stages=stages, partition_method='manual', manual_partition_split=split,
                                 loss_fn=loss_fn, dynamic_shape=True)
     loop.tie_stages(pipe)
-    params = list(pipe.parameters())
+    params = loop.stepped_here(pipe.parameters())
     ds_config = {'train_micro_batch_size_per_gpu': 2, 'gradient_accumulation_steps': GAS, 'gradient_clipping': 0.5, 'steps_per_print': 10**9}
-    engine, *_ = deepspeed.initialize(model=pipe, model_parameters=params, optimizer=torch.optim.SGD(params, lr=LR), config=ds_config)
+    # A stage may have nothing but weights that an earlier one steps (as train.py's get_optimizer).
+    optimizer = torch.optim.SGD(params, lr=LR, momentum=0.9) if params else DummyOptimizer()
+    engine, *_ = deepspeed.initialize(model=pipe, model_parameters=params, optimizer=optimizer, config=ds_config)
     engine._support_torch_style_backward = True
+    loop.after_optimizer()
     pipeline_teacher = None
     if stages > 1:
         loop.listen(teacher.layers, pipe)
@@ -113,19 +118,20 @@ def worker(rank, world, stages, init_file, out_dir):
         pipeline_teacher = model_teacher.TeacherPipeline(teacher, teacher_engine)
     else:
         loop.listen(teacher.layers)
-    loop.attach(GAS, None, teacher.finished)
+    loop.attach(GAS, None, lambda: (teacher.step, teacher.config))
     result = {'losses': [], 'features': []}
     for step in range(STEPS):
+        teacher.set_step(step)
         loop.before_step()
         items = micro_batches(step) if engine.is_first_stage() or engine.is_last_stage() else None
         if pipeline_teacher is not None:
             items = pipeline_teacher.attach(items)
         else:
             # What the dataloader does on one stage.
-            items = [(x, (*label, *teacher.run((x,)))) for x, label in items]
+            items = [(x, (*label, *([torch.zeros(2, WIDTH)] if teacher.finished() else teacher.run((x,))))) for x, label in items]
         result['losses'].append(engine.train_batch(iter(items) if items is not None else None).item())
         loop.after_step()
-        result['features'].append(loop.scalars(True)['train/loop_feature_loss'])
+        result['features'].append(loop.scalars(True).get('train/loop_feature_loss'))
     result['weights'] = {str(i): {k: v.tolist() for k, v in layer.state_dict().items()}
                          for i, layer in enumerate(pipe._layer_specs) if pipe.stage_owner(i) == engine.stage_id and isinstance(layer, nn.Module)}
     result['stage'], result['tied'] = engine.stage_id, len(loop.ties.weights) if loop.ties is not None else 0
@@ -137,11 +143,12 @@ def expected():
     """The same training with autograd alone: one loss with all of its terms."""
     layers, teacher, executions = student(), original(), the_plan().stacks['blocks']
     params = list({id(p): p for layer in layers for p in layer.parameters()}.values())
-    optimizer = torch.optim.SGD(params, lr=LR)
+    optimizer = torch.optim.SGD(params, lr=LR, momentum=0.9)
     losses, norms, features = [], [], []
     ends = [i for i, e in enumerate(executions) if e.ends_group]
     for step in range(STEPS):
         shown = feature_sum = 0.0
+        fade = 1 - step / DECAY_STEPS
         for x, label in micro_batches(step):
             with torch.no_grad():
                 states = [x]
@@ -157,15 +164,15 @@ def expected():
                     inside = centred.abs() <= 2 * centred.square().mean().sqrt()
                     total = total + (((h - target) * inside).square().sum() / (centred.square() * inside).sum())
             out = layers[-1](h)
-            loss = DATA_WEIGHT * data_loss(out, label) + LAM * nn.functional.mse_loss(out, states[-1])
-            ((loss + FEATURE_WEIGHT * total / len(ends)) / GAS).backward()
+            loss = DATA_WEIGHT * data_loss(out, label) + fade * LAM * nn.functional.mse_loss(out, states[-1])
+            ((loss + fade * FEATURE_WEIGHT * total / len(ends)) / GAS).backward()
             shown += loss.item() / GAS
             feature_sum += float(total) / GAS / len(ends)
         norms.append(nn.utils.clip_grad_norm_(params, 0.5).item())
         optimizer.step()
         optimizer.zero_grad()
         losses.append(shown)
-        features.append(feature_sum)
+        features.append(feature_sum if fade else None)
     return losses, norms, features, layers
 
 
@@ -184,7 +191,8 @@ def test_the_engine_steps_as_the_sum_of_the_losses(world, stages, tmp_path):
     seen = set()
     for r in results:
         assert r['losses'] == pytest.approx(losses, abs=1e-5)
-        assert r['features'] == pytest.approx(features, rel=1e-4)
+        assert r['features'][-1] is features[-1] is None
+        assert r['features'][:-1] == pytest.approx(features[:-1], rel=1e-4)
         for number, state in r['weights'].items():
             if order[int(number)] is not None:
                 seen.add(int(number))

@@ -2,6 +2,7 @@
 
 from torch import nn
 
+from models.teacher_guidance import decay_at
 from utils.common import is_main_process
 from utils.loop import config as loop_config
 from utils.loop import files
@@ -175,11 +176,17 @@ class LoopRun:
                 if e.ends_group and (mine is None or key in mine):
                     self.features.listen(teacher_layers[positions[stack.name][e.until]], key, stack.state)
 
-    def attach(self, micro_batches, scaler=None, finished=None):
-        """How the engine scales a loss, and when the teacher stops running for good."""
-        self.features.scale = lambda: (scaler.scale if scaler is not None else 1.0) / micro_batches
-        if finished is not None:
-            self.features.expected = lambda: not finished()
+    def attach(self, micro_batches, scaler=None, teacher=None, every_batch=True):
+        """How the engine scales a loss, and the decay of [teacher], which the features follow. `teacher`: () -> (step, its config),
+        None in a run whose teacher is not loaded any more. `every_batch`: False when the teacher passes over some of the batches."""
+        def decay():
+            return decay_at(*teacher()) if teacher is not None else 0.0
+        self.features.scale = lambda: decay() * (scaler.scale if scaler is not None else 1.0) / micro_batches
+        self.features.expected = lambda: every_batch and decay() > 0
+
+    def after_optimizer(self):
+        if self.ties is not None:
+            self.ties.agree_on_trained()
 
     def tie_stages(self, module):
         """Before the engine is built."""
@@ -187,6 +194,10 @@ class LoopRun:
             self.ties = StageTies(module)
             self.ties.broadcast()
             module.loop_ties = self.ties
+
+    def stepped_here(self, parameters):
+        """Those of a stage's trained parameters its own optimizer steps."""
+        return [p for p in parameters if self.ties is None or id(p) not in self.ties.copies]
 
     def before_step(self):
         self.features.clear()
