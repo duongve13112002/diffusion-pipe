@@ -11,6 +11,7 @@ import types
 import warnings
 
 import pytest
+import safetensors.torch
 import toml
 import torch
 
@@ -21,7 +22,7 @@ from tools import training_speed_models as M
 from utils.loop import convert as C
 from utils.loop import measure
 from utils.loop.config import parse
-from utils.loop.plan import stack_executions
+from utils.loop.plan import LoopPlan, Segment, stack_executions
 from utils.loop.search import Choice, combine, loop_table, table_of, toml_of
 
 warnings.filterwarnings('ignore')
@@ -125,10 +126,13 @@ def test_nothing_of_a_search_is_lost_to_a_wrong_table_or_a_second_call(tmp_path)
     good, bad = tmp_path / 'good.toml', tmp_path / 'bad.toml'
     good.write_text("keep = '0, 2'\nsegments = [{blocks = 0, times = 2, rank = 4}]\n")
     bad.write_text("[loop]\nsegments = [{blocks = 7, times = 2}]\n")
-    (tmp_path / 'run').mkdir()
-    (tmp_path / 'options.json').write_text(json.dumps({'out': str(tmp_path / 'result'), **QUICK, 'tables': [str(good), str(bad)]}))
-    [(process, log)] = start(tmp_path / 'run', {'data': 'plain'}, '--loop_measure', str(tmp_path / 'options.json'))
-    assert process.wait(timeout=300) and 'bad.toml' in log.read_text() and 'segments from' not in log.read_text()
+    # A looped model of another original.
+    plan = LoopPlan('moss_image', {'layers': 9}, {'layers': stack_executions(9, None, [(0, Segment(0, 0, 2))])})
+    safetensors.torch.save_file({'a': torch.zeros(1)}, tmp_path / 'other.safetensors', metadata={'loop': plan.to_json()})
+    for n, (given, name) in enumerate(((dict(tables=[str(good), str(bad)]), 'bad.toml'), (dict(files=[str(tmp_path / 'other.safetensors')]), 'other.safetensors'))):
+        (tmp_path / 'options.json').write_text(json.dumps({'out': str(tmp_path / 'result'), **QUICK, **given}))
+        [(process, log)] = start(tmp_path / f'run{n}', {'data': 'plain'}, '--loop_measure', str(tmp_path / 'options.json'))
+        assert process.wait(timeout=300) and name in log.read_text() and 'segments from' not in log.read_text()
     # Without an eval dataset the samples are those of the training, and the previews of the config are not made.
     one, text = measured(tmp_path, QUICK, ranks=2, data='plain', eval_datasets=[], preview=PREVIEWS)
     assert 'preview' in text.split('not used while blocks are measured')[0].splitlines()[-1]

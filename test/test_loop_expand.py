@@ -5,6 +5,7 @@ import json
 import pytest
 import safetensors.torch
 import torch
+from omegaconf import OmegaConf
 
 from test import test_iris as iris
 from test.test_beers_inference import ckpt as beers_ckpt
@@ -45,6 +46,10 @@ def test_an_iris_becomes_an_ordinary_one(tmp_path):
     pipe.load_diffusion_model()
     pipe.shift = 7.5
     file = looped_file(pipe, 'iris', tmp_path / 'looped')
+    # What the run writes beside it has the blocks that run, those of the pixels too.
+    written = OmegaConf.load(tmp_path / 'looped' / 'config.yaml').model
+    runs = {name: len(executions) for name, executions in pipe.loop_plan.stacks.items()}
+    assert runs['pixel'] != 2 and (written.depth, written.dual_depth, written.pixel.depth) == (runs['double'] + runs['single'], runs['double'], runs['pixel'])
     reference = out_of(pipe)
     arguments = ['--looped', str(tmp_path / 'looped'), '--out', str(tmp_path / 'expanded')]
     loop_expand.main(arguments)

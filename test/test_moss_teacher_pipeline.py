@@ -135,3 +135,23 @@ def test_two_stage_loss_is_the_one_stage_loss_with_the_teacher_in_its_own_pipeli
     assert last['label_len'] == [4] * GAS
     for r in results:
         assert r['loss'] == pytest.approx(expected, rel=1e-4, abs=1e-5)
+
+
+@pytest.mark.parametrize('finished', [False, True], ids=['on', 'decayed'])
+def test_the_weight_of_the_data(finished):
+    """[loop] data_weight: of the loss on the data alone, not of the term toward the teacher, and not in an evaluation."""
+    distill = cfg(loss_weight=1.0, **({'decay': 'linear', 'decay_steps': 5} if finished else {}))
+    pipe, _ = distilling_pipeline(distill=distill)
+    _perturb(pipe)
+    pipe.training_step = 100 if finished else 1
+    [(features, label), *_] = _micro_batches()
+    losses = {}
+    out = pipe.pipeline_model(features)
+    for weight in (1.0, 0.0, 0.5):
+        pipe.data_loss_weight = weight
+        losses[weight] = pipe.get_loss_fn()(out, label).item()
+    with torch.no_grad():
+        plain = pipe.get_loss_fn()((out[0], None) if len(out) > 1 and out[1] is None else out[0], label).item()
+    assert losses[1.0] - losses[0.0] == pytest.approx(plain, rel=1e-3) and plain > 0
+    assert losses[0.5] == pytest.approx((losses[1.0] + losses[0.0]) / 2, rel=1e-3)
+    assert (losses[0.0] < 1e-6) == finished
