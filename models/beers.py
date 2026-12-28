@@ -295,6 +295,22 @@ class BeersPipeline(BasePipeline):
     def tied_head(self):
         return self.beers_config.text.tie_word_embeddings
 
+    def untie_head(self):
+        """For a file with an output projection of its own (a run with several pipeline stages trains it apart from the embedding): the
+        network gets one too."""
+        embedding = self.transformer.lm.embed_tokens.weight
+        head = nn.Linear(embedding.shape[1], embedding.shape[0], bias=False, device='meta')
+        head.weight = nn.Parameter(embedding.detach().clone(), requires_grad=embedding.requires_grad)
+        head.weight.original_name = 'lm_head.weight'
+        self.transformer.lm_head = head
+        # New ones: the pipeline of a teacher has the old.
+        self.beers_config = dataclasses.replace(self.beers_config, text=dataclasses.replace(self.beers_config.text, tie_word_embeddings=False))
+
+    def prepare_for_weights(self, names):
+        """Before a looped model's file with the weights `names` is read into the network."""
+        if self.tied_head and 'lm_head.weight' in names:
+            self.untie_head()
+
     def text_encoder_cache_key(self, i):
         return ''
 
@@ -620,8 +636,8 @@ class BeersPipeline(BasePipeline):
         # The first and the last stage cannot share a tensor: the output projection starts as a copy of the embedding.
         weight = nn.Parameter(model.lm.embed_tokens.weight.detach().clone())
         weight.original_name = 'lm_head.weight'
-        # An adapter run leaves the output projection frozen like the embedding it was copied from.
-        weight.requires_grad_('adapter' not in self.config)
+        # Frozen where the embedding it is a copy of is: in an adapter run, and where [loop] trains the passes alone.
+        weight.requires_grad_('adapter' not in self.config and model.lm.embed_tokens.weight.requires_grad)
         self.untied_head = weight
         return weight
 

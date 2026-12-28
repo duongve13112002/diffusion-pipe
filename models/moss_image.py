@@ -1719,6 +1719,10 @@ class MossImagePipeline(ComfyPipeline):
         looped model, and the teacher is the original."""
         return 'adapter' in self.config and 'loop' not in self.config
 
+    def batches_without_teacher(self):
+        """A test for the batches [teacher] leaves out, by what a layer hands on; None when it leaves out none."""
+        return has_references if self.distill is not None and not self.distill.references else None
+
     def own_teacher_layers(self, layers):
         return layers[0].teacher[0].layers if layers[0].teacher else []
 
@@ -2627,6 +2631,11 @@ def _split_references(tensors, count):
     if tensors and tensors[-1].ndim == 3 and tensors[-1].dtype == torch.int64:
         return list(tensors[:-count]), tuple(tensors[-count:])
     return list(tensors), None
+
+
+def has_references(entries):
+    """Whether what a layer hands on is of a batch with reference images."""
+    return _split_references(entries, 1)[1] is not None
 
 
 def _select(rows, indices, length):

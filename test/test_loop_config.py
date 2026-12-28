@@ -123,6 +123,22 @@ def test_settings_without_an_effect_are_named(looped, capsys):
     assert made['loop'] == {'path': looped} and 'data_weight: ignored with [turbo]' in capsys.readouterr().out
 
 
+def test_a_stock_anima_has_no_hidden_states_to_compare(tmp_path, capsys):
+    import safetensors.torch
+    import torch
+    plan = LoopPlan('anima_refiner', {'blocks': 4}, {'blocks': stack_executions(4, None, [(0, Segment(0, 0, 2))])})
+    file = str(tmp_path / 'refiner.safetensors')
+    safetensors.torch.save_file({'a': torch.zeros(1)}, file, metadata={'loop': plan.to_json()})
+    for keys, teacher, left in (({}, {'transformer_path': 'a', 'llm_path': 'b'}, {'feature_weight': 0.0, 'data_weight': 1.0}),
+                                ({'data_weight': 0.5}, {'transformer_path': 'a', 'llm_path': 'b'}, {'feature_weight': 0.0, 'data_weight': 1.0}),
+                                ({'data_weight': 0.5}, {}, {'data_weight': 0.5})):
+        made = applied({'path': file, **keys}, 'anima_refiner', teacher={'loss_weight': 0.5, **teacher})
+        assert made['loop'] == {'path': file, **left} and made['teacher'] == {'loss_weight': 0.5, **teacher}
+        assert ('feature_weight and data_weight are ignored' in capsys.readouterr().out) == bool(teacher)
+        from utils import common
+        common._warned.clear()
+
+
 def test_a_run_from_a_looped_model_keeps_its_features(looped, capsys):
     made = applied({'path': looped, 'rank': 3, 'feature_weight': 1.0, 'train': 'looped'}, adapter={'type': 'lora'}, rl={}, turbo={})
     assert made['loop'] == {'path': looped} and {'adapter', 'rl', 'turbo'} <= set(made) and 'teacher' not in made and not L.makes_a_loop(made)

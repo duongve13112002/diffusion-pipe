@@ -58,6 +58,11 @@ def needs_teacher(table):
     return table['method'] != 'pfm'
 
 
+def teacher_is_the_start(config):
+    """Whether the teacher is a second model with the weights the run starts from."""
+    return has_frozen_teacher(config) and not (config[KEY]['teacher_path'] or config[KEY]['teacher_adapters'])
+
+
 def has_frozen_teacher(config):
     """Whether the teacher is a second set of layers. Where it is the launch weights of an adapter, or of a full fine-tune with
     teacher_on = 'cpu', they take the place of the trained ones instead."""

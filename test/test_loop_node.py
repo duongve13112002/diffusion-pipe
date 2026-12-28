@@ -17,6 +17,7 @@ import comfy.model_detection
 import comfy.model_patcher
 import comfy.sample
 import comfy.samplers
+import comfy.sd
 import comfy.utils
 import pytest
 import safetensors.torch
@@ -75,6 +76,7 @@ def test_every_model_is_recognised_at_its_real_size(name, monkeypatch):
     if kind == 'ltx2':
         names = ('cross_attention_adaln', 'apply_gated_attention', 'caption_proj_before_connector', 'caption_projection_first_linear')
         metadata = {'config': json.dumps({'transformer': {
+            'num_layers': plan.counts['blocks'],    # of the original, as the released files have it
             **dict.fromkeys(names, True), 'caption_channels': 3840 * 49, 'connector_attention_head_dim': 128, 'connector_num_attention_heads': 32,
             'audio_connector_attention_head_dim': 64, 'audio_connector_num_attention_heads': 32, 'connector_num_layers': 8,
             'connector_apply_gated_attention': True}})}
@@ -82,16 +84,26 @@ def test_every_model_is_recognised_at_its_real_size(name, monkeypatch):
         final = pipe.diffusion_model.final_layer
         metadata = h3_weights.transformer_metadata(final.pdd_steps, pipe.diffusion_model.pdd_sigmas)
     weights = unrolled(tensors, plan, places)
-    config, rename = loader.detect(weights.weights, plan, metadata)
-    config.set_inference_dtype(torch.bfloat16, None, device=CPU)
-    with torch.device('meta'):
-        network = loader.build(config, rename, weights, plan, places, load_device=CPU, offload_device=CPU).model.diffusion_model
+
+    def built():
+        config, rename = loader.detect(weights.weights, plan, metadata)
+        config.set_inference_dtype(torch.bfloat16, None, device=CPU)
+        with torch.device('meta'):
+            return loader.build(config, rename, weights, plan, places, load_device=CPU, offload_device=CPU).model.diffusion_model
+    network = built()
     assert len(network.loop_shared) and network.loop_plan is plan
     in_file = sum(t.numel() for t in tensors.values())
     held = {id(t): t.numel() for t in (*network.parameters(), *network.buffers())}
     # ComfyUI has not the context refiner of the Anima refiner. Small: a bias for a pass without a LoRA next to one with, the q, k and v of a Flux in one.
     refiner = sum(t.numel() for k, t in tensors.items() if name == 'anima_refiner' and k.startswith('context_refiner.'))
     assert sum(held.values()) == pytest.approx(in_file - refiner, rel=2e-3)
+    if kind == 'ltx2':
+        monkeypatch.delitem(loader.COUNTS, 'ltx2')
+        with pytest.raises(ValueError, match='builds another ltx2'):    # fewer than the file has
+            built()
+        metadata['config'] = metadata['config'].replace(f'"num_layers": {plan.counts["blocks"]}', '"num_layers": 60')
+        with pytest.raises(ValueError, match='blocks more than the file has'):
+            built()
 
 
 # {model type: ComfyUI's class for the model}, by which it knows the names in a LoRA's file.
@@ -343,6 +355,22 @@ def test_a_loop_of_full_rank_is_the_original(name):
     assert (other - reference).norm() > 1e-3 * reference.norm()
 
 
+def test_a_chroma_block_takes_the_modulation_of_its_place_in_the_original():
+    case, last = Case('chroma'), BLOCKS - 1
+    plan = case.plan(keep=[0, last])
+    out = case.run(case.build(case.looped_file(plan, exact=True), plan).model.diffusion_model)
+
+    class Gone(nn.Module):
+        def forward(self, img, txt=None, **kwargs):
+            return img if txt is None else (img, txt)
+    reference = copy.deepcopy(case.original)
+    for blocks in (reference.double_blocks, reference.single_blocks):
+        for i in range(1, last):
+            blocks[i] = Gone()
+    reference = case.run(reference)
+    assert (out - reference).norm() <= 1e-4 * reference.norm()
+
+
 @pytest.mark.parametrize('name', OTHERS)
 def test_shared_in_memory_and_expanded_give_the_same(name):
     """With passes of both kinds on one block; and a block without LoRAs runs again as it is."""
@@ -387,6 +415,25 @@ def linear_sizes(network, path, linears):
     blocks = network.get_submodule(path)
     return {f'diffusion_model.{path}.{i}.{linear}': tuple(blocks[i].get_submodule(linear).weight.shape)
             for i in range(len(blocks)) for linear in linears}
+
+
+@pytest.mark.parametrize('kind', ['loha', 'lokr'])
+def test_a_loha_and_a_lokr(kind):
+    """Beside the matrix what ComfyUI adds to it where every pass has one of its own; with a magnitude (DoRA) not beside a shared one."""
+    case = Case('wan')
+    plan = case.plan(Segment(0, 1, 2, 4), Segment(1, 2, 2, 0))
+    tensors = case.looped_file(plan, exact=False)
+    apart, full = case.build(tensors, plan), case.build(tensors, plan, expanded=True)
+    file, magnitude = {}, {}
+    for name, (rows, columns) in linear_sizes(full.model.diffusion_model, *OF_LAYERS['wan']).items():
+        parts = {'loha': {'hada_w1_a': (rows, 2), 'hada_w1_b': (2, columns), 'hada_w2_a': (rows, 2), 'hada_w2_b': (2, columns)},
+                 'lokr': {'lokr_w1': (4, 4), 'lokr_w2_a': (rows // 4, 2), 'lokr_w2_b': (2, columns // 4)}}[kind]
+        file.update({f'{name}.{part}': 0.3 * torch.randn(size) for part, size in parts.items()}, **{f'{name}.alpha': torch.tensor(1.0)})
+        magnitude[f'{name}.dora_scale'] = torch.ones(rows, 1)
+    out, expected = (sampled(lora.add_lora(p, dict(file), 0.8)[0], case) for p in (apart, full))
+    assert (out - expected).norm() <= 1e-5 * expected.norm() and (out - sampled(apart, case)).norm() > 1e-3 * expected.norm()
+    with pytest.raises(ValueError, match='a DoRA rescales'):
+        lora.add_lora(apart, {**file, **magnitude}, 0.8)
 
 
 @pytest.mark.parametrize('expanded', [False, True])
@@ -561,6 +608,27 @@ def looped_wan(tmp_path):
     return case, plan, *wan_file(tmp_path, case, plan)
 
 
+@pytest.mark.parametrize('expanded', [False, True])
+def test_a_flux_from_its_file(nodes, tmp_path, monkeypatch, expanded):
+    """ComfyUI swaps the scale and the shift of the last layer as it renames the weights: once, whatever was tried on them before."""
+    def wide():
+        from comfy.ldm.flux.model import Flux
+        return Flux(in_channels=16, out_channels=16, patch_size=2, guidance_embed=True, txt_ids_dims=[], vec_in_dim=16, context_in_dim=24, hidden_size=128,
+                    mlp_ratio=4.0, num_heads=1, depth=1, depth_single_blocks=1, axes_dim=[16, 56, 56], theta=10000, qkv_bias=True, **small.OPS)
+    monkeypatch.setattr(torch.cuda, 'current_device', lambda: 'cpu')
+    case = Case('flux', wide)
+    case.renaming = lambda counts: comfy.utils.flux_to_diffusers({'depth': counts['double'], 'depth_single_blocks': counts['single'], 'hidden_size': 128})
+    plan = case.plan(Segment(0, 1, 2, 4))
+    places = {name: {'path': path, 'condition': list(case.stacks[name].condition)} for name, path in case.paths().items()}
+    tensors = {k: v.contiguous() for k, v in case.looped_file(plan, exact=False).items()}
+    safetensors.torch.save_file(tensors, tmp_path / 'flux.safetensors', metadata={looped.PLAN: plan.to_json(), looped.BLOCKS: json.dumps(places)})
+    ordinary = looped.expand(tensors, plan, case.paths())
+    reference = comfy.sd.load_diffusion_model_state_dict({k: v.clone() for k, v in ordinary.items()}, model_options={'dtype': torch.float32})
+    reference = case.run(reference.model.diffusion_model)
+    out = case.run(loader.load(str(tmp_path / 'flux.safetensors'), {'dtype': torch.float32}, expanded).model.diffusion_model)
+    assert (out - reference).norm() <= 1e-4 * reference.norm()
+
+
 def sample(patcher, case):
     latent = torch.zeros(case.shape)
     noise = torch.randn(case.shape, generator=torch.Generator().manual_seed(0))
@@ -656,6 +724,9 @@ def test_a_lora_next_to_compiled_blocks(looped_wan, monkeypatch):
     assert '_orig_mod' in ' '.join(model.model.state_dict())
     patched, placed = lora.add_lora(model, dict(tensors), 1.0)
     assert placed == len(sizes) and torch.allclose(sample(patched, case), expected, rtol=1e-4, atol=1e-4)
+    # The whole network, where the wrapper's name comes first.
+    whole = types.SimpleNamespace(named_modules=lambda: nn.ModuleDict({'_orig_mod': model.model.diffusion_model}).named_modules())
+    assert lora.looped_linears(whole).keys() == lora.looped_linears(model.model.diffusion_model).keys() != set()
 
 
 def test_the_lora_node_says_what_found_no_place(nodes, looped_wan, tmp_path, caplog):

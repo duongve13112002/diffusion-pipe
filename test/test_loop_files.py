@@ -15,11 +15,13 @@ from test.test_loop_convert import (  # noqa: F401
     run,
     training_attention,
 )
+from test import beers_fixtures as fx
 from tools import training_speed_models as M
 from utils.loop import convert as C
 from utils.loop import files as F
 from utils.loop import stacks as S
 from utils.loop.plan import LoopPlan, Segment, stack_executions
+from utils.loop.run import LoopRun
 
 warnings.filterwarnings('ignore')
 
@@ -141,6 +143,108 @@ def test_pass_embeddings_cannot_be_expanded_and_other_files_are_refused(tmp_path
     with pytest.raises(ValueError, match='is a looped flux, and this is a z_image'):
         F.load_looped(types.SimpleNamespace(model_config={'type': 'z_image'}), tmp_path)
     C.restore(net.pipe, 'flux', originals)
+
+
+def test_a_file_with_an_output_head_a_step(tmp_path):
+    """MiniMax-H3-Image: ComfyUI's file has the heads of all steps in one matrix, the run the first and what the others add to it."""
+    pipe = M.build_net('minimax_h3_image').pipe
+    final, plan = pipe.diffusion_model.final_layer, mixed_plan(pipe, 'minimax_h3_image')
+    C.convert(pipe, plan)
+    out = final.video_out
+    final.pdd_steps, pipe.pdd_offsets = 3, (torch.randn(2, *out.weight.shape), torch.randn(2, *out.bias.shape))
+    pipe.diffusion_model.pdd_sigmas = [1.0, 0.7, 0.3, 0.0]
+    disturb(pipe, 'minimax_h3_image')
+    weights = {p.original_name: p.detach().clone() for p in parameters(pipe, 'minimax_h3_image')}
+    F.save(pipe, plan, tmp_path, weights)
+    assert safetensors.torch.load_file(tmp_path / F.FILE)['final_layer.video_out.weight'].shape[0] == 3 * out.weight.shape[0]
+    disturb(pipe, 'minimax_h3_image')
+    F.load(pipe, plan, tmp_path)
+    assert all(torch.equal(p, weights[p.original_name]) for p in parameters(pipe, 'minimax_h3_image'))
+
+
+def test_the_trained_refiner_of_an_anima_file_is_not_a_fresh_one(tmp_path, monkeypatch):
+    for module in ('utils.loop.run', 'models.base', 'utils.common'):
+        monkeypatch.setattr(f'{module}.is_main_process', lambda: False)
+    for whole in (True, False):
+        pipe = M.build_net('anima_refiner').pipe
+        plan = mixed_plan(pipe, 'anima_refiner')
+        C.convert(pipe, plan)
+        weights = {p.original_name: p.detach().clone() for p in parameters(pipe, 'anima_refiner')}
+        folder = tmp_path / str(whole)
+        folder.mkdir()
+        F.save(pipe, plan, folder, weights)
+        if not whole:
+            with safetensors.safe_open(str(folder / F.FILE), framework='pt') as f:
+                metadata = f.metadata()
+            safetensors.torch.save_file({k: v.contiguous() for k, v in weights.items() if 'context_refiner.' not in k}, folder / F.FILE, metadata=metadata)
+        again = M.build_net('anima_refiner').pipe
+        again._refiner_is_fresh = True      # as where [model] names no trained one
+        loop = LoopRun({'model': {'type': 'anima_refiner'}, 'loop': {'path': str(folder)}, 'adapter': {'type': 'lora'}})
+        loop.make_plan(again)
+        loop.convert(again)
+        adapter = {'type': 'lora', 'rank': 2, 'alpha': 2, 'dropout': 0.0, 'dtype': torch.float32}
+        if whole:
+            again.configure_adapter(adapter)
+        else:
+            with pytest.raises(RuntimeError, match='ContextRefiner'):
+                again.configure_adapter(adapter)
+
+
+@pytest.mark.parametrize('stages', [1, 2])
+def test_a_beers_whose_output_projection_was_trained_apart(stages, tmp_path, monkeypatch):
+    """Two stages cannot share the embedding with the output projection: the file has both, and is read on any number of stages."""
+    import json as js
+
+    from models import beers_data as bd
+    from tools import beers_inference
+    M.as_in_training('cpu')
+    fx.write_checkpoint(tmp_path / 'original')
+
+    def pipeline(stages, text_loss=True, **keys):
+        pipe = fx.make_pipeline(tmp_path / 'original', monkeypatch, text_loss=text_loss)
+        pipe.config.update(pipeline_stages=stages, **keys)
+        return pipe
+
+    def held(layers):
+        return {p.original_name: p.detach().clone() for layer in layers for p in layer.parameters()}
+    first = pipeline(2)
+    plan = mixed_plan(first, 'beers')
+    C.convert(first, plan)
+    layers = first.to_layers()
+    disturb(first, 'beers')
+    with torch.no_grad():
+        layers[-1].lm_head_weight.mul_(-0.5)
+    fragments = [('image', None, False), ('text', 'q', False), ('text', 'abc', True)]
+    pixels = torch.randint(0, 256, (3, 64, 64), dtype=torch.uint8)
+    features, _ = bd.collate([bd.conversation_item(first.encoder, {'fragments': fragments, 'images': [pixels], 'sizes': [(64, 64)]}, first.build_settings)])
+    with torch.no_grad():
+        expected = fx.run_layers(layers, features)
+    (tmp_path / 'looped').mkdir()
+    F.save(first, plan, tmp_path / 'looped', held(layers))
+
+    again = pipeline(stages)
+    C.convert(again, plan, start=False)
+    assert F.load(again, plan, tmp_path / 'looped') == []
+    # A copy of the pipeline (a teacher's) goes by the original's.
+    assert not again.tied_head and pipeline(stages).tied_head and again.to_layers()[-1].lm_head_weight.requires_grad
+    with torch.no_grad():
+        got = fx.run_layers(again.to_layers(), features)
+        for a, b in zip(got, expected, strict=True):
+            torch.testing.assert_close(a, b, rtol=1e-5, atol=1e-5)
+    # The next run has no loss on text, so none of its layers holds the projection.
+    without = pipeline(stages, text_loss=False)
+    C.convert(without, plan, start=False)
+    F.load(without, plan, tmp_path / 'looped')
+    layers = held(without.to_layers())
+    assert 'lm_head.weight' not in layers
+    (tmp_path / 'next').mkdir()
+    F.save(without, plan, tmp_path / 'next', layers)
+    one, other = (safetensors.torch.load_file(tmp_path / d / F.FILE) for d in ('looped', 'next'))
+    assert one.keys() == other.keys() and torch.equal(one['lm_head.weight'], other['lm_head.weight'])
+    assert not torch.equal(one['lm_head.weight'], one['model.language_model.embed_tokens.weight'])
+    runner = beers_inference.Runner(tmp_path / 'original', device='cpu', dtype=torch.float32, looped=tmp_path / 'looped')
+    assert torch.equal(runner.lm_head, one['lm_head.weight'])
+    assert js.loads((tmp_path / 'original/config.json').read_text())['text_config']['tie_word_embeddings']
 
 
 def test_a_checkpoint_of_another_plan_is_refused(tmp_path):

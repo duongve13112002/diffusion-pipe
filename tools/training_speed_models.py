@@ -59,7 +59,7 @@ class Net:
 
     def __init__(self, pipe, model, inputs, blocks=(), size=''):
         self.pipe, self.model, self.inputs, self.size = pipe, model, inputs, size
-        self.blocks = [(list(built), full) for built, full in blocks]
+        self.blocks = [(list(built or ()), full) for built, full in blocks]
         self.layers = pipe.to_layers()
         for module in self.modules():
             module.train()   # none has dropout; HiDream's experts get no gradient otherwise

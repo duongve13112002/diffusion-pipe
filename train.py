@@ -278,6 +278,16 @@ def steps_of_examples(key, examples, global_batch_size):
     return max(examples // global_batch_size, 1)
 
 
+def make_looped(loop, model):
+    """The conversion can fail on one rank alone (its file): every rank hears of it."""
+    error = None
+    try:
+        loop.convert(model)
+    except Exception as e:
+        error = e
+    all_ok(error)
+
+
 def print_model_info(model):
     if not is_main_process():
         return
@@ -919,6 +929,10 @@ if __name__ == '__main__':
     pipeline_teacher_config = teacher_config
     if pipeline_teacher_config is None and hasattr(model, 'own_teacher_config'):
         pipeline_teacher_config = model.own_teacher_config()
+    # The teacher of [turbo] is the model the run starts from, which here is the looped one.
+    looped_teacher = loop is not None and turbo_config.teacher_is_the_start(config)
+    if looped_teacher:
+        make_looped(loop, model)
     if turbo_config.has_frozen_teacher(config):
         pipeline_teacher_config = model_teacher.ModelTeacherConfig(1.0, 'none', 0, config['turbo']['teacher_path'],
                                                                    config['turbo']['teacher_adapters'])
@@ -959,15 +973,10 @@ if __name__ == '__main__':
             print(f'[teacher] on: a frozen copy of {source} runs {where}' if turbo_config.is_on(config) else
                   f'[teacher] on: a frozen copy of {source} runs {where} '
                   f'(lambda = {pipeline_teacher_config.loss_weight} x decay {pipeline_teacher_config.decay!r})')
-    if loop is not None:
-        error = None
-        try:
-            if teacher is None:
-                loop_split = loop.split_without_teacher(model, config.get('partition_method', 'parameters'), loop_split)
-            loop.convert(model)
-        except Exception as e:
-            error = e
-        all_ok(error)
+    if loop is not None and not looped_teacher:
+        if teacher is None:
+            loop_split = loop.split_without_teacher(model, config.get('partition_method', 'parameters'), loop_split)
+        make_looped(loop, model)
     # Before the adapter, which then wraps the fp8 layers like any Linear.
     fp8_training.prepare_model(model)
     # After the student, so what the two share is already converted.
@@ -1232,8 +1241,7 @@ if __name__ == '__main__':
         loop.attach(ds_config['gradient_accumulation_steps'], loss_scaler,
                     (lambda: (teacher.step, teacher.config)) if teacher is not None else
                     (lambda: (model.training_step, model.distill)) if getattr(model, 'distill', None) is not None else None,
-                    # MOSS-Image's own teacher leaves the batches with reference images out unless [teacher] references says otherwise.
-                    every_batch=teacher is not None or getattr(getattr(model, 'distill', None), 'references', True))
+                    skips=model.batches_without_teacher())
     startup_timing.mark('pipeline layers and DeepSpeed engine')
     global_batch_size = (ds_config['train_micro_batch_size_per_gpu'] * ds_config['gradient_accumulation_steps']
                          * pipeline_model.mpu().get_data_parallel_world_size())

@@ -11,6 +11,7 @@ import torch
 from test.test_rl_run import options as rl_options
 from test.test_train_end_to_end import PREVIEW_RUN, PREVIEWS, launch, previews, steps
 from tools import turbo_smoke_test as smoke
+from utils.loop import files
 
 LOOP = {'segments': [{'blocks': 0, 'times': 2, 'rank': 4}, {'blocks': 2, 'times': 2, 'rank': 0}]}
 LORA = {'adapter': {'type': 'lora', 'rank': 4, 'dtype': 'float32'}}
@@ -97,6 +98,30 @@ def test_a_looped_model_trains_on(looped, tmp_path, kind):
     options, ranks = AFTER[kind]
     [text, *_] = launch(tmp_path / 'run', {**options, 'loop': {'path': str(saved(looped[0]))}}, ranks=ranks)
     assert steps(text) and 'layers: 3 blocks in the original, 3 kept, 5 executions: (0) x2 rank 4, 1, (2) x2' in text
+    if 'adapter' in options:
+        # Which model the adapter is of.
+        assert files.read_plan(saved(looped[0])).to_json() == (saved(tmp_path / 'run').parent / files.PLAN_FILE).read_text()
+
+
+@pytest.mark.parametrize('stages', [1, 2])
+def test_batches_the_teacher_leaves_out_have_no_features(looped, tmp_path, stages):
+    """[teacher] without references: those with reference images are trained on the data alone. As a second pipeline it runs for them too."""
+    options = {'teacher': {'loss_weight': 0.5}, 'loop': {'path': str(saved(looped[0]))}, 'pipeline_stages': stages}
+    lines = steps(launch(tmp_path / 'run', options, ranks=stages)[0])
+    compared = [line for line in lines if 'distill_loss' in line]
+    assert 0 < len(compared) < len(lines)
+    assert all(('loop_feature_loss' in line) == ('distill_loss' in line) for line in lines)
+
+
+@pytest.mark.parametrize('stages', [1, 2])
+def test_the_teacher_of_a_few_step_model_is_the_looped_one(looped, tmp_path, stages):
+    """Wherever it is kept. The original as the teacher gives several times the loss; the two places differ by the rounding of bfloat16."""
+    lines = {}
+    for where in ('gpu', 'cpu'):
+        options = {**smoke.tiny_options('dmd', 1, tmp_path, turbo={'teacher_on': where}, pipeline_stages=stages), 'loop': {'path': str(saved(looped[0]))}}
+        [lines[where]] = steps(launch(tmp_path / where, options, ranks=stages)[0])
+    for key in ('loss', 'dm_rms'):
+        assert lines['gpu'][key] == pytest.approx(lines['cpu'][key], rel=0.05), key
 
 
 @pytest.mark.parametrize('method, trained, ranks', [('dmd', {}, 1), ('dmd', STAGES, 2), ('dmd', {**LORA, **STAGES}, 2), ('pfm', {}, 1), ('piflow', LORA, 1), ('gmflow', STAGES, 2)],

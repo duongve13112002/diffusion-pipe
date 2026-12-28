@@ -6,6 +6,7 @@ import random
 import re
 import shutil
 import subprocess
+import time
 import types
 import warnings
 
@@ -65,6 +66,9 @@ def test_the_combination_is_the_best_there_is():
         assert 0.9 not in found
     # One that holds more than it replaces is no way to save.
     assert combine([Choice('a', 0, 1, 2, 9, 0.0, -0.1)], {'a': 4}, [0.1]) == {}
+    # A block without a segment costs nothing.
+    short, long = Choice('a', 0, 1, 2, 0, 0.1000, 0.3), Choice('a', 0, 1, 6, 0, 0.1005, 0.3)
+    assert combine([long, short], {'a': 6}, [0.3]) == {0.3: [short]}
 
 
 @pytest.fixture
@@ -172,7 +176,7 @@ def test_the_trials(tmp_path, monkeypatch):
              for i, (size, error) in enumerate([(0.9, 0.01), (0.8, 0.02), (0.85, 0.5), (0.7, 0.03), (0.6, 0.1), (0.5, 0.2)])]
     started = []
 
-    def run(command):
+    def run(command, env):
         arguments = command[command.index('--deepspeed') + 1:]
         given = dict(zip(arguments[::2], arguments[1::2]))
         started.append(given)
@@ -206,9 +210,35 @@ def test_the_trials(tmp_path, monkeypatch):
     # A table of one's own, without the header.
     (tmp_path / 'mine.toml').write_text(toml.dumps({**plans[0]['table'], 'rank': 3, 'train': 'all'}))
     started.clear()
-    tool.main(['--config', str(config), '--out', str(tmp_path / 'mine'), '--num_gpus', '2', '--trial_steps', '7', '--no-search',
+    of_the_search = {f: f.read_text() for f in tmp_path.glob('out/trials/**/*') if f.is_file()}
+    tool.main(['--config', str(config), '--out', str(tmp_path / 'out'), '--num_gpus', '2', '--trial_steps', '7', '--no-search',
                '--tables', str(tmp_path / 'mine.toml')])
     assert toml.load(started[1]['--config'])['loop'] == {'train': 'looped', **plans[0]['table'], 'rank': 3}
+    # In a folder of its own: training those of the search took hours.
+    assert of_the_search and of_the_search == {f: f.read_text() for f in tmp_path.glob('out/trials/**/*') if f.is_file()}
+    assert (tmp_path / 'out/compared_trials/1/config.toml').is_file()
+
+
+def test_the_trial_of_a_plan_with_nothing_of_its_own(capsys, tmp_path):
+    def trained(kind, rank, **table):
+        made = tool.trial_config({'model': {'type': kind}, 'loop': {'train': 'lora'}}, {'segments': [{'blocks': 0, 'times': 2, 'rank': rank}], **table}, 7, tmp_path)
+        return made['loop'].get('train')
+    assert trained('wan', 0) is None and "train = 'lora' is ignored in the trial" in capsys.readouterr().out
+    assert trained('wan', 4) == trained('moss_image', 0) == 'lora' and trained('moss_image', 0, pass_embedding=False) is None
+
+
+def test_the_gpus_that_are_visible(monkeypatch, capsys):
+    """DeepSpeed's launcher deletes CUDA_VISIBLE_DEVICES when it is given --num_gpus, and starts on the GPUs from 0 on."""
+    monkeypatch.delenv('CUDA_VISIBLE_DEVICES', raising=False)
+    command, environment = tool.train_py(['--config', 'x'], 2)
+    assert '--num_gpus=2' in command and 'CUDA_VISIBLE_DEVICES' not in environment
+    monkeypatch.setenv('CUDA_VISIBLE_DEVICES', '3, 5,6')
+    command, environment = tool.train_py(['--config', 'x'], 2)
+    assert not any('num_gpus' in c for c in command) and environment['CUDA_VISIBLE_DEVICES'] == '3,5'
+    monkeypatch.setenv('CUDA_VISIBLE_DEVICES', 'GPU-1234')
+    with pytest.raises(SystemExit):
+        tool.main(['--config', 'x', '--out', 'y', '--num_gpus', '1'])
+    assert 'takes numbers only' in capsys.readouterr().err
 
 
 @pytest.mark.parametrize('arguments', [['--levels', '0,1'], ['--savings', '2'], ['--lengths', '1'], ['--samples', '0'], ['--no-search'],
@@ -220,7 +250,7 @@ def test_what_the_tool_refuses(arguments, tmp_path, capsys):
 
 
 def test_files_that_are_not_there_stop_the_tool_before_it_starts(tmp_path, capsys, monkeypatch):
-    monkeypatch.setattr(subprocess, 'run', lambda command: pytest.fail('started'))
+    monkeypatch.setattr(subprocess, 'run', lambda *a, **k: pytest.fail('started'))
     (tmp_path / 'train.toml').write_text('')
     (tmp_path / 'empty.toml').write_text("[loop]\ntrain = 'all'\n")
     for arguments, message in ((['--looped', 'no.safetensors'], 'no such file: no.safetensors'), (['--tables', 'no.toml'], 'no such file: no.toml'),
@@ -325,6 +355,123 @@ def test_a_plan_that_does_not_fit_beside_the_original(one_process, monkeypatch, 
     measuring.layer_by_layer = True
     with pytest.raises(torch.OutOfMemoryError):
         measuring.with_room(lambda: (_ for _ in ()).throw(torch.OutOfMemoryError('x')))
+
+
+def test_the_original_alone_does_not_fit(one_process, monkeypatch, capsys):
+    """In the middle of the probes: they all count once, and everything after it goes a layer at a time too."""
+    measuring = of_doubles([torch.ones(1, 2), 2 * torch.ones(1, 2)], monkeypatch)
+    first, calls = measuring.original_layers[0], []
+
+    def forward(x):
+        calls.append(measuring.layer_by_layer)
+        if len(calls) == 2:
+            raise torch.OutOfMemoryError('CUDA out of memory')
+        return type(first).forward(first, x)
+    first.forward = forward
+    assert measuring.with_room(lambda: measuring.compare(measuring.original_layers), from_now_on=True)['samples'] == 2
+    assert len(measuring.references) == len(measuring.probes) == 2 and measuring.layer_by_layer
+    assert calls == [False] * 2 + [True] * 4 and 'everything is measured with a layer at a time' in capsys.readouterr().out
+
+
+def test_what_the_search_keeps_and_says(one_process, monkeypatch, capsys):
+    """The hidden states wait in RAM, a step to the next block that does not fit is made a layer at a time, and the time that is left is
+    that of the segments still to be measured, not of those an earlier start did."""
+    M.as_in_training('cpu')
+    pipe = (net := M.build_net('moss_image')).pipe
+    options = {**measure.OPTIONS, 'levels': [0.5], 'samples': 1, 'lengths': [2], 'ranks': [0], 'limit': float('inf')}
+    measuring = measure.Measuring({'model': {'type': 'moss_image'}}, pipe, options, [(net.inputs, (torch.zeros(1),))], torch.device('cpu'))
+    measuring.refer()
+    clock, done, went, run = [0.0], {}, [], measuring.run
+    monkeypatch.setattr(measure, 'time', types.SimpleNamespace(monotonic=lambda: clock[0]))
+    placed = []
+    monkeypatch.setattr(measure, 'moved', lambda t, device, moved=measure.moved: placed.append(str(device)) or moved(t, device))
+
+    def busy(layers, state):
+        went.append(measuring.layer_by_layer)
+        if len(went) == 1:
+            raise torch.OutOfMemoryError('CUDA out of memory')
+        return run(layers, state)
+    monkeypatch.setattr(measuring, 'run', busy)
+    measuring.device = torch.device('cpu:0')
+    count = measuring.counts['layers']
+    assert count >= 3
+
+    def write(choice, result):
+        clock[0] += 600
+        done[choice.key] = result
+    measuring.search({}, write)
+    assert went[:2] == [False, True] and not measuring.layer_by_layer and placed[0] == 'cpu' and {'cpu', 'cpu:0'} == set(placed)
+    out = capsys.readouterr().out
+    assert f'1 of {count} starts after 10.0 minutes, at most {10 * (count - 1)} more' in out
+    # The first start was measured before.
+    earlier, clock[0] = dict([next(iter(done.items()))]), 0.0
+    measuring.search(earlier, write)
+    lines = [line for line in capsys.readouterr().out.splitlines() if 'segments from' in line]
+    assert lines[0].endswith('after 0.0 minutes') and lines[1].endswith(f'after 10.0 minutes, at most {10 * (count - 2)} more')
+
+
+@pytest.mark.parametrize('change', [{'pixel': {'enabled': False}}, {'dual_depth': 0}], ids=['no pixels', 'no double'])
+def test_a_model_without_one_of_its_kinds_of_blocks(change, one_process, monkeypatch):
+    M.as_in_training('cpu')
+    import models.iris  # noqa: F401 (puts iris3b on the path)
+    import iris3b.config as iris_config
+    original = iris_config.inference_config
+
+    def changed(raw):
+        for key, value in change.items():
+            raw['model'][key] = {**raw['model'].get(key, {}), **value} if isinstance(value, dict) else value
+        return original(raw)
+    monkeypatch.setattr(iris_config, 'inference_config', changed)
+    pipe = (net := M.build_net('iris')).pipe
+    with torch.no_grad():       # its last layer starts at zero
+        for p in pipe.transformer.parameters():
+            p.add_(0.01 * torch.randn_like(p))
+    options = {**measure.OPTIONS, 'levels': [0.5], 'samples': 1, 'lengths': [2], 'limit': float('inf')}
+    measuring = measure.Measuring({'model': {'type': 'iris'}}, pipe, options, [(net.inputs, (torch.zeros(1),))], torch.device('cpu'))
+    assert len(measuring.counts) == 2
+    found = {}
+    measuring.search({}, lambda choice, result: found.__setitem__(choice, result))
+    assert {c.stack for c, r in found.items() if r['error'] is not None and r['error'] > 0} == set(measuring.counts)
+
+
+def failing_worker(rank, init_file, out_dir):
+    import torch.distributed as dist
+    dist.init_process_group('gloo', init_method=f'file://{init_file}', rank=rank, world_size=2)
+    done = []
+
+    def job(n):
+        if rank == 1:
+            raise RuntimeError('boom')
+        while not measure._store().add(measure._FAILED, 0):
+            time.sleep(0.01)
+        done.append(n)
+    # A rank that fails before it asks for its first piece of work meets the others all the same.
+    turn = measure._turn()
+    error = None
+    try:
+        if rank == 1:
+            raise OSError('no space left')
+        for n in measure._in_turn(50, turn):
+            job(n)
+    except Exception as e:
+        error = measure._failed(e)
+    try:
+        measure._meet(error)
+    except Exception as e:
+        with open(f'{out_dir}/{rank}.json', 'w') as f:
+            json.dump([str(e), len(done)], f)
+
+
+def test_a_rank_that_fails_stops_the_others(tmp_path):
+    torch.multiprocessing.spawn(failing_worker, args=(str(tmp_path / 'init'), str(tmp_path)), nprocs=2)
+    found = [json.loads((tmp_path / f'{r}.json').read_text()) for r in range(2)]
+    assert all('no space left' in text for text, _ in found) and found[0][1] <= 1
+
+
+def test_the_weights_are_loaded_plain(capsys):
+    config = {'model': {'type': 'wan', 'dtype': 'bfloat16', 'transformer_dtype': 'float8'}, 'adapter': {'type': 'lora'}}
+    measure.prepare_config(config)
+    assert config == {'model': {'type': 'wan', 'dtype': 'bfloat16'}, 'pipeline_stages': 1} and 'model.transformer_dtype' in capsys.readouterr().out
 
 
 def test_a_model_that_cannot_loop_says_so():

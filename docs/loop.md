@@ -206,6 +206,7 @@ and cached latents and text embeddings work as in any run.
 
 - `tools/loop_measure.py --no-search --looped a.safetensors b.safetensors` gives the error of trained models against the original on the same samples, at every noise level, and the time of a forward. The
   config is the training config, whose `[loop]` is not read. Give it an `eval_datasets` entry with pictures the training did not see: they are taken for the probes.
+  With `--trial_steps` it trains the `--tables` it is given too, in `compared_trials/`, beside the `trials/` of a search in the same `--out`.
 - `[[preview.sample]]` prompts in the training config draw the same pictures during the run. Draw them once with the original (a run with `max_steps = 1` and `before_first_step = true`) and compare.
 - The eval loss (`eval_datasets`) is of the looped model on data, without the teacher: the original's own value is what it should come near.
 - Look at small text, hands, counts and long prompts with your own eyes. A small error does not say what is lost.
@@ -229,7 +230,8 @@ python tools/loop_expand.py --looped /data/runs/x/epoch10/model.safetensors --ou
 ```
 
 writes an ordinary Iris with a block per pass, by the `config.yaml` the run saved beside the file (`--config` names another). It does so for any model whose passes have no pass embedding (`rank` above 0, `pass_embedding = false`, or a modulation table), for programs
-that count the blocks of a file. The result is as large as a model of that many blocks.
+that count the blocks of a file. Chroma and HiDream are the exception: their blocks read the condition by their number, so the tool refuses them unless as many blocks run as the original has, each in the
+place it stands for. The result is as large as a model of that many blocks.
 
 ## Going on from a looped model
 
@@ -244,7 +246,7 @@ type = 'lora'
 rank = 32
 ```
 
-The plan is read from the file. Without `[adapter]` this is a full fine-tune, and the result is a looped model again. `[turbo]` and `[rl]` work the same way. A `[teacher]` is off unless the config has one, and then it is the original.
+The plan is read from the file. Without `[adapter]` this is a full fine-tune, and the result is a looped model again. `[turbo]` and `[rl]` work the same way; the teacher of `dmd` and `piflow` is the looped model as the run starts from it. A `[teacher]` is off unless the config has one, and then it is the original.
 An adapter has weights of its own for every pass, as if it were an ordinary model of that many blocks. A pass's own LoRA (`rank`) belongs to the model and stays frozen under an adapter.
 DoRA and OPLoRA work with the matrix a pass computes with, its LoRA included.
 

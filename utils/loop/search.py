@@ -38,8 +38,10 @@ def _ranges(numbers):
     return ', '.join(str(a) if a == b else f'{a}-{b}' for a, b in out)
 
 
-def loop_table(choices, counts):
-    """The [loop] table that makes these segments of a model with `counts` blocks in its stacks."""
+def loop_table(choices, counts, several=None):
+    """The [loop] table that makes these segments of a model with `counts` blocks in its stacks. `several`: whether models of its type have
+    more than one stack, where this one may not."""
+    several = len(counts) > 1 if several is None else several
     keep, segments = {}, []
     for stack, count in counts.items():
         here = sorted((c for c in choices if c.stack == stack), key=lambda c: c.first)
@@ -50,10 +52,10 @@ def loop_table(choices, counts):
         for c in here:
             at = kept.index(c.first)
             segment = {'blocks': at if c.size == 1 else [at, at + c.size - 1], 'times': c.times, 'rank': c.rank}
-            if len(counts) > 1:
+            if several:
                 segment['stack'] = stack
             segments.append(segment)
-    return {'keep': keep if len(counts) > 1 else next(iter(keep.values()), f'0-{sum(counts.values()) - 1}'), 'segments': segments}
+    return {'keep': keep if several else next(iter(keep.values()), f'0-{sum(counts.values()) - 1}'), 'segments': segments}
 
 
 def table_of(path):

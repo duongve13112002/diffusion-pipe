@@ -989,6 +989,10 @@ class CommonPipeline:
         """Why [teacher] cannot run with this configuration of the model, or None."""
         return None
 
+    def batches_without_teacher(self):
+        """A test for the batches the model's own teacher leaves out, by what a layer hands on; None when it leaves out none."""
+        return None
+
     def own_teacher_layers(self, layers):
         """The teacher's layers in a chain that runs its teacher itself (MOSS-Image with one stage); [] on any other model."""
         return []

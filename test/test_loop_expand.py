@@ -1,5 +1,7 @@
 """tools/loop_expand.py, tools/beers_inference.py --looped, and a looped model where an ordinary one belongs."""
 
+import json
+
 import pytest
 import safetensors.torch
 import torch
@@ -14,6 +16,7 @@ from tools import beers_inference, loop_expand
 from tools import training_speed_models as M
 from utils.loop import convert as C
 from utils.loop import files as F
+from utils.loop.plan import LoopPlan, Segment, stack_executions
 
 
 def looped_file(pipe, kind, folder, embeddings=False):
@@ -76,6 +79,43 @@ def test_what_the_tool_refuses(tmp_path):
     with pytest.raises(SystemExit, match='pass embeddings'):
         loop_expand.main(['--looped', str(file), '--out', str(tmp_path / 'x')])
     assert not (tmp_path / 'x').exists()
+
+
+@pytest.mark.parametrize('kind', ['chroma', 'hidream'])
+def test_blocks_that_read_something_by_their_number(kind, tmp_path):
+    """Chroma's take a row of the modulation, HiDream's a layer of the text encoder."""
+    def expanded(name, rank, times, keep=None):
+        net = M.build_net(kind)
+        counts = C.block_counts(net.pipe, kind)
+        plan = LoopPlan(kind, counts, {s: stack_executions(n, keep and keep(n), [(0, Segment(0, 0, times, rank))]) for s, n in counts.items()}, False)
+        C.convert(net.pipe, plan)
+        disturb(net.pipe, kind)
+        (tmp_path / name).mkdir()
+        F.save(net.pipe, plan, tmp_path / name, {p.original_name: p.detach().clone() for p in net.pipe.diffusion_model.parameters()}
+               if hasattr(net.pipe, 'diffusion_model') else {p.original_name: p.detach().clone() for r in C.roots_of(net.pipe, kind) for p in r.parameters()})
+        loop_expand.main(['--looped', str(tmp_path / name), '--out', str(tmp_path / name / 'x.safetensors')])
+    def without_the_second(n):
+        return [0, *range(2, n)]
+    with pytest.raises(SystemExit, match='reads the condition by its number.*tools/comfyui_looped'):
+        expanded('longer', 2, 2)
+    with pytest.raises(SystemExit, match='reads the condition by its number'):
+        expanded('as long, the first block again', 0, 2, without_the_second)
+    assert not list(tmp_path.rglob('x.safetensors'))
+    expanded('as long, in the place of the second', 2, 2, without_the_second)
+
+
+def test_the_number_of_blocks_written_down_in_an_ltx(tmp_path):
+    from comfy import model_detection, utils
+    pipe = M.build_net('ltx2').pipe
+    count = C.block_counts(pipe, 'ltx2')['blocks']
+    pipe.checkpoint_metadata = {'config': json.dumps({'transformer': {'num_layers': count, 'other': 1}, 'vae': {'x': 2}})}
+    file = looped_file(pipe, 'ltx2', tmp_path / 'looped')
+    loop_expand.main(['--looped', str(file), '--out', str(tmp_path / 'x.safetensors')])
+    weights, metadata = utils.load_torch_file(str(tmp_path / 'x.safetensors'), return_metadata=True)
+    runs = len(pipe.loop_plan.stacks['blocks'])
+    assert runs != count and json.loads(metadata['config']) == {'transformer': {'num_layers': runs, 'other': 1}, 'vae': {'x': 2}}
+    assert 'loop' not in metadata
+    assert model_detection.detect_unet_config(weights, '', metadata=metadata)['num_layers'] == runs
 
 
 def test_the_repa_projector_goes_beside_the_looped_model(tmp_path):

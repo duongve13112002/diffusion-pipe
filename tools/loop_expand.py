@@ -9,7 +9,8 @@ in the file reads the result; what has their number written down has to be told 
 Iris-3B: --out is a folder. The config.yaml beside the looped model (or --config) is written next to the weights with the new number of
 blocks, as iris3b.sampling and tools/iris_merge_adapter.py read it.
 
-Not for a model whose passes are told apart by pass embeddings (rank = 0 with pass_embedding): an ordinary block has no place for one.
+Not for a model whose passes are told apart by pass embeddings (rank = 0 with pass_embedding): an ordinary block has no place for one. Nor for
+Chroma and HiDream, unless as many blocks run as the original has and in its order: their blocks read something by their number.
 """
 
 import argparse
@@ -37,6 +38,23 @@ def iris_config(source, plan):
     return OmegaConf.to_yaml(config)
 
 
+def goes_by_number(plan):
+    """Whether an ordinary model would give the blocks other things than the looped one does: a Chroma block takes its row of the modulation
+    by its number, and a HiDream block its layer of the text encoder."""
+    return plan.model_type in ('chroma', 'hidream') and any(
+        [e.position for e in executions] != list(range(plan.counts[name])) for name, executions in plan.stacks.items())
+
+
+def ordinary_metadata(metadata, plan):
+    out = {k: v for k, v in metadata.items() if k not in (PLAN, BLOCKS)}
+    config = json.loads(out['config']) if plan.model_type in ('ltx2', 'ltx_video') and 'config' in out else {}
+    if 'num_layers' in (config.get('transformer') or {}):
+        # The number of blocks, which ComfyUI takes before what it counts.
+        config['transformer']['num_layers'] = len(plan.stacks['blocks'])
+        out['config'] = json.dumps(config)
+    return out
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--looped', type=Path, required=True, help='the model.safetensors of a [loop] run, or its folder')
@@ -55,6 +73,10 @@ def main(argv=None):
         args.config = source.parent / 'config.yaml'
         if not args.config.is_file():
             raise SystemExit(f'{args.config} does not exist: give the config.yaml of the original Iris with --config')
+    if goes_by_number(plan):
+        raise SystemExit(f'{source}: a block of {plan.model_type} reads the condition by its number, and the blocks of an ordinary model with '
+                         f'these passes would have other numbers than those they stand for ({"; ".join(plan.describe())}). ComfyUI runs it with '
+                         "the node in tools/comfyui_looped, with memory = 'expanded' if every pass needs its own matrices.")
     target = args.out / 'model.safetensors' if plan.model_type == 'iris' else args.out
     if target.exists():
         raise SystemExit(f'{target} exists: give another --out')
@@ -66,7 +88,7 @@ def main(argv=None):
         raise SystemExit(str(e)) from None
     # A matrix of a block that runs again as it is belongs to several names.
     weights = {name: value.contiguous().clone() for name, value in weights.items()}
-    safetensors.torch.save_file(weights, target, metadata={k: v for k, v in metadata.items() if k not in (PLAN, BLOCKS)})
+    safetensors.torch.save_file(weights, target, metadata=ordinary_metadata(metadata, plan))
     if args.config is not None:
         (args.out / 'config.yaml').write_text(iris_config(args.config, plan))
     print(f'{target}: {sum(w.numel() for w in weights.values()) / 1e6:,.1f}M parameters; ' + '; '.join(plan.describe()))

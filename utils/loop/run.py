@@ -73,6 +73,9 @@ class LoopRun:
         convert(model, self.plan, start=start, trained='adapter' not in self.config)
         if not start:
             kept = files.load(model, self.plan, self.settings.path)
+            if getattr(model, '_refiner_is_fresh', False) and not any('context_refiner.' in name for name in kept):
+                # The Anima refiner's was made at random, as [model] names none. The file has a trained one.
+                model._refiner_is_fresh = False
             if kept and is_main_process():
                 print(f'[loop] {len(kept)} weights that are not in the file keep the values of [model] (e.g. {kept[0]})')
         self.freeze(model)
@@ -207,13 +210,15 @@ class LoopRun:
                 if e.ends_group and (mine is None or key in mine):
                     self.features.listen(teacher_layers[positions[stack.name][e.until]], key, stack.state)
 
-    def attach(self, micro_batches, scaler=None, teacher=None, every_batch=True):
+    def attach(self, micro_batches, scaler=None, teacher=None, skips=None):
         """How the engine scales a loss, and the decay of [teacher], which the features follow. `teacher`: () -> (step, its config),
-        None in a run whose teacher is not loaded any more. `every_batch`: False when the teacher passes over some of the batches."""
+        None in a run whose teacher is not loaded any more. `skips`: whether the teacher has nothing to say about a batch, by its entries."""
         def decay():
             return decay_at(*teacher()) if teacher is not None else 0.0
         self.features.scale = lambda: decay() * (scaler.scale if scaler is not None else 1.0) / micro_batches
-        self.features.expected = lambda: every_batch and decay() > 0
+        self.features.expected = lambda: decay() > 0
+        if skips is not None:
+            self.features.skips = skips
 
     def after_optimizer(self):
         if self.ties is not None:

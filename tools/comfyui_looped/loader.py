@@ -20,6 +20,8 @@ from . import looped
 # ComfyUI counts the blocks in the file, except for these: {model type: {stack: the setting with their number}}.
 COUNTS = {'ernie_image': {'layers': 'num_layers'}, 'omnigen2': {'layers': 'num_layers'}, 'sd3': {'blocks': 'num_blocks'},
           'hidream': {'double': 'num_layers', 'single': 'num_single_layers'},
+          # From the original's 'config' in the metadata, which goes before the count.
+          'ltx_video': {'blocks': 'num_layers'}, 'ltx2': {'blocks': 'num_layers'},
           **dict.fromkeys(('cosmos', 'cosmos_predict2', 'anima', 'anima_refiner'), {'blocks': 'num_blocks'})}
 ROW = 2 ** 32
 
@@ -124,7 +126,8 @@ def detect(state_dict, plan, metadata=None):
     config, renamed = comfy.model_detection.model_config_from_unet(state_dict, '', metadata=metadata), dict
     if config is None:
         renamed = renamed_sd3 if plan.model_type == 'sd3' else comfy.model_detection.convert_diffusers_mmdit
-        converted = renamed(dict(state_dict))
+        # Without the values: ComfyUI swaps the scale and the shift of the last layer in the tensor it is given, and `build` renames them.
+        converted = renamed({name: torch.empty(value.shape, dtype=value.dtype, device='meta') for name, value in state_dict.items()})
         config = comfy.model_detection.model_config_from_unet(converted, '', metadata=metadata) if converted is not None else None
     if config is None:
         raise ValueError(f'this version of ComfyUI does not know the weights of a {plan.model_type}')
@@ -286,6 +289,9 @@ def build(config, rename, unrolled, plan, places, expanded=False, load_device=No
     if wrong := sorted(name for name in expected.symmetric_difference(weights) if name in trace or name.startswith(tuple(f'{b}.' for b in blocks))):
         raise ValueError(f'this version of ComfyUI builds another {plan.model_type} than the file is: they differ in {len(wrong)} weights of '
                          f'the blocks ({", ".join(wrong[:3])}...)')
+    lists = {block.rpartition('.')[0] for block in blocks}
+    if more := sorted(f'{path}.{name}' for path in lists for name, _ in network.get_submodule(path).named_children() if f'{path}.{name}' not in blocks):
+        raise ValueError(f'this version of ComfyUI builds a {plan.model_type} with {len(more)} blocks more than the file has ({", ".join(more[:3])}...)')
     if not expanded:
         if hasattr(network, 'diffusion_graphs'):
             # A recorded block (--fast diffusion_graphs) is played again while the block's own memory is where it was, and the shared
@@ -304,7 +310,6 @@ def build(config, rename, unrolled, plan, places, expanded=False, load_device=No
     if not comfy.model_management.is_device_cpu(offload_device):
         model.to(offload_device)
     model.load_model_weights(weights, '', assign=patcher.is_dynamic())
-    patcher.size = 0    # counted before the matrices were shared
     return patcher
 
 

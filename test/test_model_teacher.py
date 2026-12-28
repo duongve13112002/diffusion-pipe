@@ -497,6 +497,15 @@ def test_loss_is_the_data_loss_plus_lambda_times_the_loss_toward_the_teacher():
     assert torch.allclose(output.grad, reference.grad)
 
 
+def test_the_weight_of_the_data_without_the_teacher():
+    """[loop] data_weight in a run resumed after its teacher has faded. An evaluation has the plain loss, as with the teacher."""
+    output, label = torch.randn(2, 4, requires_grad=True), (torch.randn(2, 4), torch.ones(2, 4))
+    loss_fn, plain = mt.weigh_loss_fn(mse_loss_fn, 0.25), mse_loss_fn(output, label)
+    assert torch.allclose(loss_fn(output, label), 0.25 * plain)
+    with torch.no_grad():
+        assert torch.equal(loss_fn(output, label), plain)
+
+
 def test_the_parts_of_the_loss_are_reported():
     teacher = mt.ModelTeacher(parse(loss_weight=0.5, decay='linear', decay_steps=4))
     loss_fn = mt.wrap_loss_fn(mse_loss_fn, teacher)

@@ -15,7 +15,7 @@ Everything a run puts on the model ([adapter], [teacher], [fp8_training], ...) i
    before training does not always say what it is worth after.
 
 It writes report.txt, results.json and plan_01.toml, plan_02.toml, ... with [loop] tables to paste into a training config; with --no-search
-compared.txt and compared.json. Every GPU takes a part of the work and holds the whole model (--num_gpus). A search that was stopped goes on
+compared.txt and compared.json. The trained plans are in trials/, those of a call with --no-search in compared_trials/. Every GPU takes a part of the work and holds the whole model (--num_gpus). A search that was stopped goes on
 where it was with the same --out.
 """
 
@@ -37,19 +37,28 @@ if str(REPO) not in sys.path:
 from utils.loop.search import table_of  # noqa: E402
 
 
+def visible_gpus():
+    """CUDA_VISIBLE_DEVICES as a list, None without it."""
+    visible = os.environ.get('CUDA_VISIBLE_DEVICES')
+    return [v.strip() for v in visible.split(',')] if visible else None
+
+
 def train_py(arguments, gpus):
-    """The command that starts train.py on `gpus` GPUs of this machine."""
+    """(the command that starts train.py on the first `gpus` GPUs of this machine that are visible, its environment)"""
+    # The launcher deletes the variable and takes the GPUs from 0 on when it gets --num_gpus, and follows it without.
+    visible = visible_gpus()
+    environment = {**os.environ, 'CUDA_VISIBLE_DEVICES': ','.join(visible[:gpus])} if visible else dict(os.environ)
     with socket.socket() as free:
         free.bind(('127.0.0.1', 0))
         port = free.getsockname()[1]
-    return [sys.executable, '-m', 'deepspeed.launcher.runner', f'--num_gpus={gpus}', f'--master_port={port}', str(REPO / 'train.py'),
-            '--deepspeed', *map(str, arguments)]
+    return [sys.executable, '-m', 'deepspeed.launcher.runner', *([] if visible else [f'--num_gpus={gpus}']), f'--master_port={port}',
+            str(REPO / 'train.py'), '--deepspeed', *map(str, arguments)], environment
 
 
 def start(arguments, gpus):
-    command = train_py(arguments, gpus)
+    command, environment = train_py(arguments, gpus)
     print('+', ' '.join(command), flush=True)
-    code = subprocess.run(command).returncode
+    code = subprocess.run(command, env=environment).returncode
     if code:
         raise SystemExit(f'train.py ended with status {code}')
 
@@ -85,6 +94,12 @@ def trial_config(config, table, steps, folder):
     # Past what any dataset needs: max_steps ends the run.
     config.update(output_dir=str(folder), max_steps=steps, epochs=10 ** 6, save_every_n_steps=steps, eval_before_first_step=False)
     config['loop'] = {**{k: v for k, v in config.get('loop', {}).items() if k in ('train', 'feature_weight', 'data_weight')}, **table}
+    if config['loop'].get('train') == 'lora':
+        from utils.loop.config import check_plan, parse
+        if not check_plan(parse(config)):
+            print("[loop] train = 'lora' is ignored in the trial of a plan with rank 0: its passes have nothing of their own to train. "
+                  'All of its weights are trained.')
+            del config['loop']['train']
     return config
 
 
@@ -141,6 +156,8 @@ def main(argv=None):
         args.num_gpus = torch.cuda.device_count()
     if args.num_gpus < 1:
         parser.error('no GPU is visible')
+    if not all(v.isdecimal() for v in visible_gpus() or ()):
+        parser.error("CUDA_VISIBLE_DEVICES names GPUs by an ID, and DeepSpeed's launcher takes numbers only")
     if min([args.samples, args.final_samples, *args.sizes]) < 1 or min(args.lengths, default=0) < 2 or not args.levels:
         parser.error('--samples, --final_samples and --sizes start at 1, --lengths at 2, and --levels needs one at least')
     if not all(0 < v < 1 for v in [*args.levels, *args.savings]):
@@ -165,15 +182,17 @@ def main(argv=None):
         {'table': table} for table in tables][:args.trials]
     if not chosen:
         raise SystemExit('no plan to train: no combination of segments saves what --savings asks for. See report.txt')
+    # A search in the same folder keeps the trials of its own plans.
+    trials = args.out / ('trials' if args.search else 'compared_trials')
     trained, tables = [], []
     for i, plan in enumerate(chosen, 1):
-        folder = args.out / 'trials' / str(i)
+        folder = trials / str(i)
         trained.append(str(train_trial(trial_config(config, plan['table'], args.trial_steps, folder / 'run'), folder, args.num_gpus)))
         table = folder / 'loop.toml'
         table.write_text(toml.dumps({'loop': plan['table']}))
         tables.append(str(table))
     print(f'\nThe plans before training and after {args.trial_steps} steps:')
-    measure(args.config, args.out / 'trials' / 'measured', args.num_gpus, {**common, 'search': False, 'tables': tables, 'files': trained})
+    measure(args.config, trials / 'measured', args.num_gpus, {**common, 'search': False, 'tables': tables, 'files': trained})
 
 
 if __name__ == '__main__':

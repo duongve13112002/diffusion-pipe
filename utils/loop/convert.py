@@ -237,7 +237,7 @@ def convert(pipeline, plan, start=True, device=None, made=None, trained=True):
     if device is None and torch.cuda.is_available():
         device = torch.device('cuda', torch.cuda.current_device())
     # The number of a block in the original's numbering of all its blocks, for the layers that go by it.
-    before = {name: plan.counts[stacks[name].offset] if stacks[name].offset else 0 for name in plan.stacks}
+    before = {name: plan.counts.get(stacks[name].offset, 0) if stacks[name].offset else 0 for name in plan.stacks}
     converted = {}
     for name, executions in plan.stacks.items():
         converted[name] = convert_stack(stacks[name], originals[name], executions, plan.pass_embedding, start, device, made, trained)

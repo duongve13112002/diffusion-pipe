@@ -54,6 +54,7 @@ class Features:
         self.scale = scale          # what the engine multiplies the loss with before its backward
         self.queues = collections.defaultdict(collections.deque)
         self.expected = lambda: True
+        self.skips = lambda entries: False      # a batch the teacher cannot be compared on, by what the student's layers hand on
         self.metrics = StreamMetrics([NAME])
 
     @property
@@ -88,11 +89,17 @@ class LoopTap(nn.Module):
         if not (features.active and self.training and torch.is_grad_enabled()):
             return inputs
         entries = (inputs,) if torch.is_tensor(inputs) else tuple(inputs)
-        if not features.queues[self.key]:
+        queue = features.queues[self.key]
+        if features.skips(entries):
+            # As the second pipeline the teacher runs for it all the same.
+            if queue:
+                queue.popleft()
+            return inputs
+        if not queue:
             if features.expected():
                 raise RuntimeError(f'[loop]: the original gave no hidden states for {self.key}: its layers did not run for this micro batch')
             return inputs
-        targets = features.queues[self.key].popleft()
+        targets = queue.popleft()
         out, total = list(entries), 0.0
         # A state without elements (the audio of an LTX-2 that gets images) is none.
         compared = [(i, target) for i, target in zip(self.state, targets) if target.numel()]

@@ -79,11 +79,16 @@ def load(pipeline, plan, path):
     """Fills a model converted by `plan` with the weights of the file. Every weight of the looped blocks has to be there, in its
     shape; one outside of them that is not keeps what the original model gave it."""
     path = file_of(path)
+    if hasattr(pipeline, 'prepare_for_weights'):
+        with safetensors.safe_open(str(path), framework='pt') as f:
+            pipeline.prepare_for_weights(set(f.keys()))
     weights = named_weights(pipeline, plan)
     inside = {id(p) for _, _, block in looped_blocks(pipeline, plan.model_type) for p in block.parameters()}
     known = set(buffers_of(pipeline, plan))
     with safetensors.safe_open(str(path), framework='pt') as f:
         there = set(f.keys())
+        # `save` writes them too where no layer has them.
+        pipeline.loop_tensors |= there & set(weights)
         missing = sorted(name for name, p in weights.items() if id(p) in inside and name not in there)
         unknown = sorted(there - set(weights) - known)
         if missing or unknown:

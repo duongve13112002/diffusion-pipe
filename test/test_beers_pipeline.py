@@ -271,6 +271,9 @@ def test_tied_stages_keep_a_separate_frozen_output_projection_for_adapters(ckpt,
     assert not weight.requires_grad
     pipe.config.pop('adapter')
     assert pipe.to_layers()[-1].lm_head_weight.requires_grad
+    # [loop] train = 'looped' and 'lora' freeze the embedding first.
+    pipe.transformer.lm.embed_tokens.weight.requires_grad_(False)
+    assert not pipe.to_layers()[-1].lm_head_weight.requires_grad
 
 
 def test_a_plain_qwen3_vl_checkpoint_gets_fresh_heads(tmp_path, monkeypatch):

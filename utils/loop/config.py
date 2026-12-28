@@ -265,6 +265,10 @@ def apply_loop_config_defaults(config):
             if model_type == 'moss_image':
                 teacher['references'] = True
     few_steps = next((key for key in ('rl', 'turbo') if key in config), None)
+    if not few_steps and model_type == 'anima_refiner' and is_anima_teacher(config.get('teacher')) and config['teacher'].get('loss_weight') != 0:
+        warn_ignored(f'[{KEY}] feature_weight and data_weight are ignored with a [teacher] that is a stock Anima (transformer_path, llm_path): it mixes '
+                     'the target, so there is one loss, and it is not the original of the looped model, whose hidden states could be compared.')
+        table.update(feature_weight=0.0, data_weight=1.0)
     if 'teacher' not in config or few_steps:
         given = [k for k in ('feature_weight', 'data_weight') if k in table]
         if given:

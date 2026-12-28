@@ -19,11 +19,11 @@ INJECTION = 'looped_lora'
 EXPANDED = "Load the looped model with memory = 'expanded', which gives every pass its own matrices."
 # What can be computed beside a matrix instead of being added to it. ComfyUI's others turn the matrix or fail outside of it.
 BESIDE = ('lora', 'loha', 'lokr')
-COMPILED = '._orig_mod'
+COMPILED = '_orig_mod'
 
 
 def looped_linears(network):
-    return {f'diffusion_model.{name.replace(COMPILED, "")}.weight': m for name, m in network.named_modules() if isinstance(m, LoopLinear)}
+    return {f'diffusion_model.{".".join(p for p in name.split(".") if p != COMPILED)}.weight': m for name, m in network.named_modules() if isinstance(m, LoopLinear)}
 
 
 def with_every_matrix(model, linears):
