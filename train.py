@@ -53,6 +53,9 @@ from utils.weight_decay_target import (WeightDecayTarget, apply_weight_decay_tar
                                        restore_optimizer_decay, weight_decay_target_active)
 from utils.lr_schedule import create_lr_scheduler, validate_min_ratio
 from utils.stream_loss import refuse_stream_loss_off_moss
+from utils.loop import config as loop_config
+from utils.loop import files as loop_files
+from utils.loop.run import LoopRun
 from utils import model_teacher
 from utils.rl import config as rl_config
 from utils.rl.objectives import RLLoss
@@ -151,6 +154,10 @@ def set_config_defaults(config):
     if diffusion_model_dtype := model_config.get('diffusion_model_dtype', None):
         model_config['diffusion_model_dtype'] = DTYPE_MAP[diffusion_model_dtype]
     model_config.setdefault('guidance', 1.0)
+
+    # [loop]: a model whose blocks run several times (utils/loop). First: it is a distillation, which puts [adapter], [rl] and
+    # [turbo] aside and sets up [teacher] and the checkpointing the others read.
+    loop_config.apply_loop_config_defaults(config)
 
     if 'adapter' in config:
         adapter_config = config['adapter']
@@ -877,7 +884,26 @@ if __name__ == '__main__':
     # student's modules.
     teacher = None
     teacher_plan = None
+    # The plan first, as it says how the teacher is split over the stages; the conversion after the teacher has its copy.
+    loop = LoopRun(config) if loop_config.is_on(config) else None
+    if loop is not None:
+        error = None
+        try:
+            loop.make_plan(model)
+        except Exception as e:
+            error = e
+        all_ok(error)
+    if resume_tag is not None:
+        error = None
+        try:
+            loop_files.check_checkpoint(Path(run_dir) / resume_tag, loop.plan if loop is not None else None)
+        except Exception as e:
+            error = e
+        all_ok(error)
     teacher_stages = config.get('pipeline_stages', 1)
+    # The features of the original's layers are read on the stage of the student's passes they go with: one split for both.
+    loop_splits = loop is not None and loop.features.active and teacher_stages > 1
+    loop_split = None
     # MOSS-Image reads its own [teacher]; with several stages that one also runs as the teacher pipeline.
     pipeline_teacher_config = teacher_config
     if pipeline_teacher_config is None and hasattr(model, 'own_teacher_config'):
@@ -900,9 +926,14 @@ if __name__ == '__main__':
                 teacher = model_teacher.build_teacher(
                     model, pipeline_teacher_config, torch.device('cuda', torch.cuda.current_device()),
                     place=teacher_stages == 1)
-                if teacher_stages > 1 and str(config.get('partition_method', 'parameters')).lower() != 'manual':
+                split_by = str(config.get('partition_method', 'parameters')).lower()
+                if loop_splits and split_by == 'parameters':
+                    loop_split, teacher_split = loop.splits(teacher.layers)
+                    teacher_plan = 'manual', teacher_split, [0, *teacher_split, len(teacher.layers)]
+                elif teacher_stages > 1 and split_by != 'manual' and not loop_splits:
                     teacher_plan = model_teacher.teacher_plan(
                         teacher.layers, teacher_stages, config.get('partition_method', 'parameters'))
+                if teacher_plan is not None:
                     model_teacher.free_other_stages(
                         list(teacher.layers), teacher_plan[2],
                         stage_of_rank(dist.get_rank(), dist.get_world_size(), teacher_stages, placement))
@@ -917,6 +948,13 @@ if __name__ == '__main__':
             print(f'[teacher] on: a frozen copy of {source} runs {where}' if turbo_config.is_on(config) else
                   f'[teacher] on: a frozen copy of {source} runs {where} '
                   f'(lambda = {pipeline_teacher_config.loss_weight} x decay {pipeline_teacher_config.decay!r})')
+    if loop is not None:
+        error = None
+        try:
+            loop.convert(model)
+        except Exception as e:
+            error = e
+        all_ok(error)
     # Before the adapter, which then wraps the fp8 layers like any Linear.
     fp8_training.prepare_model(model)
     # After the student, so what the two share is already converted.
@@ -1001,6 +1039,8 @@ if __name__ == '__main__':
         ds_config['gradient_accumulation_steps'] = maker.plan.accumulation
 
     layers = model.to_layers()
+    if loop is not None:
+        layers = loop.add_taps(layers)
     if turbo_config.is_on(config):
         maker.prepare_layers(layers)
     layer_shift = None
@@ -1056,7 +1096,9 @@ if __name__ == '__main__':
             print(partition_report)
     elif str(partition_method).lower() == 'memory':
         student_method = 'uniform'
-    loss_fn = model_teacher.wrap_loss_fn(model.get_loss_fn(), teacher) if teacher_config is not None else model.get_loss_fn()
+    if loop_split is not None:
+        student_method, student_split = 'manual', loop_split
+    loss_fn = model_teacher.wrap_loss_fn(model.get_loss_fn(), teacher, model.data_loss_weight) if teacher_config is not None else model.get_loss_fn()
     if turbo_config.is_on(config):
         loss_fn = TurboLoss(loss_fn, model)
     elif maker is not None:
@@ -1073,6 +1115,10 @@ if __name__ == '__main__':
         **additional_pipeline_module_kwargs
     )
     model.pipeline_model = pipeline_model
+    if loop is not None:
+        loop.tie_stages(pipeline_model)
+        if teacher is None or teacher_stages == 1:
+            loop.listen(model.own_teacher_layers(layers) if teacher is None else teacher.layers)
     nan_check = None
     if args.nan_check and zero:
         warn_ignored('--nan_check is ignored with [zero]: it reads each parameter\'s gradient and weights, which ZeRO '
@@ -1108,11 +1154,15 @@ if __name__ == '__main__':
         # forward, over the step's micro batches before the student's train_batch (model_teacher.TeacherPipeline).
         if teacher_plan is not None:
             teacher_method, teacher_split = teacher_plan[:2]
+        elif loop_splits:
+            teacher_method, teacher_split = 'manual', loop.splits(teacher.layers, pipeline_model.parts[1:-1])[1]
         else:
             teacher_method, teacher_split = model_teacher.teacher_partition(
                 teacher.layers, num_stages, partition_method,
                 partition_split if len(layers) == len(teacher.layers) else None)
         teacher_layers = list(teacher.layers)
+        if loop is not None:
+            loop.listen(teacher_layers, pipeline_model)
         teacher_module = ManualPipelineModule(
             layers=teacher.layers,
             num_stages=num_stages,
@@ -1156,6 +1206,10 @@ if __name__ == '__main__':
         if is_main_process():
             print(f'Loss scale on (float16 compute): starts at {loss_scaler.scale:g}, halves on a gradient that '
                   f'overflows, doubles after {loss_scaler.growth_interval} clean steps')
+    if loop is not None:
+        loop.attach(ds_config['gradient_accumulation_steps'], loss_scaler,
+                    teacher.finished if teacher is not None else
+                    model.distill_finished if getattr(model, 'distill', None) is not None else lambda: True)
     startup_timing.mark('pipeline layers and DeepSpeed engine')
     global_batch_size = (ds_config['train_micro_batch_size_per_gpu'] * ds_config['gradient_accumulation_steps']
                          * pipeline_model.mpu().get_data_parallel_world_size())
@@ -1639,7 +1693,7 @@ if __name__ == '__main__':
     epoch = train_dataloader.epoch
     tb_writer = SummaryWriter(log_dir=run_dir) if is_main_process() else None
     saver = utils.saver.Saver(args, config, is_adapter, run_dir, model, train_dataloader, model_engine, pipeline_model,
-                              ema=ema, loss_average=loss_average, maker=maker)
+                              ema=ema, loss_average=loss_average, maker=maker, loop=loop)
     if resume_from_checkpoint and not (args.reset_optimizer or args.reset_optimizer_params or args.reset_dataloader):
         # Stopped before its first step, the run has nothing that is not in the checkpoint it came from.
         saver.checkpointed_step = step - 1
@@ -1699,6 +1753,8 @@ if __name__ == '__main__':
         if teacher is not None:
             # Before the step's batch is prepared: whether the teacher still runs for it follows from the step.
             teacher.set_step(step)
+        if loop is not None:
+            loop.before_step()
         if teacher_pipeline is not None:
             # The teacher engine runs over this step's micro batches first, on every rank, and the last stage's
             # labels carry its output (model_teacher.TeacherPipeline).
@@ -1778,6 +1834,8 @@ if __name__ == '__main__':
                 outlier_decay.apply(step)
             if weight_decay_target is not None and not step_skipped:
                 weight_decay_target.apply(step)
+            if loop is not None:
+                loop.after_step()
             # After the projection and the decay, which are part of what the step changes.
             stats = step_stats.after_step() if logged_step else {}
         if stats and optimizer.param_groups:
@@ -1808,6 +1866,8 @@ if __name__ == '__main__':
         # which takes a collective and waits for the GPU: only on the steps that show them.
         extra_scalars = getattr(model, 'get_extra_log_scalars' if logged_step else 'drop_extra_log_scalars', lambda: None)() or {}
         extra_scalars = {**extra_scalars, **maker_scalars}
+        if loop is not None:
+            extra_scalars.update(loop.scalars(logged_step))
         if teacher_config is not None:
             # [teacher]: the loss toward the data and toward the teacher, over all ranks.
             if logged_step:

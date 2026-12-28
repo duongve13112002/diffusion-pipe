@@ -1436,8 +1436,9 @@ class MossImagePipeline(ComfyPipeline):
         with_references = ['control_path' in directory for directory in training]
         if self.distill is not None and self.distill.references:
             if not any(with_references):
-                warn_ignored('[teacher] references is ignored: no directory of the training dataset has a control_path.')
-            elif self.distill.path is None and not self.distill.merge_adapters and is_main_process():
+                if 'loop' not in self.config:   # which sets it for whatever the dataset has
+                    warn_ignored('[teacher] references is ignored: no directory of the training dataset has a control_path.')
+            elif self.distill.path is None and not self.distill.merge_adapters and is_main_process() and 'loop' not in self.config:
                 print('[teacher] references = true, and the teacher is the model this run starts from: it has to be one '
                       'that was trained with reference images. The released MOSS-Image was not, and would teach the '
                       'student to ignore them.')
@@ -1684,7 +1685,7 @@ class MossImagePipeline(ComfyPipeline):
         # blocks are a copy, not the student's with the adapter off), one rank at a time and before fp8 training
         # (make_teacher_layers copies then), so the ranks do not all hold a copy from here on.
         if self.distill is not None and self.distill.path is None and (
-                not self.teacher_in_pipeline() and 'adapter' not in self.config and self.on_first_stage()):
+                not self.teacher_in_pipeline() and not self.teacher_is_the_base() and self.on_first_stage()):
             self.teacher_snapshot = copy.deepcopy(self.diffusion_model)
 
     def blocks_replaced(self):
@@ -1711,6 +1712,14 @@ class MossImagePipeline(ComfyPipeline):
                          'adapter of [model] merge_adapters, which the teacher already holds (it is the '
                          'starting model), so it is merged into the teacher twice.')
         return student + list(adapters)
+
+    def teacher_is_the_base(self):
+        """Whether the starting model is the student with its adapter off. Not with [loop]: the student's blocks are then of the
+        looped model, and the teacher is the original."""
+        return 'adapter' in self.config and 'loop' not in self.config
+
+    def own_teacher_layers(self, layers):
+        return layers[0].teacher[0].layers if layers[0].teacher else []
 
     def teacher_in_pipeline(self):
         """Whether [teacher] runs as a second, forward-only pipeline (model_teacher.TeacherPipeline): with more
@@ -1973,6 +1982,8 @@ class MossImagePipeline(ComfyPipeline):
                 # detached copy.
                 total = total + term + teacher.reshape(-1)[:0].sum().to(term.dtype)
                 values.update({'teacher_loss': distance, 'distill_loss': term, 'distill_lambda': mean_lambda})
+                if self.data_loss_weight != 1:
+                    total = total + (self.data_loss_weight - 1) * loss
             if self.stream_metrics is not None:
                 self.stream_metrics.record(values)
             return total
@@ -2047,7 +2058,7 @@ class MossImagePipeline(ComfyPipeline):
         # Its own state: no stream vector and never sampling, so the layers it builds are the plain forward.
         state = self.new_layer_state(model)
         path = self.distill.path
-        if path is None and 'adapter' in self.config:
+        if path is None and self.teacher_is_the_base():
             return TeacherForward(model, state, lambda: adapter_switched_off(self.lora_model), self.distill_finished,
                                   self.distill.references)
         if path is None and self.teacher_snapshot is None:

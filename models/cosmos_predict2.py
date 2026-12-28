@@ -1436,6 +1436,9 @@ class CosmosPredict2Pipeline(BasePipeline):
         """
         if self.config.get('adapter', None) is not None:
             return False
+        if 'loop' in self.config:
+            # The student's blocks are replaced after the load, and share weights that train.
+            return False
         if self.model_config.get('merge_adapters'):
             # merge_adapters_after_load fuses them into the student's DiT right after this load: it would no longer be
             # the stock one the teacher has to be.

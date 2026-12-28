@@ -488,8 +488,8 @@ def skip_finished_teacher(config, resume_tag):
     return True
 
 
-def wrap_loss_fn(inner, teacher):
-    """The model's loss plus lambda times the same loss toward the teacher.
+def wrap_loss_fn(inner, teacher, data_weight=1.0):
+    """The model's loss (times data_weight, of [loop]) plus lambda times the same loss toward the teacher.
 
     A training batch's label is (*targets, mask, *teacher_targets) (PipelineDataLoader); an evaluation batch's
     is the plain (*targets, mask), and runs without gradients, which is how the two are told apart.
@@ -507,9 +507,9 @@ def wrap_loss_fn(inner, teacher):
         lam = teacher.lam()
         if lam == 0:
             teacher.metrics.record({'flow_loss': loss, 'distill_lambda': 0.0})
-            return loss
+            return loss * data_weight if data_weight != 1 else loss
         distance = inner(output, teacher_label)
         term = lam * distance
         teacher.metrics.record({'flow_loss': loss, 'teacher_loss': distance, 'distill_loss': term, 'distill_lambda': lam})
-        return loss + term
+        return (loss * data_weight if data_weight != 1 else loss) + term
     return loss_fn

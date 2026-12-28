@@ -13,6 +13,7 @@ from utils.common import all_ok, fsync_dir, is_main_process, max_over_ranks, tor
 from utils import memory_partition, stop_signal
 from utils.checkpoint_layout import PARAM_GROUPS_FILE
 from utils.dora import saved_key, saved_value
+from utils.loop import files as loop_files
 from utils.ema import EMA_SUBDIR, save_ema_checkpoint
 from utils.step_timing import phase, suspended
 from utils.zero_engine import gathered
@@ -326,11 +327,13 @@ class Saver:
     last_look = float('-inf')
 
     def __init__(self, args, config, is_adapter, save_root, model, train_dataloader, model_engine, pipeline_model,
-                 ema=None, loss_average=None, maker=None):
+                 ema=None, loss_average=None, maker=None, loop=None):
         self.args = args
         # An RLRun (utils/rl/run.py), a TurboRun (utils/turbo/run.py) or None: what it keeps besides the weights goes into
         # every checkpoint.
         self.maker = maker
+        # An utils.loop.run.LoopRun or None: the plan of a looped model goes into every checkpoint.
+        self.loop = loop
         # utils.step_stats.LossAverage, or None. When set, every checkpoint carries its state.
         self.loss_average = loss_average
         # utils.ema.ParameterEMA, or None. When set, every save also writes its average to
@@ -539,6 +542,9 @@ class Saver:
                 if parts is not None:
                     write_atomic(save_root / tag / memory_partition.PARTS_FILE,
                                  json.dumps({'parts': [int(b) for b in parts]}).encode())
+                if self.loop is not None:
+                    # Which block each layer's weights are of (utils/loop/files.py check_checkpoint).
+                    loop_files.write_plan(save_root / tag, self.loop.plan)
                 write_atomic(save_root / 'latest', tag.encode())
             except Exception as e:
                 error = e

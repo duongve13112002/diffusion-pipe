@@ -59,6 +59,7 @@ class ManualPipelineModule(PipelineModule):
     def __init__(self, *args, manual_partition_split=None, mark_first_stage_inputs=False,
                  placement=DEFAULT_PLACEMENT, checkpoint_fraction=1.0, keep_used_weights=False, **kwargs):
         self.keep_used_weights = keep_used_weights
+        self.loop_ties = None   # utils/loop/ties.py: the weights a looped model has on several stages
         self.checkpoint_fraction = checkpoint_fraction
         self.manual_partition_split = manual_partition_split
         self.mark_first_stage_inputs = mark_first_stage_inputs
@@ -110,6 +111,10 @@ class ManualPipelineModule(PipelineModule):
                 if torch.is_tensor(t) and torch.is_floating_point(t) and not t.requires_grad:
                     t.requires_grad_(True)
         return out
+
+    def get_tied_weights_and_groups(self):
+        """What the engine sums the gradients of over the stages before it reduces and clips them."""
+        return super().get_tied_weights_and_groups() + (self.loop_ties.for_gradients() if self.loop_ties is not None else [])
 
     def is_last_stage(self):
         return self._topo.get_coord(self.global_rank).pipe == self.num_stages - 1

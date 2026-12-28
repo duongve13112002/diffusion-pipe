@@ -24,6 +24,8 @@ import json
 
 VERSION = 1
 ORDERS = ('group', 'each')
+# What a pass of a block has that the block has not: the two factors of its LoRA on a matrix, its embedding.
+ADDED = ('loop_down', 'loop_up', 'loop_pass')
 
 
 @dataclasses.dataclass(frozen=True)
@@ -190,6 +192,24 @@ class LoopPlan:
             lines.append(f'{name}: {self.counts[name]} blocks in the original, {unique} kept, {len(executions)} executions: '
                          f'{describe_order(executions)}')
         return lines
+
+
+def holders_of(executions, own):
+    """For every execution {name of a weight: the execution under whose number the file has it}. `own`: per execution, the names the
+    file has under its number: a shared weight is there once, under the first pass that uses it."""
+    first, first_plain, out = {}, {}, []
+    for i, e in enumerate(executions):
+        first.setdefault(e.block, i)
+        if not e.rank:
+            first_plain.setdefault(e.block, i)
+        holders = {}
+        if e.shared and e.rank:
+            holders = {f'{name[:-len(".loop_down")]}.weight': first[e.block] for name in own[i] if name.endswith('.loop_down')}
+        elif e.shared:
+            for j in (first[e.block], first_plain[e.block]):
+                holders.update({name: j for name in own[j] if not name.endswith(ADDED)})
+        out.append({**holders, **{name: i for name in own[i]}})
+    return out
 
 
 def describe_order(executions):

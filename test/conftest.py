@@ -131,6 +131,14 @@ import pytest  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
+def the_repo_comes_first_on_the_path():
+    """models/chroma.py puts submodules/flow in front, whose test.py a spawned process would import as this package."""
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if sys.path[0] != repo:
+        sys.path.insert(0, repo)
+
+
+@pytest.fixture(autouse=True)
 def _fresh_warning_memory():
     """warn_ignored prints a message once per process; a test that looks for it must not depend on which test ran first."""
     utils.common._warned.clear()

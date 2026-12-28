@@ -373,6 +373,8 @@ class CommonPipeline:
     framerate = None
     # The LoopPlan (utils/loop/plan.py) of a model whose blocks [loop] has made to run several times.
     loop_plan = None
+    # The weight of the loss toward the data next to a [teacher] ([loop] data_weight).
+    data_loss_weight = 1.0
     # True for a model that encodes its captions itself during training (in its layers, when
     # cache_text_embeddings = false or always). Any other model with cache_text_embeddings =
     # false has each batch's captions encoded by utils/text_encoding.py with its text encoders.
@@ -946,6 +948,10 @@ class CommonPipeline:
     def teacher_unsupported(self):
         """Why [teacher] cannot run with this configuration of the model, or None."""
         return None
+
+    def own_teacher_layers(self, layers):
+        """The teacher's layers in a chain that runs its teacher itself (MOSS-Image with one stage); [] on any other model."""
+        return []
 
     def teacher_targets_of(self, output):
         """The tensors of a layer chain's output that stand in for the label's targets, in the label's order.
