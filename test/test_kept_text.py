@@ -325,8 +325,13 @@ def test_the_models_layers_keep_their_captions(build, monkeypatch):
     if 'pynvml' not in sys.modules:
         monkeypatch.setitem(sys.modules, 'pynvml', MagicMock())
     monkeypatch.syspath_prepend(str(Path(__file__).parent / 'fake_flash_attn'))
+    loaded = set(sys.modules)
     torch.manual_seed(0)
     layer, encoder, forward = build()
+    # The stand-in, and the model that took it, are not for the tests after this one.
+    for name in set(sys.modules) - loaded:
+        if name.startswith('flash_attn') or name == 'models.hidream':
+            del sys.modules[name]
     batch = captions('a cat in rain', 'a dog')
     batches = [batch, captions('', ''), tuple(t.flip(0) for t in batch)]
     ids, mask = batches[1]
@@ -350,9 +355,6 @@ def test_the_models_layers_keep_their_captions(build, monkeypatch):
     trained = forward(*batches[0])
     assert torch.allclose(trained.detach(), reference[0], atol=1e-5) and trained.requires_grad
     assert encoder.ran == [2, 1]
-    for name in list(sys.modules):
-        if name.startswith('flash_attn') or name == 'models.hidream':
-            monkeypatch.delitem(sys.modules, name)
 
 
 def test_a_compiled_layer_stops_compiling(monkeypatch):

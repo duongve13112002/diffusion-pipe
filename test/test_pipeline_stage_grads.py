@@ -176,18 +176,22 @@ def test_a_stage_gives_a_gradient_to_every_floating_tensor_it_received_but_did_n
 def test_a_stage_that_received_nothing_that_needs_grad_returns_what_its_layers_returned(monkeypatch):
     received = (torch.randn(2, 3), torch.randn(4))
     sentinel = (torch.randn(2), torch.arange(2))
-    assert run_stage(monkeypatch, received, lambda x: sentinel) is sentinel
+    out = run_stage(monkeypatch, received, lambda x: sentinel)
+    assert [t.data_ptr() for t in out] == [t.data_ptr() for t in sentinel] and out[1] is sentinel[1]
+    assert run_stage(monkeypatch, received, lambda x: sentinel, last=True) is sentinel
     with torch.no_grad():
         grad_inputs = (torch.randn(2, requires_grad=True),)
         assert run_stage(monkeypatch, grad_inputs, lambda x: sentinel) is sentinel
 
 
 def test_every_floating_tensor_for_the_next_stage_takes_a_gradient(monkeypatch):
-    """What a LoRA's frozen embedders make of a constant has no graph, and the next stage sends a gradient back for it."""
+    """What a LoRA's frozen embedders make of a constant has no graph, and the next stage sends a gradient back for it. The layers' own
+    tensor stays as it was: a checkpointed layer that was given it would save other tensors when it runs again."""
     for last in (False, True):
         constant, trained, whole = torch.randn(3), torch.randn(2, requires_grad=True) * 1.0, torch.arange(2)
         out = run_stage(monkeypatch, (torch.randn(2),), lambda x: (constant, trained, whole), last=last)
-        assert out[0] is constant and [t.requires_grad for t in out] == [not last, True, False]
+        assert out[0].data_ptr() == constant.data_ptr() and [t.requires_grad for t in out] == [not last, True, False]
+        assert not constant.requires_grad and out[1] is trained and out[2] is whole
     with torch.no_grad():
         assert not run_stage(monkeypatch, (torch.randn(2),), lambda x: (torch.randn(3), whole))[0].requires_grad
 
