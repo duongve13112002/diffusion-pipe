@@ -223,7 +223,7 @@ def test_a_beers_whose_output_projection_was_trained_apart(stages, tmp_path, mon
     F.save(first, plan, tmp_path / 'looped', held(layers))
 
     again = pipeline(stages)
-    C.convert(again, plan, start=False)
+    originals = C.convert(again, plan, start=False)
     assert F.load(again, plan, tmp_path / 'looped') == []
     # A copy of the pipeline (a teacher's) goes by the original's.
     assert not again.tied_head and pipeline(stages).tied_head and again.to_layers()[-1].lm_head_weight.requires_grad
@@ -242,6 +242,13 @@ def test_a_beers_whose_output_projection_was_trained_apart(stages, tmp_path, mon
     one, other = (safetensors.torch.load_file(tmp_path / d / F.FILE) for d in ('looped', 'next'))
     assert one.keys() == other.keys() and torch.equal(one['lm_head.weight'], other['lm_head.weight'])
     assert not torch.equal(one['lm_head.weight'], one['model.language_model.embed_tokens.weight'])
+    # Another file after it (tools/loop_measure.py), of a run on one stage.
+    C.restore(again, 'beers', originals)
+    (tmp_path / 'tied').mkdir()
+    C.convert(again, plan, start=False)
+    F.save(first, plan, tmp_path / 'tied', {k: v for k, v in held(first.to_layers()).items() if k != 'lm_head.weight'})
+    F.load(again, plan, tmp_path / 'tied')
+    assert again.tied_head and 'lm_head.weight' not in dict(again.transformer.named_parameters())
     runner = beers_inference.Runner(tmp_path / 'original', device='cpu', dtype=torch.float32, looped=tmp_path / 'looped')
     assert torch.equal(runner.lm_head, one['lm_head.weight'])
     assert js.loads((tmp_path / 'original/config.json').read_text())['text_config']['tie_word_embeddings']

@@ -291,6 +291,8 @@ class BeersPipeline(BasePipeline):
         self.transformer = None
         self.sample_prompt = None
 
+    head_of_a_file = False      # whether the network got an output projection of its own from a looped model's file
+
     @property
     def tied_head(self):
         return self.beers_config.text.tie_word_embeddings
@@ -303,13 +305,22 @@ class BeersPipeline(BasePipeline):
         head.weight = nn.Parameter(embedding.detach().clone(), requires_grad=embedding.requires_grad)
         head.weight.original_name = 'lm_head.weight'
         self.transformer.lm_head = head
+        self._tie_head(False)
+
+    def _tie_head(self, tied):
         # New ones: the pipeline of a teacher has the old.
-        self.beers_config = dataclasses.replace(self.beers_config, text=dataclasses.replace(self.beers_config.text, tie_word_embeddings=False))
+        self.beers_config = dataclasses.replace(self.beers_config, text=dataclasses.replace(self.beers_config.text, tie_word_embeddings=tied))
 
     def prepare_for_weights(self, names):
         """Before a looped model's file with the weights `names` is read into the network."""
         if self.tied_head and 'lm_head.weight' in names:
             self.untie_head()
+            self.head_of_a_file = True
+        elif self.head_of_a_file and 'lm_head.weight' not in names:
+            # Several files one after the other (tools/loop_measure.py): the projection was of an earlier one.
+            del self.transformer.lm_head
+            self._tie_head(True)
+            self.head_of_a_file = False
 
     def text_encoder_cache_key(self, i):
         return ''

@@ -257,6 +257,23 @@ def test_a_state_without_elements_takes_no_share():
     assert found[0][0] == found[1][0] > 0 and torch.equal(found[0][1], found[1][1]) and found[0][1].any()
 
 
+def test_a_batch_the_teacher_left_out_takes_its_hidden_states_along():
+    """As a second pipeline the teacher runs for it too: what it put down is not the next batch's."""
+    from models.moss_image import has_references
+    from utils.loop.taps import NAME, Features, LoopTap
+    hidden, sizes = torch.randn(2, 8, 4), torch.ones(2, 1, 2, dtype=torch.int64)
+    features, seen = Features(1.0, 1), []
+    features.skips, features.metrics.record = has_references, lambda values: seen.append(float(values[NAME]))
+    tap = LoopTap(features, 'k', (0,))
+    features.queues['k'].extend([[torch.randn(2, 8, 4)], [hidden.clone()]])
+    with_references = (hidden.clone().requires_grad_(), sizes)
+    assert tap(with_references) is with_references and not seen
+    tap((hidden.clone().requires_grad_(), torch.ones(2, 3)))
+    assert seen == [0.0] and not features.queues['k']
+    # On one stage it did not run for it, and there is nothing to take.
+    assert tap(with_references) is with_references
+
+
 def test_two_stacks_with_one_class_of_blocks_and_as_many_of_them():
     """HiDream's: told apart by the layers they lie in, in the order of the chain."""
     from utils.loop.run import layers_of_blocks
