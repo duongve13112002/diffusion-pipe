@@ -1,17 +1,18 @@
 """The [loop] table: which blocks of the model run several times in place of others, and how that model is trained.
 
     [loop]
-    keep = [0, 1, [14, 33]]                 # the original's blocks that stay (numbers and [first, last] ranges); default: all
-    segments = [{blocks = 1, times = 13}]   # numbers of the kept blocks: a number or [first, last]
+    keep = '0-1, 14-33'                     # the original's blocks that stay, counted from 0; default: all of them
+    segments = [{blocks = 1, times = 13}]   # counted among the kept blocks: a number or [first, last]
     rank = 512                              # LoRA of every pass on the shared matrices; 0: the passes share everything
     path = '/runs/x/epoch10/model.safetensors'  # go on from a looped model instead of making one
 
-A model with two kinds of blocks has a list of each: `keep = {double = [...], single = [...]}` and `stack = 'single'` in the
+A model with two kinds of blocks has a list of each: `keep = {double = '0-4', single = '0, 9-37'}` and `stack = 'single'` in the
 segments. A run that makes a looped model is a distillation: [teacher] is the original model unless it says otherwise.
 """
 
 import dataclasses
 import math
+import re
 
 from models.teacher_guidance import is_anima_teacher
 from utils.common import ABOVE_THE_TABLES, warn_ignored
@@ -76,10 +77,19 @@ def _span(value, what):
 
 
 def _blocks(value, what):
-    if not isinstance(value, list):
-        raise ValueError(f'[{KEY}] {what} must be a list of block numbers and [first, last] ranges, got {value!r}')
+    """The block numbers of '0-1, 14-33'. A list of numbers or of [first, last] pairs says the same; TOML files take no list of both."""
+    items = value
+    if isinstance(value, str):
+        items = []
+        for part in value.split(','):
+            found = re.fullmatch(r'\s*(\d+)\s*(?:-\s*(\d+)\s*)?', part)
+            if found is None:
+                raise ValueError(f"[{KEY}] {what} must be block numbers and ranges like '0-1, 14-33', got {value!r}")
+            items.append([int(found[1]), int(found[2] or found[1])])
+    elif not isinstance(value, list):
+        raise ValueError(f"[{KEY}] {what} must be block numbers and ranges like '0-1, 14-33', got {value!r}")
     out = []
-    for item in value:
+    for item in items:
         first, last = _span(item, what)
         out.extend(range(first, last + 1))
     if out != sorted(set(out)):
@@ -146,7 +156,7 @@ def parse(config):
             keep = {name: _blocks(value, f'keep.{name}') for name, value in given.items()}
         elif given is not None:
             if len(names) > 1:
-                raise ValueError(f'[{KEY}] keep has to say which blocks: keep = {{{names[0]} = [...], {names[1]} = [...]}}')
+                raise ValueError(f'[{KEY}] keep has to say which blocks: keep = {{{names[0]} = \'...\', {names[1]} = \'...\'}}')
             keep = {names[0]: _blocks(given, 'keep')}
     pass_embedding = table.get('pass_embedding', True)
     if not isinstance(pass_embedding, bool):

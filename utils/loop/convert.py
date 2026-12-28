@@ -132,8 +132,9 @@ def _check_trainable(stack, executions, blocks):
 
 
 @torch.no_grad()
-def convert_stack(stack, blocks, executions, pass_embedding, start=True, device=None):
-    """The blocks of the executions. `start` false leaves the shared matrices and LoRAs at zero, for a file to fill."""
+def convert_stack(stack, blocks, executions, pass_embedding, start=True, device=None, made=None):
+    """The blocks of the executions. `start` false leaves the shared matrices and LoRAs at zero, for a file to fill. `made`: a dict
+    that keeps the LoRAs for the next conversion of the same blocks, which cuts them to its own (smaller) rank."""
     _check_alike(stack, blocks, executions)
     _check_trainable(stack, executions, blocks)
     passes = {}
@@ -169,7 +170,14 @@ def convert_stack(stack, blocks, executions, pass_embedding, start=True, device=
             for i in corrected:
                 rank = capped(executions[i].rank, weight.shape)
                 if start:
-                    up, down = _start_of_lora(of(executions[i].source) - base, rank, seed=i)
+                    # What the LoRA makes up for: the matrix of the pass' block less the shared one.
+                    of_what = (stack.name, name, i, executions[i].source, block, common[key] is weight, tuple(executions[j].source for j in indices))
+                    up, down = made.get(of_what, (None, None)) if made is not None else (None, None)
+                    if up is None or up.shape[1] < rank:
+                        up, down = _start_of_lora(of(executions[i].source) - base, rank, seed=i)
+                        if made is not None:
+                            made[of_what] = up, down
+                    up, down = up[:, :rank], down[:rank]
                 else:
                     up, down = base.new_zeros(weight.shape[0], rank), base.new_zeros(rank, weight.shape[1])
                 factors[i, name] = _new(down, weight.dtype, weight.device), _new(up, weight.dtype, weight.device)
@@ -208,7 +216,7 @@ def convert_stack(stack, blocks, executions, pass_embedding, start=True, device=
     return out
 
 
-def convert(pipeline, plan, start=True, device=None):
+def convert(pipeline, plan, start=True, device=None, made=None):
     """Replaces the blocks of the pipeline's model by the executions of the plan. The original blocks are not written to: whoever
     holds them (a teacher, the measuring tool) keeps the original model."""
     stacks = {s.name: s for s in stacks_of(plan.model_type)}
@@ -222,7 +230,7 @@ def convert(pipeline, plan, start=True, device=None):
     before = {name: plan.counts[stacks[name].offset] if stacks[name].offset else 0 for name in plan.stacks}
     converted = {}
     for name, executions in plan.stacks.items():
-        converted[name] = convert_stack(stacks[name], originals[name], executions, plan.pass_embedding, start, device)
+        converted[name] = convert_stack(stacks[name], originals[name], executions, plan.pass_embedding, start, device, made)
         for shell, e in zip(converted[name], executions):
             shell.loop_position = e.position + before[name]
             shell.loop_until = None if e.until is None else e.until + before[name]

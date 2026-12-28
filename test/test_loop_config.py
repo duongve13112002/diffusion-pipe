@@ -2,6 +2,7 @@
 import copy
 
 import pytest
+import toml
 
 from utils.loop import config as L
 from utils.loop.plan import Segment
@@ -17,6 +18,17 @@ def applied(loop, model='moss_image', **keys):
     made = copy.deepcopy(config(loop, model, **keys))
     L.apply_loop_config_defaults(made)
     return made
+
+
+def test_the_table_as_the_toml_library_reads_it():
+    """It takes no list of numbers and lists together, so the ranges are a text."""
+    text = "[loop]\nkeep = '0, 2-10,40 - 45'\nsegments = [\n  {blocks = [2, 4], times = 3},  # a note\n  {blocks = 5, times = 2, rank = 8},\n]\n"
+    found = L.parse({'model': {'type': 'moss_image'}, **toml.loads(text)})
+    assert found.keep == {'layers': [0, *range(2, 11), *range(40, 46)]}
+    assert [(s.first, s.last, s.times, s.rank) for s in found.segments] == [(2, 4, 3, 0), (5, 5, 2, 8)]
+    two = L.parse({'model': {'type': 'flux'}, **toml.loads(
+        "[loop]\nkeep = {double = '0-3', single = '0, 5'}\nsegments = [{blocks = 0, times = 2, stack = 'single'}]")})
+    assert two.keep == {'double': [0, 1, 2, 3], 'single': [0, 5]}
 
 
 def test_the_owners_example():
@@ -48,7 +60,8 @@ def test_a_model_with_two_kinds_of_blocks_names_them():
     ({'segments': [{'blocks': [3, 1], 'times': 2}]}, 'ends before it begins'), ({'segments': [{'blocks': [1, 2, 3], 'times': 2}]}, 'first, last'),
     ({'segments': [{'blocks': 1, 'times': 2, 'rank': -1}]}, 'rank must be'), ({**ONE, 'rank': 1.5}, 'rank must be'),
     ({**ONE, 'order': 'zigzag'}, 'order must be'), ({'segments': [{'blocks': 1, 'times': 2, 'order': 'x'}]}, 'order must be'),
-    ({**ONE, 'keep': 3}, 'must be a list'), ({**ONE, 'keep': [1, 0]}, 'increasing'), ({**ONE, 'keep': [[0, 2], 2]}, 'increasing'),
+    ({**ONE, 'keep': 3}, 'must be block numbers'), ({**ONE, 'keep': '0-1; 3'}, 'must be block numbers'), ({**ONE, 'keep': ''}, 'must be block numbers'),
+    ({**ONE, 'keep': '3-1'}, 'ends before it begins'), ({**ONE, 'keep': '0-2, 2'}, 'increasing'), ({**ONE, 'keep': [1, 0]}, 'increasing'), ({**ONE, 'keep': [[0, 2], 2]}, 'increasing'),
     ({**ONE, 'train': 'some'}, 'train must be'), ({**ONE, 'feature_weight': -1}, 'feature_weight'), ({**ONE, 'data_weight': 'x'}, 'data_weight'),
     ({**ONE, 'pass_embedding': 1}, 'pass_embedding'), ({'path': ''}, 'path must be'), ({**ONE, 'loops': 2}, 'unknown keys'), (3, 'must be a table')])
 def test_what_makes_no_sense_is_refused(loop, message):

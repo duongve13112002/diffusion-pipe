@@ -55,6 +55,7 @@ from utils.lr_schedule import create_lr_scheduler, validate_min_ratio
 from utils.stream_loss import refuse_stream_loss_off_moss
 from utils.loop import config as loop_config
 from utils.loop import files as loop_files
+from utils.loop import measure as loop_measure
 from utils.loop.run import LoopRun
 from utils import model_teacher
 from utils.rl import config as rl_config
@@ -105,6 +106,7 @@ parser.add_argument('--master_port', type=int, default=None,
                     help="Master port for distributed training (default: the launcher's MASTER_PORT, else 29500)")
 parser.add_argument('--dump_dataset', type=Path, default=None, help='Decode cached latents and dump the dataset to this directory.')
 parser.add_argument('--test_sample', action='store_true', help='Generate and write an image to example.png and then quit.')
+parser.add_argument('--loop_measure', type=Path, default=None, help='Measure looped versions of the model and quit (tools/loop_measure.py passes it).')
 parser = deepspeed.add_config_arguments(parser)
 args = parser.parse_args()
 
@@ -426,6 +428,9 @@ if __name__ == '__main__':
         # Inline TOML tables are not pickleable, which messes up the multiprocessing dataset stuff. This is a workaround.
         config = json.loads(json.dumps(toml.load(f)))
 
+    if args.loop_measure:
+        loop_measure.prepare_config(config)
+
     if args.cache_status:
         conflicting = [flag for flag, given in (
             ('--metadata_only', args.metadata_only), ('--cache_only', args.cache_only),
@@ -510,7 +515,7 @@ if __name__ == '__main__':
     # resume that cannot work (no checkpoint, an unfinished save, other pipeline stages) stops now.
     # The runs that only cache or inspect the data never resume, so they skip it.
     run_dir = resume_tag = None
-    if not (args.cache_only or args.cache_status or args.metadata_only or args.dump_dataset):
+    if not (args.cache_only or args.cache_status or args.metadata_only or args.dump_dataset or args.loop_measure):
         if dist.get_world_size() % int(config['pipeline_stages']):
             raise ValueError(f'pipeline_stages = {config["pipeline_stages"]} does not divide the {dist.get_world_size()} '
                              'GPUs: each pipeline takes pipeline_stages GPUs and the rest are data-parallel copies of it. '
@@ -880,6 +885,11 @@ if __name__ == '__main__':
     except Exception as e:
         error = e
     all_ok(error)
+    if args.loop_measure:
+        loop_measure.run(config, model, next(iter(eval_data_map.values()), train_data), loop_measure.read_options(args.loop_measure),
+                         text_encoding=text_encoding, vae_encoding=vae_encoding)
+        dist.barrier()
+        quit()
     # The teacher is a copy of the model as loaded, so it is made before fp8 training and the adapter change the
     # student's modules.
     teacher = None
