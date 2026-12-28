@@ -247,12 +247,15 @@ def importable(monkeypatch):
     import transformers
     if not hasattr(transformers, 'AutoModelForVision2Seq'):
         monkeypatch.setattr(transformers, 'AutoModelForVision2Seq', None, raising=False)
+    # These two run without flash-attn, and look for it once, at their import.
+    import models.hunyuan_video  # noqa: F401
+    import models.wan.wan  # noqa: F401
     loaded = set(sys.modules)
     monkeypatch.syspath_prepend(str(Path(__file__).parent / 'fake_flash_attn'))
     yield
     # The tests of other files find them as this machine has them.
     for name in set(sys.modules) - loaded:
-        if name.startswith('flash_attn') or name in ('models.lumina_2', 'models.hidream', 'models.hunyuan_image', 'models.cosmos'):
+        if name.split('.')[0] in ('flash_attn', 'flash_attn_interface', 'cosmos1') or name in ('models.lumina_2', 'models.hidream', 'models.hunyuan_image', 'models.cosmos'):
             del sys.modules[name]
 
 

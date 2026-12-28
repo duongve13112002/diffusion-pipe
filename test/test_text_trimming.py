@@ -5,7 +5,6 @@ is not so keep their fixed length; the last tests show why, one for each kind.""
 import sys
 import types
 from importlib.machinery import ModuleSpec
-from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -14,6 +13,7 @@ import torch.nn.functional as F
 import transformers
 
 from models.base import longest_real, zero_rows_after
+from test.test_preview_models import importable  # noqa: F401 (fixture)
 
 transformers.logging.set_verbosity_error()
 
@@ -25,17 +25,8 @@ DECODER = dict(SMALL, num_key_value_heads=2, head_dim=8)
 
 
 @pytest.fixture(autouse=True)
-def packages_of_a_gpu_machine(monkeypatch):
+def packages_of_a_gpu_machine(importable):
     """What some models import, or read when imported, and a CPU machine does not have."""
-    monkeypatch.setattr(torch.cuda, 'current_device', lambda: 0)
-    if 'pynvml' not in sys.modules:
-        monkeypatch.setitem(sys.modules, 'pynvml', MagicMock())
-    monkeypatch.syspath_prepend(str(Path(__file__).parent / 'fake_flash_attn'))
-    loaded = set(sys.modules)
-    yield
-    for name in set(sys.modules) - loaded:
-        if name.startswith('flash_attn') or name in ('models.lumina_2', 'models.hidream', 'models.cosmos'):
-            del sys.modules[name]
 
 
 class Words:

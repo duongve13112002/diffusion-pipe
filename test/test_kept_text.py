@@ -324,6 +324,7 @@ def test_the_models_layers_keep_their_captions(build, monkeypatch):
     monkeypatch.setattr(torch.cuda, 'current_device', lambda: 0)
     if 'pynvml' not in sys.modules:
         monkeypatch.setitem(sys.modules, 'pynvml', MagicMock())
+    import models.wan.wan  # noqa: F401 (looks for flash-attn once, and runs without)
     monkeypatch.syspath_prepend(str(Path(__file__).parent / 'fake_flash_attn'))
     loaded = set(sys.modules)
     torch.manual_seed(0)

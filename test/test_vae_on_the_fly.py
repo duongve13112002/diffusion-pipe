@@ -600,7 +600,8 @@ def test_train_py_hands_the_vae_encoding_to_every_loader_and_keeps_the_vae():
     assert 'model.free_vae_and_te(keep_vae=vae_encoding is not None)' in source
     # The training loader, of an ordinary and of an [rl] run, and those of the eval datasets.
     assert "'vae_encoding': vae_encoding}" in source and source.count('**dataloader_kwargs') == 2
-    assert source.count('vae_encoding=vae_encoding') == 1
+    # The second is of tools/loop_measure.py, which encodes its probes with it.
+    assert source.count('vae_encoding=vae_encoding') == 2 and 'text_encoding=text_encoding, vae_encoding=vae_encoding)' in source
     assert 'augment=False' in source
 
 
