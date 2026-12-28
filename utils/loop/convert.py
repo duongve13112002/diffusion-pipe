@@ -18,7 +18,7 @@ import re
 import torch
 from torch import nn
 
-from utils.loop.layers import AddsPass, LoopLinear, PassEmbedding
+from utils.loop.layers import AddsPass, LoopLinear, PassEmbedding, names_in_file
 from utils.loop.plan import LoopPlan
 from utils.loop.stacks import stacks_of
 
@@ -255,21 +255,23 @@ def roots_of(pipeline, model_type):
 def name_parameters(pipeline, plan):
     """original_name of every parameter of the executions: its name in the looped model, a shared one that of the first pass.
     The saver, the EMA and the parameter groups go by it, and a copied Parameter has lost it."""
-    numbered = set()
     for root in roots_of(pipeline, plan.model_type):
         inside = {id(p) for stack in stacks_of(plan.model_type) if getattr(pipeline, stack.root) is root
                   for block in stack.get(pipeline) for p in block.parameters()}
-        wrapped = {f'{name}.base.' for name, m in root.named_modules() if isinstance(m, LoopLinear)}
+        rename = names_in_file(root) or str
         for name, p in root.named_parameters():
             if id(p) in inside or not hasattr(p, 'original_name'):
-                # The Linear inside of a LoopLinear is an extra level of the module tree, not of the names.
-                prefix = name[:name.rfind('.') + 1]
-                p.original_name = prefix.removesuffix('base.') + name[len(prefix):] if prefix in wrapped else name
+                p.original_name = rename(name)
+    number_by_original(pipeline, plan)
+
+
+def number_by_original(pipeline, plan):
+    """loop_name of the parameters of the looped blocks: original_name with the number the block has in the original, for settings that
+    go by block (MOSS-Image's block_lr_scale). Again after an adapter is put on, which brings parameters of its own."""
     for _, _, block in looped_blocks(pipeline, plan.model_type):
         for p in block.parameters():
-            # The same with the number its block has in the original, for settings that go by block (MOSS-Image's block_lr_scale).
-            if id(p) not in numbered:
-                numbered.add(id(p))
+            # A shared one is named by its first pass.
+            if not hasattr(p, 'loop_name') and hasattr(p, 'original_name'):
                 p.loop_name = re.sub(r'\.\d+\.', f'.{block.loop_execution.position}.', p.original_name, count=1)
 
 

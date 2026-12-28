@@ -11,6 +11,8 @@
 `epochN` / `global_stepN` folder diffusion-pipe saved. --adapter is the folder of an adapter run (adapter_model.safetensors
 and the heads/ folder next to it): the adapter is merged into the weights and the trained pixel heads are loaded.
 
+--looped is the model.safetensors of a [loop] run (docs/loop.md), with the original model as --model.
+
 Several prompts: --prompts-file (one per line). Several GPUs: launch with torchrun, each process takes every
 world_size-th prompt and one GPU:
 
@@ -33,6 +35,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from models import beers, beers_data as bd, beers_modeling as bm, beers_sampling  # noqa: E402
+from utils.loop import files  # noqa: E402
 
 EDIT_MAX_PIXELS = 1048576
 EDIT_DEFAULTS = beers_sampling.EDIT_DEFAULTS
@@ -52,7 +55,7 @@ class Runner:
     """A Beers model on one device and the three things it does."""
 
     def __init__(self, model, adapter=None, device='cuda', dtype=torch.bfloat16, instruction=True, und_time_token=None,
-                 max_length=8192, und_min_pixels=50176, und_max_pixels=bd.DEFAULT_UND_MAX_PIXELS):
+                 max_length=8192, und_min_pixels=50176, und_max_pixels=bd.DEFAULT_UND_MAX_PIXELS, looped=None):
         use_launcher_rank()
         config = {'model': {'type': 'beers', 'transformer_path': str(model), 'dtype': dtype, 'text_loss': False,
                             'generation_instruction': instruction, 'max_length': max_length,
@@ -63,6 +66,8 @@ class Runner:
             config['model']['merge_adapters'] = [str(adapter)]
         self.pipe = beers.BeersPipeline(config)
         self.pipe.load_diffusion_model()
+        if looped:
+            files.load_looped(self.pipe, looped)
         self.device = torch.device(device)
         self.pipe.transformer.to(self.device).eval().requires_grad_(False)
         self.layers = self.pipe.to_layers()
@@ -197,6 +202,7 @@ def build_parser():
     parser.add_argument('task', choices=['t2i', 'edit', 'chat'])
     parser.add_argument('--model', required=True, help='checkpoint folder or Hugging Face repo id')
     parser.add_argument('--adapter', help='folder of an adapter run (merged into the weights)')
+    parser.add_argument('--looped', help='the model.safetensors a [loop] run saved; --model is then the original it was made from')
     parser.add_argument('--prompt', action='append', help='may be given several times')
     parser.add_argument('--prompts-file', help='one prompt per line')
     parser.add_argument('--image', action='append', default=[], help='reference / understanding image, may repeat')
@@ -232,6 +238,8 @@ def main(argv=None):
     world = int(os.environ.get('WORLD_SIZE', 1))
     local = int(os.environ.get('LOCAL_RANK', 0))
     device = args.device or (f'cuda:{local}' if torch.cuda.is_available() else 'cpu')
+    if args.looped and args.adapter:
+        raise SystemExit('--adapter is merged into --model, whose weights --looped replaces: use one of the two')
     if args.task == 'edit' and not args.image:
         raise SystemExit('edit needs --image')
     prompts = read_prompts(args)
@@ -239,7 +247,7 @@ def main(argv=None):
     out_dir.mkdir(parents=True, exist_ok=True)
     time_token = {'auto': None, 'yes': True, 'no': False}[args.und_time_token]
     runner = Runner(args.model, args.adapter, device, DTYPES[args.dtype], instruction=not args.no_instruction,
-                    und_time_token=time_token)
+                    und_time_token=time_token, looped=args.looped)
     answers = []
     for index, prompt in enumerate(prompts):
         if index % world != rank:

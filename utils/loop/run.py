@@ -6,7 +6,7 @@ from models.teacher_guidance import decay_at
 from utils.common import is_main_process
 from utils.loop import config as loop_config
 from utils.loop import files
-from utils.loop.convert import block_counts, convert, looped_blocks, make_plan, roots_of
+from utils.loop.convert import block_counts, convert, looped_blocks, make_plan, number_by_original, roots_of
 from utils.loop.plan import ADDED
 from utils.loop.stacks import stacks_of
 from utils.loop.taps import Features, LoopTap
@@ -78,6 +78,9 @@ class LoopRun:
         model.save_model = lambda save_dir, state_dict: files.save(model, self.plan, save_dir, state_dict)
         if is_main_process():
             print('\n'.join(self.report(model)))
+
+    def number_adapter(self, model):
+        number_by_original(model, self.plan)
 
     def freeze(self, model):
         if self.settings.train == 'all' or 'adapter' in self.config:

@@ -160,6 +160,7 @@ def set_config_defaults(config):
     # [loop]: a model whose blocks run several times (utils/loop). First: it is a distillation, which puts [adapter], [rl] and
     # [turbo] aside and sets up [teacher] and the checkpointing the others read.
     loop_config.apply_loop_config_defaults(config)
+    loop_files.refuse_looped_files(config)
 
     if 'adapter' in config:
         adapter_config = config['adapter']
@@ -975,6 +976,8 @@ if __name__ == '__main__':
         is_adapter = True
         if init_from_existing := adapter_config.get('init_from_existing', None):
             model.load_adapter_weights(init_from_existing)
+        if loop is not None:
+            loop.number_adapter(model)
     else:
         is_adapter = False
     startup_timing.mark('loading the diffusion model')

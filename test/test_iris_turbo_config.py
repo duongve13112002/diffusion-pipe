@@ -108,10 +108,11 @@ def test_features_of_the_normal_loop_are_noted_and_ignored(name, which):
     config = example(name)
     _, settings, _ = iris_turbo.translate(config)
     config.update(preview={'every_n_steps': 500, 'prompts': ['a cat']}, keep_last_n_models=3, save_on_sigterm=True, activation_checkpointing_fraction=0.5,
-                  cache_read_threads=4, media_decode_threads=4, prepare_inputs_on='gpu', dataloader_pin_memory=True)
+                  cache_read_threads=4, media_decode_threads=4, prepare_inputs_on='gpu', dataloader_pin_memory=True,
+                  loop={'segments': [{'blocks': [1, 2], 'times': 2}]})
     mode, same, notes = iris_turbo.translate(config)
     assert mode == which and same == settings
-    assert [n.split(':')[0] for n in notes] == ['preview', 'keep_last_n_models', 'activation_checkpointing_fraction',
+    assert [n.split(':')[0] for n in notes] == ['preview', 'loop', 'keep_last_n_models', 'activation_checkpointing_fraction',
                                                  'cache_read_threads', 'media_decode_threads', 'prepare_inputs_on',
                                                  'dataloader_pin_memory', 'save_on_sigterm']
     assert ('sample_every' in notes[0]) == (which == 'lora')

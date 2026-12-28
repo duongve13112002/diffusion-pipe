@@ -321,8 +321,9 @@ class FluxPipeline(BasePipeline):
         adapter_state_dict = load_state_dict(safetensors_file)
         if not fuse:
             check_init_matches(self.config['adapter'], adapter_state_dict, safetensors_file)
-        if has_dora_scale(adapter_state_dict):
-            # diffusers' load_lora_weights drops dora_scale and would load a plain LoRA.
+        if has_dora_scale(adapter_state_dict) or getattr(self, 'loop_plan', None) is not None:
+            # diffusers' load_lora_weights drops dora_scale and would load a plain LoRA, and does not find the Linears of a looped model
+            # (into which nothing is merged: merge_adapters is of the original, before it is looped).
             if fuse:
                 raise NotImplementedError(f'{safetensors_file} is a DoRA adapter, which cannot be merged into Flux (fuse_adapters or '
                                           'merge_adapters): diffusers drops its magnitude vector')

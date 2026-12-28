@@ -21,6 +21,7 @@ import copy
 # otherwise hit 'ModuleNotFoundError: No module named utils.common'.
 from utils.adapter_merge import adapter_file, parse_merge_adapters, repeated_adapters
 from utils.broken_media import BrokenMedia, media_name
+from utils.loop.layers import names_in_file
 from utils.common import warn_ignored, is_main_process, VIDEO_EXTENSIONS, round_to_nearest_multiple, round_down_to_multiple, AUTOCAST_DTYPE, empty_cuda_cache, TensorCache
 from utils.table_source import is_table_file, open_media, open_member
 from utils.text_encoding import MAX_TOKENS
@@ -596,6 +597,15 @@ class CommonPipeline:
 
     def configure_adapter(self, target_model, adapter_config):
         target_modules = self.get_target_modules(target_model)
+        exclude_modules = adapter_config.get('exclude_modules', None)
+        # A looped model ([loop] path) names its modules otherwise than its files do.
+        in_file = names_in_file(target_model)
+        if in_file is not None and exclude_modules:
+            def excluded(name):     # as PEFT decides it
+                if isinstance(exclude_modules, str):
+                    return re.fullmatch(exclude_modules, name) is not None
+                return any(name == e or name.endswith(f'.{e}') for e in exclude_modules)
+            target_modules = [name for name in target_modules if not excluded(in_file(name))]
 
         adapter_type = adapter_config['type']
         if adapter_type == 'lora':
@@ -606,7 +616,7 @@ class CommonPipeline:
                 use_dora=adapter_config.get('use_dora', False),
                 bias='none',
                 target_modules=target_modules,
-                exclude_modules=adapter_config.get('exclude_modules', None),
+                exclude_modules=None if in_file else exclude_modules,
             )
         elif adapter_type == 'lokr':
             peft_config = peft.LoKrConfig(
@@ -615,7 +625,7 @@ class CommonPipeline:
                 alpha=adapter_config['alpha'],
                 rank_dropout=adapter_config['rank_dropout'],
                 target_modules=target_modules,
-                exclude_modules=adapter_config.get('exclude_modules', None),
+                exclude_modules=None if in_file else exclude_modules,
             )
         else:
             raise NotImplementedError(f'Adapter type {adapter_type} is not implemented')
@@ -623,8 +633,12 @@ class CommonPipeline:
         self.lora_model = peft.get_peft_model(target_model, peft_config)
         if is_main_process():
             self.lora_model.print_trainable_parameters()
+        if in_file is not None:
+            # What adapter_config.json says.
+            peft_config.target_modules = {in_file(name) for name in target_modules}
+            peft_config.exclude_modules = exclude_modules
         for name, p in target_model.named_parameters():
-            p.original_name = name
+            p.original_name = name if in_file is None else in_file(name)
             if p.requires_grad:
                 p.data = p.data.to(adapter_config['dtype'])
 
@@ -668,8 +682,9 @@ class CommonPipeline:
         check_dora_matches_model(target_model, adapter_state_dict, source)
         by_saved_key = {}
         shapes = {}
+        in_file = names_in_file(target_model) or str
         for name, p in target_model.named_parameters():
-            by_saved_key[saved_key(name.replace('.default', '').replace('.modules_to_save', ''))] = name
+            by_saved_key[saved_key(in_file(name).replace('.default', '').replace('.modules_to_save', ''))] = name
             shapes[name] = p.shape
         modified_state_dict = {}
         for k, v in adapter_state_dict.items():

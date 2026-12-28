@@ -827,6 +827,12 @@ class IrisPipeline(BasePipeline):
             repa[k[len('repa.'):]] = state_dict.pop(k)
         return repa
 
+    def save_beside(self, save_dir, state_dict):
+        """For the file of a looped model (utils/loop/files.py): the REPA projector goes next to it, not into it."""
+        if repa := self._split_repa(state_dict):
+            safetensors.torch.save_file(repa, save_dir / 'repa_projector.safetensors', metadata={'format': 'pt'})
+        return state_dict
+
     def save_adapter(self, save_dir, peft_state_dict):
         repa = self._split_repa(peft_state_dict)
         self.peft_config.save_pretrained(save_dir)

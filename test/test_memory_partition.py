@@ -177,6 +177,44 @@ def test_extra_first_stage_gb_is_added_to_the_first_layer():
     assert padded[0] < plain[0]
 
 
+def looped_blocks(shared, own):
+    """A shared weight of `shared` elements in the first len(own) - 2 blocks, with weights of their own beside it."""
+    weight = torch.nn.Parameter(torch.zeros(shared, dtype=torch.bfloat16))
+    layers = [block(n, trainable=True) for n in own]
+    for layer in layers[:-2]:
+        layer.base = weight
+    return layers
+
+
+def test_a_weight_of_several_layers_counts_once_on_a_stage():
+    layers = looped_blocks(1000, [10] * 4 + [500, 500])
+    weights = [mp_.layer_weight_bytes(layer, 1.0) for layer in layers]
+    shared = mp_.shared_tensors(layers, 1.0)
+    assert shared == [(2 * 2000, [0, 1, 2, 3])]
+    # The four passes together weigh one shared weight and what is their own.
+    assert mp_.stage_bytes(weights, [4], shared) == [4000 + 4 * 40, 2 * 2000]
+    split, text = mp_.plan(layers, None, 2, 1.0, 0)
+    assert split == [4] != mp_.split_by_weights(weights, 2)
+    assert 'stage 0: 4 layers' in text
+    # Frozen: no gradient, no states.
+    for layer in layers:
+        layer.requires_grad_(False)
+    assert mp_.shared_tensors(layers, 1.0) == [(2000, [0, 1, 2, 3])]
+
+
+def test_the_split_of_shared_weights_is_the_best_there_is():
+    from itertools import combinations
+    generator = torch.Generator().manual_seed(0)
+    for stages in (2, 3, 4):
+        for _ in range(20):
+            weights = (torch.randint(1, 50, (8,), generator=generator) + 30).tolist()
+            shared = [(30, sorted(torch.randperm(8, generator=generator)[:4].tolist()))]
+            split = mp_.split_with_shared(weights, shared, stages)
+            assert len(split) == stages - 1 and split == sorted(set(split)) and 0 < split[0] and split[-1] < 8
+            best = min(max(mp_.stage_bytes(weights, s, shared)) for s in combinations(range(1, 8), stages - 1))
+            assert max(mp_.stage_bytes(weights, split, shared)) == best
+
+
 def _plan_worker(rank, world, init_file, out_dir, fail_rank):
     import os
     import deepspeed

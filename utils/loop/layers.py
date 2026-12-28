@@ -64,3 +64,20 @@ class PassEmbedding(nn.Module):
         if used != self.loop_pass.numel():
             raise RuntimeError(f'[loop]: the condition of the block takes {used} numbers of a pass embedding of {self.loop_pass.numel()}')
         return value
+
+
+def names_in_file(network):
+    """A function from the names in `network` to those in its files: the Linear inside of a LoopLinear is an extra level of the
+    module tree, not of the names. None for a network without any."""
+    wrapped = {name for name, m in network.named_modules() if isinstance(m, LoopLinear)}
+    if not wrapped:
+        return None
+
+    def rename(name):
+        at = name.find('.base')
+        while at >= 0:
+            if name[:at] in wrapped and name[at + 5:at + 6] in ('', '.'):
+                return name[:at] + name[at + 5:]
+            at = name.find('.base', at + 1)
+        return name
+    return rename

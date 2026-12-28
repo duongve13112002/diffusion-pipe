@@ -87,9 +87,38 @@ def split_by_weights(weights, num_stages):
     return [int(b) for b in partition_balanced([float(w) for w in weights], num_stages)[1:-1]]
 
 
-def stage_bytes(weights, split):
+def shared_tensors(layers, trainable_factor=0.0):
+    """[(bytes, the layers)] of the weights that lie in several layers (a looped model's, [loop]): a stage holds one once."""
+    found = {}
+    for i, layer in enumerate(layers):
+        if isinstance(layer, torch.nn.Module):
+            for t in {id(t): t for t in (*layer.parameters(), *layer.buffers())}.values():
+                found.setdefault(id(t), (t, []))[1].append(i)
+    return [(int(t.nbytes) + (int(trainable_factor * int(t.nbytes)) if t.requires_grad else 0), at) for t, at in found.values() if len(at) > 1]
+
+
+def bytes_between(weights, shared, start, end):
+    """What a stage of the layers from `start` up to `end` holds."""
+    twice = sum(size * (n - 1) for size, at in shared if (n := sum(start <= i < end for i in at)) > 1)
+    return int(sum(weights[start:end])) - twice
+
+
+def split_with_shared(weights, shared, num_stages):
+    """Stage boundaries for the smallest largest stage, when layers share weights: a stage is then not the sum of its layers."""
+    n = len(weights)
+    if n < num_stages:
+        return split_by_weights(weights, num_stages)
+    held = [[bytes_between(weights, shared, a, b) if b > a else 0 for b in range(n + 1)] for a in range(n + 1)]
+    # best[b]: (the largest stage of the layers up to b, the boundaries) with k stages.
+    best = [(held[0][b], []) for b in range(n + 1)]
+    for k in range(1, num_stages):
+        best = [min(((max(best[a][0], held[a][b]), [*best[a][1], a]) for a in range(k, b)), default=(float('inf'), [])) for b in range(n + 1)]
+    return best[n][1]
+
+
+def stage_bytes(weights, split, shared=()):
     bounds = [0, *[int(b) for b in split], len(weights)]
-    return [int(sum(weights[bounds[i]:bounds[i + 1]])) for i in range(len(bounds) - 1)]
+    return [bytes_between(weights, shared, bounds[i], bounds[i + 1]) for i in range(len(bounds) - 1)]
 
 
 def teacher_split(layers, num_stages):
@@ -149,25 +178,28 @@ def plan(layers, model, num_stages, trainable_factor, extra_first_stage_gb, load
     `loader_encoders`: the text encoders the data loader runs on the first stage (none when the layers or the
     model's own hook account for them)."""
     error = None
-    weights, extra = [], 0
+    weights, extra, shared = [], 0, []
     try:
-        weights = [layer_weight_bytes(layer, trainable_factor) for layer in layers]
+        shared = shared_tensors(layers, trainable_factor)
+        weights = [layer_weight_bytes(layer, trainable_factor) for layer in layers] + [size for size, _ in shared]
         extra = int(model.first_stage_extra_bytes()) if model is not None else 0
         extra += loader_encoders_bytes(model, loader_encoders)
     except Exception as e:
         error = e
     weights, extra = agree(weights, extra, error)
+    weights, sizes = weights[:len(layers)], weights[len(layers):]
+    shared = [(size, at) for size, (_, at) in zip(sizes, shared, strict=True)]
     extra += int(float(extra_first_stage_gb) * GIB)
     if weights:
         weights[0] += extra
-    split = split_by_weights(weights, num_stages)
-    return split, report(weights, split, extra)
+    split = split_with_shared(weights, shared, num_stages) if shared else split_by_weights(weights, num_stages)
+    return split, report(weights, split, extra, shared)
 
 
-def report(weights, split, extra):
+def report(weights, split, extra, shared=()):
     bounds = [0, *[int(b) for b in split], len(weights)]
     parts = []
-    for i, size in enumerate(stage_bytes(weights, split)):
+    for i, size in enumerate(stage_bytes(weights, split, shared)):
         parts.append(f'stage {i}: {bounds[i + 1] - bounds[i]} layers, {size / GIB:.1f} GiB')
     note = f' (first stage text encoder and extra: {extra / GIB:.1f} GiB)' if extra else ''
     return "partition_method = 'memory'" + note + ' -> ' + '; '.join(parts)

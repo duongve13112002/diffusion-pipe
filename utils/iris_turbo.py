@@ -65,6 +65,7 @@ ELSEWHERE = {
     'preview': {'lora': 'a Turbo LoRA has [turbo] sample_every and sample_prompts for that',
                 'full': 'full Turbo makes no samples while it trains'},
     'rl': dict.fromkeys(('lora', 'full'), '[rl] is for the normal training loop: train Iris-3B with it before the Turbo'),
+    'loop': dict.fromkeys(('lora', 'full'), '[loop] is for the normal training loop: Iris-3B Turbo keeps every block of the model'),
     'keep_last_n_models': dict.fromkeys(('lora', 'full'), '[turbo] keep_last says how many saves stay'),
     'keep_model_every_n_steps': dict.fromkeys(('lora', 'full'), '[turbo] keep_last says how many saves stay'),
     'keep_model_every_n_epochs': dict.fromkeys(('lora', 'full'), '[turbo] keep_last says how many saves stay'),

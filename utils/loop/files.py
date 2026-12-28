@@ -35,6 +35,9 @@ def places_of(pipeline, plan):
 
 
 def save(pipeline, plan, save_dir, state_dict):
+    if hasattr(pipeline, 'save_beside'):
+        # What the pipeline writes to a file of its own (Iris's REPA projector).
+        state_dict = pipeline.save_beside(save_dir, state_dict)
     tensors = {name: b.detach().cpu().contiguous().clone() for name, b in buffers_of(pipeline, plan).items() if name not in state_dict}
     # What no layer of the run holds keeps the value it was loaded with. The layers hold all of the blocks: a weight missing there is a
     # mistake, and stays missing for the one who loads the file to see.
@@ -97,6 +100,17 @@ def load(pipeline, plan, path):
     return sorted(set(weights) - there)
 
 
+def load_looped(pipeline, path):
+    """Turns a pipeline that has loaded the original model into the looped one of the file."""
+    from utils.loop.convert import convert
+    plan = read_plan(path)
+    if plan is None:
+        raise ValueError(f'{file_of(path)} is not a looped model: its metadata has no plan')
+    convert(pipeline, plan, start=False)
+    load(pipeline, plan, path)
+    return plan
+
+
 def write_plan(directory, plan):
     from utils.common import write_atomic
     write_atomic(Path(directory) / PLAN_FILE, plan.to_json().encode())
@@ -116,3 +130,23 @@ def check_checkpoint(directory, plan):
         raise ValueError(f'The checkpoint {directory} is of another looped model than this config makes; they differ in '
                          f'{"; ".join(different)}. Put [loop] back as it was, or start a new run (with [loop] path = the '
                          'saved model to go on from its weights).')
+
+
+def refuse_looped_files(config):
+    """[model] and [teacher] name ordinary models. A looped one there would load as a model of as many blocks as it runs, with most of
+    their weights missing, or fail with a list of names."""
+    named = [(f'[{table}] {key}', value) for table in ('model', 'teacher', 'turbo') if isinstance(config.get(table), dict)
+             for key, value in config[table].items() if key.endswith(('path', 'model')) and isinstance(value, str)]
+    for where, value in named:
+        path = Path(value)
+        path = path / FILE if path.is_dir() else path
+        if path.suffix != '.safetensors' or not path.is_file():
+            continue
+        try:
+            with safetensors.safe_open(str(path), framework='pt') as f:
+                looped = PLAN in (f.metadata() or {})
+        except (OSError, safetensors.SafetensorError):
+            continue        # for the one who loads it to report
+        if looped:
+            raise ValueError(f'{where} is a looped model ({path}). Name the original model it was made from there, and the looped one in [loop]: '
+                             'path = that file. tools/loop_expand.py turns it into an ordinary model.')

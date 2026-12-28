@@ -194,12 +194,18 @@ def apply_loop_config_defaults(config):
         if config['model'].pop('merge_adapters', None):
             warn_ignored(f'[model] merge_adapters is ignored with [{KEY}] path: the file has the weights of the whole model, and what is merged '
                          'into the original before it is read is replaced. Merge the adapters in the run that makes the looped model.')
+        if isinstance(config.get('adapter'), dict) and config['adapter'].pop('fuse_adapters', None):
+            warn_ignored(f'[adapter] fuse_adapters is ignored with [{KEY}] path, for the reason merge_adapters is: the file has the weights of the '
+                         'whole model.')
         if 'adapter' in config and 'train' in table:
             warn_ignored(f'[{KEY}] train is ignored with [adapter], which freezes the model and trains its own weights.')
             del table['train']
     else:
         first = (f'a run that makes a looped model has to distil the original into it first. Train that one, then a second run '
                  f'with [{KEY}] path = its model.safetensors')
+        if isinstance(config.get('adapter'), dict) and config['adapter'].get('fuse_adapters'):
+            warn_ignored(f'[adapter] fuse_adapters is ignored with the rest of [adapter] in a run that makes a looped model: [model] '
+                         'merge_adapters merges them into the original before it is looped.')
         for key, what in (('adapter', 'puts an adapter on it'), ('rl', 'trains it on rewards'), ('turbo', 'makes it a few-step model')):
             if key in config:
                 _ignore(config, key, f'{first} {what}.')
