@@ -1,6 +1,5 @@
 """[loop] in the engine (utils/loop/run.py, taps.py, ties.py): with one stage and with several in real gloo process groups, the
 steps are those of the sum of the losses taken on one process; and the split of the stages puts every tap where its target is."""
-import copy
 import json
 import random
 import types
@@ -202,6 +201,44 @@ def test_the_engine_steps_as_the_sum_of_the_losses(world, stages, tmp_path):
     assert len(seen) == sum(n is not None for n in order)
     if stages > 1:
         assert max(r['tied'] for r in results) >= 2     # the case this is about: a shared weight on two stages
+
+
+def ties_worker(rank, init_file, out_dir):
+    import torch.distributed as dist
+    from utils.loop.run import LoopRun
+    from utils.loop.ties import StageTies
+    dist.init_process_group('gloo', init_method=f'file://{init_file}', rank=rank, world_size=2)
+    trained, frozen, unused = (nn.Parameter(torch.full((2,), float(10 * n + rank))) for n in range(3))
+    layers = [nn.ParameterList([trained, frozen, unused]) for _ in range(2)]
+    own = nn.Parameter(torch.zeros(1))
+    module = types.SimpleNamespace(_layer_specs=layers, stage_owner=lambda i: i, stage_id=rank, parameters=lambda: [trained, frozen, unused],
+                                   _grid=types.SimpleNamespace(data_parallel_size=1, stage_to_global=lambda stage_id, data: stage_id))
+    run = object.__new__(LoopRun)
+    run.ties = ties = StageTies(module)
+    stepped = [p is own for p in run.stepped_here([own, trained, frozen, unused])]
+    ties.broadcast()
+    if rank == 0:
+        frozen.requires_grad_(False)    # its group has a learning rate of 0, which the stage that steps it knows
+    run.after_optimizer()
+    trained.grad = torch.ones(2)
+    if rank == 0:
+        unused.grad = torch.ones(2)
+    pairs = ties.for_gradients()
+    for p, group in pairs:
+        dist.all_reduce(p.grad, group=group)
+    with open(f'{out_dir}/{rank}.json', 'w') as f:
+        json.dump({'values': [p.tolist() for p in (trained, frozen, unused)], 'stepped': stepped, 'trained': [p.requires_grad for p in (trained, frozen, unused)],
+                   'grads': [p.grad.tolist() for p, _ in pairs]}, f)
+
+
+def test_the_stages_of_a_shared_weight_agree(tmp_path):
+    """The first stage steps it, says whether it is trained, and waits for the gradient of a stage whose passes gave it none."""
+    mp.spawn(ties_worker, args=(str(tmp_path / 'init'), str(tmp_path)), nprocs=2)
+    first, second = (json.loads((tmp_path / f'{r}.json').read_text()) for r in range(2))
+    assert first['stepped'] == [True, False, False, False] and second['stepped'] == [True]
+    for found in (first, second):
+        assert found['values'] == [[0, 0], [10, 10], [20, 20]] and found['trained'] == [True, False, True]
+        assert found['grads'] == [[2, 2], [1, 1]]
 
 
 def test_a_state_without_elements_takes_no_share():

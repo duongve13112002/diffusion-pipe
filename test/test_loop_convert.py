@@ -220,11 +220,11 @@ def test_low_rank_is_the_best_approximation():
 
 def test_a_lora_with_nothing_to_correct_can_learn():
     up, down = C._start_of_lora(torch.zeros(8, 6), 2, seed=1)
-    assert not up.any() and down.std() > 0
+    assert not up.any() and down.std() > 0.1
     # The mean of the same matrix three times is off by rounding, which is nothing to correct either; a small difference is.
     matrix = torch.randn(8, 6)
     up, down = C._start_of_lora(matrix * 3 / 3 - matrix * (1 + 1e-7), 2, seed=1, size=matrix.norm())
-    assert not up.any() and down.std() > 0
+    assert not up.any() and down.std() > 0.1
     assert C._start_of_lora(1e-4 * matrix, 2, seed=1, size=matrix.norm())[0].any()
 
 
