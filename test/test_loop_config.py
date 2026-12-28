@@ -5,7 +5,7 @@ import pytest
 import toml
 
 from utils.loop import config as L
-from utils.loop.plan import Segment
+from utils.loop.plan import LoopPlan, Segment, stack_executions
 
 ONE = {'segments': [{'blocks': [1, 2], 'times': 3}]}
 
@@ -89,12 +89,48 @@ def test_a_run_that_makes_a_loop_is_a_distillation(capsys):
     assert applied(ONE, 'z_image')['teacher'] == {'loss_weight': 1.0}
 
 
-def test_a_run_from_a_looped_model_keeps_its_features(capsys):
-    made = applied({'path': 'x', 'rank': 3, 'feature_weight': 1.0, 'train': 'looped'}, adapter={'type': 'lora'}, rl={}, turbo={})
-    assert made['loop'] == {'path': 'x'} and {'adapter', 'rl', 'turbo'} <= set(made) and 'teacher' not in made and not L.makes_a_loop(made)
+@pytest.fixture
+def looped(tmp_path):
+    """The file of a looped MOSS-Image, as far as a config is checked against it."""
+    import safetensors.torch
+    import torch
+    plan = LoopPlan('moss_image', {'layers': 4}, {'layers': stack_executions(4, None, [(0, Segment(0, 0, 2))])})
+    safetensors.torch.save_file({'a': torch.zeros(1)}, tmp_path / 'looped.safetensors', metadata={'loop': plan.to_json()})
+    safetensors.torch.save_file({'a': torch.zeros(1)}, tmp_path / 'ordinary.safetensors')
+    return str(tmp_path / 'looped.safetensors')
+
+
+def test_a_plan_that_cannot_be_is_found_before_anything_is_loaded(looped):
+    for loop, model, message in (
+            ({'keep': '0-1, 14-33', 'segments': [{'blocks': 50, 'times': 13}]}, 'moss_image', 'past the last kept block'),
+            ({'segments': [{'blocks': [1, 5], 'times': 2}, {'blocks': [2, 3], 'times': 2}]}, 'moss_image', 'inside the other'),
+            ({'segments': [{'blocks': [1, 5], 'times': 1}]}, 'moss_image', 'no block runs more than once'),
+            ({'keep': [], **ONE}, 'moss_image', 'empty'), ({'segments': [{'blocks': 1, 'times': 10 ** 9}]}, 'moss_image', 'more than any model'),
+            ({'path': looped}, 'z_image', 'is a looped moss_image'), ({'path': looped.replace('looped.', 'ordinary.')}, 'moss_image', 'not a looped model')):
+        with pytest.raises(ValueError, match=message):
+            applied(loop, model)
+    with pytest.raises(FileNotFoundError, match='does not exist'):
+        applied({'path': looped + 'x'})
+
+
+def test_settings_without_an_effect_are_named(looped, capsys):
+    assert 'pass_embedding' not in applied({**ONE, 'pass_embedding': False}, 'wan')['loop']
+    assert 'pass_embedding is ignored with model type' in capsys.readouterr().out
+    assert applied({**ONE, 'pass_embedding': False}, 'z_image')['loop']['pass_embedding'] is False
+    applied(ONE, 'z_image', teacher={'loss_weight': 0})
+    assert 'feature_weight has no effect with [teacher] loss_weight = 0' in capsys.readouterr().out
+    made = applied({'path': looped, 'data_weight': 2.0}, teacher={'loss_weight': 1.0}, turbo={'policy': 'dmd'})
+    assert made['loop'] == {'path': looped} and 'data_weight: ignored with [turbo]' in capsys.readouterr().out
+
+
+def test_a_run_from_a_looped_model_keeps_its_features(looped, capsys):
+    made = applied({'path': looped, 'rank': 3, 'feature_weight': 1.0, 'train': 'looped'}, adapter={'type': 'lora'}, rl={}, turbo={})
+    assert made['loop'] == {'path': looped} and {'adapter', 'rl', 'turbo'} <= set(made) and 'teacher' not in made and not L.makes_a_loop(made)
     out = capsys.readouterr().out
-    assert 'rank: ignored with path' in out and 'feature_weight: ignored without a [teacher]' in out and 'train is ignored' in out
-    assert applied({'path': 'x', 'feature_weight': 1.0}, teacher={'loss_weight': 1.0})['loop'] == {'path': 'x', 'feature_weight': 1.0}
+    assert 'rank: ignored with path' in out and 'feature_weight: ignored with [rl]' in out and 'train is ignored' in out
+    assert applied({'path': looped, 'feature_weight': 1.0}, teacher={'loss_weight': 1.0})['loop'] == {'path': looped, 'feature_weight': 1.0}
+    applied({'path': looped, 'feature_weight': 1.0})
+    assert 'feature_weight: ignored without a [teacher]' in capsys.readouterr().out
 
 
 def test_what_does_not_go_with_shared_weights_is_put_aside(capsys):
@@ -111,3 +147,22 @@ def test_what_does_not_go_with_shared_weights_is_put_aside(capsys):
     assert iris['model']['repa_weight'] == 0.0 and 'repa_weight is ignored' in capsys.readouterr().out
     assert applied(single, 'sdxl').get('loop') is None
     assert "[loop] is ignored with model type 'sdxl'" in capsys.readouterr().out
+
+
+def test_nothing_to_train_and_float8_are_found_early(looped, tmp_path, capsys):
+    for loop, model in (({**ONE, 'train': 'lora', 'pass_embedding': False}, 'moss_image'), ({**ONE, 'train': 'lora'}, 'wan')):
+        with pytest.raises(ValueError, match="train = 'lora' leaves nothing to train"):
+            applied(loop, model)
+        applied({**loop, 'rank': 2}, model)
+    applied({**ONE, 'train': 'lora'}, 'moss_image')
+    with pytest.raises(ValueError, match="train = 'lora' leaves nothing to train"):     # its plan has neither
+        applied({'path': looped, 'train': 'lora'})
+    applied({'path': looped, 'train': 'lora'}, adapter={'type': 'lora'})
+    capsys.readouterr()
+    for loop, adapter, stays in ((ONE, {}, False), ({'path': looped}, {}, False), ({'path': looped}, {'adapter': {'type': 'lora'}}, True)):
+        made = {**config(loop, 'moss_image'), **adapter}
+        made['model']['diffusion_model_dtype'] = 'float8'
+        L.apply_loop_config_defaults(made)
+        assert ('diffusion_model_dtype' in made['model']) == stays == ('float8' not in capsys.readouterr().out)
+        from utils import common
+        common._warned.clear()

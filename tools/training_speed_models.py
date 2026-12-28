@@ -44,8 +44,13 @@ def as_in_training(device):
     # where the autocast of the GPU gives the norm a copy.
     import comfy.ldm.modules.attention as attention
     attention.optimized_attention = attention.optimized_attention_masked = attention.attention_pytorch
-    norm = F.layer_norm
-    F.layer_norm = lambda x, *args, **kwargs: norm(x.clone(), *args, **kwargs)
+    if not getattr(F.layer_norm, 'copies_its_input', False):
+        norm = F.layer_norm
+
+        def layer_norm(x, *args, **kwargs):
+            return norm(x.clone(), *args, **kwargs)
+        layer_norm.copies_its_input = True
+        F.layer_norm = layer_norm
 
 
 class Net:

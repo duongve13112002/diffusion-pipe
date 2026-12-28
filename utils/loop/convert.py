@@ -25,10 +25,13 @@ from utils.loop.stacks import stacks_of
 # A matrix whose LoRA would take more than this share of it is kept whole by every pass.
 WORTH_SHARING = 0.5
 TRAINABLE_DTYPES = (torch.float32, torch.bfloat16, torch.float16, torch.float64)
+FROZEN_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)     # under an adapter
 
 
 def block_counts(pipeline, model_type):
-    return {stack.name: len(stack.get(pipeline)) for stack in stacks_of(model_type)}
+    """{stack: how many blocks}; without a stack this one has none of (an Iris without pixel blocks)."""
+    counts = {stack.name: len(stack.get(pipeline)) for stack in stacks_of(model_type)}
+    return {name: count for name, count in counts.items() if count}
 
 
 def linears_of(block, own=()):
@@ -98,11 +101,13 @@ def low_rank(matrix, rank, seed=0):
     return u[:, :rank] * root, root[:, None] * vh[:rank]
 
 
-def _start_of_lora(delta, rank, seed):
-    """The factors a LoRA starts with. Where nothing is to be corrected (every pass stands for the same block) they start as a
-    LoRA does: up zero, down random, as two zero factors would get no gradient."""
+def _start_of_lora(delta, rank, seed, size=0.0):
+    """The factors a LoRA starts with. Where nothing is to be corrected (every pass stands for the same block, whose mean differs from it
+    by rounding: `size` is the norm of the matrix) they start as a LoRA does: up zero, down random, as two zero factors would get no
+    gradient."""
     up, down = low_rank(delta, rank, seed)
-    if not up.any():
+    if not up.any() or delta.norm() <= 4 * torch.finfo(torch.float32).eps * size:
+        up = torch.zeros_like(up)
         generator = torch.Generator(down.device).manual_seed(seed)
         bound = 1 / math.sqrt(down.shape[1])
         down = torch.rand(down.shape, generator=generator, device=down.device, dtype=down.dtype) * 2 * bound - bound
@@ -113,7 +118,7 @@ def _check_alike(stack, blocks, executions):
     """Blocks that take each other's place have to be built alike."""
     def shape_of(i):
         return type(blocks[i]).__name__, {n: tuple(p.shape) for n, p in blocks[i].named_parameters()}
-    if stack.fixed_last and (executions[-1].block != len(blocks) - 1 or executions[-1].shared):
+    if stack.fixed_last and (executions[-1].block != len(blocks) - 1 or executions[-1].segment is not None):
         raise ValueError(f'[loop] stack {stack.name!r}: the last block ({len(blocks) - 1}) is built differently and has to stay the last one, '
                          'kept and outside of every segment.')
     for e in executions:
@@ -122,21 +127,23 @@ def _check_alike(stack, blocks, executions):
                              'Keep that block outside of the segment.')
 
 
-def _check_trainable(stack, executions, blocks):
+def _check_trainable(stack, executions, blocks, trained):
+    allowed = TRAINABLE_DTYPES if trained else TRAINABLE_DTYPES + FROZEN_DTYPES
     for i in sorted({e.block for e in executions if e.shared} | {e.source for e in executions if e.shared}):
         for name, p in blocks[i].named_parameters():
-            if type(p) is not nn.Parameter or p.dtype not in TRAINABLE_DTYPES:
+            if type(p) is not nn.Parameter or p.dtype not in allowed:
                 raise ValueError(f'[loop] needs plain weights in the looped blocks, and {stack.name}.{i}.{name} is '
                                  f'{type(p).__name__} in {p.dtype}. Load the model in bfloat16 (transformer_dtype or diffusion_model_dtype) or '
                                  'from a checkpoint that is not quantized.')
 
 
 @torch.no_grad()
-def convert_stack(stack, blocks, executions, pass_embedding, start=True, device=None, made=None):
+def convert_stack(stack, blocks, executions, pass_embedding, start=True, device=None, made=None, trained=True):
     """The blocks of the executions. `start` false leaves the shared matrices and LoRAs at zero, for a file to fill. `made`: a dict
-    that keeps the LoRAs for the next conversion of the same blocks, which cuts them to its own (smaller) rank."""
+    that keeps the LoRAs for the next conversion of the same blocks, which cuts them to its own (smaller) rank. `trained`: False for blocks
+    that stay frozen, whose matrices can be in float8."""
     _check_alike(stack, blocks, executions)
-    _check_trainable(stack, executions, blocks)
+    _check_trainable(stack, executions, blocks, trained)
     passes = {}
     for i, e in enumerate(executions):
         if e.shared:
@@ -174,13 +181,15 @@ def convert_stack(stack, blocks, executions, pass_embedding, start=True, device=
                     of_what = (stack.name, name, i, executions[i].source, block, common[key] is weight, tuple(executions[j].source for j in indices))
                     up, down = made.get(of_what, (None, None)) if made is not None else (None, None)
                     if up is None or up.shape[1] < rank:
-                        up, down = _start_of_lora(of(executions[i].source) - base, rank, seed=i)
+                        up, down = _start_of_lora(of(executions[i].source) - base, rank, seed=i, size=base.norm())
                         if made is not None:
                             made[of_what] = up, down
                     up, down = up[:, :rank], down[:rank]
                 else:
                     up, down = base.new_zeros(weight.shape[0], rank), base.new_zeros(rank, weight.shape[1])
-                factors[i, name] = _new(down, weight.dtype, weight.device), _new(up, weight.dtype, weight.device)
+                # Added to the matrix by every pass: float8 would round them too coarsely for the little memory it saves.
+                dtype = weight.dtype if weight.dtype not in FROZEN_DTYPES else torch.bfloat16
+                factors[i, name] = _new(down, dtype, weight.device), _new(up, dtype, weight.device)
         shared[block] = common
 
     out = []
@@ -207,7 +216,8 @@ def convert_stack(stack, blocks, executions, pass_embedding, start=True, device=
                     setattr(parent, last, wrapped)
             if pass_embedding and not e.rank and stack.condition:
                 p = next(shell.parameters())
-                shell.loop_embedding = PassEmbedding(stack.width(blocks[e.block]), p.dtype if p.dtype != torch.float64 else None, p.device)
+                dtype = torch.bfloat16 if p.dtype in FROZEN_DTYPES else None if p.dtype == torch.float64 else p.dtype
+                shell.loop_embedding = PassEmbedding(stack.width(blocks[e.block]), dtype, p.device)
                 if stack.hook:
                     shell.register_forward_pre_hook(AddsPass(stack.condition), with_kwargs=True)
             shell.train(origin.training)
@@ -216,7 +226,7 @@ def convert_stack(stack, blocks, executions, pass_embedding, start=True, device=
     return out
 
 
-def convert(pipeline, plan, start=True, device=None, made=None):
+def convert(pipeline, plan, start=True, device=None, made=None, trained=True):
     """Replaces the blocks of the pipeline's model by the executions of the plan. The original blocks are not written to: whoever
     holds them (a teacher, the measuring tool) keeps the original model."""
     stacks = {s.name: s for s in stacks_of(plan.model_type)}
@@ -230,7 +240,7 @@ def convert(pipeline, plan, start=True, device=None, made=None):
     before = {name: plan.counts[stacks[name].offset] if stacks[name].offset else 0 for name in plan.stacks}
     converted = {}
     for name, executions in plan.stacks.items():
-        converted[name] = convert_stack(stacks[name], originals[name], executions, plan.pass_embedding, start, device, made)
+        converted[name] = convert_stack(stacks[name], originals[name], executions, plan.pass_embedding, start, device, made, trained)
         for shell, e in zip(converted[name], executions):
             shell.loop_position = e.position + before[name]
             shell.loop_until = None if e.until is None else e.until + before[name]
@@ -278,6 +288,34 @@ def number_by_original(pipeline, plan):
                 p.loop_name = re.sub(r'\.\d+\.', f'.{block.loop_execution.position}.', p.original_name, count=1)
 
 
+def adapter_for_passes(pipeline, network, wanted, tensors):
+    """An adapter of the original model for the looped one: every pass takes the tensors of the block whose place it has. `network`: the
+    one the adapter is on, `wanted`: the names of its adapter's weights, `tensors`: {name: tensor} of the original's."""
+    plan = pipeline.loop_plan
+    paths = {id(m): name for name, m in network.named_modules()}
+    of_block, blocks, before = {}, set(), {}
+    for stack in stacks_of(plan.model_type):
+        if stack.name in plan.stacks:
+            passes = stack.get(pipeline)
+            parent, _, last = paths[id(passes[0])].rpartition('.')
+            word, at = last.rstrip('0123456789'), before.get(parent, 0)     # Cosmos: block0; Iris: two stacks in one list
+            before[parent] = at + plan.counts[stack.name]
+            blocks.update(f'{parent}.{word}{at + i}' for i in range(plan.counts[stack.name]))
+            of_block.update({paths[id(block)]: f'{parent}.{word}{at + block.loop_execution.position}' for block in passes})
+    out, used = {}, set()
+    for name in wanted:
+        path = next((name[:i] for i, c in enumerate(name) if c == '.' and name[:i] in of_block), None)
+        source = name if path is None else of_block[path] + name[len(path):]
+        if source in tensors:
+            out[name] = tensors[source]
+            used.add(source)
+    # The part of a block that no pass stands for goes with the block.
+    gone = tuple(f'{block}.' for block in blocks - set(of_block.values()))
+    if strange := sorted(name for name in set(tensors) - used if not name.startswith(gone)):
+        raise RuntimeError(f'the adapter has {len(strange)} weights that nothing in the looped model takes ({", ".join(strange[:3])}...)')
+    return out
+
+
 def restore(pipeline, model_type, originals):
     """Puts the blocks convert returned back."""
     pipeline.loop_plan = pipeline.loop_tensors = None
@@ -295,15 +333,12 @@ def looped_blocks(pipeline, model_type):
             if hasattr(block, 'loop_execution')]
 
 
-def parameter_report(pipeline, plan, original):
-    """(parameters of the looped model, of the original)."""
-    return sum(p.numel() for root in roots_of(pipeline, plan.model_type) for p in root.parameters()), original
-
-
 def make_plan(pipeline, settings):
     """The LoopPlan of a [loop] table for this model."""
     from utils.loop.plan import stack_executions
     counts = block_counts(pipeline, settings.model_type)
+    if none := sorted(({s.stack for s in settings.segments} | set(settings.keep)) - set(counts)):
+        raise ValueError(f'[loop] names the blocks {none}, and this model has none of that kind, only {list(counts)}')
     stacks = {}
     for name, count in counts.items():
         segments = [(i, s) for i, s in enumerate(settings.segments) if s.stack == name]

@@ -6,7 +6,8 @@ from models.teacher_guidance import decay_at
 from utils.common import is_main_process
 from utils.loop import config as loop_config
 from utils.loop import files
-from utils.loop.convert import block_counts, convert, looped_blocks, make_plan, number_by_original, roots_of
+from utils.loop.convert import block_counts, convert, linears_of, looped_blocks, make_plan, number_by_original, roots_of
+from utils.loop.layers import LoopLinear
 from utils.loop.plan import ADDED
 from utils.loop.stacks import stacks_of
 from utils.loop.taps import Features, LoopTap
@@ -17,17 +18,19 @@ def layers_of_blocks(layers, block_classes, counts):
     """{stack: [the number of the layer that runs its block i]} of a chain of layers. Found by the class of the blocks, as the layers
     of a teacher hold blocks of their own; a layer that holds others of that class (Z-Image's first, the refiners) is of another
     class than the ones that run a stack."""
-    found = {}
+    found, taken = {}, set()
     for stack, block_class in block_classes.items():
         by_layer_class = {}
         for i, layer in enumerate(layers):
-            if isinstance(layer, nn.Module) and any(type(m).__name__ == block_class for m in layer.modules()):
+            if i not in taken and isinstance(layer, nn.Module) and any(type(m).__name__ == block_class for m in layer.modules()):
                 by_layer_class.setdefault(type(layer).__name__, []).append(i)
-        numbers = next((n for n in by_layer_class.values() if len(n) == counts[stack]), None)
-        if numbers is None:
+        layer_class = next((name for name, n in by_layer_class.items() if len(n) == counts[stack]), None)
+        if layer_class is None:
             raise RuntimeError(f'[loop]: no layer for each of the {counts[stack]} blocks {stack!r} ({block_class}) in the chain: '
                                f'{ {name: len(n) for name, n in by_layer_class.items()} }')
-        found[stack] = numbers
+        found[stack] = by_layer_class[layer_class]
+        # HiDream has one class of blocks for both of its stacks, which can be of the same length.
+        taken.update(found[stack])
     return found
 
 
@@ -60,14 +63,14 @@ class LoopRun:
             if counts != self.plan.counts:
                 raise ValueError(f'[loop] path: the file is made from a model with {self.plan.counts} blocks, and [model] names one with '
                                  f'{counts}. [model] has to be the original it was made from.')
-        self.block_classes = {s.name: type(s.get(model)[0]).__name__ for s in stacks_of(self.plan.model_type)}
+        self.block_classes = {s.name: type(s.get(model)[0]).__name__ for s in stacks_of(self.plan.model_type) if s.name in self.plan.stacks}
         self.original = sum(p.numel() for root in roots_of(model, self.plan.model_type) for p in root.parameters())
         self.features.count = sum(e.ends_group for executions in self.plan.stacks.values() for e in executions)
 
     def convert(self, model):
         """After the teacher has its copy of the original, before fp8 training and the adapter replace layers."""
         start = self.settings.path is None
-        convert(model, self.plan, start=start)
+        convert(model, self.plan, start=start, trained='adapter' not in self.config)
         if not start:
             kept = files.load(model, self.plan, self.settings.path)
             if kept and is_main_process():
@@ -76,6 +79,12 @@ class LoopRun:
         # What the pipeline would write by its own names for the blocks.
         model.data_loss_weight = self.settings.data_weight if self.taps else 1.0
         model.save_model = lambda save_dir, state_dict: files.save(model, self.plan, save_dir, state_dict)
+        save_adapter = model.save_adapter
+
+        def save_adapter_of_passes(save_dir, state_dict):
+            save_adapter(save_dir, state_dict)
+            files.write_plan(save_dir, self.plan)   # what numbers its blocks: files.adapter_is_of_the_original
+        model.save_adapter = save_adapter_of_passes
         if is_main_process():
             print('\n'.join(self.report(model)))
 
@@ -91,7 +100,7 @@ class LoopRun:
                 chosen.update(id(p) for name, p in block.named_parameters()
                               if self.settings.train == 'looped' or name.endswith(ADDED))
         if not chosen:
-            raise ValueError("[loop] train = 'lora' leaves nothing to train: the passes have no LoRA (rank = 0) and no pass embedding")
+            raise ValueError(loop_config.NOTHING_TO_TRAIN)
         for root in roots_of(model, self.plan.model_type):
             for p in root.parameters():
                 if id(p) not in chosen:
@@ -101,6 +110,18 @@ class LoopRun:
         now = sum(p.numel() for root in roots_of(model, self.plan.model_type) for p in root.parameters())
         trained = sum(p.numel() for root in roots_of(model, self.plan.model_type) for p in root.parameters() if p.requires_grad)
         lines = ['[loop] ' + line for line in self.plan.describe()]
+        for name, executions in self.plan.stacks.items():
+            if gone := self.plan.dropped(name):
+                lines.append(f'[loop] {name}: blocks {gone} of the original are not kept and no segment stands for them: nothing runs in their place')
+        shared, whole = set(), 0
+        for stack, _, block in looped_blocks(model, self.plan.model_type):
+            if block.loop_execution.shared and block.loop_execution.rank:
+                bases = [m.base for m in block.modules() if isinstance(m, LoopLinear)]
+                shared.update(id(base.weight) for base in bases)
+                whole += len(linears_of(block, stack.own)) - len(bases)
+        if shared or whole:
+            lines.append(f'[loop] passes with LoRAs share {len(shared)} matrices' + (
+                f'; {whole} more are whole in every pass, as a LoRA of the rank would take more than half of such a matrix' if whole else ''))
         lines.append(f'[loop] {now / 1e6:,.1f}M parameters, {100 * now / self.original:.1f}% of the original\'s {self.original / 1e6:,.1f}M; '
                      f'{trained / 1e6:,.1f}M of them trained')
         if now >= self.original:
@@ -127,6 +148,13 @@ class LoopRun:
                 chain.append(('layer', i, size(i)))
         return chain
 
+    def split_without_teacher(self, model, partition_method, split):
+        """The student's stage boundaries in a run whose [teacher] is not loaded (its decay is over when the run resumes, loss_weight = 0):
+        those `splits` gave when it was, as a checkpoint resumes only with the same. Before `convert`. `split`: what is settled already."""
+        if split is not None or not self.features.active or self.stages == 1 or str(partition_method).lower() != 'parameters':
+            return split
+        return self.splits(model.to_layers())[0]
+
     def splits(self, teacher_layers, given=None):
         """(the student's stage boundaries, the teacher's), so that every tap is on the stage that runs the layer of the original
         it is compared with. Boundaries without the 0 and the end. `given`: the student's, else balanced by the weights."""
@@ -152,7 +180,7 @@ class LoopRun:
         """The student's layers with a LoopTap after every pass that ends a group."""
         if not self.taps:
             return layers
-        stacks = stacks_of(self.plan.model_type)
+        stacks = [s for s in stacks_of(self.plan.model_type) if s.name in self.plan.stacks]
         positions = layers_of_blocks(layers, self.block_classes, {name: len(executions) for name, executions in self.plan.stacks.items()})
         after = {}
         for stack in stacks:
@@ -170,7 +198,7 @@ class LoopRun:
         """Hooks on the layers of the original this rank runs. `module`: the student's pipeline, whose stage has the taps."""
         if not self.features.active or not teacher_layers:
             return
-        stacks = stacks_of(self.plan.model_type)
+        stacks = [s for s in stacks_of(self.plan.model_type) if s.name in self.plan.stacks]
         positions = layers_of_blocks(teacher_layers, self.block_classes, self.plan.counts)
         mine = {m.key for m in module.modules() if isinstance(m, LoopTap)} if module is not None else None
         for stack in stacks:

@@ -15,6 +15,7 @@ import re
 import torch
 
 PLAN, BLOCKS = 'loop', 'loop_blocks'
+PLAN_FILE = 'loop_plan.json'    # beside an adapter of a looped model, and in a training checkpoint
 VERSION = 1
 # What a pass of a block has that the block has not: the two factors of its LoRA on a matrix, its embedding.
 ADDED = ('loop_down', 'loop_up', 'loop_pass')
@@ -41,9 +42,7 @@ class Execution:
         """The original block whose place in the network this is, for a model whose blocks read something by their number
         (Chroma's modulation, HiDream's text layers): with a LoRA of its own an execution starts as `source`, without one it
         is its block again."""
-        return self.source if self.rank or not self.shared else self.block
-
-
+        return self.source if self.rank else self.block
 
 
 class LoopPlan:
@@ -98,6 +97,17 @@ class LoopPlan:
                 out.append(f'the blocks of {name!r} ({describe_order(mine)} and {describe_order(theirs)})')
         return out
 
+    def dropped(self, name):
+        """'5-18': the original's blocks that are neither kept nor stood for by a segment; '' if there are none."""
+        there, groups = set(), {}
+        for e in self.stacks[name]:
+            there.add(e.block)
+            if e.segment is not None:
+                groups.setdefault(e.segment, []).append(e)
+        for passes in groups.values():
+            there.update(range(min(e.source for e in passes), max(e.until for e in passes if e.until is not None) + 1))
+        return _ranges([i for i in range(self.counts[name]) if i not in there])
+
     def describe(self):
         lines = []
         for name, executions in self.stacks.items():
@@ -110,17 +120,23 @@ class LoopPlan:
 def holders_of(executions, own):
     """For every execution {name of a weight: the execution under whose number the file has it}. `own`: per execution, the names the
     file has under its number: a shared weight is there once, under the first pass that uses it."""
-    first, first_plain, out = {}, {}, []
+    passes = {}
     for i, e in enumerate(executions):
-        first.setdefault(e.block, i)
-        if not e.rank:
-            first_plain.setdefault(e.block, i)
+        passes.setdefault(e.block, []).append(i)
+    # block -> {a matrix that passes share with LoRAs of their own: the first of them, or the first without any LoRA}. A pass whose
+    # rank is not worth it for a matrix has a matrix of its own, also where another pass of the block shares that one.
+    sharing = {}
+    for block, indices in passes.items():
+        names = {name.removesuffix('.loop_down') for i in indices for name in own[i] if name.endswith('.loop_down')}
+        sharing[block] = {f'{name}.weight': next(i for i in indices if not executions[i].rank or f'{name}.loop_down' in own[i]) for name in names}
+    out = []
+    for i, e in enumerate(executions):
         holders = {}
         if e.shared and e.rank:
-            holders = {f'{name[:-len(".loop_down")]}.weight': first[e.block] for name in own[i] if name.endswith('.loop_down')}
+            holders = {name: j for name, j in sharing[e.block].items() if f'{name.removesuffix(".weight")}.loop_down' in own[i]}
         elif e.shared:
-            for j in (first[e.block], first_plain[e.block]):
-                holders.update({name: j for name in own[j] if not name.endswith(ADDED)})
+            plain = next(j for j in passes[e.block] if not executions[j].rank)
+            holders = {**{name: plain for name in own[plain] if not name.endswith(ADDED)}, **sharing[e.block]}
         out.append({**holders, **{name: i for name in own[i]}})
     return out
 

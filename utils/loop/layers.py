@@ -17,6 +17,9 @@ class LoopLinear(nn.Module):
     # ComfyUI computes a Linear from its weight without calling it where its input may be overwritten (comfy.ops.linear_input_act).
     comfy_force_forward = True
 
+    # Whether `weight` is the matrix the pass computes with, which a DoRA takes the norms of, or the one the passes share.
+    whole = False
+
     def __init__(self, base, down, up):
         super().__init__()
         self.base = base
@@ -26,7 +29,7 @@ class LoopLinear(nn.Module):
     # What code outside asks a Linear for.
     @property
     def weight(self):
-        return self.base.weight
+        return self.whole_weight() if self.whole else self.base.weight
 
     @property
     def bias(self):
@@ -39,6 +42,9 @@ class LoopLinear(nn.Module):
     @property
     def out_features(self):
         return self.base.out_features
+
+    def whole_weight(self):
+        return self.base.weight.float() + self.loop_up.float() @ self.loop_down.float()
 
     def forward(self, x):
         out = self.base(x)
@@ -64,6 +70,17 @@ class PassEmbedding(nn.Module):
         if used != self.loop_pass.numel():
             raise RuntimeError(f'[loop]: the condition of the block takes {used} numbers of a pass embedding of {self.loop_pass.numel()}')
         return value
+
+
+def around_loops(network, names):
+    """The names of the Linears with that of the LoopLinear in place of the one inside of it. A DoRA rescales the matrix it is on, so it goes
+    around the whole of what a pass computes, as it does in a program that gets the pass as a block of its own. (A LoRA adds to
+    either alike, and inside it is put on by type as on any Linear.)"""
+    loops = {f'{name}.base': (name, m) for name, m in network.named_modules() if isinstance(m, LoopLinear)}
+    for name in names:
+        if name in loops:
+            loops[name][1].whole = True
+    return [loops[name][0] if name in loops else name for name in names]
 
 
 def names_in_file(network):

@@ -26,6 +26,8 @@ import hashlib
 
 import torch
 
+from utils.loop.layers import LoopLinear
+
 
 def apply_oplora_config_defaults(adapter_config):
     """Validate and fill defaults for the OPLoRA keys in an ``[adapter]`` config table.
@@ -167,8 +169,10 @@ class OPLoRAProjector:
             1 for name, _ in _iter_lora_layers(root)
             if any(excluded_name in name for excluded_name in exclude_names)
         )
+        # A pass of a looped model computes with the matrix it shares plus a LoRA of its own ([loop] rank): that sum is what is protected.
+        loops = {id(m.base): m for m in root.modules() if isinstance(m, LoopLinear)}
         for name, layer in _iter_lora_layers(root, exclude_names):
-            base_weight = layer.base_layer.weight
+            base_weight = layer.base_layer.weight if id(layer) not in loops else loops[id(layer)].whole_weight().detach()
             if base_weight.ndim != 2:
                 # configure_adapter only targets nn.Linear, so this is a guard
                 # against an unexpected module type rather than a normal case.

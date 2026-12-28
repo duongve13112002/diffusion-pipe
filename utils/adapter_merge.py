@@ -17,6 +17,8 @@ import math
 import os
 from typing import NamedTuple
 
+from tools.comfyui_looped.looped import PLAN_FILE
+
 KEYS = ('path', 'weight')
 
 
@@ -55,8 +57,15 @@ def parse_merge_adapters(value, where='[model] merge_adapters', must_exist=False
             raise ValueError(f'{where}: the weight of {path} must be a finite number, got {weight!r}')
         if must_exist and not os.path.exists(os.path.expanduser(path)):
             raise FileNotFoundError(f'{where}: {path} does not exist')
+        if must_exist and _is_of_a_looped_model(os.path.expanduser(path)):
+            raise ValueError(f'{where}: {path} is an adapter of a looped model ([loop]), which numbers its blocks in another way than the '
+                             'original: merged into that it would land in the wrong ones')
         entries.append(MergeAdapter(os.path.expanduser(path), float(weight)))
     return entries
+
+
+def _is_of_a_looped_model(path):
+    return os.path.isfile(os.path.join(path if os.path.isdir(path) else os.path.dirname(path), PLAN_FILE))
 
 
 _hashes = {}

@@ -94,14 +94,16 @@ class LoopTap(nn.Module):
             return inputs
         targets = features.queues[self.key].popleft()
         out, total = list(entries), 0.0
-        share = features.weight / (features.count * len(self.state))
-        for i, target in zip(self.state, targets):
+        # A state without elements (the audio of an LTX-2 that gets images) is none.
+        compared = [(i, target) for i, target in zip(self.state, targets) if target.numel()]
+        share = features.weight / (features.count * max(len(compared), 1))
+        for i, target in compared:
             hidden = entries[i]
             if hidden.shape != target.shape:
                 raise RuntimeError(f'[loop]: the hidden states {tuple(hidden.shape)} after {self.key} do not match those of the original, '
                                    f'{tuple(target.shape)}')
             loss, gradient = feature_loss(hidden.detach(), target.to(hidden.device))
-            total = total + loss / len(self.state)
+            total = total + loss / len(compared)
             if hidden.requires_grad:
                 out[i] = _AddGradient.apply(hidden, gradient.mul_(share * features.scale()).to(hidden.dtype))
         features.metrics.record({NAME: total})

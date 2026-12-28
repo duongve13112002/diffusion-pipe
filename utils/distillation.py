@@ -142,7 +142,8 @@ def parse_distill_config(config):
 def distill_warnings(distill, config):
     """Advisory messages for a valid but risky configuration, printed once at startup."""
     messages = []
-    if distill.decay == 'none':
+    # A run that makes a looped model is there to learn the starting one.
+    if distill.decay == 'none' and 'path' in config.get('loop', {'path': None}):
         messages.append(
             f"[{KEY}] decay = 'none': the term never fades, so the model is held near its starting predictions "
             'for the whole run. That is the point of a regulariser, but it also caps how far the fine-tune can '

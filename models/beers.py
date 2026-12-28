@@ -581,7 +581,19 @@ class BeersPipeline(BasePipeline):
         features, label = bd.collate(items)
         return features, (*label, None)
 
-    def get_loss_fn(self):
+    # [teacher]: x0 of the pixels. The weights of the patches are the data's, and the logits of the text do not leave the last layer
+    # (they would be a vocabulary a token): text is learned from the data, in a [loop] run also from the hidden states.
+    teacher_label_targets = 1
+
+    def teacher_targets_of(self, output):
+        pred = output[0]
+        # The label of a batch without a target image has one row that nothing reads (beers_data.collate).
+        return (pred if pred.shape[1] else pred.new_zeros(pred.shape[0], 1, pred.shape[2]),)
+
+    def get_teacher_loss_fn(self):
+        return self.get_loss_fn(text=False)
+
+    def get_loss_fn(self, text=True):
         text_weight = self.text_loss_weight
 
         def loss_fn(outputs, label):
@@ -592,7 +604,8 @@ class BeersPipeline(BasePipeline):
                 if pred.shape[1] > 0:
                     error = (pred.float() - x0.to(pred.device, torch.float32)).pow(2).mean(-1)
                     loss = loss + (error * weights.to(pred.device, torch.float32)).sum() / pred.shape[0]
-                loss = loss + text_weight * ce_sum.sum() / ce_count.sum().clamp(min=1.0)
+                if text:
+                    loss = loss + text_weight * ce_sum.sum() / ce_count.sum().clamp(min=1.0)
             return loss
         return loss_fn
 

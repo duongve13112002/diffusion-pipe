@@ -21,7 +21,9 @@ import copy
 # otherwise hit 'ModuleNotFoundError: No module named utils.common'.
 from utils.adapter_merge import adapter_file, parse_merge_adapters, repeated_adapters
 from utils.broken_media import BrokenMedia, media_name
-from utils.loop.layers import names_in_file
+from utils.loop.convert import adapter_for_passes
+from utils.loop.files import PLAN_FILE, adapter_is_of_the_original
+from utils.loop.layers import LoopLinear, around_loops, names_in_file
 from utils.common import warn_ignored, is_main_process, VIDEO_EXTENSIONS, round_to_nearest_multiple, round_down_to_multiple, AUTOCAST_DTYPE, empty_cuda_cache, TensorCache
 from utils.table_source import is_table_file, open_media, open_member
 from utils.text_encoding import MAX_TOKENS
@@ -376,6 +378,8 @@ class CommonPipeline:
     loop_plan = None
     # The weight of the loss toward the data next to a [teacher] ([loop] data_weight).
     data_loss_weight = 1.0
+    # Whether the model's own loss function applies it.
+    weighs_data_loss = False
     # True for a model that encodes its captions itself during training (in its layers, when
     # cache_text_embeddings = false or always). Any other model with cache_text_embeddings =
     # false has each batch's captions encoded by utils/text_encoding.py with its text encoders.
@@ -608,6 +612,9 @@ class CommonPipeline:
             target_modules = [name for name in target_modules if not excluded(in_file(name))]
 
         adapter_type = adapter_config['type']
+        dora_on_passes = in_file is not None and adapter_type == 'lora' and adapter_config.get('use_dora', False)
+        if dora_on_passes:
+            target_modules = around_loops(target_model, target_modules)
         if adapter_type == 'lora':
             peft_config = peft.LoraConfig(
                 r=adapter_config['rank'],
@@ -630,6 +637,8 @@ class CommonPipeline:
         else:
             raise NotImplementedError(f'Adapter type {adapter_type} is not implemented')
         self.peft_config = peft_config
+        if dora_on_passes:
+            peft_config._register_custom_module({LoopLinear: peft.tuners.lora.Linear})
         self.lora_model = peft.get_peft_model(target_model, peft_config)
         if is_main_process():
             self.lora_model.print_trainable_parameters()
@@ -680,18 +689,26 @@ class CommonPipeline:
     def load_adapter_state_dict_into(self, target_model, adapter_state_dict, source, rename_key=None):
         """load_adapter_weights_into for an adapter state dict already read from the file `source`."""
         check_dora_matches_model(target_model, adapter_state_dict, source)
+        of_the_original = adapter_is_of_the_original(getattr(self, 'loop_plan', None), source)
         by_saved_key = {}
         shapes = {}
         in_file = names_in_file(target_model) or str
         for name, p in target_model.named_parameters():
             by_saved_key[saved_key(in_file(name).replace('.default', '').replace('.modules_to_save', ''))] = name
             shapes[name] = p.shape
-        modified_state_dict = {}
+        modified_state_dict, named = {}, {}
         for k, v in adapter_state_dict.items():
             if rename_key is not None:
                 k = rename_key(k)
             # Replace Diffusers or ComfyUI prefix
             k = re.sub(r'^(transformer|diffusion_model)\.', '', k)
+            named[k] = v
+        if of_the_original:
+            if is_main_process():
+                print(f'[loop] {source} has no {PLAN_FILE} beside it: taken for an adapter of the original model. Every pass gets the part of '
+                      'the block it stands for.')
+            named = adapter_for_passes(self, target_model, by_saved_key, named)
+        for k, v in named.items():
             if k not in by_saved_key:
                 raise RuntimeError(f'modified_state_dict key {k} is not in the model parameters')
             name = by_saved_key[k]
@@ -959,6 +976,14 @@ class CommonPipeline:
     # [teacher] (utils/model_teacher.py). The pipeline attributes that hold the denoiser to_layers() wraps: a
     # teacher built from the model as loaded deep-copies them, so its layers share nothing the student trains.
     teacher_denoiser_attrs = ()
+
+    # How many of the label's targets, from the first, the teacher's output stands in for; None: all of them. The others (the weights of
+    # Beers' patches) are the same toward the data and toward the teacher.
+    teacher_label_targets = None
+
+    def get_teacher_loss_fn(self):
+        """The distance of an output from the teacher's: the model's loss without the parts the teacher gives no target for."""
+        return self.get_loss_fn()
 
     def teacher_unsupported(self):
         """Why [teacher] cannot run with this configuration of the model, or None."""
@@ -1476,7 +1501,6 @@ class ComfyPipeline(CommonPipeline):
         (train.py caches first and loads the model after), rather than once caching is done.
         The model's layers check again when they are built."""
         header = read_diffusion_model_header(self.model_config['diffusion_model'])
-        # For the files the run saves: the checkpoint may be gone by then.
         self.checkpoint_metadata = header[1] if header is not None else {}
         if header is not None and (reason := self.unsupported_checkpoint(*header)):
             raise NotImplementedError(reason)
@@ -1599,6 +1623,8 @@ class ComfyPipeline(CommonPipeline):
         return len(linear_classes) > 0
 
     def load_diffusion_model(self):
+        # For the files the run saves: the checkpoint may be gone by then.
+        self.read_checkpoint_metadata()
         dtype = self.model_config['dtype']
         model_options = {}
         model_options['dtype'] = dtype
@@ -1732,13 +1758,15 @@ class ComfyPipeline(CommonPipeline):
     def load_and_fuse_adapter(self, path):
         raise NotImplementedError()
 
-    def exported(self, sd):
-        """(tensors, metadata) of the file of a full fine-tune. The metadata keeps the 'config' of the checkpoint the run started
-        from: without it ComfyUI builds another network for some models (LTX 2.3) and cannot load the file."""
+    def read_checkpoint_metadata(self):
         if self.checkpoint_metadata is None:
             header = read_diffusion_model_header(self.model_config.get('diffusion_model'))
             self.checkpoint_metadata = header[1] if header is not None else {}
-        config = self.checkpoint_metadata.get('config')
+
+    def exported(self, sd):
+        """(tensors, metadata) of the file of a full fine-tune. The metadata keeps the 'config' of the checkpoint the run started
+        from: without it ComfyUI builds another network for some models (LTX 2.3) and cannot load the file."""
+        config = (self.checkpoint_metadata or {}).get('config')
         return sd, {'format': 'pt', **({'config': config} if config else {})}
 
     def from_exported(self, name, value):

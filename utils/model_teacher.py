@@ -461,7 +461,7 @@ def label_hooks_for(model, own_teacher):
     hooks = model.teacher_label_hooks() if own_teacher and hasattr(model, 'teacher_label_hooks') else None
     if hooks is not None:
         return hooks
-    return LabelHooks(label_targets=getattr(model, 'teacher_label_targets', None) if own_teacher else None,
+    return LabelHooks(label_targets=getattr(model, 'teacher_label_targets', None),
                       keep_float32=getattr(model, 'teacher_output_float32', False) if own_teacher else False)
 
 
@@ -488,27 +488,41 @@ def skip_finished_teacher(config, resume_tag):
     return True
 
 
-def wrap_loss_fn(inner, teacher, data_weight=1.0):
+def weigh_loss_fn(inner, data_weight):
+    """[loop] data_weight in a run whose [teacher] is not loaded: its decay ended before the run was resumed."""
+    def loss_fn(output, label):
+        loss = inner(output, label)
+        return loss * data_weight if torch.is_grad_enabled() else loss
+    return loss_fn
+
+
+def wrap_loss_fn(inner, teacher, data_weight=1.0, distance_of=None, replaced=None):
     """The model's loss (times data_weight, of [loop]) plus lambda times the same loss toward the teacher.
 
     A training batch's label is (*targets, mask, *teacher_targets) (PipelineDataLoader); an evaluation batch's
     is the plain (*targets, mask), and runs without gradients, which is how the two are told apart.
+
+    `distance_of`: the loss toward the teacher where it is not the same one (CommonPipeline.get_teacher_loss_fn). `replaced`: how many
+    of the targets the teacher has an output for, from the first (teacher_label_targets), all when None.
     """
+    distance_of = inner if distance_of is None else distance_of
+
     def loss_fn(output, label):
         if not torch.is_grad_enabled():
             return inner(output, label)
-        if len(label) < 3 or len(label) % 2 == 0:
+        if len(label) < (3 if replaced is None else replaced + 2) or (replaced is None and len(label) % 2 == 0):
             raise RuntimeError(f'[{KEY}] is on and this is a training batch, but its label has {len(label)} entries '
                                'and so carries no teacher targets (a label is (*targets, mask, *teacher targets))')
-        count = (len(label) - 1) // 2
+        given = (len(label) - 1) // 2 if replaced is None else replaced
+        count = len(label) - 1 - given
         data_label = tuple(label[:count + 1])
-        teacher_label = (*label[count + 1:], label[count])
+        teacher_label = (*label[count + 1:], *label[given:count], label[count])
         loss = inner(output, data_label)
         lam = teacher.lam()
         if lam == 0:
             teacher.metrics.record({'flow_loss': loss, 'distill_lambda': 0.0})
             return loss * data_weight if data_weight != 1 else loss
-        distance = inner(output, teacher_label)
+        distance = distance_of(output, teacher_label)
         term = lam * distance
         teacher.metrics.record({'flow_loss': loss, 'teacher_loss': distance, 'distill_loss': term, 'distill_lambda': lam})
         return (loss * data_weight if data_weight != 1 else loss) + term

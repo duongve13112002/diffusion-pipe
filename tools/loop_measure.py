@@ -1,9 +1,9 @@
 """Finds out which blocks of a model can run in a loop, on the real model and the data of your training config. Any model but SDXL.
 
-    python tools/loop_measure.py --config train.toml --out /volume/loop                      # which segments, which plans
-    python tools/loop_measure.py --config train.toml --out /volume/loop --trial_steps 500    # and trains the best three of them
-    python tools/loop_measure.py --config train.toml --out /volume/loop --no-search --tables my_loop.toml   # a [loop] table of yours
-    python tools/loop_measure.py --config train.toml --out /volume/loop --no-search --looped /runs/x/epoch3/model.safetensors
+    python tools/loop_measure.py --config train.toml --out /volume/loop/search                      # which segments, which plans
+    python tools/loop_measure.py --config train.toml --out /volume/loop/search --trial_steps 500    # and trains the best three of them
+    python tools/loop_measure.py --config train.toml --out /volume/loop/mine --no-search --tables my_loop.toml   # a [loop] table of yours
+    python tools/loop_measure.py --config train.toml --out /volume/loop/trained --no-search --looped /runs/x/epoch3/model.safetensors
 
 The config is one for train.py: [model] and dataset are what counts, and an eval dataset is taken for the probes when there is one.
 Everything a run puts on the model ([adapter], [teacher], [fp8_training], ...) is left out while it is measured.
@@ -14,8 +14,9 @@ Everything a run puts on the model ([adapter], [teacher], [fp8_training], ...) i
 3. With --trial_steps the best plans are trained that long by train.py as your config says, and measured again. What a plan is worth
    before training does not always say what it is worth after.
 
-It writes report.txt, results.json and plan_01.toml, plan_02.toml, ... with [loop] tables to paste into a training config. Every GPU takes
-a part of the work and holds the whole model (--num_gpus). A search that was stopped goes on where it was with the same --out.
+It writes report.txt, results.json and plan_01.toml, plan_02.toml, ... with [loop] tables to paste into a training config; with --no-search
+compared.txt and compared.json. Every GPU takes a part of the work and holds the whole model (--num_gpus). A search that was stopped goes on
+where it was with the same --out.
 """
 
 import argparse
@@ -32,6 +33,8 @@ import toml
 REPO = Path(__file__).resolve().parent.parent
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
+
+from utils.loop.search import table_of  # noqa: E402
 
 
 def train_py(arguments, gpus):
@@ -56,7 +59,7 @@ def measure(config, out, gpus, options):
     file = out / 'options.json'
     file.write_text(json.dumps({'out': str(out), **options}))
     start(['--config', config, '--loop_measure', file], gpus)
-    return json.loads((out / 'results.json').read_text())
+    return json.loads((out / ('results.json' if options['search'] else 'compared.json')).read_text())
 
 
 def chosen_plans(plans, count):
@@ -76,7 +79,7 @@ def trial_config(config, table, steps, folder):
     """The training config with [loop], for so many steps, that writes into `folder` and saves once."""
     config = json.loads(json.dumps(config))
     for key in [k for k in config if k.startswith(('save_every', 'checkpoint_every', 'keep_last'))] + [
-            'adapter', 'rl', 'turbo', 'sample', 'monitoring', 'resume_from_checkpoint', 'eval_every_n_epochs', 'eval_every_n_steps',
+            'adapter', 'rl', 'turbo', 'preview', 'monitoring', 'resume_from_checkpoint', 'eval_every_n_epochs', 'eval_every_n_steps',
             'eval_every_n_examples']:
         config.pop(key, None)
     # Past what any dataset needs: max_steps ends the run.
@@ -128,7 +131,7 @@ def main(argv=None):
     parser.add_argument('--limit', type=float, default=0.3, help='a segment past this error is not tried longer')
     parser.add_argument('--savings', type=numbers(float), default=[0.1, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5], help='parts of the parameters to save')
     parser.add_argument('--no-search', dest='search', action='store_false', help='only what --tables and --looped name')
-    parser.add_argument('--tables', nargs='*', default=[], help='TOML files with a [loop] table to measure as well')
+    parser.add_argument('--tables', nargs='*', default=[], help='TOML files with a [loop] table to measure as well. --trial_steps trains them with --no-search, else the plans it found')
     parser.add_argument('--looped', nargs='*', default=[], help='trained looped models (model.safetensors) to compare with the original')
     parser.add_argument('--trial_steps', type=int, default=0, help='train the best plans for so many steps and measure them again')
     parser.add_argument('--trials', type=int, default=3, help='how many plans --trial_steps trains')
@@ -144,6 +147,12 @@ def main(argv=None):
         parser.error('--levels and --savings are between 0 and 1')
     if not args.search and not args.tables and not args.looped:
         parser.error('--no-search leaves nothing to measure without --tables or --looped')
+    if missing := [p for p in [args.config, *args.tables, *args.looped] if not os.path.isfile(p)]:
+        parser.error(f'no such file: {", ".join(map(str, missing))}')
+    try:
+        tables = [table_of(p) for p in args.tables]
+    except ValueError as e:
+        parser.error(str(e))
     config = toml.load(args.config)
     args.out = args.out.resolve()
     common = {'samples': args.samples, 'final_samples': args.final_samples, 'levels': args.levels}
@@ -153,7 +162,7 @@ def main(argv=None):
     if not args.trial_steps:
         return
     chosen = chosen_plans(results['plans'], args.trials) or [
-        {'table': {k: v for k, v in toml.load(p).get('loop', {}).items() if k not in ('path', 'train')}} for p in args.tables][:args.trials]
+        {'table': table} for table in tables][:args.trials]
     if not chosen:
         raise SystemExit('no plan to train: no combination of segments saves what --savings asks for. See report.txt')
     trained, tables = [], []

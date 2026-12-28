@@ -84,6 +84,8 @@ def test_settings_distillation_cannot_run_with():
 
 def test_a_teacher_that_never_fades_is_warned_about():
     assert 'never fades' in distill_warnings(cfg(), {})[0]
+    # Of a run that makes a looped model it says nothing: that one has to come near the starting model.
+    assert distill_warnings(cfg(), {'loop': {}}) == [] and distill_warnings(cfg(), {'loop': {'path': 'x'}})
     assert distill_warnings(cfg(decay='linear', decay_steps=10), {}) == []
 
 

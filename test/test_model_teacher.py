@@ -882,7 +882,7 @@ def test_to_layers_wraps_what_the_teacher_copies(name):
 def test_models_whose_layers_return_more_than_the_prediction_say_which_part_is_the_target():
     classes = pipeline_classes()
     defining = {name for name, node in classes.items() if 'teacher_targets_of' in node['methods']}
-    assert defining - {'CommonPipeline'} == {'CosmosPipeline', 'SDXLPipeline', 'MinimaxH3Pipeline', 'PH3ImagePipeline',
+    assert defining - {'CommonPipeline'} == {'BeersPipeline', 'CosmosPipeline', 'SDXLPipeline', 'MinimaxH3Pipeline', 'PH3ImagePipeline',
                                               'MiniMaxH3ImagePipeline'}
 
 

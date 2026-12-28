@@ -3,6 +3,7 @@ steps are those of the sum of the losses taken on one process; and the split of 
 import copy
 import json
 import random
+import types
 
 import pytest
 import torch
@@ -12,7 +13,7 @@ from torch import nn
 from utils.loop.plan import LoopPlan, Segment, stack_executions
 from utils.loop.taps import feature_loss
 
-WIDTH, BLOCKS, GAS, STEPS, LR = 6, 4, 2, 3, 0.05
+WIDTH, BLOCKS, GAS, STEPS, LR = 6, 5, 2, 3, 0.05
 FEATURE_WEIGHT, DATA_WEIGHT, LAM = 0.3, 0.5, 0.7
 # The teacher fades: its last step has none of it.
 DECAY_STEPS = 2
@@ -48,7 +49,7 @@ def original():
 
 
 def the_plan():
-    # 1, 2, 1, 2, 3: blocks 1-2 of the original twice, the second time as its 3 is far from them.
+    # Blocks 0-1 twice in place of 0 to 2, then 3 in place of 3 and 4: two places where the states are compared.
     return LoopPlan('toy', {'blocks': BLOCKS}, {'blocks': stack_executions(BLOCKS, [0, 1, 3], [(0, Segment(0, 1, 2, 0))])})
 
 
@@ -203,6 +204,35 @@ def test_the_engine_steps_as_the_sum_of_the_losses(world, stages, tmp_path):
         assert max(r['tied'] for r in results) >= 2     # the case this is about: a shared weight on two stages
 
 
+def test_a_state_without_elements_takes_no_share():
+    """LTX-2 hands an empty audio track along with the pictures."""
+    from utils.loop.taps import NAME, Features, LoopTap
+    torch.manual_seed(0)
+    video, hidden, audio = torch.randn(2, 8, 4), torch.randn(2, 8, 4), torch.zeros(2, 0, 4)
+    found = []
+    for state in ((0, 1), (0,)):
+        features, seen = Features(1.0, 1), {}
+        features.metrics.record = seen.update
+        features.queues['k'].append([video, audio][:len(state)])
+        h = hidden.clone().requires_grad_()
+        LoopTap(features, 'k', state)((h, audio))[0].mul(0).sum().backward()
+        found.append((float(seen[NAME]), h.grad))
+    assert found[0][0] == found[1][0] > 0 and torch.equal(found[0][1], found[1][1]) and found[0][1].any()
+
+
+def test_two_stacks_with_one_class_of_blocks_and_as_many_of_them():
+    """HiDream's: told apart by the layers they lie in, in the order of the chain."""
+    from utils.loop.run import layers_of_blocks
+
+    class Other(Layer):
+        pass
+    chain = [nn.Linear(2, 2), *[Layer(Block()) for _ in range(3)], *[Other(Block()) for _ in range(3)]]
+    classes = {'double': 'Block', 'single': 'Block'}
+    assert layers_of_blocks(chain, classes, {'double': 3, 'single': 3}) == {'double': [1, 2, 3], 'single': [4, 5, 6]}
+    with pytest.raises(RuntimeError, match='no layer for each'):
+        layers_of_blocks(chain, classes, {'double': 3, 'single': 4})
+
+
 def test_the_gradient_of_the_feature_loss():
     torch.manual_seed(0)
     hidden, target = torch.randn(2, 5, 8, requires_grad=True), torch.randn(2, 5, 8)
@@ -226,9 +256,12 @@ def test_every_tap_is_on_the_stage_of_its_target():
         keep = sorted(rng.sample(range(blocks), rng.randint(1, blocks)))
         a = rng.randint(0, len(keep) - 1)
         b = rng.randint(a, len(keep) - 1)
+        segments = [(0, Segment(a, b, rng.randint(2, 5), rng.choice([0, 2]), rng.choice(['group', 'each'])))]
+        if b + 1 < len(keep):     # a second one that begins where this ends
+            segments.append((1, Segment(b, b + 1, 2, 0, rng.choice(['group', 'each']))) if b > a else (1, Segment(b + 1, b + 1, 2)))
         run = object.__new__(LoopRun)
         run.plan = LoopPlan('toy', {'blocks': blocks},
-                            {'blocks': stack_executions(blocks, keep, [(0, Segment(a, b, rng.randint(2, 5), rng.choice([0, 2]), rng.choice(['group', 'each'])))])})
+                            {'blocks': stack_executions(blocks, keep, segments)})
         run.block_classes, run.taps, run.stages = {'blocks': 'Block'}, True, rng.randint(2, 4)
         teacher = [nn.Identity(), nn.Linear(2, 2), *[Layer(Block()) for _ in range(blocks)], nn.Linear(2, 2)]
         chain = run._chain(teacher, {'blocks': list(range(2, 2 + blocks))})
@@ -243,3 +276,85 @@ def test_every_tap_is_on_the_stage_of_its_target():
                 assert stage == sum(number >= cut for cut in teacher_split), (chain, student_split, teacher_split)
                 checked += 1
     assert checked > 300
+
+
+def test_a_run_without_its_teacher_has_the_stages_it_had_with_it():
+    """After the teacher's decay a resumed run does not load it, and the checkpoint goes with the stages."""
+    run, layers = loop_run(2), original()
+    run.plan, run.block_classes = the_plan(), {'blocks': 'Block'}
+    with_teacher = run.splits(original())[0]
+    model = types.SimpleNamespace(to_layers=lambda: layers)
+    assert run.split_without_teacher(model, 'parameters', None) == run.split_without_teacher(model, 'Parameters', None) == with_teacher
+    # Settled by the teacher that is there, or by the config.
+    assert run.split_without_teacher(None, 'parameters', [2]) == [2]
+    assert run.split_without_teacher(None, 'uniform', None) is None and run.split_without_teacher(None, 'memory', None) is None
+    run.stages = 1
+    assert run.split_without_teacher(None, 'parameters', None) is None
+    run.stages, run.features.weight = 2, 0.0
+    assert run.split_without_teacher(None, 'parameters', None) is None
+
+
+def test_the_copies_of_the_auxiliary_network_follow_its_steps():
+    """dmd trains it with the model's engine, between the model's steps."""
+    from utils.turbo.run import TurboRun
+    done = []
+    ties = types.SimpleNamespace(broadcast=lambda trained_only: done.append(('ties', trained_only)))
+    engine = types.SimpleNamespace(module=types.SimpleNamespace(loop_ties=ties), skipped_steps=0, nonfinite_guard=None,
+                                   reset_activation_shape=lambda: None, train_batch=lambda items: done.append('step'))
+    run = types.SimpleNamespace(plan=types.SimpleNamespace(gradient_accumulation=2), _rates=[], first=False, engine=engine, zero_engine=False,
+                                _hand_out=lambda items, size: iter(items), _twin_groups=lambda: [])
+    TurboRun._train_fake(run, [], 2)
+    assert done == ['step', ('ties', True)] * 2
+
+
+@pytest.mark.parametrize('rank', [1, 10, 24])
+def test_the_log_names_what_is_not_shared_and_what_nothing_replaces(rank):
+    from tools import training_speed_models as M
+    from utils.loop import convert as C
+    pipe = M.build_net('flux').pipe
+    run = loop_run(1)
+    counts = C.block_counts(pipe, 'flux')
+    last = counts['single'] - 1
+    # The single block 0 runs for 0 and 1; the double blocks from 1 on are gone and nothing says what for.
+    run.plan = LoopPlan('flux', counts, {'double': stack_executions(counts['double'], [0], []),
+                                         'single': stack_executions(counts['single'], [0, *range(2, last + 1)], [(0, Segment(0, 0, 2, rank))])})
+    run.original = sum(p.numel() for p in pipe.transformer.parameters())
+    linears = C.linears_of(pipe.transformer.single_transformer_blocks[0])
+    small = sum(not C.lora_is_worth(rank, m.weight.shape) for m in linears.values())
+    C.convert(pipe, run.plan)
+    text = '\n'.join(run.report(pipe))
+    gone = '1' if counts['double'] == 2 else f'1-{counts["double"] - 1}' if counts['double'] > 3 else '1, 2'
+    assert f'double: blocks {gone} of the original are not kept and no segment stands for them' in text and 'single: blocks' not in text
+    assert f'share {len(linears) - small} matrices' in text and small == {1: 0, 10: 3, 24: 6}[rank]
+    assert (f'; {2 * small} more are whole in every pass' in text) == bool(small)
+
+
+@pytest.mark.parametrize('train, ranks', [('all', (2, 0)), ('looped', (2, 0)), ('lora', (2, 0)), ('lora', (0, 0))])
+def test_what_a_run_trains(train, ranks):
+    from tools import training_speed_models as M
+    from utils.loop import convert as C
+    from utils.loop.plan import ADDED
+    pipe = M.build_net('z_image').pipe
+    run = loop_run(1)
+    run.plan = LoopPlan('z_image', C.block_counts(pipe, 'z_image'), {'layers': stack_executions(
+        len(pipe.diffusion_model.layers), None, [(0, Segment(0, 0, 2, ranks[0])), (1, Segment(1, 1, 2, ranks[1]))])}, ranks[0] > 0)
+    C.convert(pipe, run.plan)
+    run.config = {}
+    run.settings.train = train
+    if not any(ranks):
+        with pytest.raises(ValueError, match='leaves nothing to train'):
+            run.freeze(pipe)
+        return
+    run.freeze(pipe)
+    network = pipe.diffusion_model
+    looped = {id(p) for block in network.layers[:4] for p in block.parameters()}
+    parts = {id(p) for n, p in network.named_parameters() if n.endswith(ADDED)}
+    assert len(network.layers) >= 5 and parts and looped - parts
+    trained = {id(p) for p in network.parameters() if p.requires_grad}
+    assert trained == {'all': {id(p) for p in network.parameters()}, 'looped': looped, 'lora': parts}[train]
+    # The adapter freezes the model itself.
+    for p in network.parameters():
+        p.requires_grad_(True)
+    run.config = {'adapter': {}}
+    run.freeze(pipe)
+    assert all(p.requires_grad for p in network.parameters())

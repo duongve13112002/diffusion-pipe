@@ -3,6 +3,7 @@ import itertools
 import json
 import os
 import random
+import re
 import shutil
 import subprocess
 import types
@@ -13,14 +14,14 @@ import toml
 import torch
 
 from test.test_loop_convert import NETS, model_type
-from test.test_train_end_to_end import launch, start
+from test.test_train_end_to_end import PREVIEWS, launch, start
 from tools import loop_measure as tool
 from tools import training_speed_models as M
 from utils.loop import convert as C
 from utils.loop import measure
 from utils.loop.config import parse
 from utils.loop.plan import stack_executions
-from utils.loop.search import Choice, combine, loop_table, toml_of
+from utils.loop.search import Choice, combine, loop_table, table_of, toml_of
 
 warnings.filterwarnings('ignore')
 
@@ -72,17 +73,21 @@ def one_process(monkeypatch):
     monkeypatch.setattr(measure, 'is_main_process', lambda: True)
 
 
+@pytest.mark.parametrize('one_at_a_time', [False, True])
 @pytest.mark.parametrize('name', NETS)
-def test_every_model_is_measured(name, one_process):
+def test_every_model_is_measured(name, one_at_a_time, one_process):
     """The error of each segment, which starts at the segment's own layer, is that of the whole looped model; the original is left as it was."""
     M.as_in_training('cpu')
     net, kind = M.build_net(name), model_type(name)
     pipe = net.pipe
-    pipe.get_loss_fn = lambda: lambda output, label: measure.output_of(output).float().square().mean()
+    pipe.get_loss_fn = lambda: lambda output, label: sum(t.float().square().mean() for t in pipe.teacher_targets_of(output))
     probes = [(net.inputs, (torch.zeros(1),))]
     options = {**measure.OPTIONS, 'levels': [0.5], 'samples': 1, 'lengths': [2], 'ranks': [0, 2], 'limit': float('inf')}
     before = [(p, p.detach().clone()) for root in C.roots_of(pipe, kind) for p in root.parameters()]
     measuring = measure.Measuring({'model': {'type': kind}}, pipe, options, probes, torch.device('cpu'))
+    if one_at_a_time:
+        # Every layer is on the GPU for its own part only.
+        measuring.layer_by_layer = True
     original = measuring.compare(measuring.original_layers)
     assert original['error'] == 0 and original['spread'] is None
     results = {}
@@ -105,10 +110,29 @@ def measured(folder, options, ranks=1, **config):
     runs = start(folder / 'run', config, '--loop_measure', str(folder / 'options.json'), ranks=ranks)
     for process, log in runs:
         assert process.wait(timeout=300) == 0, log.read_text()[-4000:]
-    return json.loads((folder / 'result/results.json').read_text()), runs[0][1].read_text()
+    name = 'results.json' if options.get('search', True) else 'compared.json'
+    return json.loads((folder / 'result' / name).read_text()), runs[0][1].read_text()
 
 
 QUICK = {'samples': 2, 'final_samples': 3, 'levels': [0.3, 0.7], 'savings': [0.05, 0.1], 'limit': 10, 'ranks': [0, 4]}
+
+
+def test_nothing_of_a_search_is_lost_to_a_wrong_table_or_a_second_call(tmp_path):
+    good, bad = tmp_path / 'good.toml', tmp_path / 'bad.toml'
+    good.write_text("keep = '0, 2'\nsegments = [{blocks = 0, times = 2, rank = 4}]\n")
+    bad.write_text("[loop]\nsegments = [{blocks = 7, times = 2}]\n")
+    (tmp_path / 'run').mkdir()
+    (tmp_path / 'options.json').write_text(json.dumps({'out': str(tmp_path / 'result'), **QUICK, 'tables': [str(good), str(bad)]}))
+    [(process, log)] = start(tmp_path / 'run', {'data': 'plain'}, '--loop_measure', str(tmp_path / 'options.json'))
+    assert process.wait(timeout=300) and 'bad.toml' in log.read_text() and 'segments from' not in log.read_text()
+    # Without an eval dataset the samples are those of the training, and the previews of the config are not made.
+    one, text = measured(tmp_path, QUICK, ranks=2, data='plain', eval_datasets=[], preview=PREVIEWS)
+    assert 'preview' in text.split('not used while blocks are measured')[0].splitlines()[-1]
+    files = {f.name: f.read_text() for f in (tmp_path / 'result').iterdir() if f.name != 'options.json'}
+    assert 'plan_01.toml' in files and one['options']['rows']
+    two, _ = measured(tmp_path, {**QUICK, 'search': False, 'tables': [str(good), str(good)]}, ranks=2, data='plain', eval_datasets=[])
+    assert len(two['tables']) == 1 and two['tables'][0]['error'] > 0
+    assert files == {k: (tmp_path / 'result' / k).read_text() for k in files} and (tmp_path / 'result/compared.txt').is_file()
 
 
 def test_two_gpus_measure_what_one_does_and_a_stopped_search_goes_on(tmp_path):
@@ -125,8 +149,10 @@ def test_two_gpus_measure_what_one_does_and_a_stopped_search_goes_on(tmp_path):
     for value in ('error', 'without_loops', 'size', 'loss'):
         assert [p[value] for p in one['plans']] == pytest.approx([p[value] for p in two['plans']], rel=1e-3)
     # Stopped in the middle of a line, and started again on one GPU: what is there is not measured again.
-    file = tmp_path / 'x/result/segments_0.jsonl'
-    lines = file.read_text().splitlines()
+    # Which GPU measured which depends on how fast each was.
+    file, other = (tmp_path / f'x/result/segments_{i}.jsonl' for i in range(2))
+    lines = [*file.read_text().splitlines(), *other.read_text().splitlines()[1:]]
+    other.unlink()
     second = json.loads(lines[2])
     second['error'] = 0.125
     file.write_text('\n'.join([*lines[:2], json.dumps(second), lines[3][:20]]))
@@ -140,7 +166,7 @@ def test_the_trials(tmp_path, monkeypatch):
     """What --trial_steps trains and measures again, with a train.py that only writes what it was asked for."""
     config = tmp_path / 'train.toml'
     config.write_text(toml.dumps({'output_dir': '/runs', 'epochs': 3, 'save_every_n_epochs': 1, 'checkpoint_every_n_minutes': 9, 'dataset': 'd.toml',
-                                  'model': {'type': 'moss_image'}, 'adapter': {'rank': 3}, 'optimizer': {'type': 'adamw', 'lr': 1e-5},
+                                  'model': {'type': 'moss_image'}, 'adapter': {'rank': 3}, 'preview': {'every_n_steps': 5}, 'optimizer': {'type': 'adamw', 'lr': 1e-5},
                                   'loop': {'train': 'looped', 'keep': '0'}}))
     plans = [{'size': size, 'error': error, 'table': {'keep': f'0-{i}', 'segments': [{'blocks': 0, 'times': 2, 'rank': 0}]}}
              for i, (size, error) in enumerate([(0.9, 0.01), (0.8, 0.02), (0.85, 0.5), (0.7, 0.03), (0.6, 0.1), (0.5, 0.2)])]
@@ -152,7 +178,7 @@ def test_the_trials(tmp_path, monkeypatch):
         started.append(given)
         if '--loop_measure' in given:
             options = measure.read_options(given['--loop_measure'])
-            with open(os.path.join(options['out'], 'results.json'), 'w') as f:
+            with open(os.path.join(options['out'], 'results.json' if options['search'] else 'compared.json'), 'w') as f:
                 json.dump({'plans': plans if options['search'] else []}, f)
         else:
             folder = toml.load(given['--config'])['output_dir']
@@ -168,15 +194,21 @@ def test_the_trials(tmp_path, monkeypatch):
     # The plans no other beats, evenly over their sizes; the one of 85% is beaten by a smaller one.
     assert [t['loop']['keep'] for t in trained] == ['0-5', '0-3', '0-0']
     for t in trained:
-        assert t['loop']['train'] == 'looped' and t['max_steps'] == t['save_every_n_steps'] == 7 and 'adapter' not in t
+        assert t['loop']['train'] == 'looped' and t['max_steps'] == t['save_every_n_steps'] == 7 and not {'adapter', 'preview'} & set(t)
         assert not {'save_every_n_epochs', 'checkpoint_every_n_minutes'} & set(t) and t['optimizer'] == {'type': 'adamw', 'lr': 1e-5}
     last = measure.read_options(started[-1]['--loop_measure'])
     assert not last['search'] and len(last['files']) == len(last['tables']) == 3 and all(os.path.isfile(f) for f in last['files'])
-    assert measure._table_of(last['tables'][1]) == plans[3]['table']
+    assert table_of(last['tables'][1]) == plans[3]['table']
     assert not list(tmp_path.glob('out/trials/*/run/*/global_step*'))
     # Trials that finished are not trained again.
     tool.main(arguments)
     assert len(started) == 7
+    # A table of one's own, without the header.
+    (tmp_path / 'mine.toml').write_text(toml.dumps({**plans[0]['table'], 'rank': 3, 'train': 'all'}))
+    started.clear()
+    tool.main(['--config', str(config), '--out', str(tmp_path / 'mine'), '--num_gpus', '2', '--trial_steps', '7', '--no-search',
+               '--tables', str(tmp_path / 'mine.toml')])
+    assert toml.load(started[1]['--config'])['loop'] == {'train': 'looped', **plans[0]['table'], 'rank': 3}
 
 
 @pytest.mark.parametrize('arguments', [['--levels', '0,1'], ['--savings', '2'], ['--lengths', '1'], ['--samples', '0'], ['--no-search'],
@@ -185,6 +217,114 @@ def test_what_the_tool_refuses(arguments, tmp_path, capsys):
     with pytest.raises(SystemExit):
         tool.main(['--config', 'x', '--out', str(tmp_path), '--num_gpus', '1', *arguments])
     assert 'error:' in capsys.readouterr().err
+
+
+def test_files_that_are_not_there_stop_the_tool_before_it_starts(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(subprocess, 'run', lambda command: pytest.fail('started'))
+    (tmp_path / 'train.toml').write_text('')
+    (tmp_path / 'empty.toml').write_text("[loop]\ntrain = 'all'\n")
+    for arguments, message in ((['--looped', 'no.safetensors'], 'no such file: no.safetensors'), (['--tables', 'no.toml'], 'no such file: no.toml'),
+                               (['--tables', str(tmp_path / 'empty.toml')], 'has no .loop. table with segments')):
+        with pytest.raises(SystemExit):
+            tool.main(['--config', str(tmp_path / 'train.toml'), '--out', str(tmp_path / 'out'), '--num_gpus', '1', *arguments])
+        assert re.search(message, capsys.readouterr().err)
+    assert not (tmp_path / 'out').exists()
+
+
+class Text(types.SimpleNamespace):
+    """A dataset whose samples draw something, as a training dataset does."""
+    def __init__(self, count):
+        self.parts = [types.SimpleNamespace(caption_dropout_rate=0.5), types.SimpleNamespace()]
+        super().__init__(count=count, buckets=[types.SimpleNamespace(datasets=self.parts)], post_init=lambda *a: None)
+
+    def __len__(self):
+        return self.count
+
+    def __getitem__(self, i):
+        assert self.parts[0].caption_dropout_rate == 0
+        return {'x': torch.tensor([[float(i)]]), 'drawn': torch.tensor([[random.random()]])}
+
+
+def test_every_start_draws_the_same_probes(monkeypatch):
+    monkeypatch.setattr(measure, 'split_batch', lambda batch, parts: [batch])
+    model = types.SimpleNamespace(prepare_inputs=lambda row, timestep_quantile: (
+        (row['x'], row['drawn'], torch.randn(1, 2) * timestep_quantile), (torch.zeros(1),)))
+    found = []
+    for start in (1, 2):
+        random.seed(start)
+        torch.manual_seed(start)
+        found.append(measure.make_probes(model, Text(100), 4, [0.25, 0.75], None, None, 'cpu'))
+    (first, rows), (second, same) = found
+    assert rows == same == [0, 50, 25, 75, 100] and len(first) == 8
+    for (a, _), (b, _) in zip(first, second):
+        assert all(torch.equal(x, y) for x, y in zip(a, b))
+    assert torch.equal(first[0][0][2] * 3, first[1][0][2]) and not torch.equal(first[0][0][1], first[2][0][1])
+
+
+def test_what_an_earlier_search_has_to_agree_in(tmp_path):
+    (tmp_path / 'data.toml').write_text('resolutions = [512]')
+    config = {'model': {'type': 'wan'}, 'dataset': str(tmp_path / 'data.toml'), 'eval_datasets': [{'name': 'a', 'config': str(tmp_path / 'data.toml')}]}
+    options = {**measure.OPTIONS, 'rows': [0, 5, 10]}
+    first = measure.fingerprint(config, options, {'blocks': 3})
+    assert first == measure.fingerprint(config, {**options, 'ranks': [3], 'savings': [0.1]}, {'blocks': 3})
+    assert first != measure.fingerprint(config, {**options, 'rows': [0, 4, 8]}, {'blocks': 3})
+    (tmp_path / 'data.toml').write_text('resolutions = [1024]')
+    assert first != measure.fingerprint(config, options, {'blocks': 3})
+
+
+class Doubles:
+    """A model whose chain gives two predictions, the second of them only for even samples."""
+    def __init__(self):
+        self.diffusion_model = torch.nn.Linear(2, 2)
+        self.layers = [self.diffusion_model, lambda x: (x, x[:, :0] if x.sum() < 0 else 3 * x)]
+
+    def to_layers(self):
+        return self.layers
+
+    def get_loss_fn(self):
+        return lambda output, label: output[0].mean()
+
+    def teacher_targets_of(self, output):
+        return output
+
+
+def of_doubles(probes, monkeypatch):
+    monkeypatch.setattr(measure, 'canonical', lambda kind: kind)
+    monkeypatch.setattr(measure, 'stacks_of', lambda kind: ())
+    monkeypatch.setattr(measure, 'block_counts', lambda model, kind: {})
+    monkeypatch.setattr(measure, 'roots_of', lambda model, kind: [model.diffusion_model])
+    torch.nn.init.eye_((model := Doubles()).diffusion_model.weight)
+    torch.nn.init.zeros_(model.diffusion_model.bias)
+    options = {**measure.OPTIONS, 'levels': [0.5]}
+    return measure.Measuring({'model': {'type': 'x'}}, model, options, [(x, None) for x in probes], torch.device('cpu'))
+
+
+def test_the_error_is_of_everything_the_model_predicts(one_process, monkeypatch, capsys):
+    nothing = torch.zeros(1, 2)
+    measuring = of_doubles([torch.ones(1, 2), nothing, -torch.ones(1, 2)], monkeypatch)
+    result = measuring.compare(measuring.original_layers)
+    assert result['error'] == 0 and result['samples'] == 2 and '1 of 3 samples are left out' in capsys.readouterr().out
+    # |(1, 1) - (1, 1)|^2 and |(6, 6) - (3, 3)|^2 of |(1, 1)|^2 + |(3, 3)|^2
+    assert measuring.error((torch.ones(1, 2), torch.full((1, 2), 6.0)), 0) == pytest.approx(18 / 20)
+    with pytest.raises(ValueError, match='predicts nothing for the samples'):
+        of_doubles([nothing], monkeypatch).refer()
+
+
+def test_a_plan_that_does_not_fit_beside_the_original(one_process, monkeypatch, capsys):
+    """It is measured with a layer at a time on the GPU, and the next one with all of them again."""
+    measuring = of_doubles([torch.ones(1, 2)], monkeypatch)
+    seen = []
+
+    def job():
+        seen.append(measuring.layer_by_layer)
+        if not measuring.layer_by_layer:
+            raise torch.OutOfMemoryError('CUDA out of memory')
+        return 'measured'
+    assert measuring.with_room(job) == measuring.with_room(job) == 'measured'
+    assert seen == [False, True] * 2 and not measuring.layer_by_layer and capsys.readouterr().out.count('Out of memory') == 2
+    measuring.layer_by_layer = True
+    with pytest.raises(torch.OutOfMemoryError):
+        measuring.with_room(lambda: (_ for _ in ()).throw(torch.OutOfMemoryError('x')))
 
 
 def test_a_model_that_cannot_loop_says_so():

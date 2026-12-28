@@ -494,6 +494,10 @@ class TurboRun(Rollouts):
             with fp8_training.step_scope(training=True):
                 before = self.engine.skipped_steps
                 self.engine.train_batch(iterator)
+            ties = getattr(self.engine.module, 'loop_ties', None)
+            if ties is not None:
+                # A looped model's weights that several stages hold: only the first of them steps them.
+                ties.broadcast(trained_only=True)
             guard = getattr(self.engine, 'nonfinite_guard', None)
             if self.zero_engine:
                 guard = self.fake_skips

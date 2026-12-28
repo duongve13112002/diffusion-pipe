@@ -6037,6 +6037,7 @@ class PipelineDataLoader:
         stage, which allocates the buffers from its own targets (the same way _broadcast_target pairs them); with no
         pipeline parallelism the one process does both."""
         engine = self.model_engine
+        target_list = target_list[:getattr(self.model, 'teacher_label_targets', None)]
         if engine.is_pipe_parallel and not engine.is_first_stage():
             return [self._broadcast_target(torch.empty_like(t)) for t in target_list]
         if self.teacher.finished():

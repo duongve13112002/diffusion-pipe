@@ -962,6 +962,8 @@ if __name__ == '__main__':
     if loop is not None:
         error = None
         try:
+            if teacher is None:
+                loop_split = loop.split_without_teacher(model, config.get('partition_method', 'parameters'), loop_split)
             loop.convert(model)
         except Exception as e:
             error = e
@@ -1111,7 +1113,12 @@ if __name__ == '__main__':
         student_method = 'uniform'
     if loop_split is not None:
         student_method, student_split = 'manual', loop_split
-    loss_fn = model_teacher.wrap_loss_fn(model.get_loss_fn(), teacher, model.data_loss_weight) if teacher_config is not None else model.get_loss_fn()
+    loss_fn = model.get_loss_fn()
+    if teacher_config is not None:
+        loss_fn = model_teacher.wrap_loss_fn(loss_fn, teacher, model.data_loss_weight, model.get_teacher_loss_fn(),
+                                             model.teacher_label_targets)
+    elif model.data_loss_weight != 1 and not model.weighs_data_loss:
+        loss_fn = model_teacher.weigh_loss_fn(loss_fn, model.data_loss_weight)
     if turbo_config.is_on(config):
         loss_fn = TurboLoss(loss_fn, model)
     elif maker is not None:

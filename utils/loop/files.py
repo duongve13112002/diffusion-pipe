@@ -9,12 +9,11 @@ import safetensors.torch
 import torch
 from torch import nn
 
-from tools.comfyui_looped.looped import BLOCKS, PLAN, LoopPlan, expand  # noqa: F401
+from tools.comfyui_looped.looped import BLOCKS, PLAN, PLAN_FILE, LoopPlan, expand  # noqa: F401
 from utils.loop.convert import looped_blocks, roots_of
-from utils.loop.stacks import stacks_of
+from utils.loop.stacks import canonical, stacks_of
 
 FILE = 'model.safetensors'
-PLAN_FILE = 'loop_plan.json'    # in a training checkpoint
 
 
 def buffers_of(pipeline, plan):
@@ -31,7 +30,7 @@ def places_of(pipeline, plan):
     node). By the names of the network: the path of a Stack may go through a shorter one (Beers)."""
     lists = {id(child): path for root in roots_of(pipeline, plan.model_type) for path, module in root.named_modules()
              if isinstance(module, (nn.ModuleList, nn.ModuleDict)) for child in module.children()}
-    return {s.name: {'path': lists[id(s.get(pipeline)[0])], 'condition': list(s.condition)} for s in stacks_of(plan.model_type)}
+    return {s.name: {'path': lists[id(s.get(pipeline)[0])], 'condition': list(s.condition)} for s in stacks_of(plan.model_type) if s.name in plan.stacks}
 
 
 def save(pipeline, plan, save_dir, state_dict):
@@ -107,6 +106,8 @@ def load_looped(pipeline, path):
     plan = read_plan(path)
     if plan is None:
         raise ValueError(f'{file_of(path)} is not a looped model: its metadata has no plan')
+    if (kind := canonical(pipeline.model_config['type'])) != plan.model_type:
+        raise ValueError(f'{file_of(path)} is a looped {plan.model_type}, and this is a {kind}')
     convert(pipeline, plan, start=False)
     load(pipeline, plan, path)
     return plan
@@ -115,6 +116,24 @@ def load_looped(pipeline, path):
 def write_plan(directory, plan):
     from utils.common import write_atomic
     write_atomic(Path(directory) / PLAN_FILE, plan.to_json().encode())
+
+
+def adapter_is_of_the_original(plan, source):
+    """Whether the adapter file `source` numbers the blocks as the original model does, where the run has the looped model of `plan` (None:
+    an ordinary one). A run on a looped model writes the plan beside its adapters. Raises on an adapter of another model than the run's."""
+    file = Path(source)
+    file = (file if file.is_dir() else file.parent) / PLAN_FILE
+    saved = LoopPlan.from_json(file.read_text()) if file.is_file() else None
+    if plan is None and saved is None:
+        return False
+    if plan is None:
+        raise ValueError(f'{source} is an adapter of a looped model ({"; ".join(saved.describe())}), whose blocks this model does not have. '
+                         "Name that model in [loop] path.")
+    if saved is None:
+        return True
+    if different := saved.differences(plan):
+        raise ValueError(f'{source} is an adapter of another looped model; the two differ in {"; ".join(different)}')
+    return False
 
 
 def check_checkpoint(directory, plan):

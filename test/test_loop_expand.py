@@ -8,7 +8,7 @@ from test import test_iris as iris
 from test.test_beers_inference import ckpt as beers_ckpt
 from test.test_beers_inference import runner
 from test.test_beers_pipeline import single_process
-from test.test_loop_config import ONE, applied
+from test.test_loop_config import ONE, applied, looped  # noqa: F401
 from test.test_loop_files import disturb, mixed_plan
 from tools import beers_inference, loop_expand
 from tools import training_speed_models as M
@@ -40,20 +40,27 @@ def test_an_iris_becomes_an_ordinary_one(tmp_path):
     iris.write_checkpoint(tmp_path / 'original', iris.tiny_raw_config(depth=6, dual_depth=3))
     pipe = iris.make_pipeline(tmp_path / 'original')
     pipe.load_diffusion_model()
+    pipe.shift = 7.5
     file = looped_file(pipe, 'iris', tmp_path / 'looped')
     reference = out_of(pipe)
-    with pytest.raises(SystemExit, match='which needs it'):
-        loop_expand.main(['--looped', str(file), '--out', str(tmp_path / 'expanded')])
-    arguments = ['--looped', str(tmp_path / 'looped'), '--out', str(tmp_path / 'expanded'), '--config', str(tmp_path / 'original' / 'config.yaml')]
+    arguments = ['--looped', str(tmp_path / 'looped'), '--out', str(tmp_path / 'expanded')]
     loop_expand.main(arguments)
     with pytest.raises(SystemExit, match='exists'):
         loop_expand.main(arguments)
     ordinary = iris.make_pipeline(tmp_path / 'expanded')
     ordinary.load_diffusion_model()
+    # What the run set, which the original's config does not say.
+    assert ordinary.shift == pipe.shift == 7.5 and ordinary.max_text_length == pipe.max_text_length
     assert len(ordinary.transformer.blocks) == sum(len(pipe.loop_plan.stacks[s]) for s in ('double', 'single')) > 6
     out = out_of(ordinary)
     for a, b in zip(out if isinstance(out, tuple) else (out,), reference if isinstance(reference, tuple) else (reference,), strict=True):
         assert (a - b).norm() <= 1e-4 * b.norm()
+    # The original's instead, and none at all.
+    loop_expand.main([*arguments[:3], str(tmp_path / 'again'), '--config', str(tmp_path / 'original' / 'config.yaml')])
+    assert iris.make_pipeline(tmp_path / 'again').shift != 7.5
+    (file.parent / 'config.yaml').unlink()
+    with pytest.raises(SystemExit, match='give the config.yaml of the original'):
+        loop_expand.main([*arguments[:3], str(tmp_path / 'third')])
 
 
 def test_what_the_tool_refuses(tmp_path):
@@ -114,9 +121,9 @@ def test_a_looped_model_in_the_place_of_an_ordinary_one(tmp_path):
             F.refuse_looped_files(wrong)
 
 
-def test_fused_adapters_are_not_lost_without_a_word(capsys):
+def test_fused_adapters_are_not_lost_without_a_word(looped, capsys):
     fused = {'type': 'lora', 'fuse_adapters': [{'path': 'x'}]}
-    assert applied({'path': 'x'}, adapter=dict(fused))['adapter'] == {'type': 'lora'}
+    assert applied({'path': looped}, adapter=dict(fused))['adapter'] == {'type': 'lora'}
     assert 'fuse_adapters is ignored with [loop] path' in capsys.readouterr().out
     applied(ONE, adapter=dict(fused))
     assert 'merge_adapters merges them into the original' in capsys.readouterr().out

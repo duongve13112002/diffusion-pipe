@@ -75,11 +75,20 @@ python tools/loop_measure.py --config my_loop.toml --out /data/loop/mine --no-se
   model, next to the same blocks without the loops (the column `deleted`), which tells what the loops do.
 - `plan_01.toml`, ... are `[loop]` tables to paste.
 
-It uses every GPU, each holding the whole model. A search that was stopped goes on with the same `--out`. `--sizes 1,2` also tries segments of
-two blocks that take turns, `--help` lists the rest.
+It uses every GPU, each holding the whole model, and the next free GPU takes the next block. A search that was stopped goes on with the same `--out`, as long as the
+model, the dataset file, `--samples`, `--final_samples` and `--levels` are the same. `--sizes 1,2` also tries segments of two blocks that take turns, `--help` lists the rest.
+A call with `--no-search` writes `compared.txt` and `compared.json` and leaves a search in the same folder as it is.
 
-**The error before training does not always say which plan is best after it.** Within one kind of plan and for a moderate saving it is a usable
-guide [8]. When half the blocks of a DiT are deleted it is not: in TinyFusion [7] the choice with the lowest error ended at FID 20.7 and one with a middling
+**How long it takes.** For a model of 60 blocks the default search is about 1,500 looped models, each run on 16 probes from the looped block on: some 13,000 whole forwards, plus
+about 36,000 low-rank fits for the ranks above 0, and 64 forwards for each plan and its control. For a 20B image model expect hours on one GPU, divided by the number of GPUs. The log says after every block
+how much is left at most. `--ranks 0,256`, `--lengths 2,4,8` or `--samples 2` cut it accordingly. A model that does not fit on a GPU goes there one layer at a time, which moves all of its weights
+for every forward: that takes many times as long, so cut the search down first.
+
+The error covers everything the model predicts (for MiniMax-H3 the pictures and the sound). Samples without a picture to make (the text rows of Beers) are left out, and the captions of
+a training dataset are never dropped here.
+
+**The error before training does not always say which plan is best after it.** For taking layers out of SDXL, half of them, the output's error was the best guide of those compared in [8], and the
+errors of single layers could be added up. When half the blocks of a DiT are deleted it is not: in TinyFusion [7] the choice with the lowest error ended at FID 20.7 and one with a middling
 error at 5.7. For rank 0 it says the least, as there the training does all the work. Hence `--trial_steps`: it trains the best plans for so many steps with your
 config and measures them again. Choose by that when it matters.
 
@@ -102,8 +111,12 @@ segments = [
 The log prints what runs. By the original's numbers this is:
 
 ```
-46 blocks in the original, 16 kept, 32 executions: 0, 3, (6, 9, 12) x3 as a group rank 64, (12, 15, 18) x2 as a group rank 128, 21, 24, 27, 30, 33, 36, (39, 42, 45) x3 as a group rank 64
+[loop] layers: 46 blocks in the original, 16 kept, 32 executions: 0, 3, (6, 9, 12) x3 as a group rank 64, (12, 15, 18) x2 as a group rank 128, 21, 24, 27, 30, 33, 36, (39, 42, 45) x3 as a group rank 64
+[loop] layers: blocks 1, 2, 4, 5, 22, 23, 25, 26, 28, 29, 31, 32, 34, 35, 37, 38 of the original are not kept and no segment stands for them: nothing runs in their place
 ```
+
+The second line names blocks that are taken out with nothing in their place, here because the plan keeps every third block everywhere and loops only some. It is worth a look: a deleted block costs more than a looped one
+(see [the published experiments](#what-the-published-experiments-say)).
 
 - `blocks` is one block or `[first, last]`. Segments may share blocks at their ends, as `[2, 4]` and `[4, 6]` do: block 4 then runs in both, 5 times
   here. One inside another is refused.
@@ -120,9 +133,11 @@ The log prints what runs. By the original's numbers this is:
 Models with two kinds of blocks have a list of each, and a segment says which one it is of:
 
 ```toml
-keep = {double = '0-4', single = '0, 9-37'}
+keep = {single = '0, 9-37'}
 segments = [{stack = 'single', blocks = 0, times = 9, rank = 64}]
 ```
+
+A list that `keep` does not name stays whole.
 
 | blocks | models |
 |---|---|
@@ -139,14 +154,16 @@ With one list, `stack` is not needed.
 
 - **`rank` above 0**: the passes of a block share its large matrices, and every pass adds a LoRA of its own to them. Norms, biases and modulation tables are each pass's own. It starts
   from the mean of the blocks a loop replaces, with each LoRA the best fit of that rank to what its block had besides, so it is close to the original
-  before any training. This is how the looped Ideogram 4.6 is made [1].
+  before any training. The looped Ideogram 4.6 has this layout [1]; the start is that of [4].
 - **`rank = 0`** (the default): the passes share everything. What tells them apart is a small vector per pass that is added to the timestep's embedding and starts at zero (`pass_embedding`, as in
-  TinyLoop [2]); in models whose blocks hold a modulation table (Wan, LTX, Krea 2, the main blocks of Iris) each pass has that table to itself instead. It starts from the kept block and depends on
+  TinyLoop [2]); in models whose blocks hold a modulation table (Wan, LTX, Krea 2, the main blocks of Iris) each pass has that table to itself instead, and `pass_embedding` does nothing. It starts from the kept block and depends on
   the training entirely. It saves the most.
 - A segment can have its own `rank`, so both can be in one model.
 
 A LoRA costs `rank × (in + out)` a matrix. Sharing one matrix among K passes saves something only below
-`rank = (K - 1) / K × in × out / (in + out)`: 1152 for a 4608 × 4608 matrix and two passes. The log says how large the model is next to the original, and warns when it is not smaller.
+`rank = (K - 1) / K × in × out / (in + out)`: 1152 for a 4608 × 4608 matrix and two passes. **A matrix is shared only while a pass's LoRA is at most half its size**, `rank ≤ in × out / (2 (in + out))`,
+which is that number for two passes, whatever the number of passes; above it every pass keeps the whole matrix of its own block. Small matrices reach that first, and small models altogether: 384 for the 1536 × 1536 matrices of Wan 1.3B.
+The log says how many matrices are shared and how many are whole, how large the model is next to the original, and warns when it is not smaller.
 
 The published errors before training for Ideogram 4.6 [1], for blocks 2 to 13 or 1 to 13:
 
@@ -175,7 +192,7 @@ data_weight × loss on your data  +  loss_weight × distance to the original's o
 - All three are on by default (1.0, 1.0, 0.1). TinyLoop [2] tried them one by one: with all three FID 2.76, with data and features 3.15, and training **diverged** without the data or without the features.
 - The hidden states are compared after each group of passes, with those the original has after the last block the group stands for. The number in the log is `loop_feature_loss`: 1 means
   all of the original's variation is missed, 0 none.
-- `loss_weight` and `decay` are those of [`[teacher]`](training-options.md), which is switched on for you. `[teacher] path` distils from another model of the same architecture.
+- `loss_weight` and `decay` are those of [`[teacher]`](training-options.md), which is switched on for you. `loss_weight = 0` switches the teacher off, and the hidden states' loss with it. `[teacher] path` distils from another model of the same architecture.
 - `train = 'all'` (the default) trains every weight. `'looped'` trains the looped blocks only and leaves the rest exactly the original's, as the looped Ideogram 4.6 has it [1]. `'lora'`
   trains only the passes' LoRAs and embeddings.
 
@@ -195,20 +212,23 @@ and cached latents and text embeddings work as in any run.
 
 ## Using it: ComfyUI and other programs
 
-ComfyUI does not know loops, and its own loader cannot load the file. Copy or link the folder `tools/comfyui_looped` into `ComfyUI/custom_nodes`, put `model.safetensors` into `models/diffusion_models`, and use
+ComfyUI does not know loops. **Its own Load Diffusion Model takes the file with no more than warnings in the log** (`unet missing`, `unet unexpected`) and gives a broken model that draws noise. Copy or link the folder `tools/comfyui_looped` into `ComfyUI/custom_nodes`, put `model.safetensors` into `models/diffusion_models`, and use
 
 - **Load Looped Diffusion Model** in place of Load Diffusion Model. Everything after it stays as it is. `memory = 'looped'` holds each shared matrix once, `'expanded'` gives every pass its
   own: as much memory as an ordinary model of so many blocks, and every other LoRA node works.
-- **Load LoRA (Looped Model)** for LoRA and LoKr files, trained on the looped model or on the original. ComfyUI's ordinary LoRA loader cannot give each pass its own part of a LoRA and must not be used with `'looped'`.
-  DoRA needs `memory = 'expanded'`.
+- **Load LoRA (Looped Model)** for LoRA, LoHa and LoKr files, trained on the looped model or on the original. ComfyUI's ordinary LoRA loader cannot give each pass its own part of a LoRA and must not be used with `'looped'`.
+  DoRA, GLoRA, OFT and BOFT need `memory = 'expanded'`; the node says so. For SD3 use this node with `'expanded'` too: ComfyUI's loader swaps scale and shift of the wrong block when the number of blocks is not the original's.
+  The log names the parts of a file that found no place in the model.
+
+With too little VRAM ComfyUI leaves matrices in RAM and copies a shared one to the GPU for every pass: the result is the same, and slower.
 
 Beers and Iris-3B are not in ComfyUI: `tools/beers_inference.py --looped model.safetensors` draws with a looped Beers, and for Iris
 
 ```bash
-python tools/loop_expand.py --looped /data/runs/x/epoch10/model.safetensors --out /data/models/iris_expanded --config /data/models/iris/config.yaml
+python tools/loop_expand.py --looped /data/runs/x/epoch10/model.safetensors --out /data/models/iris_expanded
 ```
 
-writes an ordinary Iris with a block per pass. It does so for any model whose passes have no pass embedding (`rank` above 0, `pass_embedding = false`, or a modulation table), for programs
+writes an ordinary Iris with a block per pass, by the `config.yaml` the run saved beside the file (`--config` names another). It does so for any model whose passes have no pass embedding (`rank` above 0, `pass_embedding = false`, or a modulation table), for programs
 that count the blocks of a file. The result is as large as a model of that many blocks.
 
 ## Going on from a looped model
@@ -226,6 +246,10 @@ rank = 32
 
 The plan is read from the file. Without `[adapter]` this is a full fine-tune, and the result is a looped model again. `[turbo]` and `[rl]` work the same way. A `[teacher]` is off unless the config has one, and then it is the original.
 An adapter has weights of its own for every pass, as if it were an ordinary model of that many blocks. A pass's own LoRA (`rank`) belongs to the model and stays frozen under an adapter.
+DoRA and OPLoRA work with the matrix a pass computes with, its LoRA included.
+
+A run writes `loop_plan.json` beside its adapters. It says which model they are of: `init_from_existing` refuses an adapter of another plan, and takes one without the file for an adapter of the **original**
+and gives every pass the part of the block it stands for (the log says so). `merge_adapters` refuses adapters of a looped model, as it merges into the original.
 [examples/loop/lora_on_looped.toml](../examples/loop/lora_on_looped.toml) is a whole config.
 
 ## All settings
@@ -236,9 +260,9 @@ An adapter has weights of its own for every pass, as if it were an ordinary mode
 | `keep` | all | the original's blocks that stay: `'0-1, 14-33'`; `{double = '...', single = '...'}` for two kinds |
 | `rank` | `0` | rank of the LoRA each pass has; 0: none |
 | `order` | `'group'` | `2 3 2 3`, or `'each'`: `2 2 3 3` |
-| `pass_embedding` | `true` | a vector per pass where passes share everything. TinyLoop: FID 2.76 with, 3.33 without on DiT-XL; its Qwen-Image run did without |
+| `pass_embedding` | `true` | a vector per pass where passes share everything; no effect on Wan, LTX, Krea 2 and the main blocks of Iris, whose passes have a modulation table of their own. TinyLoop: FID 2.76 with, 3.33 without on DiT-XL; its Qwen-Image run did without |
 | `train` | `'all'` | `'looped'`: only the looped blocks; `'lora'`: only the passes' LoRAs and embeddings. Ignored under `[adapter]` |
-| `feature_weight` | `0.1` | weight of the hidden states' loss; 0 switches it off |
+| `feature_weight` | `0.1` | weight of the hidden states' loss; 0 switches it off. Without a `[teacher]`, or with its `loss_weight = 0`, there is none |
 | `data_weight` | `1.0` | weight of the ordinary loss next to the teacher's |
 | `path` | | a looped model to go on from. `segments`, `keep`, `rank`, `order` and `pass_embedding` are then ignored with a warning: the file says them |
 
@@ -249,6 +273,7 @@ An adapter has weights of its own for every pass, as if it were an ordinary mode
 | several GPUs and nodes, `pipeline_stages`, `[zero]` 2 and 3 | work. A block whose passes lie on two stages is on both, and they are kept equal |
 | `partition_method = 'memory'` | counts a shared weight once per stage |
 | `[fp8_training]` | works; `cache_frozen_weights` keeps one copy of a shared weight |
+| `transformer_dtype` / `diffusion_model_dtype = 'float8'` | for an `[adapter]` run with `path`, where the model is frozen; ignored with a warning in a run that trains it |
 | activation checkpointing | works. With `[zero]`, `'unsloth'` and the reentrant checkpoint are replaced by the ordinary one, with a warning |
 | EMA, eval, previews, resuming, `save_every_*`, `save_on_sigterm`, `--nan_check` | work. A checkpoint resumes only with the plan it was made with |
 | cached or on-the-fly latents and text embeddings | work |
@@ -261,7 +286,9 @@ An adapter has weights of its own for every pass, as if it were an ordinary mode
 ## Notes on some models
 
 - **SD3**: the last block is built differently and stays the last. It cannot be in a segment.
-- **Chroma, HiDream, SD3, Iris**: a few things of a block depend on its place (its row in the modulation table, a half that is left out). A pass has those of the block it stands for.
+- **Chroma, HiDream**: a block's place decides its row in the modulation table, or its layer of the text encoder. A pass with a LoRA has those of the block it stands for; a pass without one those of its own block, as it is that block again.
+- **Beers**: the pass embedding is added to the hidden states, as its blocks take no timestep. In **Flux 2** and **Chroma** it goes on the finished shifts and scales, elsewhere on what they are computed from. Text rows of Beers
+  are learned from the data and the hidden states; the original's text output is no target.
 - **Anima with the refiner** and **MOSS-Image with reference images** learn both of their parts from the original.
 - **MOSS-Image**: `compile = true` is ignored in a run with a teacher.
 - **Iris-3B**: `repa_weight` is ignored in a run with a teacher.

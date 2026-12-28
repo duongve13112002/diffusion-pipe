@@ -347,6 +347,8 @@ class InitialLayer(nn.Module):
         self.extra_pos_embedder = transformer.extra_pos_embedder
         self.pos_embedder = transformer.pos_embedder
         self.t_embedder = transformer.t_embedder
+        # forward_before_blocks uses it: in no layer it would stay on the CPU, untrained.
+        self.affline_norm = transformer.affline_norm
 
     def __getattr__(self, name):
         return getattr(self.transformer[0], name)

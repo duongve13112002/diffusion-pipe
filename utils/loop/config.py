@@ -6,8 +6,8 @@
     rank = 512                              # LoRA of every pass on the shared matrices; 0: the passes share everything
     path = '/runs/x/epoch10/model.safetensors'  # go on from a looped model instead of making one
 
-A model with two kinds of blocks has a list of each: `keep = {double = '0-4', single = '0, 9-37'}` and `stack = 'single'` in the
-segments. A run that makes a looped model is a distillation: [teacher] is the original model unless it says otherwise.
+A model with two kinds of blocks has a list of each: `keep = {single = '0, 9-37'}` (a list that is not named stays whole) and
+`stack = 'single'` in the segments. A run that makes a looped model is a distillation: [teacher] is the original model unless it says otherwise.
 """
 
 import dataclasses
@@ -16,7 +16,7 @@ import re
 
 from models.teacher_guidance import is_anima_teacher
 from utils.common import ABOVE_THE_TABLES, warn_ignored
-from utils.loop.plan import ORDERS, Segment
+from utils.loop.plan import ORDERS, Segment, stack_executions
 from utils.loop.stacks import NOT_LOOPED, STACKS, canonical, stacks_of
 
 KEY = 'loop'
@@ -28,6 +28,8 @@ TRAIN = ('all', 'looped', 'lora')
 # relative to the teacher's own spread, so the number is not theirs: at 0.1 a block that misses all of its target counts as
 # much as a tenth of an output that misses all of its own.
 DEFAULT_FEATURE_WEIGHT = 0.1
+MOST_TIMES = 1000
+NOTHING_TO_TRAIN = f"[{KEY}] train = 'lora' leaves nothing to train: the passes have no LoRA (rank = 0) and no pass embedding"
 
 
 @dataclasses.dataclass
@@ -118,7 +120,10 @@ def parse_segment(entry, i, names, rank, order):
         stack = names[0]
     elif stack not in names:
         raise ValueError(f'[{KEY}] {where}.stack must be one of {names}, got {stack!r}')
-    return Segment(first, last, whole(entry['times'], f'{where}.times', 1), whole(entry.get('rank', rank), f'{where}.rank'),
+    times = whole(entry['times'], f'{where}.times', 1)
+    if times > MOST_TIMES:
+        raise ValueError(f'[{KEY}] {where}.times = {times} is more than any model has blocks')
+    return Segment(first, last, times, whole(entry.get('rank', rank), f'{where}.rank'),
                    segment_order, stack)
 
 
@@ -168,6 +173,30 @@ def parse(config):
                         _weight(table, 'feature_weight', DEFAULT_FEATURE_WEIGHT), _weight(table, 'data_weight', 1.0), path)
 
 
+def check_plan(settings):
+    """What is wrong with the plan whatever the model's number of blocks is, or with the file of `path`: before anything is cached or
+    loaded. Whether the passes have anything of their own that train = 'lora' trains."""
+    if settings.path is not None:
+        from utils.loop import files
+        plan = files.read_plan(settings.path)
+        if plan is None:
+            raise ValueError(f'[{KEY}] path: {files.file_of(settings.path)} is not a looped model: its metadata has no plan')
+        if plan.model_type != settings.model_type:
+            raise ValueError(f'[{KEY}] path: the file is a looped {plan.model_type}, and [model] type is {settings.model_type}')
+        return any(e.shared and (e.rank or plan.pass_embedding and s.condition) for s in stacks_of(plan.model_type)
+                   for e in plan.stacks.get(s.name, ()))
+    loops = False
+    for name in {s.stack for s in settings.segments}:
+        segments = [(i, s) for i, s in enumerate(settings.segments) if s.stack == name]
+        keep = settings.keep.get(name)
+        count = keep[-1] + 1 if keep else max(s.last for _, s in segments) + 1
+        loops |= any(e.shared for e in stack_executions(count, keep, segments, name if len(stacks_of(settings.model_type)) > 1 else ''))
+    if not loops:
+        raise ValueError(f'[{KEY}]: no block runs more than once. times has to be at least 2 in one of the segments.')
+    embedded = {s.name for s in stacks_of(settings.model_type) if s.condition and settings.pass_embedding}
+    return any(s.times > 1 and (s.rank or s.stack in embedded) for s in settings.segments)
+
+
 def _ignore(config, key, why):
     del config[key]
     warn_ignored(f'[{key}] is ignored: {why}')
@@ -184,7 +213,20 @@ def apply_loop_config_defaults(config):
         del config[KEY]
         return
     settings = parse(config)
+    has_parts_of_passes = check_plan(settings)
     table = config[KEY]
+    if settings.train == 'lora' and not has_parts_of_passes and not (settings.path is not None and 'adapter' in config):
+        raise ValueError(NOTHING_TO_TRAIN)
+    if settings.path is None or 'adapter' not in config:
+        for key in ('transformer_dtype', 'diffusion_model_dtype'):
+            if 'float8' in str(config['model'].get(key)):
+                warn_ignored(f"[model] {key} = 'float8' is ignored with [{KEY}]: a run that makes a looped model or trains the whole of one trains "
+                             'these weights, which float8 cannot. They are loaded in [model] dtype.')
+                del config['model'][key]
+    if settings.path is None and 'pass_embedding' in table and not any(s.condition for s in stacks_of(model_type)):
+        warn_ignored(f'[{KEY}] pass_embedding is ignored with model type {model_type!r}: its blocks have a modulation table each, and every pass '
+                     'keeps one of its own.')
+        del table['pass_embedding']
     if settings.path is not None:
         given = [k for k in PLAN_KEYS if k in table]
         if given:
@@ -222,12 +264,18 @@ def apply_loop_config_defaults(config):
                              'with reference images too.')
             if model_type == 'moss_image':
                 teacher['references'] = True
-    if 'teacher' not in config:
+    few_steps = next((key for key in ('rl', 'turbo') if key in config), None)
+    if 'teacher' not in config or few_steps:
         given = [k for k in ('feature_weight', 'data_weight') if k in table]
         if given:
-            warn_ignored(f'[{KEY}] {", ".join(given)}: ignored without a [teacher], the original model the looped one is compared with.')
+            warn_ignored(f'[{KEY}] {", ".join(given)}: ignored ' + (
+                f'with [{few_steps}], which has losses of its own.' if few_steps else
+                'without a [teacher], the original model the looped one is compared with.'))
             for key in given:
                 del table[key]
+    elif isinstance(config['teacher'], dict) and config['teacher'].get('loss_weight') == 0:
+        warn_ignored(f'[{KEY}] feature_weight has no effect with [teacher] loss_weight = 0: the original is not loaded, and the looped model '
+                     'learns from the data alone.')
     if model_type == 'iris' and config['model'].get('repa_weight') and 'teacher' in config:
         warn_ignored(f'[model] repa_weight is ignored with [{KEY}]: the teacher has no use for the layer that computes it.')
         config['model']['repa_weight'] = 0.0

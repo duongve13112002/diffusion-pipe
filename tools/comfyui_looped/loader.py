@@ -287,6 +287,10 @@ def build(config, rename, unrolled, plan, places, expanded=False, load_device=No
         raise ValueError(f'this version of ComfyUI builds another {plan.model_type} than the file is: they differ in {len(wrong)} weights of '
                          f'the blocks ({", ".join(wrong[:3])}...)')
     if not expanded:
+        if hasattr(network, 'diffusion_graphs'):
+            # A recorded block (--fast diffusion_graphs) is played again while the block's own memory is where it was, and the shared
+            # matrices are not in the block.
+            network.diffusion_graphs = False
         tie(network, weights, unrolled, trace, names)
     for block, name in blocks.items():
         if name in unrolled.embeddings:

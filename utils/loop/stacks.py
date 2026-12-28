@@ -49,6 +49,8 @@ class Stack:
         blocks = pipeline
         for part in self.path.split('.'):
             blocks = getattr(blocks, part)
+        if blocks is None:
+            return []
         return list(blocks.values()) if isinstance(blocks, nn.ModuleDict) else list(blocks)
 
     def put(self, pipeline, blocks):

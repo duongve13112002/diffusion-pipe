@@ -828,9 +828,10 @@ class IrisPipeline(BasePipeline):
         return repa
 
     def save_beside(self, save_dir, state_dict):
-        """For the file of a looped model (utils/loop/files.py): the REPA projector goes next to it, not into it."""
+        """For the file of a looped model (utils/loop/files.py): the REPA projector and the config go next to it."""
         if repa := self._split_repa(state_dict):
             safetensors.torch.save_file(repa, save_dir / 'repa_projector.safetensors', metadata={'format': 'pt'})
+        self._save_config(save_dir)     # with the numbers of blocks of the looped model
         return state_dict
 
     def save_adapter(self, save_dir, peft_state_dict):
@@ -855,20 +856,25 @@ class IrisPipeline(BasePipeline):
 
         iris3b.sampling.load_for_inference(save_dir) reads it back unchanged.
         """
-        from omegaconf import OmegaConf
-        from iris3b.config import INFERENCE_SECTIONS
         repa = self._split_repa(state_dict)
         safetensors.torch.save_file(state_dict, save_dir / 'model.safetensors', metadata={'format': 'pt'})
+        self._save_config(save_dir)
+        if repa:
+            # Beside the weights but not in them: nothing at inference reads it.
+            safetensors.torch.save_file(repa, save_dir / 'repa_projector.safetensors', metadata={'format': 'pt'})
+
+    def _save_config(self, save_dir):
+        from omegaconf import OmegaConf
+        from iris3b.config import INFERENCE_SECTIONS
         config = OmegaConf.to_container(OmegaConf.structured(self.iris_config))
         config = {k: config[k] for k in INFERENCE_SECTIONS}
-        config['model']['attn_backend'] = self._checkpoint_attn_backend
+        config['model'].update(attn_backend=self._checkpoint_attn_backend, depth=self.transformer.cfg.depth, dual_depth=self.transformer.cfg.dual_depth)
+        config['model']['pixel']['depth'] = len(self.transformer.pixel_blocks or ())
         # Settings a sampler reads that training may have overridden.
         config['flow']['shift'] = self.shift
         config['flow']['shift_law'] = self.shift_law
         config['text_encoder']['max_length'] = self.max_text_length
         OmegaConf.save(OmegaConf.create(config), str(save_dir / 'config.yaml'))
-        if repa:
-            safetensors.torch.save_file(repa, save_dir / 'repa_projector.safetensors', metadata={'format': 'pt'})
 
     # ---- data ------------------------------------------------------------------------------------
 

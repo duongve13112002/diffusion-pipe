@@ -103,14 +103,16 @@ def stack_executions(count, keep, segments, name=''):
         runs.append((k, keep[k], end(k), None, 0, end(k) > keep[k]))
         k += 1
 
+    # Two segments with a block in common can both end a group at it: the later pass is the one that has to have the original's states.
+    ending = {until: j for j, (*_, until, _, _, ends) in enumerate(runs) if ends and until is not None}
     total, seen, executions = {}, {}, []
     for b, *_ in runs:
         total[b] = total.get(b, 0) + 1
-    for b, source, until, index, rank, ends in runs:
+    for j, (b, source, until, index, rank, _) in enumerate(runs):
         turn = seen.get(b, 0)
         seen[b] = turn + 1
         executions.append(Execution(block=keep[b], source=source, until=until, segment=index, turn=turn, turns=total[b],
-                                    rank=rank if total[b] > 1 else 0, ends_group=bool(ends and until is not None)))
+                                    rank=rank if total[b] > 1 else 0, ends_group=until is not None and ending.get(until) == j))
     return executions
 
 

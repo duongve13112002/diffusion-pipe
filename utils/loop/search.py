@@ -2,6 +2,9 @@
 together, and the errors of their outputs are added. That sum is a guess; the plans that come out are measured as a whole."""
 
 import dataclasses
+import json
+
+import toml
 
 
 @dataclasses.dataclass(frozen=True)
@@ -51,6 +54,15 @@ def loop_table(choices, counts):
                 segment['stack'] = stack
             segments.append(segment)
     return {'keep': keep if len(counts) > 1 else next(iter(keep.values()), f'0-{sum(counts.values()) - 1}'), 'segments': segments}
+
+
+def table_of(path):
+    """What makes the model in the [loop] table of a TOML file, which may have its keys without the header. Of its training: nothing."""
+    found = json.loads(json.dumps(toml.load(path)))
+    found = found.get('loop', found)
+    if not found.get('segments'):
+        raise ValueError(f'{path} has no [loop] table with segments')
+    return {k: v for k, v in found.items() if k in ('keep', 'segments', 'rank', 'order', 'pass_embedding')}
 
 
 def without_the_loops(table):

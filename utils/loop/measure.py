@@ -1,8 +1,10 @@
 """Measures looped versions of a model on data of a run, before any training (tools/loop_measure.py starts it in train.py).
 
 A probe is a sample of the dataset with noise of one level, as a training batch has it. The error of a looped model on a probe is
-|its output - the original's|^2 / |the original's output|^2, and its error is the mean over the probes: 0 is the original itself."""
+|its output - the original's|^2 / |the original's output|^2, over everything it predicts (MiniMax-H3: pictures and sound), and its error
+is the mean over the probes: 0 is the original itself."""
 
+import itertools
 import json
 import math
 import random
@@ -21,12 +23,12 @@ from utils.loop import files
 from utils.loop.config import canonical
 from utils.loop.convert import block_counts, convert, linears_of, restore, roots_of
 from utils.loop.run import LoopRun, layers_of_blocks
-from utils.loop.search import Choice, combine, loop_table, toml_of, without_the_loops
+from utils.loop.search import Choice, combine, loop_table, table_of, toml_of, without_the_loops
 from utils.loop.stacks import NOT_LOOPED, STACKS, stacks_of
 from utils.model_teacher import empty_weights, free_gpu_cache
 
 # What a run does to the model or its loss, and the measuring has no use for.
-PUT_ASIDE = ('adapter', 'teacher', 'rl', 'turbo', 'loop', 'sample', 'zero', 'fp8_training', 'blocks_to_swap', 'compile', 'ema',
+PUT_ASIDE = ('adapter', 'teacher', 'rl', 'turbo', 'loop', 'preview', 'zero', 'fp8_training', 'blocks_to_swap', 'compile', 'ema_decay',
              'resume_from_checkpoint', 'monitoring', 'partition_method', 'partition_split')
 OPTIONS = {'out': None, 'samples': 4, 'final_samples': 16, 'levels': [0.1, 0.35, 0.65, 0.9], 'lengths': [2, 3, 4, 6, 8, 12, 16],
            'sizes': [1], 'ranks': None, 'limit': 0.3, 'savings': [0.1, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5], 'search': True, 'tables': [],
@@ -56,41 +58,61 @@ def prepare_config(config):
     config['pipeline_stages'] = 1
 
 
+def _contents(value):
+    """With the text of the files it names."""
+    if isinstance(value, dict):
+        return {k: _contents(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_contents(v) for v in value]
+    if isinstance(value, str) and value.endswith('.toml') and Path(value).is_file():
+        return Path(value).read_text()
+    return value
+
+
 def fingerprint(config, options, counts):
-    """What results of an earlier start have to agree in to be used again."""
-    return json.loads(json.dumps({'model': config['model'], 'dataset': config['dataset'], 'eval_datasets': config.get('eval_datasets', []),
-                                  'counts': counts, **{k: options[k] for k in ('samples', 'levels')}}, default=str))
+    """What results of an earlier start have to agree in to be used again. rows: the samples of the dataset, and how many it has."""
+    return json.loads(json.dumps({'model': config['model'], 'data': _contents([config['dataset'], config.get('eval_datasets', [])]),
+                                  'counts': counts, **{k: options.get(k) for k in ('samples', 'levels', 'rows')}}, default=str))
+
+
+def _seed(number):
+    for seed in (random.seed, np.random.seed, torch.manual_seed):
+        seed(number)
+
+
+def rows_of(count, samples):
+    """The numbers of the samples to take of `count`: evenly over the dataset, and the first n of them are spread over it too."""
+    samples = min(samples, count)
+    return [i * count // samples for i in sorted(range(samples), key=lambda i: (int(f'{i:016b}'[::-1], 2), i))]
 
 
 def make_probes(model, data, samples, levels, text_encoding, vae_encoding, device):
-    """[(features, label)]: every level of the first sample, of the second... The samples lie evenly over the dataset, and the first
-    n of them are spread over it too."""
+    """([(features, label)]: every level of the first sample, of the second..., the numbers of the samples and of how many)"""
     data.post_init(0, 1, {None: 1}, 1, {None: 1})
-    samples = min(samples, len(data))
-    spread = sorted(range(samples), key=lambda i: (int(f'{i:016b}'[::-1], 2), i))
-    probes = []
-    for i in spread:
-        row = data[i * len(data) // samples]
+    for bucket in data.buckets:
+        for part in bucket.datasets:
+            # A training dataset: its samples with their captions.
+            if hasattr(part, 'caption_dropout_rate'):
+                part.caption_dropout_rate = 0
+    rows, probes = rows_of(len(data), samples), []
+    for i in rows:
+        # The same draws on every rank and in every start: of a caption, and of the noise.
+        _seed(1000 * i)
+        row = data[i]
         if text_encoding is not None:
             row = text_encoding(row, evaluating=True)
         if vae_encoding is not None:
             row = vae_encoding(row)
         for level in levels:
-            # The same noise on every rank and in every start.
-            for seed in (random.seed, np.random.seed, torch.manual_seed):
-                seed(1000 * i + 1)
+            _seed(1000 * i + 1)
             features, label = model.prepare_inputs(dict(row), timestep_quantile=level)
             [(features, label)] = split_batch((features, label), 1)
             probes.append((tuple(moved(t, device) for t in features), tuple(moved(t, device) for t in label)))
-    return probes
+    return probes, [*rows, len(data)]
 
 
 def moved(t, device):
     return t.to(device) if torch.is_tensor(t) else t
-
-
-def output_of(x):
-    return x if torch.is_tensor(x) else x[0]
 
 
 class Measuring:
@@ -106,7 +128,8 @@ class Measuring:
         # Room for the activations and for the blocks of a looped model beside those of the original.
         self.layer_by_layer = size * 1.25 + 2 ** 31 > free
         if self.layer_by_layer and is_main_process():
-            print(f'The model has {size / 1e9:.1f} GB and the GPU {free / 1e9:.1f} GB free: its layers go to the GPU one at a time, which is slow.')
+            print(f'The model has {size / 1e9:.1f} GB and the GPU {free / 1e9:.1f} GB free: its layers go to the GPU one at a time, which '
+                  'takes many times as long. A search with fewer --lengths, --ranks and --samples is a shorter one.')
         self.original_layers = self.layers()
         self.original_size = self.size()
         self.references = []
@@ -134,10 +157,52 @@ class Measuring:
                 state = layer(state)
         return state
 
+    def with_room(self, job):
+        """job(), and once more with the layers on the GPU one at a time if they do not fit together."""
+        try:
+            return job()
+        except torch.OutOfMemoryError:
+            if self.layer_by_layer:
+                raise
+        print('Out of memory with the original and the looped model on the GPU: this one is measured with a layer at a time on it.', flush=True)
+        self.layer_by_layer = True
+        try:
+            for layer in self.original_layers:
+                if isinstance(layer, nn.Module):
+                    layer.to('cpu')
+            free_gpu_cache()
+            return job()
+        finally:
+            self.layer_by_layer = False
+            free_gpu_cache()
+            self.layers()
+
+    def refer(self):
+        """What the original gives for every probe. Samples for which it predicts nothing (a text row of Beers) are left out."""
+        kept, left_out = [], 0
+        for start in range(0, len(self.probes), self.levels):
+            some = self.probes[start:start + self.levels]
+            found = []
+            for features, _ in some:
+                with isolate_rng(include_cuda=torch.cuda.is_available()):
+                    found.append([t.float().clone() for t in self.model.teacher_targets_of(self.run(self.original_layers, features))])
+            if all(any(t.any() for t in targets) for targets in found):
+                kept.extend(some)
+                self.references.extend(found)
+            else:
+                left_out += 1
+        if not kept:
+            raise ValueError('the model predicts nothing for the samples of this dataset: it needs some with a picture to make')
+        if left_out and is_main_process():
+            print(f'{left_out} of {len(self.probes) // self.levels} samples are left out: the model predicts no picture for them.')
+        self.probes = kept
+
     def error(self, output, i):
-        reference = self.references[i]
-        output = output_of(output).float()
-        return ((output - reference).square().mean() / reference.square().mean().clamp(min=1e-20)).item()
+        difference = size = 0.0
+        for found, reference in zip(self.model.teacher_targets_of(output), self.references[i], strict=True):
+            difference = difference + (found.float() - reference).square().sum(dtype=torch.float64)
+            size = size + reference.square().sum(dtype=torch.float64)
+        return (difference / size).item()
 
     def looped(self, plan, made=None):
         """(the layers of the looped model, its parameters, what restore takes)"""
@@ -150,6 +215,8 @@ class Measuring:
 
     def compare(self, layers):
         """The numbers of a whole model on every probe."""
+        if not self.references:
+            self.refer()
         errors, losses, times = [], [], []
         for i, (features, label) in enumerate(self.probes):
             _wait()
@@ -158,8 +225,6 @@ class Measuring:
                 output = self.run(layers, features)
             _wait()
             times.append(time.perf_counter() - began)
-            if len(self.references) <= i:
-                self.references.append(output_of(output).float().clone())
             errors.append(self.error(output, i))
             with torch.no_grad():
                 losses.append(float(self.loss_fn(output, label)))
@@ -176,11 +241,13 @@ class Measuring:
 
     def whole(self, table, plan=None):
         """compare() of the model a [loop] table makes, and its size."""
-        layers, size, originals = self.looped(plan or self.plan(table))
-        try:
-            return {**self.compare(layers), 'size': size / self.original_size}
-        finally:
-            restore(self.model, self.model_type, originals)
+        def job():
+            layers, size, originals = self.looped(plan or self.plan(table))
+            try:
+                return {**self.compare(layers), 'size': size / self.original_size}
+            finally:
+                restore(self.model, self.model_type, originals)
+        return self.with_room(job)
 
     def ranks(self):
         """A 32nd, a 16th and an 8th of the width, as powers of two: from a quarter on, two passes with LoRAs hold more than two blocks."""
@@ -209,45 +276,74 @@ class Measuring:
                 if choice.key in done:
                     result = done[choice.key]
                 else:
-                    try:
-                        plan = self.plan(loop_table([choice], self.counts))
-                        layers, parameters, originals = self.looped(plan, made)
-                    except ValueError as e:
-                        write(choice, {'error': None, 'why': str(e)})
-                        continue
-                    try:
-                        errors = [self.error(self.run(layers[at:], state), i) for i, state in enumerate(self.states)]
-                    finally:
-                        restore(self.model, self.model_type, originals)
-                    result = {'error': float(np.mean(errors)), 'saved': 1 - parameters / self.original_size}
+                    def job(choice=choice, made=made):
+                        try:
+                            layers, parameters, originals = self.looped(self.plan(loop_table([choice], self.counts)), made)
+                        except ValueError as e:
+                            return {'error': None, 'why': str(e)}
+                        try:
+                            errors = [self.error(self.run(layers[at:], state), i) for i, state in enumerate(self.states)]
+                        finally:
+                            restore(self.model, self.model_type, originals)
+                        return {'error': float(np.mean(errors)), 'saved': 1 - parameters / self.original_size}
+                    result = self.with_room(job)
                     write(choice, result)
+                    if result['error'] is None:
+                        continue
                 if result['error'] is not None and not result['error'] <= self.options['limit']:
                     beyond.add((rank, size))
 
     def search(self, done, write):
-        """Every start on one of the GPUs."""
+        """Every start on one of the GPUs: each takes the next one when it is done with its last."""
+        if not self.references:
+            self.refer()
         layers, ranks = self.original_layers, self.ranks()
         classes = {s.name: type(s.get(self.model)[0]).__name__ for s in self.stacks}
         self.at = layers_of_blocks(layers, classes, self.counts)
         self.states = [features for features, _ in self.probes[:self.options['samples'] * self.levels]]
-        reached, rank, world = 0, dist.get_rank(), dist.get_world_size()
+        reached, began = 0, time.monotonic()
         starts = sorted(self.starts(), key=lambda s: self.at[s[0]][s[1]])
-        mine = starts[rank::world]
-        began = time.monotonic()
-        for n, (stack, first) in enumerate(mine, 1):
+        for n in _in_turn(len(starts)):
+            stack, first = starts[n]
             at = self.at[stack][first]
             self.states = [self.run(layers[reached:at], state) for state in self.states]
             reached = at
             self.segments_from(stack, first, ranks, done, write)
             if is_main_process():
-                spent = time.monotonic() - began
-                print(f'segments from {stack} {first}: {n} of {len(mine)} starts, {spent / 60:.1f} minutes', flush=True)
+                spent = (time.monotonic() - began) / 60
+                # The later ones begin nearer to the end of the model and fit fewer lengths.
+                print(f'segments from {stack} {first}: {n + 1} of {len(starts)} starts after {spent:.1f} minutes, at most '
+                      f'{spent / (n + 1) * (len(starts) - n - 1):.0f} more', flush=True)
         self.states = None
 
 
 def _wait():
     if torch.cuda.is_available():
         torch.cuda.synchronize()
+
+
+_turns = itertools.count()
+
+
+def _in_turn(count):
+    """The numbers below `count`, each on the rank that asks first."""
+    if dist.get_world_size() == 1:
+        yield from range(count)
+        return
+    store, key = torch.distributed.distributed_c10d._get_default_store(), f'loop_measure/turn{next(_turns)}'
+    while (n := store.add(key, 1) - 1) < count:
+        yield n
+
+
+def _meet(error=None):
+    """all_ok(error), however long the slowest rank takes: the calls of a process group give up after 10 minutes."""
+    if (world := dist.get_world_size()) > 1:
+        store, key = torch.distributed.distributed_c10d._get_default_store(), f'loop_measure/meet{next(_turns)}'
+        store.add(key, 1)
+        # The launcher ends all of them when one dies.
+        while store.add(key, 0) < world:
+            time.sleep(0.2)
+    all_ok(error)
 
 
 def _gathered(values):
@@ -258,38 +354,41 @@ def _gathered(values):
 
 def _shared_out(jobs, measure):
     """{name: result} of the jobs, divided among the GPUs."""
-    names, rank, world = list(jobs), dist.get_rank(), dist.get_world_size()
-    results, error = {}, None
+    names, results, error = list(jobs), {}, None
     try:
-        for name in names[rank::world]:
-            results[name] = measure(jobs[name])
+        for n in _in_turn(len(names)):
+            results[names[n]] = measure(jobs[names[n]])
     except Exception as e:
         error = e
-    all_ok(error)
+    _meet(error)
     merged = {k: v for part in _gathered(results) for k, v in part.items()}
     return {name: merged[name] for name in names}
 
 
 def run(config, model, data, options, text_encoding=None, vae_encoding=None, device=None):
-    """The whole measurement; every rank calls it with the same data. Writes report.txt, results.json and the plans."""
+    """The whole measurement; every rank calls it with the same data. A search writes report.txt, results.json and the plans, a call
+    without one compared.txt and compared.json."""
     out = Path(options['out'])
     device = device or torch.device('cuda', torch.cuda.current_device())
     error = None
     try:
         out.mkdir(parents=True, exist_ok=True)
-        probes = make_probes(model, data, max(options['samples'], options['final_samples']), options['levels'], text_encoding, vae_encoding, device)
+        probes, rows = make_probes(model, data, max(options['samples'], options['final_samples']), options['levels'], text_encoding, vae_encoding, device)
         # The room is the model's from here on.
         empty_weights([*(text_encoding.text_encoders if text_encoding is not None else ()), *([vae_encoding.vae] if vae_encoding is not None else ())])
         free_gpu_cache()
         measuring = Measuring(config, model, options, probes, device)
-        options = {**options, 'samples': min(options['samples'], len(probes) // measuring.levels)}
-        measuring.options = options
+        # Hours before their turn comes.
+        tables = {path: _checked(measuring, path, table_of(path)) for path in options['tables']}
+        for path in options['files']:
+            _checked(measuring, path, {'path': path})
         original = measuring.compare(measuring.original_layers)
-        original['again'] = measuring.compare(measuring.original_layers)['error']
-        original['parameters'] = measuring.original_size
+        original.update(again=original['error'], parameters=measuring.original_size)
+        options = {**options, 'samples': min(options['samples'], original['samples']), 'rows': rows}
+        measuring.options = options
     except Exception as e:
         error = e
-    all_ok(error)
+    _meet(error)
     results = {'model': config['model']['type'], 'blocks': measuring.counts, 'original': original, 'options': options, 'segments': [],
                'plans': [], 'tables': [], 'files': []}
     if options['search']:
@@ -298,30 +397,26 @@ def run(config, model, data, options, text_encoding=None, vae_encoding=None, dev
                    for m in measured if m['error'] is not None and math.isfinite(m['error'])]
         results['segments'] = measured
         results['ranks'] = measuring.ranks()
+        _write(results, out)
         results['plans'] = _plans(measuring, choices, options)
-    for path in options['tables']:
-        table = _table_of(path)
-        [result] = _shared_out({path: table}, measuring.whole).values()
-        results['tables'].append({'path': path, **result})
+        _write(results, out)
+    results['tables'] = [{'path': path, **result} for path, result in _shared_out(tables, measuring.whole).items()]
     # Last: loading a looped model writes over the weights of the original it shares.
     for path in options['files']:
         results['files'].append({'path': path, **_file(measuring, config, path)})
-    error = None
-    if is_main_process():
-        try:
-            _write(results, out)
-        except Exception as e:
-            error = e
-    all_ok(error)
+    _write(results, out, show=True)
     return results
 
 
-def _table_of(path):
-    import toml
-    table = json.loads(json.dumps(toml.load(path)))
-    table = table.get('loop', table)
-    # What a run is told about its training makes no other model.
-    return {k: v for k, v in table.items() if k in ('keep', 'segments', 'rank', 'order', 'pass_embedding')}
+def _checked(measuring, path, table):
+    """The table, if it makes a looped version of this model."""
+    try:
+        if 'path' in table and not Path(path).is_file():
+            raise ValueError('there is no such file')
+        measuring.plan(table)
+    except Exception as e:
+        raise ValueError(f'{path}: {e}') from e
+    return table
 
 
 def _lines(file):
@@ -365,7 +460,7 @@ def _search(measuring, config, options, out):
             measuring.search(done, write)
     except Exception as e:
         error = e
-    all_ok(error)
+    _meet(error)
     everything = {**done, **{line['key']: line for part in _gathered(mine) for line in part}}
     return sorted(everything.values(), key=lambda m: (m['stack'], m['size'], m['times'], m['rank'], m['first']))
 
@@ -402,15 +497,19 @@ def _file(measuring, config, path):
     """compare() of a trained looped model against the original."""
     result, error = None, None
     try:
-        run_ = LoopRun({'model': config['model'], 'loop': {'path': path}})
-        run_.make_plan(measuring.model)
-        originals = convert(measuring.model, run_.plan, start=False, device=measuring.device)
-        files.load(measuring.model, run_.plan, path)
-        result = {**measuring.compare(measuring.layers()), 'size': measuring.size() / measuring.original_size}
-        restore(measuring.model, measuring.model_type, originals)
+        plan = measuring.plan({'path': path})
+
+        def job():
+            originals = convert(measuring.model, plan, start=False, device=measuring.device)
+            try:
+                files.load(measuring.model, plan, path)
+                return {**measuring.compare(measuring.layers()), 'size': measuring.size() / measuring.original_size}
+            finally:
+                restore(measuring.model, measuring.model_type, originals)
+        result = measuring.with_room(job)
     except Exception as e:
         error = e
-    all_ok(error)
+    _meet(error)
     return result
 
 
@@ -472,13 +571,22 @@ def _notes(i, p):
     return (f'plan {i}: {100 * p["size"]:.1f}% of the parameters, error {p["error"]:.4f} before training',)
 
 
-def _write(results, out):
-    report = report_of(results)
-    (out / 'report.txt').write_text(report)
-    (out / 'results.json').write_text(json.dumps(results, indent=1))
-    for old in out.glob('plan_*.toml'):
-        old.unlink()
-    for i, p in enumerate(results['plans'], 1):
-        (out / f'plan_{i:02d}.toml').write_text(toml_of(p['table'], _notes(i, p)))
-    print(report)
-    print(f'Written to {out}')
+def _write(results, out, show=False):
+    error = None
+    try:
+        if is_main_process():
+            searched, report = results['options']['search'], report_of(results)
+            text, numbers = ('report.txt', 'results.json') if searched else ('compared.txt', 'compared.json')
+            (out / text).write_text(report)
+            (out / numbers).write_text(json.dumps(results, indent=1))
+            if searched:
+                for old in out.glob('plan_*.toml'):
+                    old.unlink()
+            for i, p in enumerate(results['plans'], 1):
+                (out / f'plan_{i:02d}.toml').write_text(toml_of(p['table'], _notes(i, p)))
+            if show:
+                print(report)
+                print(f'Written to {out / text}')
+    except Exception as e:
+        error = e
+    all_ok(error)

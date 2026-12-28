@@ -68,10 +68,24 @@ def test_stages_and_zero_make_the_steps_of_replicas(tmp_path):
     assert len(runs['stages']) == 4 and all(line['loop_feature_loss'] > 0 for line in runs['stages'])
 
 
+def test_a_run_goes_on_after_its_teacher_has_faded(tmp_path):
+    """Two stages, whose boundaries the teacher decided: the resumed run does not load it and has to cut the model the same way. The
+    loss is then the data's times data_weight, as it was in the first run."""
+    options = {'loop': {'segments': [{'blocks': 2, 'times': 2, 'rank': 4}], 'train': 'looped', 'data_weight': 0.5}, 'data': 'plain', **STAGES,
+               'optimizer': {'type': 'sgd', 'lr': 1e-4}, 'teacher': {'loss_weight': 1.0, 'decay': 'linear', 'decay_steps': 2}, 'eval_datasets': []}
+    first = steps(launch(tmp_path / 'run', options, ranks=2)[0])
+    second = steps(launch(tmp_path / 'run', {**options, 'epochs': 2}, '--resume_from_checkpoint', ranks=2)[0])
+    assert 'distill_loss' in first[0] and all('distill_loss' not in line for line in second)
+    assert [line['step'] for line in second] == list(range(len(first) + 1, 2 * len(first) + 1))
+    # The same pictures and noise in every epoch of this tiny run, and hardly a change by its lr.
+    assert [line['loss'] for line in second] == pytest.approx([line['loss'] for line in first], rel=0.02)
+
+
 AFTER = {
     'a full run without a teacher': ({'data': 'plain'}, 1),
     'a teacher that leaves references out': ({'teacher': {'loss_weight': 0.5}}, 1),
     'a lora with a teacher on two stages': ({**LORA, **TEACHER, **STAGES}, 2),
+    'a dora with zero3': ({'adapter': {'type': 'lora', 'rank': 4, 'dtype': 'float32', 'use_dora': True}, 'zero': {'stage': 3}, 'data': 'plain'}, 2),
     'a lora in fp8': ({**LORA, 'fp8_training': {}, 'data': 'plain'}, 1),
     'prodigy on two stages': ({**STAGES, 'data': 'plain', 'optimizer': {'type': 'Prodigy', 'lr': 1.0}}, 2),
     'rewards': ({**rl_options('nft', 1)}, 1),
@@ -85,8 +99,8 @@ def test_a_looped_model_trains_on(looped, tmp_path, kind):
     assert steps(text) and 'layers: 3 blocks in the original, 3 kept, 5 executions: (0) x2 rank 4, 1, (2) x2' in text
 
 
-@pytest.mark.parametrize('method, trained, ranks', [('dmd', {}, 1), ('dmd', {**LORA, **STAGES}, 2), ('pfm', {}, 1), ('piflow', LORA, 1), ('gmflow', STAGES, 2)],
-                         ids=['dmd', 'dmd lora on two stages', 'pfm', 'piflow lora', 'gmflow on two stages'])
+@pytest.mark.parametrize('method, trained, ranks', [('dmd', {}, 1), ('dmd', STAGES, 2), ('dmd', {**LORA, **STAGES}, 2), ('pfm', {}, 1), ('piflow', LORA, 1), ('gmflow', STAGES, 2)],
+                         ids=['dmd', 'dmd on two stages', 'dmd lora on two stages', 'pfm', 'piflow lora', 'gmflow on two stages'])
 def test_a_looped_model_becomes_a_few_step_one(looped, tmp_path, method, trained, ranks):
     smoke.write_networks(tmp_path)
     options = {**smoke.tiny_options(method, 2, tmp_path, **trained), 'loop': {'path': str(saved(looped[0]))}}

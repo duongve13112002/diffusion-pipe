@@ -476,6 +476,35 @@ def test_a_teacher_path_reads_the_teachers_checkpoint_on_a_copy_of_the_pipeline(
     assert teacher_norm.equal(reference) and not teacher_norm.equal(student_weight)
 
 
+@pytest.mark.parametrize('kind', ['images', 'text'])
+def test_a_teacher_stands_in_for_the_pixels_alone(ckpt, monkeypatch, tmp_path, kind):
+    """[teacher] on Beers: the pixels come from the teacher, the weights of the patches from the data, and text is learned from the data."""
+    from utils import model_teacher
+    path, _ = ckpt
+    pipe = fx.make_pipeline(path, monkeypatch, text_loss=True, text_loss_weight=0.5)
+    other = tmp_path / 'teacher'
+    fx.write_checkpoint(other, seed=7)
+    config = model_teacher.parse_model_teacher_config({'model': {'type': 'beers'}, 'teacher': {'loss_weight': 0.7, 'path': str(other)}})
+    teacher = model_teacher.build_teacher(pipe, config, torch.device('cpu'))
+    if kind == 'images':
+        features, label = pipe.prepare_inputs({'latents': u8(2, 3, 64, 64), 'caption': ['a', 'b'], 'mask': torch.rand(2, 64, 64)})
+    else:
+        item = bd.conversation_item(pipe.encoder, {'fragments': [('text', 'q', False), ('text', 'answer', True)], 'images': [], 'sizes': []},
+                                    pipe.build_settings)
+        features, label = bd.collate([item])
+        label = (*label, None)
+    hooks = model_teacher.label_hooks_for(pipe, own_teacher=False)
+    outputs = teacher.run(features)
+    assert [o.shape for o in outputs] == [t.shape for t in hooks.targets(label)] == [label[0].shape]
+    full = hooks.with_teacher(label, outputs)
+    pred, ce_sum, ce_count = student = fx.run_layers(pipe.to_layers(), features)
+    loss = model_teacher.wrap_loss_fn(pipe.get_loss_fn(), teacher, 2.0, pipe.get_teacher_loss_fn(), pipe.teacher_label_targets)(student, full)
+    distance = ((pred - outputs[0]) ** 2).mean(-1).mul(label[1]).sum() / 2 if kind == 'images' else 0
+    torch.testing.assert_close(loss, 2 * pipe.get_loss_fn()(student, label) + 0.7 * distance)
+    assert (distance > 0) == (kind == 'images') and (ce_count.sum() > 0) == (kind == 'text')
+    loss.backward()
+
+
 def make_saver(pipe, tmp_path, monkeypatch, ema, is_adapter):
     import types
     from utils import saver as saver_util

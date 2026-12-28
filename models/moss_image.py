@@ -1294,6 +1294,7 @@ def fold_stream(model, c):
 
 class MossImagePipeline(ComfyPipeline):
     name = 'moss_image'
+    weighs_data_loss = True
     text_encoder_picture_tokens = VISION_PIXELS // 32 ** 2
     turbo_head = ('final_linear_video', None)
     turbo_head_unfold = 2
@@ -1959,11 +1960,13 @@ class MossImagePipeline(ComfyPipeline):
                 raise RuntimeError('[teacher] is on and this is a training batch, but no teacher velocity reached the '
                                    'loss; distillation would silently be off. This is a bug in the layer tuple.')
             loss = flow_loss(output, (target, mask))
+            # [loop] data_weight: of a training batch, also when the teacher's decay has ended.
+            data_weight = self.data_loss_weight if torch.is_grad_enabled() else 1.0
             if stream is None and teacher is None:
                 if self.distill is not None and sigma is None and torch.is_grad_enabled():
                     # A training batch with reference images, in a run whose other batches have the teacher term.
                     self.stream_metrics.record({'flow_loss': loss})
-                return loss
+                return loss * data_weight if data_weight != 1 else loss
             values = {'flow_loss': loss}
             total = loss
             if stream is not None and layout is not None:
@@ -1982,8 +1985,8 @@ class MossImagePipeline(ComfyPipeline):
                 # detached copy.
                 total = total + term + teacher.reshape(-1)[:0].sum().to(term.dtype)
                 values.update({'teacher_loss': distance, 'distill_loss': term, 'distill_lambda': mean_lambda})
-                if self.data_loss_weight != 1:
-                    total = total + (self.data_loss_weight - 1) * loss
+            if data_weight != 1:
+                total = total + (data_weight - 1) * loss
             if self.stream_metrics is not None:
                 self.stream_metrics.record(values)
             return total
