@@ -1,0 +1,11 @@
+# The dataset of the examples in this folder, as for ordinary training.
+resolutions = [1024]
+enable_ar_bucket = true
+min_ar = 0.5
+max_ar = 2.0
+num_ar_buckets = 7
+
+[[directory]]
+# TinyLoop distilled Qwen-Image with 100,000 pictures the original had made.
+path = '/data/loop/pictures'
+num_repeats = 1

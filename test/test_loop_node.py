@@ -540,3 +540,25 @@ def test_what_the_nodes_refuse(nodes, looped_wan, tmp_path):
     wan_file(tmp_path, case, plan, metadata=False)
     with pytest.raises(ValueError, match='is not a looped model'):
         nodes['LoadLoopedModel']().load('model.safetensors')
+
+
+def test_the_node_of_the_few_step_models_takes_a_looped_one(nodes, looped_wan, tmp_path, monkeypatch):
+    """[turbo] policy = 'gmflow' on a looped model: its output layer has a node of its own, tools/comfyui_turbo_gmflow."""
+    from models.wan.wan import WanPipeline
+    new_head, settings_of = small.new_head, small.settings_of
+    from tools.comfyui_turbo_gmflow import nodes as few_steps
+    monkeypatch.setattr(few_steps, 'folder_paths', sys.modules['folder_paths'])
+    case, *_ = looped_wan
+    models = {memory: nodes['LoadLoopedModel']().load('model.safetensors', memory)[0] for memory in ('looped', 'expanded')}
+    settings = settings_of(WanPipeline, 3, 2, [0.9, 0.4], 3.0)
+    network = case.original
+    head = new_head(network, settings, 0.3)
+    safetensors.torch.save_file({k: v.detach().contiguous() for k, v in head.tensors().items()}, tmp_path / 'turbo_head.safetensors',
+                                metadata={'turbo': json.dumps(settings)})
+    positive, noise = [[case.context, {}]], torch.randn(case.shape)
+    out = {}
+    for memory, model in models.items():
+        patched, sampler, sigmas = few_steps.TurboGMFlow().load(model, 'turbo_head.safetensors', 0, 0.0, -1.0)
+        out[memory] = comfy.sample.sample_custom(patched, noise, 1.0, sampler, sigmas, positive, positive, torch.zeros_like(noise), disable_pbar=True, seed=0)
+    assert out['expanded'].isfinite().all() and out['expanded'].std() > 0
+    assert torch.allclose(out['looped'], out['expanded'], rtol=1e-3, atol=1e-3)

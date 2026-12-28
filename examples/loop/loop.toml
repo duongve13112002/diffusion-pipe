@@ -1,0 +1,74 @@
+# Turns a model into a looped one: some of its blocks run several times and replace others, for a smaller model
+# (docs/loop.md). For any model but SDXL: put your model's own [model] table in. In this order:
+#   python tools/loop_measure.py --config examples/loop/loop.toml --out /data/loop/measure         # which blocks can loop?
+#   (paste the [loop] table of a plan_*.toml it wrote below)
+#   deepspeed --num_gpus=8 train.py --deepspeed --config examples/loop/loop.toml
+#   python tools/loop_measure.py --config examples/loop/loop.toml --out /data/loop/result --no-search --looped <run>/step10000/model.safetensors
+output_dir = '/data/diffusion_pipe_training_runs/loop'
+# Pictures the original made, with the guidance you use it with, are a good dataset: the looped model is to do what it does.
+dataset = 'examples/loop/dataset.toml'
+
+epochs = 1000
+max_steps = 10000
+# Pictures of an optimizer step = micro_batch_size_per_gpu x gradient_accumulation_steps x GPUs: 32 on 8 GPUs, as in TinyLoop's
+# run on Qwen-Image (docs/loop.md, source 2), whose steps and lr these are too.
+micro_batch_size_per_gpu = 1
+gradient_accumulation_steps = 4
+# The GPUs hold the original and the looped model. 2 or more divides both over so many GPUs.
+pipeline_stages = 1
+gradient_clipping = 1.0
+warmup_steps = 100
+activation_checkpointing = true
+save_dtype = 'bfloat16'
+caching_batch_size = 4
+steps_per_print = 1
+
+save_every_n_steps = 1000
+keep_last_n_models = 5
+checkpoint_every_n_minutes = 120
+
+[model]
+type = 'ideogram46'
+# The original. Its file is only read.
+diffusion_model = '/data/models/Ideogram-4.6-dev-Comfy/diffusion_models/ideogram_4.6_bf16.safetensors'
+vae = '/data/models/Ideogram-4.6-dev-Comfy/vae/flux2-vae.safetensors'
+text_encoders = [{path = '/data/models/Ideogram-4.6-dev-Comfy/text_encoders/qwen3vl_8b_bf16.safetensors', type = 'ideogram4'}]
+dtype = 'bfloat16'
+
+[loop]
+# The published looped Ideogram 4.6: blocks 0 and 14 to 33 stay, block 1 runs 13 times in place of blocks 1 to 13, each time with a
+# LoRA of its own. 27% fewer parameters.
+keep = '0-1, 14-33'
+segments = [{blocks = 1, times = 13}]
+rank = 512
+# Several segments, numbered by the kept blocks, each with a rank of its own if it needs one:
+#segments = [{blocks = [1, 2], times = 3, rank = 256}, {blocks = [5, 6], times = 2, order = 'each', rank = 0}]
+# 'looped' leaves the other blocks exactly as they are, 'all' trains every weight.
+train = 'looped'
+#feature_weight = 0.1
+#data_weight = 1.0
+
+# On without being named: the original model as the teacher.
+#[teacher]
+#loss_weight = 1.0
+
+[optimizer]
+type = 'adamw_optimi'
+lr = 1e-5
+betas = [0.9, 0.999]
+weight_decay = 0.0
+eps = 1e-8
+
+[preview]
+every_n_steps = 500
+before_first_step = true
+width = 1024
+height = 1024
+
+[[preview.sample]]
+prompt = 'a photo of two cats and a dog on a red sofa'
+seed = 1
+
+[[preview.sample]]
+prompt = 'a poster with the words "OPEN ALL NIGHT" in tall green letters'
+seed = 2

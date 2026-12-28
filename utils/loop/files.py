@@ -38,12 +38,13 @@ def save(pipeline, plan, save_dir, state_dict):
     if hasattr(pipeline, 'save_beside'):
         # What the pipeline writes to a file of its own (Iris's REPA projector).
         state_dict = pipeline.save_beside(save_dir, state_dict)
-    tensors = {name: b.detach().cpu().contiguous().clone() for name, b in buffers_of(pipeline, plan).items() if name not in state_dict}
+    tensors = {name: b.detach().cpu().contiguous().clone() for name, b in buffers_of(pipeline, plan).items()
+               if name not in state_dict and name in pipeline.loop_tensors}
     # What no layer of the run holds keeps the value it was loaded with. The layers hold all of the blocks: a weight missing there is a
     # mistake, and stays missing for the one who loads the file to see.
     inside = {id(p) for _, _, block in looped_blocks(pipeline, plan.model_type) for p in block.parameters()}
     tensors.update({name: p.detach().cpu().contiguous().clone() for name, p in named_weights(pipeline, plan).items()
-                    if name not in state_dict and not p.is_meta and id(p) not in inside})
+                    if name not in state_dict and name in pipeline.loop_tensors and not p.is_meta and id(p) not in inside})
     tensors.update({name: t.contiguous() for name, t in state_dict.items()})
     metadata = {'format': 'pt'}
     if hasattr(pipeline, 'exported'):

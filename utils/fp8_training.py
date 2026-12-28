@@ -695,6 +695,8 @@ class Fp8Linear(nn.Linear):
         self._source = (source,)
         self._dequantized = weight is not None
         self._te = None
+        # The Fp8Linear of an earlier pass over the same weight (a looped model's, [loop]).
+        self._same_weight = None
         self._scale_inv = scale_inv
         self.fp8_name = name
         self.fp8_recipe = recipe
@@ -796,9 +798,17 @@ class Fp8Linear(nn.Linear):
             counts[f'fp8 calls padded to a multiple of {align} tokens'] += 1
         return out
 
+    def _caches(self):
+        return self.fp8_cache and self.fp8_mode != 'direct' and not self.weight.requires_grad
+
     def _fp8(self, x):
         if self._te is None:
-            self._te = (_backend.make_linear(self.in_features, self.out_features, self.bias is not None),)
+            first = self._same_weight[0] if self._same_weight else None
+            # With cache_frozen_weights the fp8 copy of the weight lies in the te.Linear: one for all that share the weight.
+            if first is not None and first._te is not None and self._caches() and first._caches():
+                self._te = first._te
+            else:
+                self._te = (_backend.make_linear(self.in_features, self.out_features, self.bias is not None),)
         weight, bias = self.weight, self.bias
         autocast = torch.is_autocast_enabled(x.device.type)
         if autocast:
@@ -821,8 +831,7 @@ class Fp8Linear(nn.Linear):
         if bias is not None and not autocast:
             bias = bias.to(dtype)
         recipe = _backend.linear_recipe(self.fp8_recipe)
-        cache = self.fp8_cache and self.fp8_mode != 'direct' and not self.weight.requires_grad
-        out = _backend.run_linear(self._te[0], recipe, inp, weight, bias, cache)
+        out = _backend.run_linear(self._te[0], recipe, inp, weight, bias, self._caches())
         return out if out.dtype == x.dtype or autocast else out.to(x.dtype)
 
 
@@ -903,6 +912,7 @@ def _convert_layers(root, names, dtype, keep, exclude, prefix='', min_tokens=0, 
     skipped = collections.Counter()
     unfit = []
     modules = dict(root.named_modules())
+    replacements, firsts = {}, {}   # of a weight several layers share
     for name in names:
         module = modules[name]
         full = prefix + name
@@ -935,7 +945,9 @@ def _convert_layers(root, names, dtype, keep, exclude, prefix='', min_tokens=0, 
             if direct is not None:
                 summary['direct'] += 1
             else:
-                replacement = _dequantize(module, weight, dtype)
+                if id(weight) not in replacements:
+                    replacements[id(weight)] = weight, _dequantize(module, weight, dtype)
+                replacement = replacements[id(weight)][1]
                 formats[_describe(weight)] += 1
                 summary['dequantized'] += 1
         if replacement is not None:
@@ -943,6 +955,9 @@ def _convert_layers(root, names, dtype, keep, exclude, prefix='', min_tokens=0, 
             module._parameters['weight'] = replacement
         layer = Fp8Linear(module, full, recipe, mode, weight=replacement, scale_inv=scale_inv,
                           cache=settings.cache_frozen_weights, min_tokens=min_tokens, kind=kind)
+        first = firsts.setdefault(id(layer.weight), layer)
+        if first is not layer and (first.bias is None) == (layer.bias is None):
+            layer._same_weight = (first,)
         parent_name, _, child = name.rpartition('.')
         parent = modules[parent_name] if parent_name else root
         parent._modules[child] = layer

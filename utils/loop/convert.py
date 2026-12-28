@@ -262,6 +262,9 @@ def name_parameters(pipeline, plan):
         for name, p in root.named_parameters():
             if id(p) in inside or not hasattr(p, 'original_name'):
                 p.original_name = rename(name)
+    # What the looped model's file holds. A run may add layers of its own later ([turbo]'s output layer), which go into other files.
+    pipeline.loop_tensors = frozenset(name for root in roots_of(pipeline, plan.model_type)
+                                      for name in (*(p.original_name for p in root.parameters()), *root.state_dict()))
     number_by_original(pipeline, plan)
 
 
@@ -277,7 +280,7 @@ def number_by_original(pipeline, plan):
 
 def restore(pipeline, model_type, originals):
     """Puts the blocks convert returned back."""
-    pipeline.loop_plan = None
+    pipeline.loop_plan = pipeline.loop_tensors = None
     for stack in stacks_of(model_type):
         if stack.name in originals:
             stack.put(pipeline, originals[stack.name])

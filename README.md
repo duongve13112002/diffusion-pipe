@@ -13,10 +13,16 @@ Models supported: SDXL, Flux, LTX-Video, HunyuanVideo (t2v), Cosmos, Lumina Imag
 - Seemlessly supports both image and video models in a unified way
 - Easily add new models by implementing a single subclass
 - Reinforcement learning on the model's own images ([docs/rl.md](docs/rl.md)) and distillation into few-step models ([docs/turbo.md](docs/turbo.md)), for every model
+- Smaller models whose blocks run several times ([docs/loop.md](docs/loop.md)), for every model but SDXL
 - Optional OPLoRA (orthogonal projection LoRA) to reduce catastrophic forgetting when training LoRAs
 
 ## Recent changes
 
+- 2026-12-28
+  - Looped models (`[loop]`), for every model but SDXL: some blocks run several times in place of others, for fewer parameters at the same amount of computing, learned from the original model. Any number of segments (`segments = [{blocks = [2, 4], times = 3}, ...]`), each with a LoRA per pass (`rank`) or none. `tools/loop_measure.py` measures on your model and data which blocks can loop, writes `[loop]` tables to paste, and compares a trained looped model with the original. Adapters, full fine-tunes, `[turbo]` and `[rl]` go on from a looped model with `[loop] path`. ComfyUI needs the nodes in `tools/comfyui_looped`; `tools/loop_expand.py` writes an ordinary model with a block per pass. Tested with tiny models on the CPU; not yet with a real model or on a GPU. A run without `[loop]` trains as before, bit for bit in the runs compared. See [docs/loop.md](docs/loop.md) and `examples/loop/`.
+  - Fixed: a full fine-tune of LTX 2.3 was saved without the `config` metadata of its checkpoint, from which ComfyUI builds the network: it built the wrong one. Add it to files saved before by copying the metadata of the original.
+  - Fixed: a LoRA with reference images and `pipeline_stages` above 1 (MOSS-Image with a `[teacher]`) could stop in a later stage with a `CheckpointError`.
+  - `partition_method = 'memory'` counts a weight that several layers share once per stage, `[fp8_training] cache_frozen_weights` keeps one copy of it, and `--nan_check` finds which of the layers spoiled its gradient.
 - 2026-12-25
   - A batch is prepared on the GPU (noise, noisy latents, padded captions), in the step that trains on it, for every model: `prepare_inputs_on = 'gpu'`, the default. `'cpu'` prepares it on the CPU. See [Where a batch is prepared](#where-a-batch-is-prepared). The noise of training now comes from the GPU's random numbers; it was never seeded.
   - The decay of Anima's teacher follows the step it is in. It was one step late, because the batch was prepared in the step before. For the same reason the teacher of `[teacher]` ran for a batch or two more after its `decay` had ended.

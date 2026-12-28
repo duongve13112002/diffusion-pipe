@@ -457,6 +457,35 @@ def test_cache_frozen_weights_only_for_frozen_layers(te):
     assert cached[id(net.blocks[0].mlp[2]._te[0])] is False
 
 
+def test_passes_over_one_frozen_weight_keep_one_fp8_copy(te):
+    """A looped model (utils/loop) has the weight in a layer a pass."""
+    for cache in (True, False):
+        settings(cache_frozen_weights=cache)
+        net = Net(blocks=3)
+        net.requires_grad_(False)
+        net.blocks[1].mlp[0].weight = net.blocks[0].mlp[0].weight
+        fp8_training.prepare_model(Pipeline(net))
+        net(torch.randn(1, 16, 32))
+        first, second, other = (block.mlp[0]._te[0] for block in net.blocks)
+        assert (first is second) == cache and first is not other
+    # A weight that is trained has no copy to share.
+    settings(cache_frozen_weights=True)
+    net = Net(blocks=2)
+    net.blocks[1].mlp[0].weight = net.blocks[0].mlp[0].weight
+    fp8_training.prepare_model(Pipeline(net))
+    net(torch.randn(1, 16, 32))
+    assert net.blocks[0].mlp[0]._te[0] is not net.blocks[1].mlp[0]._te[0]
+
+
+def test_a_stored_weight_of_several_passes_is_dequantized_once(te):
+    settings()
+    net = Net(blocks=2)
+    net.blocks[0].mlp[0]._parameters['weight'] = StoredQuantized(net.blocks[0].mlp[0].weight.detach())
+    net.blocks[1].mlp[0]._parameters['weight'] = net.blocks[0].mlp[0]._parameters['weight']
+    fp8_training.prepare_model(Pipeline(net))
+    assert net.blocks[0].mlp[0].weight is net.blocks[1].mlp[0].weight is not net.blocks[0].mlp[2].weight
+
+
 class StoredQuantized:
     """ComfyUI's QuantizedTensor as far as fp8_training looks at it."""
 

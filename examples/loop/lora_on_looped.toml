@@ -1,0 +1,43 @@
+# A LoRA on a looped model (docs/loop.md). It is saved for the looped model: in ComfyUI, load it with
+# "Load LoRA (Looped Model)" of tools/comfyui_looped.
+#   deepspeed --num_gpus=1 train.py --deepspeed --config examples/loop/lora_on_looped.toml
+output_dir = '/data/diffusion_pipe_training_runs/lora_on_looped'
+dataset = 'examples/loop/dataset.toml'
+
+epochs = 100
+micro_batch_size_per_gpu = 1
+gradient_accumulation_steps = 4
+pipeline_stages = 1
+gradient_clipping = 1.0
+warmup_steps = 10
+activation_checkpointing = true
+save_dtype = 'bfloat16'
+caching_batch_size = 4
+steps_per_print = 1
+
+save_every_n_epochs = 10
+checkpoint_every_n_minutes = 120
+
+[model]
+type = 'ideogram46'
+# Still the original the looped model was made from.
+diffusion_model = '/data/models/Ideogram-4.6-dev-Comfy/diffusion_models/ideogram_4.6_bf16.safetensors'
+vae = '/data/models/Ideogram-4.6-dev-Comfy/vae/flux2-vae.safetensors'
+text_encoders = [{path = '/data/models/Ideogram-4.6-dev-Comfy/text_encoders/qwen3vl_8b_bf16.safetensors', type = 'ideogram4'}]
+dtype = 'bfloat16'
+
+[loop]
+# Which blocks run and how often is in the file. Leave out [adapter] for a full fine-tune of it.
+path = '/data/diffusion_pipe_training_runs/loop/20261228_00-00-00/step10000/model.safetensors'
+
+[adapter]
+type = 'lora'
+rank = 32
+dtype = 'bfloat16'
+
+[optimizer]
+type = 'adamw_optimi'
+lr = 1e-4
+betas = [0.9, 0.99]
+weight_decay = 0.01
+eps = 1e-8

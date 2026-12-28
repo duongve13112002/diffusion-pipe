@@ -7,6 +7,7 @@ See [source snapshots and cache profiles](caption-processing.md#source-snapshots
 
 Every model that trains through `train.py` can also be made into a few-step model with `[turbo]` ([turbo.md](turbo.md)) and be trained on
 its own images with `[rl]` ([rl.md](rl.md)).
+With `[loop]` ([loop.md](loop.md)) every model but SDXL can be distilled into one with fewer parameters, some of whose blocks run several times.
 
 | Model          | LoRA | Full Fine Tune | fp8/quantization |
 |----------------|------|----------------|------------------|

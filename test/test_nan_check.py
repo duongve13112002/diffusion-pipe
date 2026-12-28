@@ -258,3 +258,39 @@ def test_replays_that_cannot_run_are_not_counted_as_non_finite():
     check._replay = no_sample_alone
     report = '\n'.join(check._replay_report(0))
     assert '0 of 2 non-finite, 2 could not run' in report and 'needs the whole batch' in report
+
+
+def test_the_pass_of_a_looped_model_that_spoiled_a_gradient_is_found():
+    """Layers 1 and 3 share their weight (utils/loop): its gradient comes once both are done, and NaN reaches layer 2 before."""
+    def spoiled(first_after):
+        passes = [SqrtLinear(), SqrtLinear()]
+        passes[1].linear.weight = passes[0].linear.weight
+        # Of the second pass's inputs, a sample is 0 only where the first pass's was not.
+        pipeline, check, _ = setup(Scale(1.0), passes[0], first_after, passes[1], Scale(1.0))
+        out = run(pipeline, (torch.tensor([[1.0, 4.0, 9.0], [1.0, 1.0, 1.0]]), torch.zeros(1)))
+        with pytest.raises(NonFiniteError) as error:
+            out[0].sum().backward()
+        return str(error.value)
+
+    class Zero(nn.Module):
+        def forward(self, inputs):
+            return inputs[0] - 1, inputs[1]
+
+    # Nothing between has a weight: the shared one is the first to be looked at.
+    message = spoiled(Zero())
+    assert 'gradient of 1.linear.weight is non-finite' in message and 'shared by layers [1, 3], whose gradients it sums' in message
+    assert message.index('replay of layer 3') < message.index('replay of layer 1')
+    assert "whole batch, default kernel: NaN/inf in ['linear.weight', 'input 0']" in message.split('replay of layer 1')[0]
+
+    class ZeroWithWeight(Zero):
+        def __init__(self):
+            super().__init__()
+            self.weight = nn.Parameter(torch.tensor(1.0))
+
+        def forward(self, inputs):
+            return inputs[0] * self.weight - 1, inputs[1]
+
+    message = spoiled(ZeroWithWeight())
+    assert 'gradient of 2.weight is non-finite' in message
+    assert "NaN/inf in ['linear.weight', 'input 0']" in message.split('replay of layer 3')[1].split('replay of layer 2')[0]
+    assert 'is already non-finite' in message.split('replay of layer 2')[1]

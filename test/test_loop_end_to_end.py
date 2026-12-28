@@ -10,6 +10,7 @@ import torch
 
 from test.test_rl_run import options as rl_options
 from test.test_train_end_to_end import PREVIEW_RUN, PREVIEWS, launch, previews, steps
+from tools import turbo_smoke_test as smoke
 
 LOOP = {'segments': [{'blocks': 0, 'times': 2, 'rank': 4}, {'blocks': 2, 'times': 2, 'rank': 0}]}
 LORA = {'adapter': {'type': 'lora', 'rank': 4, 'dtype': 'float32'}}
@@ -82,6 +83,21 @@ def test_a_looped_model_trains_on(looped, tmp_path, kind):
     options, ranks = AFTER[kind]
     [text, *_] = launch(tmp_path / 'run', {**options, 'loop': {'path': str(saved(looped[0]))}}, ranks=ranks)
     assert steps(text) and 'layers: 3 blocks in the original, 3 kept, 5 executions: (0) x2 rank 4, 1, (2) x2' in text
+
+
+@pytest.mark.parametrize('method, trained, ranks', [('dmd', {}, 1), ('dmd', {**LORA, **STAGES}, 2), ('pfm', {}, 1), ('piflow', LORA, 1), ('gmflow', STAGES, 2)],
+                         ids=['dmd', 'dmd lora on two stages', 'pfm', 'piflow lora', 'gmflow on two stages'])
+def test_a_looped_model_becomes_a_few_step_one(looped, tmp_path, method, trained, ranks):
+    smoke.write_networks(tmp_path)
+    options = {**smoke.tiny_options(method, 2, tmp_path, **trained), 'loop': {'path': str(saved(looped[0]))}}
+    [text, *_] = launch(tmp_path / 'run', options, ranks=ranks)
+    assert len(steps(text)) == 2 and '5 executions: (0) x2 rank 4, 1, (2) x2' in text
+    if 'adapter' in trained:
+        return
+    [file] = [f for f in (tmp_path / 'run/out').rglob('model*.safetensors')]
+    with safetensors.safe_open(file, framework='pt') as f, safetensors.safe_open(saved(looped[0]), framework='pt') as before:
+        assert f.metadata()['loop'] == before.metadata()['loop'] and set(f.keys()) == set(before.keys())
+        assert any(not torch.equal(f.get_tensor(k), before.get_tensor(k)) for k in f.keys())
 
 
 def test_a_run_from_the_file_starts_with_its_weights_and_previews_it(looped, tmp_path):

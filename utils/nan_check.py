@@ -117,14 +117,17 @@ class NanCheck:
         self.handles = []
         self.layers = list(pipeline_model.forward_funcs)
         self.layer_inputs = {}  # layer index -> its inputs this step (kept alive by autograd anyway)
-        self.output_grads = {}  # layer index -> {output position: gradient}, latest layer only
+        # layer index -> {output position: gradient}, of the latest layer and those that share a weight with another
+        self.output_grads = {}
         self.replaying = False
-        self.param_layer = {}
+        self.param_layers = {}  # id of a parameter -> the layers that have it: several in a looped model ([loop])
         for index, layer in enumerate(self.layers):
             if isinstance(layer, nn.Module):
                 self.handles.append(layer.register_forward_hook(partial(self._after_layer, index)))
                 for p in layer.parameters():
-                    self.param_layer.setdefault(id(p), index)
+                    self.param_layers.setdefault(id(p), []).append(index)
+        # The gradient of a shared weight is there once the first of its layers is done, and any of them may have spoiled it.
+        self.sharing = {i for layers in self.param_layers.values() if len(layers) > 1 for i in layers}
         for name, p in pipeline_model.named_parameters():
             if p.requires_grad:
                 self.handles.append(p.register_post_accumulate_grad_hook(partial(self._after_grad, name)))
@@ -172,23 +175,36 @@ class NanCheck:
 
     def _output_grad(self, index, j, grad):
         # Backward has finished every layer after this one: what was kept for them can go.
-        for other in [i for i in self.output_grads if i != index]:
+        for other in [i for i in self.output_grads if i != index and i not in self.sharing]:
             del self.output_grads[other]
-        for other in [i for i in self.layer_inputs if i > index]:
+        for other in [i for i in self.layer_inputs if i > index and i not in self.sharing]:
             del self.layer_inputs[other]
         self.output_grads.setdefault(index, {})[j] = grad
 
     def _after_grad(self, name, p):
         if self.replaying or not _non_finite(p.grad):
             return
-        index = self.param_layer.get(id(p))
+        layers = self.param_layers.get(id(p), [None])
+        extra = [f'shared by layers {layers}, whose gradients it sums'] if len(layers) > 1 else []
         try:
-            extra = self._replay_report(index)
+            for index in self._suspects(layers):
+                extra += self._replay_report(index)
         except Exception as error:  # the report must not hide the finding
-            extra = [f'replay failed: {type(error).__name__}: {error}']
+            extra.append(f'replay failed: {type(error).__name__}: {error}')
         self._fail(f'gradient of {getattr(p, "original_name", name)} is non-finite '
                    '(backward runs last layer first: this is the first parameter it reached)',
                    _describe_tensor(p.grad), extra)
+
+    def _suspects(self, layers):
+        """The layers to replay for a non-finite gradient of a weight of `layers`, the one backward came to first in front. Of a
+        looped model the layer that spoiled what arrives may be a pass before, whose shared weights have no gradient to check yet."""
+        def arrives_bad(i):
+            return any(_non_finite(g) for g in self.output_grads.get(i, {}).values())
+        found = set(layers)
+        if self.sharing and any(arrives_bad(i) for i in layers if i is not None):
+            first = min(i for i in layers if arrives_bad(i))
+            found |= set(sorted(i for i in self.output_grads if i > first and not arrives_bad(i))[:1])
+        return sorted(found, reverse=True) if len(found) > 1 else list(found)
 
     def _replay(self, index, kernel=nullcontext, sample=None, slice_integers=False):
         """Forward and backward of layer `index` on its recorded inputs and output gradients.
