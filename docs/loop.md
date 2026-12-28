@@ -246,7 +246,7 @@ type = 'lora'
 rank = 32
 ```
 
-The plan is read from the file. Without `[adapter]` this is a full fine-tune, and the result is a looped model again. `[turbo]` and `[rl]` work the same way; the teacher of `dmd` and `piflow` is the looped model as the run starts from it. A `[teacher]` is off unless the config has one, and then it is the original.
+The plan is read from the file. Without `[adapter]` this is a full fine-tune, and the result is a looped model again. `[turbo]` and `[rl]` work the same way; the teacher of `dmd` and `piflow` is the looped model as the run starts from it. A `[teacher]` is off unless the config has one, and then it is the original, or the model of its `path`; its `merge_adapters` go into that one.
 An adapter has weights of its own for every pass, as if it were an ordinary model of that many blocks. A pass's own LoRA (`rank`) belongs to the model and stays frozen under an adapter.
 DoRA and OPLoRA work with the matrix a pass computes with, its LoRA included.
 

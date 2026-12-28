@@ -967,7 +967,7 @@ if __name__ == '__main__':
         all_ok(error)
         if is_main_process():
             source = (getattr(pipeline_teacher_config, 'path', None) or getattr(pipeline_teacher_config, 'transformer_path', None)
-                      or 'the model the run started from')
+                      or ('the original of [model]' if loop is not None and not looped_teacher else 'the model the run started from'))
             where = ('on the same GPU as the student' if teacher_stages == 1 else
                      f'as a second, forward-only pipeline split over the {teacher_stages} stages')
             print(f'[teacher] on: a frozen copy of {source} runs {where}' if turbo_config.is_on(config) else

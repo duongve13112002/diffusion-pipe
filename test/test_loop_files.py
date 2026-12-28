@@ -31,6 +31,8 @@ def mixed_plan(pipe, kind, rank=2):
     kinds. A network of the tests with fewer blocks has the first kind only."""
     counts, stacks = C.block_counts(pipe, kind), {}
     for s in S.stacks_of(kind):
+        if s.name not in counts:
+            continue
         n = counts[s.name]
         free = n - s.fixed_last
         segments = [(0, Segment(0, min(1, free - 1), 2, rank))]

@@ -406,15 +406,27 @@ def test_what_the_search_keeps_and_says(one_process, monkeypatch, capsys):
     measuring.search({}, write)
     assert went[:2] == [False, True] and not measuring.layer_by_layer and placed[0] == 'cpu' and {'cpu', 'cpu:0'} == set(placed)
     out = capsys.readouterr().out
-    assert f'1 of {count} starts after 10.0 minutes, at most {10 * (count - 1)} more' in out
+    assert f'1 of {count} starts after 10.0 minutes, at most {10 * (count - 2)} more' in out        # none begins at the last block
     # The first start was measured before.
     earlier, clock[0] = dict([next(iter(done.items()))]), 0.0
     measuring.search(earlier, write)
     lines = [line for line in capsys.readouterr().out.splitlines() if 'segments from' in line]
-    assert lines[0].endswith('after 0.0 minutes') and lines[1].endswith(f'after 10.0 minutes, at most {10 * (count - 2)} more')
+    assert lines[0].endswith('after 0.0 minutes') and lines[1].endswith(f'after 10.0 minutes, at most {10 * (count - 3)} more')
+    # One that had measured a part of the first block's segments: the short rest is not what a whole block takes.
+    measuring.options['ranks'], clock[0] = [0, 1], 0.0
+    earlier = {key: result for key, result in done.items() if key == next(iter(done))}
+    measuring.search(earlier, write)
+    lines = [line for line in capsys.readouterr().out.splitlines() if 'segments from' in line]
+    assert lines[0].endswith(f'after 10.0 minutes, at most {20 * (count - 2)} more')
+    # The starts are shared out.
+    begun = []
+    monkeypatch.setattr(measure, '_in_turn', lambda count, turn: [n for n in range(count) if n % 2])
+    measuring.search({}, lambda choice, result: begun.append(choice.first))
+    assert set(begun) == {n for n in range(count - 1) if n % 2}
 
 
-@pytest.mark.parametrize('change', [{'pixel': {'enabled': False}}, {'dual_depth': 0}], ids=['no pixels', 'no double'])
+@pytest.mark.parametrize('change', [{'pixel': {'enabled': False}}, {'dual_depth': 0}, {'pixel': {'enabled': False}, 'dual_depth': 0}],
+                         ids=['no pixels', 'no double', 'one kind'])
 def test_a_model_without_one_of_its_kinds_of_blocks(change, one_process, monkeypatch):
     M.as_in_training('cpu')
     import models.iris  # noqa: F401 (puts iris3b on the path)
@@ -432,7 +444,7 @@ def test_a_model_without_one_of_its_kinds_of_blocks(change, one_process, monkeyp
             p.add_(0.01 * torch.randn_like(p))
     options = {**measure.OPTIONS, 'levels': [0.5], 'samples': 1, 'lengths': [2], 'limit': float('inf')}
     measuring = measure.Measuring({'model': {'type': 'iris'}}, pipe, options, [(net.inputs, (torch.zeros(1),))], torch.device('cpu'))
-    assert len(measuring.counts) == 2
+    assert len(measuring.counts) == 3 - len(change)
     found = {}
     measuring.search({}, lambda choice, result: found.__setitem__(choice, result))
     assert {c.stack for c, r in found.items() if r['error'] is not None and r['error'] > 0} == set(measuring.counts)

@@ -276,16 +276,20 @@ class Measuring:
         """[(stack, first block)] in the order the model runs them."""
         return [(stack.name, first) for stack in self.stacks for first in range(self.counts[stack.name])]
 
+    def shapes(self, stack, first):
+        """[(blocks replaced, size, times)] of the segments that begin at this block."""
+        shapes = sorted((size * times, size, times) for size in self.options['sizes'] for times in
+                        sorted({n // size for n in self.options['lengths'] if n >= 2 * size}))
+        return [shape for shape in shapes if first + shape[0] <= self.counts[stack]]
+
     def segments_from(self, stack, first, ranks, done, write):
         """Measures every segment that begins at this block. The states of the probes are at the layer that runs it."""
         at = self.at[stack][first]
-        shapes = sorted((size * times, size, times) for size in self.options['sizes'] for times in
-                        sorted({n // size for n in self.options['lengths'] if n >= 2 * size}))
         beyond = set()      # ranks at which a shorter segment is past the limit already
-        for length, size, times in shapes:
+        for _, size, times in self.shapes(stack, first):
             made = {}
             for rank in ranks:
-                if first + length > self.counts[stack] or (rank, size) in beyond:
+                if (rank, size) in beyond:
                     continue
                 choice = Choice(stack, first, size, times, rank)
                 if choice.key in done:
@@ -320,9 +324,13 @@ class Measuring:
         reached, began, spent, measured = 0, time.monotonic(), 0.0, 0
         starts = sorted(self.starts(), key=lambda s: self.at[s[0]][s[1]])
         new = []
+        # Of each start the segments that an earlier start of the tool did not measure.
+        ahead = [sum(Choice(stack, first, size, times, rank).key not in done for _, size, times in self.shapes(stack, first) for rank in ranks)
+                 for stack, first in starts]
 
         def noted(choice, result):
-            new.append(choice)
+            if result['error'] is not None:     # one that cannot be made takes no time
+                new.append(choice)
             write(choice, result)
         for n in _in_turn(len(starts), turn):
             stack, first = starts[n]
@@ -330,12 +338,12 @@ class Measuring:
             self.states = self.with_room(lambda: [moved(self.run(layers[reached:at], moved(state, self.device)), 'cpu') for state in self.states])
             reached = at
             self.segments_from(stack, first, ranks, done, noted)
-            if new:     # not one that an earlier start of the tool had measured, which takes no time
-                spent, measured = spent + time.monotonic() - since, measured + 1
+            if new:
+                spent, measured = spent + time.monotonic() - since, measured + len(new)
                 new.clear()
             if is_main_process():
-                # The later ones begin nearer to the end of the model and fit fewer lengths.
-                left = f', at most {spent / measured * (len(starts) - n - 1) / dist.get_world_size() / 60:.0f} more' if measured else ''
+                # At most: the later ones run fewer layers, and those past the limit are left out.
+                left = f', at most {spent / measured * sum(ahead[n + 1:]) / dist.get_world_size() / 60:.0f} more' if measured else ''
                 print(f'segments from {stack} {first}: {n + 1} of {len(starts)} starts after {(time.monotonic() - began) / 60:.1f} minutes{left}', flush=True)
         self.states = None
 

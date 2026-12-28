@@ -316,7 +316,8 @@ path = '/data/models/my_finetune.safetensors'
 merge_adapters = [{path = '/data/loras/style.safetensors', weight = 0.8}]
 ```
 
-Both keys are optional. This teacher is a second model on the GPU. The other keys of `[teacher]` belong to the ordinary training and are
+Both keys are optional. This teacher is a second model on the GPU. With `[loop] path`, `merge_adapters` alone means the original
+of `[model]` with those adapters: they do not fit the looped model. The other keys of `[teacher]` belong to the ordinary training and are
 ignored. `pfm` has no teacher.
 
 ## Cost

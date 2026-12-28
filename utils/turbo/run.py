@@ -93,6 +93,7 @@ class TurboRun(Rollouts):
         self.method = table['method']
         self.model = model
         self.is_adapter = 'adapter' in config
+        self.looped = 'loop' in config      # the model of [loop] path, which that of [model] was turned into
         self.disable_block_swap = config.get('disable_block_swap_for_eval', False)
         self.block_swap = bool(config.get('blocks_to_swap', 0))
         self.teacher, self.teacher_engine = teacher, None
@@ -275,7 +276,9 @@ class TurboRun(Rollouts):
                   f'{table["fake_warmup"]} before the first. Its second set of trained weights takes '
                   f'{self.twin.num_bytes() / 1024 ** 3:.2f} GB on this GPU, and its optimizer as much as the model\'s own.')
         if self.method != 'pfm':
-            source = table['teacher_path'] or 'the model this run starts from'
+            # The adapters are of the original, so it is what they are merged into.
+            source = table['teacher_path'] or ('the original of [model]' if self.looped and table['teacher_adapters'] else
+                                               'the model this run starts from')
             print(f'[turbo] The teacher is {source}' + (' with the adapters of [teacher]' if table['teacher_adapters'] else '')
                   + (', a frozen copy on the GPU.' if self.launch is None else ', whose weights are put in the place of the '
                      'trained ones for its forwards.'))
@@ -942,9 +945,11 @@ class TurboRun(Rollouts):
                 # The distillation starts here, and what it learns from is what it starts from.
                 self.launch.follow(0.0)
                 self.keeps_launch = True
-            elif self.teacher is not None and not self.table['teacher_path'] and is_main_process():
-                print("WARNING: [turbo] the teacher is the model of [model]'s files, not the checkpoint this run goes on from. For "
-                      "that one, start a new run whose [model] names it, or set [turbo] teacher_on = 'cpu'.", flush=True)
+            elif (self.teacher is not None and not self.table['teacher_path'] and not (self.looped and self.table['teacher_adapters'])
+                  and is_main_process()):
+                source, key = ('the looped model of [loop] path', '[loop] path') if self.looped else ("the model of [model]'s files", '[model]')
+                print(f'WARNING: [turbo] the teacher is {source}, not the checkpoint this run goes on from. For that one, start a new run '
+                      f"whose {key} names it, or set [turbo] teacher_on = 'cpu'.", flush=True)
             self.launch_lost = self.launch is None
         if self.twin is None:
             return
@@ -1026,7 +1031,8 @@ class TurboRun(Rollouts):
                 if key in launch:
                     value.copy_(launch[key])
         elif self.launch_lost:
-            warn_ignored("[turbo] the teacher is the model of [model]'s files. The run before went on from a checkpoint with other "
-                         'weights and kept no copy of them, as its method has no teacher: name them in [teacher] path to learn from '
-                         'them.')
+            source, key = (('the looped model of [loop] path', 'start a new run whose [loop] path names them') if self.looped else
+                           ("the model of [model]'s files", 'name them in [teacher] path'))
+            warn_ignored(f'[turbo] the teacher is {source}. The run before went on from a checkpoint with other weights and kept no copy '
+                         f'of them, as its method has no teacher: {key} to learn from them.')
 

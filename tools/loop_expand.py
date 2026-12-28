@@ -32,7 +32,7 @@ def iris_config(source, plan):
     """The config.yaml `source`, of the looped model or the original, for the blocks that run."""
     from omegaconf import OmegaConf
     config = OmegaConf.load(source)
-    double, single = (len(plan.stacks[name]) for name in ('double', 'single'))
+    double, single = (len(plan.stacks.get(name, ())) for name in ('double', 'single'))
     config.model.depth, config.model.dual_depth = double + single, double
     config.model.pixel.depth = len(plan.stacks.get('pixel', ()))
     return OmegaConf.to_yaml(config)

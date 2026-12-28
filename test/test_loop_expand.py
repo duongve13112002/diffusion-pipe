@@ -71,6 +71,22 @@ def test_an_iris_becomes_an_ordinary_one(tmp_path):
         loop_expand.main([*arguments[:3], str(tmp_path / 'third')])
 
 
+@pytest.mark.parametrize('dual_depth', [0, 4], ids=['no double', 'no single'])
+def test_an_iris_without_one_kind_of_blocks(dual_depth, tmp_path):
+    iris.write_checkpoint(tmp_path / 'original', iris.tiny_raw_config(depth=4, dual_depth=dual_depth))
+    pipe = iris.make_pipeline(tmp_path / 'original')
+    pipe.load_diffusion_model()
+    looped_file(pipe, 'iris', tmp_path / 'looped')
+    loop_expand.main(['--looped', str(tmp_path / 'looped'), '--out', str(tmp_path / 'expanded')])
+    ordinary = iris.make_pipeline(tmp_path / 'expanded')
+    ordinary.load_diffusion_model()
+    runs = {name: len(executions) for name, executions in pipe.loop_plan.stacks.items()}
+    assert len(ordinary.transformer.blocks) == runs.get('double', 0) + runs.get('single', 0) > 4
+    out, reference = out_of(ordinary), out_of(pipe)
+    for a, b in zip(out if isinstance(out, tuple) else (out,), reference if isinstance(reference, tuple) else (reference,), strict=True):
+        assert (a - b).norm() <= 1e-4 * b.norm()
+
+
 def test_what_the_tool_refuses(tmp_path):
     iris.write_checkpoint(tmp_path / 'original', iris.tiny_raw_config(depth=6, dual_depth=3))
     with pytest.raises(SystemExit, match='is not a looped model'):

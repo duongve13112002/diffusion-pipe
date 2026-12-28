@@ -931,6 +931,36 @@ def test_the_teacher_is_kept_through_a_run_that_has_none(tmp_path, capsys):
     assert run_of(tmp_path, 'dmd', resumed_from=tmp_path / 'fourth').launch_lost
 
 
+@pytest.mark.parametrize('looped', [False, True], ids=['ordinary', 'looped'])
+def test_the_teacher_is_called_by_its_name(tmp_path, looped, capsys):
+    """On a run from [loop] path it is that model, whose name goes there; adapters are merged into the original."""
+    config = configured('piflow')
+    if looped:
+        config['loop'] = {'path': 'looped.safetensors'}
+    (tmp_path / 'plain').mkdir()
+    pipe = Toy()
+    run = made(tmp_path, pipe, pipe.net, batch, 'piflow', layers=[pipe.net], rows=ROWS, config=config)
+    assert 'The teacher is the model this run starts from, ' in capsys.readouterr().out
+    run.launch, run.teacher = None, object()
+    run._load(tmp_path / 'plain', False)
+    out = capsys.readouterr().out
+    assert ('the looped model of [loop] path, not the checkpoint' in out) == ('whose [loop] path names it' in out) == looped
+    assert ("the model of [model]'s files, not the checkpoint" in out) == ('whose [model] names it' in out) == (not looped)
+    run.table['teacher_adapters'] = [{'path': 'style.safetensors'}]
+    run._describe()
+    assert ('The teacher is the original of [model] with the adapters' in capsys.readouterr().out) == looped
+    run._load(tmp_path / 'plain', False)
+    assert ('not the checkpoint' in capsys.readouterr().out) == (not looped)
+    # After a run of a method without a teacher.
+    last = made(tmp_path, pipe, pipe.net, batch, 'piflow', layers=[pipe.net], rows=ROWS, config=config)
+    capsys.readouterr()
+    path = tmp_path / 'third'
+    made(tmp_path, Toy(), Toy().net, batch, 'pfm', rows=ROWS, resumed_from=tmp_path / 'plain').save(path)
+    last._load(path, False)
+    out = capsys.readouterr().out
+    assert ('start a new run whose [loop] path names them' in out) == looped and ('name them in [teacher] path' in out) == (not looped)
+
+
 def test_other_noise_levels_at_a_resume_are_the_ones_that_are_told(tmp_path):
     class WithoutShift(Toy):
         preview_defaults = {'cfg': 3.0}
