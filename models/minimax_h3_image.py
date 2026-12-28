@@ -483,10 +483,9 @@ class MiniMaxH3ImagePipeline(MinimaxH3Pipeline):
         layers.append(self.final_layer_module)
         return layers
 
-    def save_model(self, save_dir, sd):
+    def exported(self, sd):
         """A full fine-tune in ComfyUI's single-file layout: the PDD bank stacked again (the trained head 0 and the
         frozen offsets), the buffers ComfyUI reads (rope.inv_freq, adaln_t_table), and the sigma grid as metadata."""
-        import safetensors.torch
         final = self.diffusion_model.final_layer
         sd = dict(sd)
         steps = final.pdd_steps
@@ -498,8 +497,11 @@ class MiniMaxH3ImagePipeline(MinimaxH3Pipeline):
             if name.startswith('final_layer.pdd_offset'):
                 continue
             sd[name] = buffer.detach().cpu()
-        metadata = weights.transformer_metadata(steps, self.diffusion_model.pdd_sigmas)
-        safetensors.torch.save_file(sd, save_dir / 'model.safetensors', metadata=metadata)
+        return sd, weights.transformer_metadata(steps, self.diffusion_model.pdd_sigmas)
+
+    def from_exported(self, name, value):
+        # Head 0 of the bank is the one that is trained.
+        return value[:self.diffusion_model.final_layer.video_dim] if name.startswith('final_layer.video_out.') else value
 
     @torch.no_grad()
     def prepare_sample_test(self, prompt, negative_prompt='', cfg=1):

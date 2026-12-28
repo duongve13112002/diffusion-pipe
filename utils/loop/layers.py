@@ -1,12 +1,11 @@
 """The modules of a looped block: a Linear whose matrix other passes use too, with a LoRA of this pass, and the embedding that
 tells the passes of a block without LoRAs apart."""
 
-import dataclasses
-import inspect
-
 import torch
 import torch.nn.functional as F
 from torch import nn
+
+from tools.comfyui_looped.looped import AddsPass, add_pass  # noqa: F401
 
 
 class LoopLinear(nn.Module):
@@ -61,52 +60,7 @@ class PassEmbedding(nn.Module):
         self.loop_pass = nn.Parameter(torch.zeros(width, dtype=dtype, device=device))
 
     def forward(self, condition):
-        used, value = _add(condition, self.loop_pass, 0)
+        used, value = add_pass(condition, self.loop_pass, 0)
         if used != self.loop_pass.numel():
             raise RuntimeError(f'[loop]: the condition of the block takes {used} numbers of a pass embedding of {self.loop_pass.numel()}')
         return value
-
-
-def _add(value, embedding, at):
-    """(where the next tensor's part begins, `value` with its part of the embedding added)."""
-    if torch.is_tensor(value):
-        rest = embedding.numel() - at
-        if not rest:
-            return at, value    # Qwen-Image 2.1 hands a tensor of zeros along with its modulation
-        width = value.shape[-1]
-        # A row for each of its shifts and scales (Wan's (batch, 1, 6, width)): as many as are left.
-        shape = (value.shape[-2], width) if value.ndim > 3 and value.shape[-2] * width == rest else (width,)
-        size = width * (shape[0] if len(shape) == 2 else 1)
-        if size > rest:
-            raise RuntimeError(f'[loop]: the condition of the block is wider than its pass embedding of {embedding.numel()}')
-        return at + size, value + embedding[at:at + size].view(shape).to(value.dtype)
-    if value is None or isinstance(value, (int, float)):
-        return at, value
-    if dataclasses.is_dataclass(value):
-        fields = {}
-        for field in dataclasses.fields(value):
-            at, fields[field.name] = _add(getattr(value, field.name), embedding, at)
-        return at, dataclasses.replace(value, **fields)
-    done = []
-    for item in value:
-        at, item = _add(item, embedding, at)
-        done.append(item)
-    return at, tuple(done) if isinstance(value, tuple) else done
-
-
-class AddsPass:
-    """The forward pre-hook of a block that has a PassEmbedding: finds the condition among the arguments by its name."""
-
-    def __init__(self, names):
-        self.names = names
-
-    def __call__(self, block, args, kwargs):
-        for name in self.names:
-            if name in kwargs:
-                return args, {**kwargs, name: block.loop_embedding(kwargs[name])}
-        parameters = list(inspect.signature(type(block).forward).parameters)[1:]
-        for name in self.names:
-            if name in parameters and parameters.index(name) < len(args):
-                i = parameters.index(name)
-                return (*args[:i], block.loop_embedding(args[i]), *args[i + 1:]), kwargs
-        raise RuntimeError(f'[loop]: {type(block).__name__} was called without {" / ".join(self.names)}, which its pass embedding goes on')

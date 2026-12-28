@@ -1,18 +1,19 @@
 """The file of a looped model: one safetensors with the names the parameters have in the pipeline's network, every shared matrix
-once (under the first pass that has it), and the plan in the metadata."""
+once (under the first pass that has it), and the plan in the metadata. tools/comfyui_looped/looped.py describes it."""
 
-import re
+import json
 from pathlib import Path
 
 import safetensors
 import safetensors.torch
 import torch
+from torch import nn
 
+from tools.comfyui_looped.looped import BLOCKS, PLAN, LoopPlan, expand  # noqa: F401
 from utils.loop.convert import looped_blocks, roots_of
-from utils.loop.plan import ADDED, LoopPlan, holders_of
+from utils.loop.stacks import stacks_of
 
 FILE = 'model.safetensors'
-METADATA = 'loop'
 PLAN_FILE = 'loop_plan.json'    # in a training checkpoint
 
 
@@ -25,10 +26,27 @@ def buffers_of(pipeline, plan):
     return found
 
 
+def places_of(pipeline, plan):
+    """Where the file has the blocks, and the argument their pass embedding goes on: for code that knows no Stack (the ComfyUI
+    node). By the names of the network: the path of a Stack may go through a shorter one (Beers)."""
+    lists = {id(child): path for root in roots_of(pipeline, plan.model_type) for path, module in root.named_modules()
+             if isinstance(module, (nn.ModuleList, nn.ModuleDict)) for child in module.children()}
+    return {s.name: {'path': lists[id(s.get(pipeline)[0])], 'condition': list(s.condition)} for s in stacks_of(plan.model_type)}
+
+
 def save(pipeline, plan, save_dir, state_dict):
     tensors = {name: b.detach().cpu().contiguous().clone() for name, b in buffers_of(pipeline, plan).items() if name not in state_dict}
+    # What no layer of the run holds keeps the value it was loaded with. The layers hold all of the blocks: a weight missing there is a
+    # mistake, and stays missing for the one who loads the file to see.
+    inside = {id(p) for _, _, block in looped_blocks(pipeline, plan.model_type) for p in block.parameters()}
+    tensors.update({name: p.detach().cpu().contiguous().clone() for name, p in named_weights(pipeline, plan).items()
+                    if name not in state_dict and not p.is_meta and id(p) not in inside})
     tensors.update({name: t.contiguous() for name, t in state_dict.items()})
-    safetensors.torch.save_file(tensors, Path(save_dir) / FILE, metadata={'format': 'pt', METADATA: plan.to_json()})
+    metadata = {'format': 'pt'}
+    if hasattr(pipeline, 'exported'):
+        tensors, metadata = pipeline.exported(tensors)
+    safetensors.torch.save_file(tensors, Path(save_dir) / FILE,
+                                metadata={**metadata, PLAN: plan.to_json(), BLOCKS: json.dumps(places_of(pipeline, plan))})
 
 
 def file_of(path):
@@ -44,7 +62,7 @@ def file_of(path):
 def read_plan(path):
     """The plan of a looped model's file; None when it is not one."""
     with safetensors.safe_open(str(file_of(path)), framework='pt') as f:
-        text = (f.metadata() or {}).get(METADATA)
+        text = (f.metadata() or {}).get(PLAN)
     return LoopPlan.from_json(text) if text else None
 
 
@@ -71,48 +89,12 @@ def load(pipeline, plan, path):
                                          + ([f'{len(unknown)} are not of it ({", ".join(unknown[:3])}...)'] if unknown else [])))
         for name in sorted(there & set(weights)):
             value, p = f.get_tensor(name), weights[name]
+            if hasattr(pipeline, 'from_exported'):
+                value = pipeline.from_exported(name, value)
             if value.shape != p.shape:
                 raise ValueError(f'[loop] {path}: {name} has the shape {tuple(value.shape)}, and the model {tuple(p.shape)}')
             p.copy_(value)
     return sorted(set(weights) - there)
-
-
-def expand(state_dict, plan, prefixes):
-    """The weights of the ordinary model that computes the same: every execution a block with matrices of its own, the LoRAs added.
-    `prefixes`: {stack name: the name of its list of blocks in the file}. Pass embeddings cannot be written that way: a model
-    with them (rank 0, pass_embedding) stays a looped one."""
-    if held := [name for name in state_dict if name.endswith('.loop_pass') and state_dict[name].any()]:
-        raise ValueError(f'the passes of this model are told apart by {len(held)} pass embeddings ({held[0]}), which an ordinary model has '
-                         'no place for')
-    out, blocks, words = {}, {}, {}
-    # Cosmos numbers its blocks block0, block1, ...
-    parts = re.compile('(' + '|'.join(re.escape(p) for p in set(prefixes.values())) + r')\.(block)?(\d+)\.(.+)', re.DOTALL)
-    for key, value in state_dict.items():
-        found = parts.fullmatch(key)
-        if found is None:
-            out[key] = value
-        else:
-            prefix, word, number, rest = found.groups()
-            words[prefix] = word or ''
-            blocks.setdefault(prefix, {}).setdefault(int(number), {})[rest] = value
-    if missing := set(prefixes.values()) - set(blocks):
-        raise ValueError(f'no weight of the file is of a block of {sorted(missing)}')
-    at = {}     # prefix -> where the blocks of its next stack begin (the two kinds of an Iris lie in one list)
-    for name, executions in plan.stacks.items():
-        prefix = prefixes[name]
-        offset = at.get(prefix, 0)
-        at[prefix] = offset + len(executions)
-        own = [blocks.get(prefix, {}).get(offset + i, {}) for i in range(len(executions))]
-        for i, holders in enumerate(holders_of(executions, own)):
-            for key, j in holders.items():
-                if key.endswith(ADDED):
-                    continue
-                value = own[j][key]
-                linear = key.removesuffix('.weight')
-                if f'{linear}.loop_down' in own[i]:
-                    value = (value.float() + own[i][f'{linear}.loop_up'].float() @ own[i][f'{linear}.loop_down'].float()).to(value.dtype)
-                out[f'{prefix}.{words[prefix]}{offset + i}.{key}'] = value
-    return out
 
 
 def write_plan(directory, plan):

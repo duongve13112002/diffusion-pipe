@@ -1,10 +1,19 @@
 """The file of a looped model (utils/loop/files.py): written, read back and turned into an ordinary model, for every model."""
+import json
 import warnings
 
 import pytest
+import safetensors
 import torch
 
-from test.test_loop_convert import NETS, model_type, parameters, plan_of, run, training_attention  # noqa: F401
+from test.test_loop_convert import (  # noqa: F401
+    NETS,
+    model_type,
+    parameters,
+    plan_of,
+    run,
+    training_attention,
+)
 from tools import training_speed_models as M
 from utils.loop import convert as C
 from utils.loop import files as F
@@ -57,13 +66,8 @@ def test_a_saved_model_comes_back_and_expands(name, tmp_path):
 
     # Every block with matrices of its own, by the names the blocks of the looped model give them.
     state = {k: v for k, v in weights.items() if not k.endswith('.loop_pass')}
-    prefixes = {}
-    for root in C.roots_of(pipe, kind):
-        for path, module in root.named_modules():
-            if isinstance(module, (torch.nn.ModuleList, torch.nn.ModuleDict)):
-                for s in S.stacks_of(kind):
-                    if any(child is s.get(pipe)[0] for child in module.children()):
-                        prefixes[s.name] = path
+    with safetensors.safe_open(str(tmp_path / F.FILE), framework='pt') as f:
+        prefixes = {name: place['path'] for name, place in json.loads(f.metadata()['loop_blocks']).items()}
     assert set(prefixes) == set(plan.stacks)
     numbers = {}
     out = F.expand(state, plan, prefixes)

@@ -1433,6 +1433,7 @@ def checkpoint_transformer_config(metadata):
 
 class ComfyPipeline(CommonPipeline):
     teacher_denoiser_attrs = ('diffusion_model',)
+    checkpoint_metadata = None
     merges_adapters_on_load = True
 
     def teacher_own_path(self):
@@ -1460,6 +1461,8 @@ class ComfyPipeline(CommonPipeline):
         (train.py caches first and loads the model after), rather than once caching is done.
         The model's layers check again when they are built."""
         header = read_diffusion_model_header(self.model_config['diffusion_model'])
+        # For the files the run saves: the checkpoint may be gone by then.
+        self.checkpoint_metadata = header[1] if header is not None else {}
         if header is not None and (reason := self.unsupported_checkpoint(*header)):
             raise NotImplementedError(reason)
 
@@ -1714,8 +1717,22 @@ class ComfyPipeline(CommonPipeline):
     def load_and_fuse_adapter(self, path):
         raise NotImplementedError()
 
+    def exported(self, sd):
+        """(tensors, metadata) of the file of a full fine-tune. The metadata keeps the 'config' of the checkpoint the run started
+        from: without it ComfyUI builds another network for some models (LTX 2.3) and cannot load the file."""
+        if self.checkpoint_metadata is None:
+            header = read_diffusion_model_header(self.model_config.get('diffusion_model'))
+            self.checkpoint_metadata = header[1] if header is not None else {}
+        config = self.checkpoint_metadata.get('config')
+        return sd, {'format': 'pt', **({'config': config} if config else {})}
+
+    def from_exported(self, name, value):
+        """The tensor of an exported file as the network being trained holds it."""
+        return value
+
     def save_model(self, save_dir, sd):
-        safetensors.torch.save_file(sd, save_dir / 'model.safetensors', metadata={'format': 'pt'})
+        sd, metadata = self.exported(sd)
+        safetensors.torch.save_file(sd, save_dir / 'model.safetensors', metadata=metadata)
 
     def get_preprocess_media_file_fn(self):
         return PreprocessMediaFile(self.config, support_video=False)
