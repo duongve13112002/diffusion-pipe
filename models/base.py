@@ -69,6 +69,8 @@ import accelerate
 from diffusers import FlowMatchEulerDiscreteScheduler
 from tqdm import tqdm
 
+from utils.common import select_local_gpu
+select_local_gpu()
 import comfy.utils
 import comfy.sd
 import comfy.sd1_clip

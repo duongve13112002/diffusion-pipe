@@ -18,6 +18,8 @@ Models supported: SDXL, Flux, LTX-Video, HunyuanVideo (t2v), Cosmos, Lumina Imag
 
 ## Recent changes
 
+- 2026-12-29
+  - Fixed: with several GPUs in a node, every process took some 400 MB of the node's first GPU for itself (`nvtop` lists the processes twice), about 3 GB with 8 GPUs; now each one uses its own GPU only. Block swap waited on a stream of the first GPU instead of its own, and so did the EMA that is averaged in the background.
 - 2026-12-28
   - Looped models (`[loop]`), for every model but SDXL: some blocks run several times in place of others, for fewer parameters at the same amount of computing, learned from the original model. Any number of segments (`segments = [{blocks = [2, 4], times = 3}, ...]`), each with a LoRA per pass (`rank`) or none. `tools/loop_measure.py` measures on your model and data which blocks can loop, writes `[loop]` tables to paste, and compares a trained looped model with the original. Adapters, full fine-tunes, `[turbo]` and `[rl]` go on from a looped model with `[loop] path`. ComfyUI needs the nodes in `tools/comfyui_looped`; `tools/loop_expand.py` writes an ordinary model with a block per pass. Tested with tiny models on the CPU; not yet with a real model or on a GPU. A run without `[loop]` trains as before, bit for bit in the runs compared. See [docs/loop.md](docs/loop.md) and `examples/loop/`.
   - Fixed: a full fine-tune of LTX 2.3 was saved without the `config` metadata of its checkpoint, from which ComfyUI builds the network: it built the wrong one. Add it to files saved before by copying the metadata of the original.
@@ -641,6 +643,8 @@ The first two steps, evals, previews and saves are left out. The phases add up t
 | `reduce` | averaging the gradients and the loss over the GPUs. A GPU that is through with its batch waits here for the slowest one, whose time stands behind the phase that makes it slow |
 | `after_step`, `ema` | what follows the step: projections and decays, `log_update_norm`, the average of the weights |
 | `rest` | everything else in the loop, such as logging |
+
+**GPUs at 100% that do little.** A GPU that waits for another one spins in NCCL and shows 100% utilization: look at the power (some 100 W of an A100's 400 W is waiting). With `pipeline_stages` above 1, only the first and the last stage of each pipeline take batches from the dataloader. When these two are at 0% and all the others, on every node, at 100% with low power, the whole run is probably waiting for the data of that pipeline: compare `data` in the line above, and `py-spy dump --pid <PID>` of the process at 0% says what it is in.
 
 `train/batch_time`, `train/teacher_time` and `train/train_time` ([Step metrics](#step-metrics)) are the same step on rank 0's clock, by what the
 loop was in: `batch_time` is `data`, `vae`, `inputs` and the captions encoded in the loader; `teacher_time` ends when rank 0 is through with

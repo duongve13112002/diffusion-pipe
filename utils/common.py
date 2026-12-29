@@ -266,6 +266,17 @@ def resolve_local_rank(local_rank_arg=-1, environ=None):
     return local_rank
 
 
+def select_local_gpu(environ=None):
+    """Makes this process's GPU the current one, where the launcher's variables name it. For the modules that import
+    ComfyUI, before they do: it asks the current GPU for its memory while it is imported, and without this every process
+    of a node took some 400 MB of the first GPU for that, for as long as it ran. resolve_local_rank checks the
+    variables later on."""
+    environ = os.environ if environ is None else environ
+    local_rank = environ.get('LOCAL_RANK') or environ.get('OMPI_COMM_WORLD_LOCAL_RANK') or '0'
+    if local_rank.isdecimal() and 0 < int(local_rank) < torch.cuda.device_count():
+        torch.cuda.set_device(int(local_rank))
+
+
 _barriers_off = 0
 
 

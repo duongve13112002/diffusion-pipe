@@ -39,6 +39,9 @@ from PIL import Image
 import imageio
 import multiprocess as mp
 from tqdm import tqdm
+
+from utils.common import select_local_gpu
+select_local_gpu()
 from comfy_api.latest import InputImpl
 
 from utils import startup_timing

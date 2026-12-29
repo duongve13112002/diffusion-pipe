@@ -325,14 +325,17 @@ class ParameterEMA:
         # Stream-ordered copies: they read this step's weights whatever the host does next.
         for key, p in self.params.items():
             self._staging[key].copy_(p.detach(), non_blocking=True)
-        copied = None
+        copied = gpu = None
         if torch.cuda.is_available() and any(p.is_cuda for p in self.params.values()):
             copied = torch.cuda.Event()
             copied.record()
+            gpu = torch.cuda.current_device()
 
         def average():
             try:
                 if copied is not None:
+                    # The current GPU is each thread's own, and the first one in a new thread.
+                    torch.cuda.set_device(gpu)
                     copied.synchronize()
                 with torch.no_grad():
                     for key, weights in self._staging.items():

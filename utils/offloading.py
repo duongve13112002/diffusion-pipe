@@ -183,11 +183,17 @@ class Offloader:
                 print(f"[{self.block_type}] Moved blocks {bidx_to_cpu} and {bidx_to_cuda} in {time.perf_counter()-start_time:.2f}s")
             return bidx_to_cpu, bidx_to_cuda  # , event
 
+        def move_blocks_on(gpu, *blocks):
+            if gpu is not None:
+                # The current GPU is each thread's own, and the first one in a new thread.
+                torch.cuda.set_device(gpu)
+            return move_blocks(*blocks)
+
         block_to_cpu = self.blocks[block_idx_to_cpu]
         block_to_cuda = self.blocks[block_idx_to_cuda]
 
         self.futures[block_idx_to_cuda] = self.thread_pool.submit(
-            move_blocks, block_idx_to_cpu, block_to_cpu, block_idx_to_cuda, block_to_cuda
+            move_blocks_on, torch.cuda.current_device() if self.cuda_available else None, block_idx_to_cpu, block_to_cpu, block_idx_to_cuda, block_to_cuda
         )
 
     def _wait_blocks_move(self, block_idx):

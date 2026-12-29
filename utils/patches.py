@@ -33,6 +33,8 @@ from .step_timing import phase
 import hyvideo.text_encoder
 from hyvideo.constants import PRECISION_TO_TYPE, TEXT_ENCODER_PATH
 
+from .common import select_local_gpu
+select_local_gpu()
 from comfy.ldm.flux.layers import DoubleStreamBlock, SingleStreamBlock, apply_mod
 from comfy.ldm.flux.math import attention
 
