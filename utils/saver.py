@@ -10,7 +10,7 @@ from deepspeed.runtime.checkpoint_engine.torch_checkpoint_engine import TorchChe
 from deepspeed.utils.logging import logger
 
 from utils.common import all_ok, fsync_dir, is_main_process, max_over_ranks, torch_save_atomic, warn_ignored, write_atomic
-from utils import memory_partition, stop_signal
+from utils import memory_partition, rank_watch, stop_signal
 from utils.checkpoint_layout import PARAM_GROUPS_FILE
 from utils.dora import saved_key, saved_value
 from utils.loop import files as loop_files
@@ -308,13 +308,28 @@ def take_signal_file(save_root):
     """The number (from 1) of the first of SIGNAL_FILES that is there, which is removed, or 0."""
     for number, (name, _) in enumerate(SIGNAL_FILES, 1):
         path = Path(save_root) / name
-        if path.is_file():
-            try:
-                os.remove(path)
-            except OSError as e:
-                print(f'WARNING: could not remove the signal file {path}: {e}')
-            return number
+        try:
+            if not path.is_file():
+                continue
+        except OSError as e:
+            # The volume did not answer. No reason to end a run: it looks again soon.
+            print(f'WARNING: could not look for the signal file {path}: {e}')
+            continue
+        try:
+            os.remove(path)
+        except OSError as e:
+            print(f'WARNING: could not remove the signal file {path}: {e}')
+        return number
     return 0
+
+
+def drop_signal_files(save_root):
+    """Remove the signal files nobody will act on: made while the run was quitting already (the preStop hook of a second
+    pod), they would stop the resumed run after its first step."""
+    for _ in SIGNAL_FILES:
+        if number := take_signal_file(save_root):
+            print(f'The signal file {Path(save_root) / SIGNAL_FILES[number - 1][0]} was left from the run before, or came while it '
+                  'was quitting: it is ignored')
 
 
 class Saver:
@@ -353,6 +368,7 @@ class Saver:
         self.gathers_parameters = bool(getattr(model_engine, 'zero_optimization_partition_weights', lambda: False)())
         if is_main_process():
             remove_unpublished_saves(self.save_root)
+            drop_signal_files(self.save_root)
 
     def _save(self, name, ema, collect, write):
         """Gather the weights on data-parallel rank 0 of each stage, then write them from stage 0.
@@ -553,7 +569,11 @@ class Saver:
 
     @suspended()
     def prune(self, step):
-        prune_all_checkpoint_kinds(self.config, self.save_root, step, self.train_dataloader.epoch - 1)
+        try:
+            prune_all_checkpoint_kinds(self.config, self.save_root, step, self.train_dataloader.epoch - 1)
+        except OSError as e:
+            # What was saved is whole; the next save removes what is too many.
+            logger.warning(f'could not look for old saves to remove in {self.save_root} ({e}); they stay for now')
 
     def agree(self):
         """What the ranks have to know of each other after a step, in one all_reduce: the loader's epoch (only the first and
@@ -621,10 +641,18 @@ class Saver:
         return epoch, checkpointed, saved
 
     def _quit(self, code=None):
-        for flush in self.before_quit:
-            flush()
+        error = None
+        try:
+            for flush in self.before_quit:
+                flush()
+            if is_main_process():
+                drop_signal_files(self.save_root)
+        except Exception as e:
+            error = e
+        all_ok(error)
         # The first process to leave with an error makes the launcher kill the others.
         torch.distributed.barrier()
+        rank_watch.stop()
         sys.exit(code)
 
     def _quit_terminated(self, step):

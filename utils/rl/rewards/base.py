@@ -126,6 +126,9 @@ class Reward:
         replica. An exception stops the run."""
         self.context = context
 
+    def join(self, context):
+        """What the replicas do together before the first rollout: a collective, once prepare() has worked on all of them."""
+
     def score(self, batch):
         """float32 [len(batch)], NaN where an image could not be scored. No collective in here: one replica may take longer
         than another."""

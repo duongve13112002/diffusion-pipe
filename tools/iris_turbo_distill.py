@@ -57,13 +57,17 @@ import shutil
 import sys
 import time
 import uuid
+from dataclasses import asdict
 from datetime import timedelta
 from pathlib import Path
 
 IRIS_ROOT = Path(__file__).resolve().parent.parent / 'submodules' / 'iris-3b'
 sys.path.insert(0, str(IRIS_ROOT / 'src'))
+sys.path.insert(1, str(IRIS_ROOT.parent.parent))
 
 import torch  # noqa: E402
+
+from utils import node_check, rank_watch  # noqa: E402
 
 CHECKPOINT_RE = re.compile(r'^step_(\d{8})\.pth$')
 # FP32 copies per parameter in a checkpoint: student, EMA, fake network, and the two AdamW
@@ -73,9 +77,6 @@ FP32_COPIES_PER_CHECKPOINT = 7
 # states and gradients are ~10 copies of 3B params (~120 GB); the rest scales with the batch.
 DDP_STATIC_GB, DDP_PER_SAMPLE_GB, MEMORY_MARGIN = 120, 5, 1.1
 WRITE_TEST_BYTES = 1 << 30
-# Where iris3b's Qwen3-VL encoder caches the empty-prompt embedding (text_encoder.null_embed_dir,
-# which inference configs always leave at its default), relative to the working directory.
-NULL_EMBED_DIR = Path('output/pretrained_models')
 GB, GIB = 1e9, 1 << 30
 
 
@@ -228,17 +229,25 @@ def newest_checkpoint(checkpoints):
     Not latest.pth: Iris repoints it after renaming the step file into place, so a pod killed
     in between leaves it one save behind, and after a move of the volume it dangles. A step file
     that does not load (a node crash before the data reached the disk) is renamed to *.torn,
-    so the resume and pruning stop seeing it.
+    so the resume and pruning stop seeing it. An I/O error (a network volume hiccup) is raised, not
+    taken for that, and when checkpoints were set aside and none loads the run does not start over.
     """
     for _, path in reversed(checkpoint_steps(checkpoints)):
         try:
             load_payload(path)
         except PreflightError as error:
+            if isinstance(error.__cause__, OSError):
+                raise PreflightError(f'cannot read {path} ({error.__cause__}): the volume, not the file. Nothing was '
+                                     'changed; start again once it answers') from error
             torn = path.with_name(path.name + '.torn')
             path.replace(torn)
             log(f'WARNING: {error}. Renamed it to {torn.name}; delete it once the run continues.')
             continue
         return path.resolve()
+    if torn := sorted(Path(checkpoints).glob('*.torn')):
+        raise PreflightError(f'no readable checkpoint in {checkpoints}, and {len(torn)} set aside as unreadable '
+                             f'({torn[-1].name}). Starting over would lose the run: delete the *.torn files to start '
+                             'from step 0, or use a new work_dir.')
     return None
 
 
@@ -253,12 +262,8 @@ def resolve_run(cfg, checkpoints, prompts_sha, auto_resume):
                 f'overwrite it. Pass resume_from={checkpoints / "latest.pth"} (or --auto-resume) to continue, '
                 'or a new work_dir to start over.')
         newest = newest_checkpoint(checkpoints)
-        if newest is None:
-            log('--auto-resume: no readable checkpoint left; starting over')
-            resume_from = ''
-        else:
-            resume_from = str(newest)
-            log(f'--auto-resume: continuing from {resume_from}')
+        resume_from = str(newest)
+        log(f'--auto-resume: continuing from {resume_from}')
     if not resume_from:
         if cfg.init_from:
             payload = check_distill_checkpoint(cfg.init_from, 'init_from')
@@ -350,7 +355,25 @@ def remove_stale_temporaries(directory):
     return removed
 
 
-def remove_broken_null_cache(directory=NULL_EMBED_DIR):
+def null_cache_dir(cfg):
+    return Path(cfg.work_dir) / 'cache'
+
+
+def share_null_cache(directory):
+    """Iris keeps the encoded empty prompt in the working directory, which every node may have for itself: all its ranks
+    would then write one file at once. Rank 0 alone writes it, into the run's folder, before the others look for it."""
+    from iris3b.text.qwen3_vl import Qwen3VLTextEncoder
+    named = Qwen3VLTextEncoder._null_cache_path
+
+    def path(self):
+        found = Path(directory) / named(self).name
+        # None: encoded, and not kept.
+        return found if is_main_process() or found.is_file() else None
+
+    Qwen3VLTextEncoder._null_cache_path = path
+
+
+def remove_broken_null_cache(directory):
     """Iris writes the empty-prompt cache without a rename; a pod killed mid-write leaves it torn."""
     removed = []
     for path in Path(directory).glob('null_embed_*.pth') if Path(directory).is_dir() else []:
@@ -507,7 +530,7 @@ def preflight(cfg, args):
             check_write_speed(checkpoints, checkpoint_size, args.nccl_timeout_minutes)
         check_host_memory(cfg, checkpoint_size, memory_limit())
     check_shm()
-    for path in remove_broken_null_cache():
+    for path in remove_broken_null_cache(null_cache_dir(cfg)):
         log(f'removed {path}, an unreadable empty-prompt cache')
     if not (os.environ.get('HF_HOME') or os.environ.get('HF_HUB_CACHE')):
         encoder = (raw.get('text_encoder') or {}).get('pretrained', 'the Qwen3-VL text encoder')
@@ -568,28 +591,31 @@ def main(argv=None):
         raise SystemExit(f'[iris_turbo_distill] WORLD_SIZE is {world_size()} but CUDA is not available, so no '
                          'process group can be created. Are the GPUs allocated to this pod?')
     try:
-        if not args.skip_preflight:
-            decision = None
-            if is_main_process():
-                try:
-                    decision = preflight(cfg, args)
-                except PreflightError as error:
-                    decision = {'error': str(error)}
-                except Exception as error:  # every rank must hear about it, not only rank 0
-                    import traceback
-                    traceback.print_exc()
-                    decision = {'error': f'preflight failed: {type(error).__name__}: {error}'}
-            decision = share(decision)
-            if 'error' in decision:
-                raise SystemExit(f'[iris_turbo_distill] {decision["error"]}' if is_main_process() else 1)
-            if 'done' in decision:
-                log(decision['done'])
-                return
-            cfg.resume_from = decision['resume_from']
-        install_pruning(args.keep_last)
+        with rank_watch.watching():
+            node_check.check_run(asdict(cfg), cfg.work_dir)
+            if not args.skip_preflight:
+                decision = None
+                if is_main_process():
+                    try:
+                        decision = preflight(cfg, args)
+                    except PreflightError as error:
+                        decision = {'error': str(error)}
+                    except Exception as error:  # every rank must hear about it, not only rank 0
+                        import traceback
+                        traceback.print_exc()
+                        decision = {'error': f'preflight failed: {type(error).__name__}: {error}'}
+                decision = share(decision)
+                if 'error' in decision:
+                    raise SystemExit(f'[iris_turbo_distill] {decision["error"]}' if is_main_process() else 1)
+                if 'done' in decision:
+                    log(decision['done'])
+                    return
+                cfg.resume_from = decision['resume_from']
+            install_pruning(args.keep_last)
+            share_null_cache(null_cache_dir(cfg))
 
-        from iris3b.distill.trainer import DistillationTrainer
-        DistillationTrainer(cfg).run()
+            from iris3b.distill.trainer import DistillationTrainer
+            DistillationTrainer(cfg).run()
     finally:
         if created and torch.distributed.is_initialized():
             torch.distributed.destroy_process_group()

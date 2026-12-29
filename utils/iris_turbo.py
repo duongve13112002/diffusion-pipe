@@ -40,6 +40,8 @@ from pathlib import Path
 import toml
 import torch
 
+from utils import node_check, rank_watch
+
 
 class TurboConfigError(ValueError):
     pass
@@ -357,22 +359,24 @@ def run(config, allow_cudnn_attention=False):
 def _run(config, which, settings, notes, allow_cudnn_attention):
     created = _init_group(settings['nccl_timeout_minutes'])
     try:
-        for note in notes:
-            _log(f'not used: {note}')
-        prepared = prepare(config, which, settings)
-        if which == 'lora':
-            from tools import iris_turbo_lora as lora
-            cfg = lora.config_from_dict({**settings, 'prompts_file': prepared['prompts_file']})
-            _log(f'Turbo LoRA: {cfg.teacher} -> {cfg.output_dir} on {_world()} GPU(s)')
-            return lora.run(cfg, allow_cudnn_attention)
-        from tools import iris_turbo_distill as distill
-        _log(f"full Turbo (Iris's distillation trainer): {settings['teacher']} -> {settings['work_dir']} "
-             f'on {_world()} GPU(s)')
-        argv = ['--config', prepared['yaml'], '--auto-resume', '--keep-last', str(settings['keep_last']),
-                '--nccl-timeout-minutes', str(settings['nccl_timeout_minutes'])]
-        if allow_cudnn_attention:
-            argv.append('--allow-cudnn-attention')
-        return distill.main(argv)
+        with rank_watch.watching():
+            node_check.check_run(config, settings['output_dir' if which == 'lora' else 'work_dir'])
+            for note in notes:
+                _log(f'not used: {note}')
+            prepared = prepare(config, which, settings)
+            if which == 'lora':
+                from tools import iris_turbo_lora as lora
+                cfg = lora.config_from_dict({**settings, 'prompts_file': prepared['prompts_file']})
+                _log(f'Turbo LoRA: {cfg.teacher} -> {cfg.output_dir} on {_world()} GPU(s)')
+                return lora.run(cfg, allow_cudnn_attention)
+            from tools import iris_turbo_distill as distill
+            _log(f"full Turbo (Iris's distillation trainer): {settings['teacher']} -> {settings['work_dir']} "
+                 f'on {_world()} GPU(s)')
+            argv = ['--config', prepared['yaml'], '--auto-resume', '--keep-last', str(settings['keep_last']),
+                    '--nccl-timeout-minutes', str(settings['nccl_timeout_minutes'])]
+            if allow_cudnn_attention:
+                argv.append('--allow-cudnn-attention')
+            return distill.main(argv)
     finally:
         if created and torch.distributed.is_initialized():
             torch.distributed.destroy_process_group()

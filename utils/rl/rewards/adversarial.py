@@ -151,13 +151,16 @@ class Adversarial(Reward):
         self._metrics = {'warmup': float(not self.ready)}
 
     def prepare(self, context):
-        """Loads the backbone and makes the head, the same on every replica (a collective)."""
+        """Loads the backbone."""
         super().prepare(context)
         self.device = torch.device(context.device)
         if self.offload and self.device.type == 'cpu':
             warn_ignored(f'[rl.{self.name}] offload does nothing on a CPU and is ignored')
             self.offload = False
         self._load_backbone()
+
+    def join(self, context):
+        """Makes the head, the same on every replica."""
         # The replicas must agree on the seed: it chooses the prompts held out and the minibatches.
         seed = torch.tensor([context.seed % 2**31 if context.rank == 0 else 0], dtype=torch.int64)
         self.seed = int(context.all_reduce(seed)[0])
@@ -232,10 +235,11 @@ class Adversarial(Reward):
         return chosen.tolist(), places
 
     @torch.no_grad()
-    def _tokens(self, images, prompts, rollout):
+    def _tokens(self, images, prompts, rollout, may_leave=True):
         """What the head sees of each uint8 [F, H, W, 3] picture, for scoring and for training alike: float16
         [n, 1 + patches, width] on the CPU, the feature of the whole picture (the mean over the frames of a video) and
-        those of a few patches (from all the frames), each token scaled to a mean square of 1."""
+        those of a few patches (from all the frames), each token scaled to a mean square of 1. `may_leave`: end at SIGTERM,
+        where all ranks look out for one that does."""
         tokens = torch.zeros(len(images), 1 + self.patches, self.width, device=self.device)
         # The frames to run, by size: [(image, number of its frame, the frame, how many it has, which patches)].
         sizes = {}
@@ -251,7 +255,8 @@ class Adversarial(Reward):
             sides = self._sides(*size)
             positions = sides[0] * sides[1] // self.patch**2
             for start in range(0, len(frames), self.feature_batch_size):
-                self.context.leave_on_sigterm()
+                if may_leave:
+                    self.context.leave_on_sigterm()
                 part = frames[start:start + self.feature_batch_size]
                 whole, patches = self._backbone_features(torch.stack([frame for _, _, frame, _, _ in part]), sides)
                 assert patches.shape[1] == positions
@@ -319,10 +324,11 @@ class Adversarial(Reward):
         rows = {id(image): row for row, image in enumerate(images)}
         if rollout == batch.rollout and all(id(image) in rows for image in batch.images):
             return tokens[[rows[id(image)] for image in batch.images]]
-        return self._tokens(batch.images, [names[group] for group in batch.groups.tolist()], batch.rollout)
+        return self._tokens(batch.images, [names[group] for group in batch.groups.tolist()], batch.rollout, may_leave=False)
 
     def _pairs(self, batch):
-        """This replica's images that have a picture of the dataset to be compared with: the tokens of the images, those
+        """For learning, which ends with the step: SIGTERM waits until the ranks ask each other about it then.
+        This replica's images that have a picture of the dataset to be compared with: the tokens of the images, those
         of the pictures, the number of each image's picture, and each picture's prompt."""
         batch = self._own(batch)
         names = self._prompt_names(batch)
@@ -336,7 +342,7 @@ class Adversarial(Reward):
         images = self._image_tokens(batch, names)
         having = [number for number in sorted(set(groups)) if batch.real[number] is not None]
         pictures = self._tokens([batch.real[number] for number in having], [names[number] for number in having],
-                                batch.rollout)
+                                batch.rollout, may_leave=False)
         # One picture that is not finite would spoil the head for good.
         good = pictures.isfinite().all(dim=(1, 2))
         having, pictures = [number for number, fine in zip(having, good.tolist()) if fine], pictures[good]

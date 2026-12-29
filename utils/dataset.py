@@ -12,6 +12,7 @@ from queue import Empty
 from datetime import timedelta
 import json
 import contextlib
+import faulthandler
 import shutil
 import socket
 import tarfile
@@ -38,6 +39,8 @@ from datasets.fingerprint import Hasher
 from PIL import Image
 import imageio
 import multiprocess as mp
+from multiprocess.managers import SyncManager
+from multiprocess.process import parent_process
 from tqdm import tqdm
 
 from utils.common import select_local_gpu
@@ -778,6 +781,42 @@ def _files_done(file_ends, rows):
     return int(np.searchsorted(file_ends, rows, side='right'))
 
 
+def _start_manager():
+    """mp.Manager(), whose process ends with this one."""
+    manager = SyncManager(ctx=mp.get_context())
+    manager.start(data_wait.end_with_parent, (os.getpid(),))
+    return manager
+
+
+# How often the results of a pool look whether its workers still live.
+POOL_POLL_SECONDS = 5
+
+
+def _results_of(pool, results):
+    """The results of pool.imap. A worker that is killed takes its batch along: the pool starts another worker and waits for
+    the lost result for ever."""
+    workers = list(pool._pool)
+    while True:
+        try:
+            result = results.next(timeout=POOL_POLL_SECONDS)
+        except StopIteration:
+            return
+        except mp.TimeoutError:
+            if dead := [worker for worker in workers if worker.exitcode is not None]:
+                # Not pool.terminate(), which waits for a lock the dead worker may hold.
+                pool._terminate.cancel()
+                pool._worker_handler._state = 'TERMINATE'
+                pool._worker_handler.join(10)
+                for worker in pool._pool:
+                    worker.kill()
+                raise RuntimeError(
+                    f'A caching worker of {socket.gethostname()} ended with exit code {dead[0].exitcode}'
+                    + (': it was killed, most likely because the machine ran out of memory (dmesg says). Lower map_num_proc '
+                       f'({NUM_PROC} workers now)' if dead[0].exitcode == -9 else '')) from None
+            continue
+        yield result
+
+
 def _map_and_cache(dataset, map_fn, cache_dir, cache_file_prefix='', new_fingerprint_args=None,
                    regenerate_cache=False, caching_batch_size=1, fingerprint_columns=None,
                    keep_on_fingerprint_change=False, identity=None, content_column=None,
@@ -789,11 +828,10 @@ def _map_and_cache(dataset, map_fn, cache_dir, cache_file_prefix='', new_fingerp
     cache = Cache(cache_dir, new_fingerprint, shard_size_gb=10,
                   keep_on_fingerprint_change=keep_on_fingerprint_change, identity=identity,
                   content_digest=_content_digest(dataset, content_column) if content_column else None,
-                  require_identity=require_identity)
+                  require_identity=require_identity, load_only=map_fn is None)
 
     if map_fn is None:
         # loading directly from cache without mapping
-        assert new_fingerprint == cache.fingerprint
         if content_column is not None:
             recorded = cache.recorded_content_digest()
             if (len(cache) != len(dataset)
@@ -860,16 +898,17 @@ def _map_and_cache(dataset, map_fn, cache_dir, cache_file_prefix='', new_fingerp
             return map_fn(example, 0)
     else:
         # Let each worker process know its rank.
-        manager = mp.Manager()
+        manager = _start_manager()
         id_queue = manager.Queue()
 
-        def init(queue):
+        def init(queue, parent):
             global rank
+            data_wait.end_with_parent(parent)
             rank = queue.get()
 
         for i in range(NUM_PROC):
             id_queue.put(i)
-        pool = mp.Pool(NUM_PROC, init, (id_queue,))
+        pool = mp.Pool(NUM_PROC, init, (id_queue, os.getpid()))
 
         def wrapper(example):
             global rank
@@ -920,7 +959,7 @@ def _map_and_cache(dataset, map_fn, cache_dir, cache_file_prefix='', new_fingerp
                     if stop.is_set():
                         return
                 yield batch
-        map_iter = pool.imap(wrapper, limited(), chunksize=table_run)
+        map_iter = _results_of(pool, pool.imap(wrapper, limited(), chunksize=table_run))
     else:
         map_iter = map(wrapper, batches)
     # Counted in files, which is what a user asks about: a file's captions are rows of their own.
@@ -1725,7 +1764,7 @@ class SizeBucketDataset:
                     iteration_order_dict['caption'].append(caption)
                     iteration_order_dict['caption_number'].append(caption_number)
             iteration_order = datasets.Dataset.from_dict(iteration_order_dict)
-            iteration_order.save_to_disk(str(iteration_order_cache_dir))
+            _save_dataset_atomically(iteration_order, iteration_order_cache_dir, replace=True)
             del iteration_order
 
         self.iteration_order = datasets.load_from_disk(str(iteration_order_cache_dir))
@@ -3032,7 +3071,7 @@ class DirectoryDataset:
             except FileExistsError:
                 pass
         active = self.geometry_dir / 'active_snapshot.json'
-        temporary = active.with_suffix('.json.tmp')
+        temporary = active.with_name(f'{active.name}.{socket.gethostname()}-{os.getpid()}.tmp')
         temporary.write_text(json.dumps({'directory': os.path.relpath(self.snapshot_dir, self.geometry_dir)}))
         os.replace(temporary, active)
         return datasets.load_from_disk(str(self.snapshot_path))
@@ -3369,7 +3408,7 @@ class DirectoryDataset:
             'the OLD captions. Pass --regenerate_cache to rebuild them, or drop --trust_cache.'
         )
 
-    def cache_metadata(self, regenerate_cache=False, trust_cache=False):
+    def cache_metadata(self, regenerate_cache=False, trust_cache=False, load_only=False):
         if self.reuse_metadata_cache:
             if regenerate_cache:
                 import uuid
@@ -3399,7 +3438,7 @@ class DirectoryDataset:
                     self.cache_dir.joinpath('metadata').mkdir(parents=True, exist_ok=True)
                     self.grouping_keys_json_file = self.cache_dir / 'metadata' / 'grouping_keys.json'
             trust_cache = True
-        elif trust_cache and (stale := self._legacy_grouping_is_stale()):
+        elif trust_cache and not load_only and (stale := self._legacy_grouping_is_stale()):
             # --trust_cache would serve the old grouping as it is: the media scan is redone, as
             # it is on every run without --trust_cache.
             print(f'{self.path}: {stale} Rebuilding it.')
@@ -3425,6 +3464,16 @@ class DirectoryDataset:
 
         # Check if all the grouped metadata datasets exist. If so, we can directly load them.
         all_grouped_metadata_exists, unique_grouping_keys = check_grouped_metadata()
+        if load_only:
+            # Written by the caching process, maybe on another machine, whose files a network volume shows a little later.
+            deadline = time.monotonic() + (60 if torch.distributed.is_initialized() else 0)
+            while not all_grouped_metadata_exists and time.monotonic() < deadline:
+                time.sleep(1)
+                all_grouped_metadata_exists, unique_grouping_keys = check_grouped_metadata()
+            if not all_grouped_metadata_exists:
+                raise RuntimeError(f'{socket.gethostname()} does not see the metadata cached for {self.path} in {self.cache_dir}. '
+                                   'Every node must have the same dataset config, and read and write the caches (cache_path, or '
+                                   'the dataset directories) on a volume they share')
         if regenerate_cache or not all_grouped_metadata_exists or not trust_cache:
             # Otherwise, need to compute the ungrouped metadata and then group.
             print('Grouped metadata is not cached. Computing ungrouped metadata and then grouping.')
@@ -4561,9 +4610,9 @@ class Dataset:
         return [ds.tag_repeat_table.digest() if ds.tag_repeat_table is not None else None
                 for ds in self.directory_datasets]
 
-    def cache_metadata(self, regenerate_cache=False, trust_cache=False):
+    def cache_metadata(self, regenerate_cache=False, trust_cache=False, load_only=False):
         for ds in self.directory_datasets:
-            ds.cache_metadata(regenerate_cache=regenerate_cache, trust_cache=trust_cache)
+            ds.cache_metadata(regenerate_cache=regenerate_cache, trust_cache=trust_cache, load_only=load_only)
         load_tag_repeats(self.directory_datasets)
 
     def cached_masks(self):
@@ -4625,6 +4674,7 @@ class Dataset:
 def _cache_fn(datasets, queue, preprocess_media_file_fn, num_text_encoders, regenerate_cache, trust_cache, caching_batch_size,
               stage='all', node=0, text_encoder=None, write_queue_mb=DEFAULT_WRITE_QUEUE_MB):
     global _write_queue_bytes
+    data_wait.end_with_parent(parent.pid if (parent := parent_process()) is not None else None)
     _write_queue_bytes = int(write_queue_mb * (1 << 20))
     # Dataset map() starts a bunch of processes. Make sure torch uses a limited number of threads
     # to avoid CPU contention.
@@ -4927,7 +4977,7 @@ def _share_work_queue():
     error = None
     if is_main_process():
         try:
-            manager = mp.Manager()
+            manager = _start_manager()
             queue = manager.Queue()
             shared = [(socket.gethostname(), manager.address, pickle.dumps(queue))]
         except Exception as e:
@@ -4991,6 +5041,8 @@ class _Liveness:
         self.store = torch.distributed.distributed_c10d._get_default_store()
         self.seen = {}
         self.checked = None
+        # When the task under way began, and when a task that takes long was reported last.
+        self.task_since = self.reported = None
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self._beat, daemon=True)
         self.thread.start()
@@ -5006,8 +5058,20 @@ class _Liveness:
             except Exception:
                 # The store is out of reach: to the others this rank falls silent, as it should.
                 pass
+            self._report_slow_task()
             if self.stop.wait(CACHING_HEARTBEAT_SECONDS):
                 return
+
+    def _report_slow_task(self):
+        """This thread beats on while the main one hangs (in a read of a volume, say). It may only be slow, so it is told,
+        with what every thread is doing, and not ended."""
+        since, now = self.task_since, time.monotonic()
+        if since is None or now - max(since, self.reported or since) < CACHING_SILENCE.total_seconds():
+            return
+        self.reported = now
+        print(f'WARNING: global rank {dist.get_rank()} on {socket.gethostname()} has been at one caching task for '
+              f'{(now - since) / 60:.0f} minutes, and the others wait for it. What it is doing follows.', file=sys.__stderr__, flush=True)
+        faulthandler.dump_traceback(file=sys.__stderr__, all_threads=True)
 
     def check(self):
         """Raise if a rank has been silent for CACHING_SILENCE. Looks at most once a beat."""
@@ -5105,7 +5169,11 @@ def _work_on_queue(queue, handle_task, process, round_, liveness):
                 queue.put(None)
                 _RANK_TIMING.report(force=True)
                 break
-            handle_task(task)
+            liveness.task_since = time.monotonic()
+            try:
+                handle_task(task)
+            finally:
+                liveness.task_since = None
             _RANK_TIMING.tasks += 1
             _RANK_TIMING.report()
         if process is not None:
@@ -5167,7 +5235,7 @@ def _share_node_queues(leader):
     entry = None
     if leader:
         try:
-            manager = mp.Manager()
+            manager = _start_manager()
             queue = manager.Queue()
             entry = (socket.gethostname(), manager.address, pickle.dumps(queue))
         except Exception as e:
@@ -5202,7 +5270,7 @@ def _claim_work(round_, pool, units_digest):
     if store.compare_set(key + '_units', '', units_digest).decode() != units_digest:
         raise RuntimeError(
             f'{socket.gethostname()} sees other dataset {pool} work than another node: every node must read the '
-            'same dataset configs, and cache files from a volume they share')
+            'same dataset configs, with the directories mounted at the same paths, and cache files from a volume they share')
     return store.add(key, 1) - 1
 
 
@@ -5516,7 +5584,7 @@ class DatasetManager:
             error = None
             try:
                 for ds in self.datasets:
-                    ds.cache_metadata(trust_cache=True)
+                    ds.cache_metadata(trust_cache=True, load_only=True)
             except Exception as e:
                 error = e
             all_ok(error)
@@ -5550,7 +5618,7 @@ class DatasetManager:
         masks = []
         try:
             for ds in self.datasets:
-                ds.cache_metadata(trust_cache=True)
+                ds.cache_metadata(trust_cache=True, load_only=True)
                 ds.cache_latents(None, trust_cache=True)
                 for i in range(1, len(self.text_encoders)+1):
                     ds.cache_text_embeddings(None, i)

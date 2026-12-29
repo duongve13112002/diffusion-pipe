@@ -6,16 +6,19 @@ every step, and is true on all of them as soon as one got the signal. The run th
 ended by SIGTERM does, so that a job with a restart policy starts again (with --resume_from_checkpoint) instead of
 counting as finished.
 
-The launchers pass the signal on and kill what is left after 30 seconds (DeepSpeed's and torchrun's both; not a setting).
+torchrun and DeepSpeed's per-node launcher pass the signal on and kill what is left after 30 seconds (not a setting); the
+`deepspeed` command without a hostfile does not pass it on (README, "Stopping a run").
 A save that takes longer is cut off, which leaves the checkpoint before it as the one to resume from. For those there is
 the `save_quit` and `save_restart` files (utils/saver.py), which no launcher knows about."""
 
 import atexit
 import multiprocessing
+import multiprocessing.process
 import multiprocessing.util
 import os
 import signal
 import threading
+import time
 
 import torch
 import torch.multiprocessing
@@ -38,10 +41,16 @@ def _on_sigterm(signum, frame):
         return
     if not _received:
         _received = True
-        # Not print: the signal may have interrupted one, and Python's buffered output does not nest.
-        os.write(2, (f'SIGTERM: rank {os.environ.get("RANK", 0)} finishes this step, saves a training checkpoint and quits. The '
-                     f'launcher kills it after {LAUNCHER_KILLS_AFTER} s; create the file save_quit in the run directory '
-                     'instead when a save takes longer.\n').encode())
+        try:
+            # Not print: the signal may have interrupted one, and Python's buffered output does not nest.
+            os.write(2, (f'SIGTERM: rank {os.environ.get("RANK", 0)} finishes this step, saves a training checkpoint and quits. The '
+                         f'launcher kills it after {LAUNCHER_KILLS_AFTER} s; create the file save_quit in the run directory '
+                         'instead when a save takes longer.\n').encode())
+        except OSError:
+            # The connection the launcher came over is closed: nothing printed from here on may stop the save.
+            nowhere = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(nowhere, 1)
+            os.dup2(nowhere, 2)
 
 
 def _protect_shared_memory():
@@ -106,11 +115,27 @@ def let_worker_finish(worker_id=None):
 
 
 def _dismiss_workers():
-    """As this process exits, multiprocessing sends its workers SIGTERM and waits for them. Those of let_worker_finish would
-    take it for the launcher's and stay for WORKER_GRACE_SECONDS."""
-    for child in multiprocessing.active_children():
-        if child.daemon and hasattr(signal, 'SIGALRM'):
-            os.kill(child.pid, signal.SIGALRM)
+    """As this process exits, multiprocessing sends its workers SIGTERM and waits for them, without a limit. Those of
+    let_worker_finish would take it for the launcher's and stay for WORKER_GRACE_SECONDS, and one that is stuck in a call
+    never answers: it is killed. One that waits for a volume cannot even be killed, and is left to it."""
+    uninstall()
+    children = [child for child in multiprocessing.active_children() if child.daemon]
+    if not children or not hasattr(signal, 'SIGALRM'):
+        return
+    # PyTorch's handler raises for a worker that ends by a signal, as one does that has not begun its work yet.
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    for child in children:
+        os.kill(child.pid, signal.SIGALRM)
+    for seconds, last in ((2, False), (5, True)):
+        end = time.monotonic() + seconds
+        for child in children:
+            child.join(max(0, end - time.monotonic()))
+        children = [child for child in children if child.is_alive()]
+        for child in children:
+            if last:
+                multiprocessing.process._children.discard(child)
+            else:
+                child.kill()
 
 
 # Runs before multiprocessing's own exit function, which was registered first.

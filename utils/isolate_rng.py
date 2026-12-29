@@ -20,6 +20,7 @@
 from contextlib import contextmanager
 from typing import Generator, Dict, Any
 
+import random
 import torch
 import numpy as np
 from random import getstate as python_get_rng_state
@@ -52,6 +53,25 @@ def _set_rng_states(rng_state_dict: Dict[str, Any]) -> None:
     np.random.set_state(rng_state_dict["numpy"])
     version, state, gauss = rng_state_dict["python"]
     python_set_rng_state((version, tuple(state), gauss))
+
+
+@contextmanager
+def same_random_numbers(seed):
+    """Inside, every rank that gives the same seed draws the same numbers; afterwards each goes on with its own. For the
+    current GPU alone, which makes it cheap enough for every step."""
+    states = _collect_rng_states(include_cuda=False)
+    cuda = torch.cuda.get_rng_state() if torch.cuda.is_available() else None
+    torch.default_generator.manual_seed(seed)
+    if cuda is not None:
+        torch.cuda.manual_seed(seed)
+    np.random.seed(seed)
+    random.seed(seed)
+    try:
+        yield
+    finally:
+        _set_rng_states(states)
+        if cuda is not None:
+            torch.cuda.set_rng_state(cuda)
 
 
 @contextmanager

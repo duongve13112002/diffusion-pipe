@@ -646,7 +646,7 @@ def tensor_profile(metadata, map_fn, path, columns, identity, sources, map_cache
                 manifest = generated.manifest_file
                 record = json.loads(manifest.read_text(encoding='utf-8')) if manifest.exists() else {'schema': 2}
                 record['encoder_key'] = encoder_key
-                temporary = manifest.with_suffix('.json.tmp')
+                temporary = manifest.with_name(f'{manifest.name}.{socket.gethostname()}-{os.getpid()}.tmp')
                 temporary.write_text(json.dumps(record, sort_keys=True), encoding='utf-8')
                 os.replace(temporary, manifest)
             generated.con.close()
@@ -660,7 +660,7 @@ def tensor_profile(metadata, map_fn, path, columns, identity, sources, map_cache
                    'references': references_path.name,
                    'sources': [{'path': os.path.relpath(r.path, path), 'fingerprint': r.fingerprint,
                                 'count': len(r), 'content_digest': r.content_digest} for r in readers]}
-        temporary = binding_file.with_suffix('.json.tmp')
+        temporary = binding_file.with_name(f'{binding_file.name}.{socket.gethostname()}-{os.getpid()}.tmp')
         temporary.write_text(json.dumps(binding, sort_keys=True), encoding='utf-8')
         os.replace(temporary, binding_file)
         print(f'[CACHE] Profile: {len(metadata) - len(missing_indices)} reused, {len(missing_indices)} encoded.')

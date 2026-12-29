@@ -2,7 +2,6 @@ import argparse
 import copy
 import os
 import wandb
-from datetime import datetime, timezone
 import shutil
 import sys
 import time
@@ -28,13 +27,15 @@ from utils import attention as attention_util
 from utils import batch_device
 from utils import fp8_training
 from utils import startup_timing
+from utils import node_check
+from utils import rank_watch
 from utils import stop_signal
 from utils import preview
 from utils import step_timing as step_timeline
 from utils import common
 from utils.common import is_main_process, get_rank, DTYPE_MAP, empty_cuda_cache, all_ok, serialized_per_node, warn_ignored
 import utils.saver
-from utils.isolate_rng import isolate_rng
+from utils.isolate_rng import isolate_rng, same_random_numbers
 from utils.text_encoding import check_text_encoder_batch_size, text_encoding_for
 from utils.vae_on_the_fly import VaeOnTheFly, encodes_vae_in_loader
 from utils.patches import apply_patches
@@ -73,7 +74,7 @@ from utils.checkpoint_layout import (check_checkpoint_files, check_checkpoint_la
 from utils.lora_plus import NAME as LORA_PLUS, apply_lora_plus_config_defaults, lora_plus_active, split_lora_plus_groups
 from utils.param_groups import check_resumed_param_groups, group_names, split_2d_param_groups
 from utils.ema import GatheredParameterEMA, ParameterEMA, apply_ema_config_defaults, load_ema_checkpoint, load_ema_weights
-from utils.optimizer_factory import resolve_optimizer_class
+from utils.optimizer_factory import resolve_optimizer_class, step_alike
 from utils.step_stats import LossAverage, StepStats, step_timing, write_scalars
 from utils.step_timing import phase
 from utils.pipeline_optim import (DummyOptimizer, check_pipeline_optimizer, check_prodigy_learning_rates,
@@ -394,7 +395,8 @@ def evaluate(model, model_engine, eval_dataloaders, tb_writer, step, eval_gradie
     empty_cuda_cache()
     model.prepare_block_swap_inference(disable_block_swap=disable_block_swap)
     with torch.no_grad(), isolate_rng():
-        seed = get_rank()
+        # The same noise for the same data, whatever the number and the placement of the pipeline stages.
+        seed = model_engine.grid.get_data_parallel_rank()
         random.seed(seed)
         torch.manual_seed(seed)
         np.random.seed(seed)
@@ -416,14 +418,19 @@ def get_prodigy_d(optimizer):
     return d / len(optimizer.param_groups)
 
 
-def _get_automagic_lrs(optimizer):
+def _get_automagic_lrs(optimizer, pipeline_group):
+    """The learning rates of every parameter, of all pipeline stages, on each of them, and their mean."""
     lrs = []
-    for group in optimizer.param_groups:
+    for group in optimizer.param_groups if hasattr(optimizer, '_get_lr') else ():
         for p in group['params']:
             state = optimizer.state[p]
             lr = optimizer._get_lr(group, state)
-            lrs.append(lr)
-    lrs = torch.stack(lrs)
+            lrs.append(float(lr))
+    if torch.distributed.get_world_size(pipeline_group) > 1:
+        stages = [None] * torch.distributed.get_world_size(pipeline_group)
+        torch.distributed.all_gather_object(stages, lrs, group=pipeline_group)
+        lrs = [lr for stage in stages for lr in stage]
+    lrs = torch.tensor(lrs)
     return lrs, lrs.mean()
 
 
@@ -438,6 +445,7 @@ if __name__ == '__main__':
     with open(args.config) as f:
         # Inline TOML tables are not pickleable, which messes up the multiprocessing dataset stuff. This is a workaround.
         config = json.loads(json.dumps(toml.load(f)))
+    config_as_read = copy.deepcopy(config)
 
     if args.loop_measure:
         loop_measure.prepare_config(config)
@@ -474,8 +482,13 @@ if __name__ == '__main__':
     if args.nan_check and config.get('loss_scale') is not None:
         raise SystemExit("--nan_check stops at the first inf in a gradient, which with compute_dtype = 'float16' is "
                          "the loss scale's normal back-off signal, not an error. Debug in bfloat16 or float32.")
-    # Fail now rather than after the dataset and model have loaded.
-    common.ensure_writable_dir(config['output_dir'], 'output_dir')
+    # Fail now rather than after the dataset and model have loaded. One node may be the only one where it fails: told to all
+    # below, or the others would wait for it in init_distributed.
+    output_dir_error = None
+    try:
+        common.ensure_writable_dir(config['output_dir'], 'output_dir')
+    except (Exception, SystemExit) as e:
+        output_dir_error = e
     local_world_size = int(os.environ.get('LOCAL_WORLD_SIZE') or os.environ.get('LOCAL_SIZE')
                            or max(1, torch.cuda.device_count()))
     if (cpu_threads := common.limit_cpu_threads(local_world_size)) is not None and \
@@ -488,12 +501,31 @@ if __name__ == '__main__':
     dataset_util.set_thread_counts(config, local_world_size)
 
     common.set_rendezvous_env(args.master_port)
-    deepspeed.init_distributed()
+    deepspeed.init_distributed(timeout=rank_watch.collective_timeout())
+    rank_watch.start()
+    all_ok(output_dir_error)
+    # What the machines must have in common, before anything is scanned, cached or loaded.
+    error, dataset_configs = None, {}
+    try:
+        for path in [config['dataset'], *(d if isinstance(d, str) else d['config'] for d in config['eval_datasets'])]:
+            with open(path) as f:
+                dataset_configs[path] = toml.load(f)
+    except Exception as e:
+        error = e
+    all_ok(error)
+    node_check.check_settings(
+        {**config_as_read, 'command line': {k: v for k, v in vars(args).items() if k not in ('local_rank', 'config', 'master_port')}},
+        dataset_configs)
+    node_check.check_folders(
+        None if args.cache_only or args.cache_status or args.metadata_only else config['output_dir'],
+        [] if args.cache_status else dict.fromkeys(
+            str(dataset_util.directory_cache_root(directory['path'], directory, content))
+            for content in dataset_configs.values() for directory in content.get('directory', []) if 'path' in directory))
     if is_main_process():
         for message in teacher_warnings:
             print('WARNING:', message)
     # After init_distributed, which sets LOCAL_RANK itself when it discovers an MPI launch.
-    torch.cuda.set_device(common.resolve_local_rank(args.local_rank))
+    common.use_local_gpu(args.local_rank)
     if args.cache_only or args.cache_status or args.metadata_only:
         # Runs that only cache never run the model, so they need no FlashAttention installed.
         attention_util.skip_kernel_checks()
@@ -531,6 +563,9 @@ if __name__ == '__main__':
             raise ValueError(f'pipeline_stages = {config["pipeline_stages"]} does not divide the {dist.get_world_size()} '
                              'GPUs: each pipeline takes pipeline_stages GPUs and the rest are data-parallel copies of it. '
                              'Fix it now rather than after the datasets are cached and the model is loaded.')
+        if config['optimizer'].get('gradient_release', False) and dist.get_world_size() != int(config['pipeline_stages']):
+            raise ValueError(f'[optimizer] gradient_release works with one copy of the model only: set pipeline_stages = '
+                             f'{dist.get_world_size()}, the number of GPUs (now {config["pipeline_stages"]}), or remove gradient_release.')
         run_dir_container = [None]
         if is_main_process():
             try:
@@ -543,7 +578,7 @@ if __name__ == '__main__':
                         check_checkpoint_files(run_dir, resume_tag, config['pipeline_stages'],
                                                loads_optimizer=not args.reset_optimizer)
                 else:
-                    run_dir = os.path.join(config['output_dir'], datetime.now(timezone.utc).strftime('%Y%m%d_%H-%M-%S'))
+                    run_dir = common.new_run_dir(config['output_dir'])
                 run_dir_container[0] = (run_dir, resume_tag, None)
             except Exception as e:
                 run_dir_container[0] = (None, None, f'{type(e).__name__}: {e}')
@@ -1248,7 +1283,8 @@ if __name__ == '__main__':
     if maker is not None:
         # An image is trained at several noise levels.
         global_batch_size = maker.plan.images_per_step
-    print(f'Global batch size = {global_batch_size}')
+    if is_main_process():
+        print(f'Global batch size = {global_batch_size}')
 
     if args.test_sample:
         import torchvision
@@ -1261,10 +1297,12 @@ if __name__ == '__main__':
 
     if save_every_n_examples := config.pop('save_every_n_examples', None):
         config['save_every_n_steps'] = steps_of_examples('save_every_n_examples', save_every_n_examples, global_batch_size)
-        print(f"Computed save_every_n_steps = {config['save_every_n_steps']}")
+        if is_main_process():
+            print(f"Computed save_every_n_steps = {config['save_every_n_steps']}")
     if eval_every_n_examples := config.pop('eval_every_n_examples', None):
         config['eval_every_n_steps'] = steps_of_examples('eval_every_n_examples', eval_every_n_examples, global_batch_size)
-        print(f"Computed eval_every_n_steps = {config['eval_every_n_steps']}")
+        if is_main_process():
+            print(f"Computed eval_every_n_steps = {config['eval_every_n_steps']}")
 
     def lora_plus_groups(param_groups, optimizer_kwargs):
         # LoRA+ ([adapter] lora_plus_ratio): the lora_B tensors get their own groups at ratio x the lr.
@@ -1300,7 +1338,8 @@ if __name__ == '__main__':
             betas = optim_config['betas']
             assert len(betas) == 2
             betas[1] = 0.5 ** (global_batch_size / beta2_half_life)
-            print(f'Computed beta2 = {betas[1]}')
+            if is_main_process():
+                print(f'Computed beta2 = {betas[1]}')
             optim_config['betas'] = betas
 
         # The name-to-class mapping lives in utils/optimizer_factory so tools/distill_refiner.py
@@ -1420,7 +1459,12 @@ if __name__ == '__main__':
             # One dtype per flattened ZeRO group.
             param_groups = zero_engine.split_groups_by_dtype(param_groups)
 
-        optimizer = klass(param_groups, *args, **kwargs)
+        if pipeline_model.mpu().get_data_parallel_world_size() > 1:
+            with same_random_numbers(pipeline_model.mpu().get_pipe_parallel_rank()):
+                optimizer = klass(param_groups, *args, **kwargs)
+            step_alike(optimizer, lambda: model_engine.global_steps)
+        else:
+            optimizer = klass(param_groups, *args, **kwargs)
         if zero:
             zero_layout[:] = zero_engine.param_group_layout(pipeline_model, optimizer)
         if collective == 'prodigy':
@@ -1465,21 +1509,28 @@ if __name__ == '__main__':
             # One prompt per replica at a time.
             micro_batch_size_per_gpu = image_micro_batch_size_per_gpu = {None: 1}
 
-    train_data.post_init(
-        model_engine.grid.get_data_parallel_rank(),
-        model_engine.grid.get_data_parallel_world_size(),
-        micro_batch_size_per_gpu,
-        1 if maker is not None else model_engine.gradient_accumulation_steps(),
-        image_micro_batch_size_per_gpu,
-    )
-    for eval_data in eval_data_map.values():
-        eval_data.post_init(
+    # One node may read other caches than the others.
+    error = None
+    try:
+        train_data.post_init(
             model_engine.grid.get_data_parallel_rank(),
             model_engine.grid.get_data_parallel_world_size(),
-            eval_micro_batch_size_per_gpu,
-            config['eval_gradient_accumulation_steps'],
-            eval_image_micro_batch_size_per_gpu,
+            micro_batch_size_per_gpu,
+            1 if maker is not None else model_engine.gradient_accumulation_steps(),
+            image_micro_batch_size_per_gpu,
         )
+        for eval_data in eval_data_map.values():
+            eval_data.post_init(
+                model_engine.grid.get_data_parallel_rank(),
+                model_engine.grid.get_data_parallel_world_size(),
+                eval_micro_batch_size_per_gpu,
+                config['eval_gradient_accumulation_steps'],
+                eval_image_micro_batch_size_per_gpu,
+            )
+    except Exception as e:
+        error = e
+    all_ok(error)
+    node_check.check_batches({'(training)': train_data, **eval_data_map})
     ignored = [data.ignored_read_keys() for data in (train_data, *eval_data_map.values())]
     for key in ('cache_read_threads', 'media_decode_threads'):
         if key in config and all(key in reasons for reasons in ignored):
@@ -1591,6 +1642,7 @@ if __name__ == '__main__':
             memory_partition.check_resumed_partition(
                 memory_partition.read_saved_parts(run_dir, resume_tag), getattr(model_engine.module, 'parts', None),
                 args.reset_optimizer)
+        error = None
         try:
             # A ZeRO-2 checkpoint of another number of GPUs, with the optimizer reset: its weights are in one file whatever
             # the count, only the optimizer state is sharded by GPU. DeepSpeed then loads the module alone and rebuilds
@@ -1607,9 +1659,13 @@ if __name__ == '__main__':
                 load_lr_scheduler_states='force_constant_lr' not in config and not args.reset_optimizer and not args.reset_optimizer_params,
                 load_optimizer_states=not args.reset_optimizer,
             )
+        except Exception as e:
+            # Each rank reads files of its own.
+            error = e
         finally:
             if restore is not None:
                 restore()
+        all_ok(error)
         if module_only:
             zero_engine.restore_counters(model_engine, client_state)
         if not args.reset_optimizer:
@@ -1929,6 +1985,10 @@ if __name__ == '__main__':
             model_engine._report_progress(model_engine.global_steps)
             print(f'step {step}: {summary}')
 
+        automagic_lrs = None
+        if step % config['logging_steps'] == 0 and config['optimizer']['type'].lower() in ('automagic', 'genericoptim'):
+            # A collective: a stage without trainable weights has another optimizer and joins as well.
+            automagic_lrs = _get_automagic_lrs(optimizer, pipeline_model.mpu().get_model_parallel_group())
         if is_main_process() and step % config['logging_steps'] == 0:
             if 'train/grad_norm' not in stats and hasattr(optimizer, '_grad_norm'):
                 # Gradient release: GenericOptim's own norm, the only one there is.
@@ -1939,8 +1999,8 @@ if __name__ == '__main__':
             if optimizer.__class__.__name__ == 'Prodigy':
                 scalars['train/prodigy_d'] = get_prodigy_d(optimizer)
             write_scalars(tb_writer, scalars, x_axis)
-            if optimizer.__class__.__name__ in ('Automagic', 'GenericOptim'):
-                lrs, avg_lr = _get_automagic_lrs(optimizer)
+            if automagic_lrs is not None:
+                lrs, avg_lr = automagic_lrs
                 if avg_lr > 0:
                     tb_writer.add_histogram(f'train/automagic_lrs', lrs, x_axis)
                     tb_writer.add_scalar(f'train/automagic_avg_lr', avg_lr, x_axis)
@@ -1994,3 +2054,4 @@ if __name__ == '__main__':
 
     if is_main_process():
         print('TRAINING COMPLETE!')
+    rank_watch.stop()

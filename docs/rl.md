@@ -343,7 +343,7 @@ Without `thinking`, the settings of the reasoning are ignored with a warning: th
 | `score` | `'prob'` | `'logit'` spreads out the scores of a judge that is nearly always sure |
 | `max_side`, `frames` | 1024, 4 | size of the pictures shown; frames of a video |
 | `api_key_env` | `''` | the *name* of the environment variable with the key |
-| `timeout`, `max_retries`, `max_concurrent`, `wait_minutes` | 60 (600 with thinking), 4, 32 per replica, 10 | endpoints only. Keep `wait_minutes` below the timeout of the process group |
+| `timeout`, `max_retries`, `max_concurrent`, `wait_minutes` | 60 (600 with thinking), 4, 32 per replica, 10 | endpoints only. The other GPUs wait as long as it takes |
 | `max_failure_ratio` | 0.1 | more unanswered images than this, over the last five rollouts, stop the run. A single prompt never does |
 | `batch_size`, `dtype`, `offload` | 4, `'bfloat16'`, false | `path` only |
 

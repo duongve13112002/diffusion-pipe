@@ -62,7 +62,7 @@ def test_max_reference_tokens_is_named_for_a_model_that_does_not_have_it(train, 
 
 def test_the_teacher_warnings_are_printed_after_init_distributed(train):
     source = inspect.getsource(train).split("if __name__ == '__main__':", 1)[1]
-    assert source.index('deepspeed.init_distributed()') < source.index('teacher_warnings:')
+    assert source.index('deepspeed.init_distributed(') < source.index('teacher_warnings:')
 
 
 def test_regenerate_cache_can_come_from_the_config(train):

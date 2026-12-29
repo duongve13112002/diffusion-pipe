@@ -40,6 +40,8 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
+from utils.common import write_atomic
+
 logger = logging.getLogger(__name__)
 
 TABLE_SUFFIXES = ('.parquet', '.arrow')
@@ -632,7 +634,7 @@ class TableSource:
                     most = max(most, max(lengths, default=0))
         if cache_file is not None:
             Path(cache_file).parent.mkdir(parents=True, exist_ok=True)
-            Path(cache_file).write_text(json.dumps({'identity': identity, 'max_controls': most}))
+            write_atomic(cache_file, json.dumps({'identity': identity, 'max_controls': most}).encode())
         return most
 
 

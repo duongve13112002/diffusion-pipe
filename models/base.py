@@ -24,7 +24,7 @@ from utils.broken_media import BrokenMedia, media_name
 from utils.loop.convert import adapter_for_passes
 from utils.loop.files import PLAN_FILE, adapter_is_of_the_original
 from utils.loop.layers import LoopLinear, around_loops, names_in_file
-from utils.common import warn_ignored, is_main_process, VIDEO_EXTENSIONS, round_to_nearest_multiple, round_down_to_multiple, AUTOCAST_DTYPE, empty_cuda_cache, TensorCache
+from utils.common import warn_ignored, is_main_process, VIDEO_EXTENSIONS, round_to_nearest_multiple, round_down_to_multiple, AUTOCAST_DTYPE, empty_cuda_cache, select_local_gpu, TensorCache
 from utils.table_source import is_table_file, open_media, open_member
 from utils.text_encoding import MAX_TOKENS
 from utils.vae_on_the_fly import cache_latents_setting
@@ -69,7 +69,6 @@ import accelerate
 from diffusers import FlowMatchEulerDiscreteScheduler
 from tqdm import tqdm
 
-from utils.common import select_local_gpu
 select_local_gpu()
 import comfy.utils
 import comfy.sd

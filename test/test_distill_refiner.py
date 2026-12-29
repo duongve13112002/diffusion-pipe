@@ -184,6 +184,7 @@ class TestScriptStructure:
             monkeypatch.setenv(k, v)
         import tools.distill_refiner as distill
         monkeypatch.setattr(distill.dist, 'is_initialized', lambda: True)
+        monkeypatch.setattr(distill.dist, 'get_world_size', lambda: 1)
         monkeypatch.setattr(
             distill.dist, 'init_process_group',
             lambda *a, **k: pytest.fail('a single-process launch must not build a process group'),

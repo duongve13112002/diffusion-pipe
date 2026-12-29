@@ -4,10 +4,12 @@ TINY_DEVICE=cuda, on the GPUs. test_train_end_to_end.py and tools/rl_smoke_test.
     python train_tiny_moss.py <folder> '<json: config keys, "data": mixed | plain | edit>' [train.py flags]"""
 
 import contextlib
+import hashlib
 import json
 import os
 import random
 import runpy
+import socket
 import sys
 import time
 import types
@@ -40,6 +42,11 @@ generic_teacher = options.pop('generic_teacher', False)
 # Seconds an image takes in the VAE; every rank then prints its own time per phase.
 slow_vae = options.pop('slow_vae', 0)
 rank = int(os.environ['RANK'])
+# [steps before it, rank]: train_batch raises there.
+fails_at = options.pop('fails_at', None)
+if os.environ.get('TINY_NODE'):
+    # Several machines on one, by their names.
+    socket.gethostname = lambda: os.environ['TINY_NODE']
 
 
 def on_cpu(argument):
@@ -262,6 +269,19 @@ if not ON_GPU:
     deepspeed.ops.__compatible_ops__['deepspeed_shm_comm'] = False
     init_distributed = deepspeed.init_distributed
     deepspeed.init_distributed = lambda *args, **kwargs: init_distributed('gloo', auto_mpi_discovery=False)
+if fails_at is not None:
+    from deepspeed.runtime.pipe.engine import PipelineEngine
+
+    from utils.zero_engine import ZeroEngine
+
+    def failing(train_batch):
+        def call(engine, *args, **kwargs):
+            if [engine.global_steps, rank] == fails_at:
+                raise RuntimeError('this GPU ran out of memory')
+            return train_batch(engine, *args, **kwargs)
+        return call
+    for cls in (PipelineEngine, ZeroEngine):
+        cls.train_batch = failing(cls.train_batch)
 if poisoned_step is not None or poisoned_from is not None:
     from deepspeed.runtime.pipe.engine import PipelineEngine
     from utils.zero_engine import ZeroEngine
@@ -311,7 +331,30 @@ if slow_vae:
 # An adapter's first weights are drawn at random.
 torch.manual_seed(0)
 sys.argv = ['train.py', '--deepspeed', '--config', str(root / 'config.toml'), *flags]
-runpy.run_path('train.py', run_name='__main__')
+ran = runpy.run_path('train.py', run_name='__main__')
+
+
+def compare_replicas():
+    """Data-parallel copies are stepped each for itself: they must still be the same."""
+    engine = ran['model_engine']
+    parameters = {name: p for name, p in ran['pipeline_model'].named_parameters() if getattr(p, 'ds_tensor', None) is None}
+    if (twin := getattr(ran['maker'], 'twin', None)) is not None and not getattr(ran['maker'], 'zero_engine', None):
+        # The second network of [turbo] method = 'dmd'.
+        parameters.update({f'twin.{n}': p for n, p in enumerate(torch.utils._pytree.tree_leaves(twin.state_dict()))
+                           if torch.is_tensor(p) and p.ndim})
+    mine = {name: hashlib.sha256(p.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes()).hexdigest()
+            for name, p in parameters.items() if p.numel() and p.ndim}
+    everyone = [None] * torch.distributed.get_world_size()
+    torch.distributed.all_gather_object(everyone, (getattr(engine, 'stage_id', 0), mine))
+    for other, (stage, theirs) in enumerate(everyone):
+        if stage == getattr(engine, 'stage_id', 0):
+            differing = [name for name in mine if mine[name] != theirs[name]]
+            assert not differing, f'rank {rank} and rank {other} hold other weights: {len(differing)} of {len(mine)}, {differing[:4]}'
+    print(f'REPLICAS ALIKE in {len(mine)} parameters')
+
+
+if torch.distributed.get_world_size() > 1:
+    compare_replicas()
 if swaps is not None:
     print(f'SWAPPED {swaps.done} times')
 print('TRAINED TO THE END')

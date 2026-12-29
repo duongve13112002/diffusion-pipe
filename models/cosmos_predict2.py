@@ -551,7 +551,7 @@ class CosmosPredict2Pipeline(BasePipeline):
         self._step_source = None
         self._last_teacher_lambda = None
         # Every rank has it: averaging it is a collective.
-        self.teacher_metrics = StreamMetrics(['flow_loss', 'teacher_loss']) if self.teacher_cfg.enabled else None
+        self.teacher_metrics = StreamMetrics(['flow_loss', 'teacher_loss', 'teacher_lambda']) if self.teacher_cfg.enabled else None
         self._teacher_decay_announced = False
 
     def text_encoder_cache_key(self, i):
@@ -1240,7 +1240,7 @@ class CosmosPredict2Pipeline(BasePipeline):
             # Recorded every training batch so get_extra_log_scalars can report it. Without this
             # the only evidence the teacher exists is one line at startup, and a run cannot be
             # told apart from one whose decay reached zero hours ago.
-            self._last_teacher_lambda = float(lam.mean())
+            self.teacher_metrics.record({'teacher_lambda': lam.mean()})
             if self.teacher_in_pipeline():
                 # With several stages the teacher runs in its own pipeline (model_teacher.TeacherPipeline) and the
                 # last stage mixes its velocity into the target (AnimaLabelHooks). The label carries what that
@@ -1287,6 +1287,7 @@ class CosmosPredict2Pipeline(BasePipeline):
         if self.teacher_metrics is None:
             return {}
         losses = self.teacher_metrics.reduce()
+        self._last_teacher_lambda = losses.get('train/teacher_lambda', self._last_teacher_lambda)
         return losses if self._last_teacher_lambda is None else {**losses, 'train/teacher_lambda': self._last_teacher_lambda}
 
     def drop_extra_log_scalars(self):

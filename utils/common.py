@@ -1,4 +1,6 @@
 from contextlib import contextmanager, nullcontext, suppress
+from datetime import datetime, timezone
+import atexit
 import errno
 import gc
 import time
@@ -149,6 +151,27 @@ def max_over_ranks(values):
     return values.tolist()
 
 
+_meetings = 0
+
+
+def wait_for_everyone():
+    """Until every rank has come here, however long that takes; a collective gives up after its timeout. For work that takes
+    one rank much longer than another, as with a server that judges images. A rank that fails ends the others that wait
+    here (utils/rank_watch.py)."""
+    global _meetings
+    distributed = torch.distributed
+    if not distributed.is_available() or not distributed.is_initialized() or distributed.get_world_size() == 1:
+        return
+    from utils.step_timing import phase
+    _meetings += 1
+    store, name, pause = distributed.distributed_c10d._get_default_store(), f'meeting{_meetings}', 0.002
+    store.add(name, 1)
+    with phase('other_gpus'):
+        while store.add(name, 0) < distributed.get_world_size():
+            time.sleep(pause)
+            pause = min(2 * pause, 0.5)
+
+
 _warned = set()
 
 
@@ -174,11 +197,16 @@ def warn_ignored(message):
 
 @contextmanager
 def zero_first():
-    if not is_main_process():
+    """The first rank of every node runs the body before the node's others: what it downloads goes into a folder that each
+    machine usually has for itself. The others get their turn when it fails, too."""
+    first = int(os.environ.get('LOCAL_RANK', dist.get_rank())) == 0
+    if not first:
         dist.barrier()
-    yield
-    if is_main_process():
-        dist.barrier()
+    try:
+        yield
+    finally:
+        if first:
+            dist.barrier()
 
 
 def wait_until_visible(path, hint, seconds=180):
@@ -188,6 +216,27 @@ def wait_until_visible(path, hint, seconds=180):
         if time.monotonic() > deadline:
             raise RuntimeError(f'{path}, written by global rank 0, is not visible on {socket.gethostname()}: {hint}')
         time.sleep(1)
+
+
+def new_run_dir(output_dir):
+    """Makes the directory of a run, named by the time, also when another run in the same output_dir starts in the same
+    second. It goes again when this one ends before it has put anything in it."""
+    while True:
+        run_dir = os.path.join(output_dir, datetime.now(timezone.utc).strftime('%Y%m%d_%H-%M-%S'))
+        try:
+            os.makedirs(run_dir)
+        except FileExistsError:
+            time.sleep(0.5)
+            continue
+        atexit.register(_remove_if_empty, run_dir)
+        return run_dir
+
+
+def _remove_if_empty(folder):
+    try:
+        os.rmdir(folder)
+    except OSError:
+        pass
 
 
 def resume_run_dir(output_dir, resume):
@@ -266,6 +315,17 @@ def resolve_local_rank(local_rank_arg=-1, environ=None):
     return local_rank
 
 
+def use_local_gpu(local_rank_arg=-1):
+    """Makes this process's GPU the current one. Every process must see all GPUs of its machine: DeepSpeed takes the one
+    whose number is the local rank."""
+    local_rank, gpus = resolve_local_rank(local_rank_arg), torch.cuda.device_count()
+    if torch.cuda.is_available() and local_rank >= gpus:
+        raise RuntimeError(f'Local rank {local_rank} on {socket.gethostname()} sees {gpus} GPU(s) only (CUDA_VISIBLE_DEVICES = '
+                           f'{os.environ.get("CUDA_VISIBLE_DEVICES", "not set")}). Start one process per GPU at the most, and let each see '
+                           'all GPUs of its machine (Slurm: --gpu-bind=none)')
+    torch.cuda.set_device(local_rank)
+
+
 def select_local_gpu(environ=None):
     """Makes this process's GPU the current one, where the launcher's variables name it. For the modules that import
     ComfyUI, before they do: it asks the current GPU for its memory while it is imported, and without this every process
@@ -307,7 +367,8 @@ def one_at_a_time():
         yield
         return
     error = None
-    for i in range(int(os.environ['LOCAL_SIZE'])):
+    # Every rank joins as many barriers, also one of a node with fewer GPUs.
+    for i in range(max_over_ranks([int(os.environ['LOCAL_SIZE'])])[0]):
         if i == int(os.environ['LOCAL_RANK']):
             _serialized += 1
             try:

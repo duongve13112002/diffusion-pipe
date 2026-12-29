@@ -3,7 +3,7 @@
 Every layer output, every parameter gradient, the loss and the weights after each optimizer step
 are checked, on every rank. The first non-finite one is reported with the step, the rank, the
 layer or parameter, and the images of the batch, and training stops (an exception on one rank
-makes the deepspeed launcher stop the others). Each check reads a value back from the GPU, so this
+ends the others, on every node: utils/rank_watch.py). Each check reads a value back from the GPU, so this
 slows training down: it is for finding a NaN, not for leaving on.
 
 A non-finite gradient is then replayed: the layer it belongs to is run again, forward and backward,

@@ -65,7 +65,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'submodules' / 'iris-3b' / 'src'))
 sys.path.insert(0, str(ROOT))
 
-from utils import step_timing, stop_signal  # noqa: E402
+from utils import node_check, rank_watch, step_timing, stop_signal  # noqa: E402
 from utils.step_timing import phase, suspended  # noqa: E402
 
 FORMAT_VERSION = 1
@@ -1184,19 +1184,21 @@ def run(cfg, allow_cudnn_attention=False):
     device = setup_device(cfg)
     random.seed(cfg.seed + rank())
     try:
-        trainer = build(cfg, device)
-        if trainer is None:
-            return None
-        if rank() == 0:
-            Path(cfg.output_dir, 'config.toml').write_text(toml.dumps(asdict(cfg)), encoding='utf-8')
-            log(f'global batch {cfg.batch_size * cfg.gradient_accumulation_steps * world_size()} '
-                f'({cfg.batch_size} x {cfg.gradient_accumulation_steps} accumulation x {world_size()} GPUs), '
-                f'{cfg.fake_updates} fake updates per student update, {cfg.max_steps} student updates')
-        if trainer.step == 0 and cfg.sample_prompts and cfg.sample_every:
-            trainer.preview(0)  # the starting point: the teacher sampled in the student's few steps
-        stop_signal.install()
-        trainer.train()
-        return trainer
+        with rank_watch.watching():
+            node_check.check_run(asdict(cfg), cfg.output_dir)
+            trainer = build(cfg, device)
+            if trainer is None:
+                return None
+            if rank() == 0:
+                Path(cfg.output_dir, 'config.toml').write_text(toml.dumps(asdict(cfg)), encoding='utf-8')
+                log(f'global batch {cfg.batch_size * cfg.gradient_accumulation_steps * world_size()} '
+                    f'({cfg.batch_size} x {cfg.gradient_accumulation_steps} accumulation x {world_size()} GPUs), '
+                    f'{cfg.fake_updates} fake updates per student update, {cfg.max_steps} student updates')
+            if trainer.step == 0 and cfg.sample_prompts and cfg.sample_every:
+                trainer.preview(0)  # the starting point: the teacher sampled in the student's few steps
+            stop_signal.install()
+            trainer.train()
+            return trainer
     finally:
         stop_signal.uninstall()
         if torch.distributed.is_initialized():

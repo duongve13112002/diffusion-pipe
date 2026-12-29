@@ -13,6 +13,12 @@ Optimizer imports are deliberately lazy: bitsandbytes, optimi, torchao and pytor
 optional, and a user of plain AdamW should not need any of them installed.
 """
 
+import itertools
+import random
+import types
+
+from utils.isolate_rng import same_random_numbers
+
 
 def resolve_optimizer_class(optim_config):
     """Return (klass, args, kwargs) for an [optimizer] config table.
@@ -71,3 +77,18 @@ def resolve_optimizer_class(optim_config):
             klass = getattr(pytorch_optimizer, by_lower[optim_type_lower])
 
     return klass, args, kwargs
+
+
+def step_alike(optimizer, global_step):
+    """For data-parallel copies of the weights: each is stepped from the same gradient and nothing compares them again, so an
+    optimizer that draws random numbers (Kron, Magma, GenericOptim's projections, stochastic rounding) must draw the same on
+    all of them, or they drift apart. `global_step()`: the number of the step, alike on every rank and after a resume."""
+    step, calls = optimizer.step, itertools.count()
+
+    def stepped(self, *args, **kwargs):
+        seed = random.Random(f'{global_step()}/{next(calls)}').getrandbits(32)
+        with same_random_numbers(seed):
+            return step(*args, **kwargs)
+    # A method, as the learning rate schedulers of PyTorch bind what they find here again.
+    optimizer.step = types.MethodType(stepped, optimizer)
+    return optimizer

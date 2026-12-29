@@ -109,7 +109,9 @@ def table(folders, **keys):
 
 def make(folders, context=None, **keys):
     reward = Adversarial(table(folders, **keys), NAME)
-    reward.prepare(context or RunContext(device=torch.device('cpu'), seed=7))
+    context = context or RunContext(device=torch.device('cpu'), seed=7)
+    reward.prepare(context)
+    reward.join(context)
     return reward
 
 
@@ -330,7 +332,7 @@ def test_learn_uses_the_features_score_worked_out(folders, monkeypatch):
     batch = rollout(0, prompts_of('trained', 2))
     seen = []
     tokens = reward._tokens
-    monkeypatch.setattr(reward, '_tokens', lambda images, *a: seen.append(len(images)) or tokens(images, *a))
+    monkeypatch.setattr(reward, '_tokens', lambda images, *a, **k: seen.append(len(images)) or tokens(images, *a, **k))
     turn(reward, batch)
     assert seen == [8, 2]
     # Scores of something else in between: worked out again rather than mixed up.

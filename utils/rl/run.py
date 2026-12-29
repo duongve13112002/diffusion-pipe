@@ -20,7 +20,7 @@ import torch.distributed as torch_dist
 from torch.nn import functional as F
 
 from utils import stop_signal
-from utils.common import all_ok, is_main_process, torch_save_atomic, warn_ignored
+from utils.common import all_ok, is_main_process, torch_save_atomic, wait_for_everyone, warn_ignored
 from utils.preview import Interrupted, Sample, Unsupported, _from_every_rank, _object_device, default_size, write_frames
 from utils.rl import objectives
 from utils.rl.config import micro_batch_size, plan, rollout_settings, trained_levels
@@ -180,14 +180,17 @@ class RLRun(Rollouts):
         grid = self.engine.grid
         self.context = RunContext(self.engine.device, self.replica, self.replicas,
                                   grid.get_data_parallel_group() if self.replicas > 1 else None, self.table['seed'], str(run_dir))
-        error = None
-        if self.first:
-            try:
-                for reward in self.rewards:
-                    reward.prepare(self.context)
-            except Exception as e:  # noqa: BLE001
-                error = e
-        all_ok(error)
+        for step in ('prepare', 'join'):
+            error = None
+            if self.first:
+                try:
+                    for reward in self.rewards:
+                        getattr(reward, step)(self.context)
+                except Exception as e:  # noqa: BLE001
+                    error = e
+            # A judge's server may still be starting.
+            wait_for_everyone()
+            all_ok(error)
         if self.method in FOLLOWED:
             # In float32: a slow average of bf16 weights would never move.
             self.old = WeightCopy(self.engine, self.pipeline_model, self.is_adapter,
@@ -324,6 +327,8 @@ class RLRun(Rollouts):
                 scores = self._scores(batch)
             except Exception as e:  # noqa: BLE001
                 error = e
+        # The servers of one replica may take longer than a collective waits.
+        wait_for_everyone()
         self._agree(error)
         if not self.first:
             return None, None, None

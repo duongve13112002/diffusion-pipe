@@ -497,10 +497,11 @@ Please note that resuming from checkpoint uses the **config file on the command 
   killed there, the resume makes up for whichever of the two is missing.
 
 What to know for a cluster:
-- `deepspeed` and `torchrun` pass the signal on and **kill the training processes 30 seconds later**; that is not a setting
-  of either. A save (plus the step under way) that takes longer is cut off, and the run resumes from the checkpoint before
-  it, which stays whole. For large checkpoints let the pod create `save_restart` before it is signalled, with a `preStop` hook
-  that waits for the training to end:
+- `torchrun` and DeepSpeed's per-node launcher pass the signal on and **kill the training processes 30 seconds later**; that is
+  not a setting of either. (DeepSpeed's waits so for one process after the other. Since the first one it kills ends the others,
+  a node is free after about a minute at the most.) A save (plus the step under way) that takes longer is cut off, and the run
+  resumes from the checkpoint before it, which stays whole. For large checkpoints let the pod create `save_restart` before it is
+  signalled, with a `preStop` hook that waits for the training to end:
   ```yaml
   terminationGracePeriodSeconds: 1800
   containers:
@@ -511,7 +512,15 @@ What to know for a cluster:
   ```
 - `terminationGracePeriodSeconds` is 30 by default; the hook's time counts toward it.
 - The launcher must get the signal: a shell that is the container's first process does not pass it on, so end the script
-  with `exec deepspeed ...`.
+  with `exec`. The `deepspeed` command without a hostfile does not pass it on either: use `exec torchrun ...`, or
+  `exec python -m deepspeed.launcher.launch ...`, or signal the training processes: `pkill -TERM -f '[t]rain.py'`.
+- The exit code 143 is that of the training processes. `torchrun` ends with 1 then, and DeepSpeed's launcher with 1 when it got
+  the signal itself; for Kubernetes either is a failure, so `restartPolicy: OnFailure` starts the job again.
+- A run that hangs or was stopped with Ctrl+C and still holds GPUs: `pkill -KILL -f '[t]rain.py'` on each node. A process that
+  stays after that is in state `D` (`ps -eo pid,stat,wchan:30,cmd`): it waits for a disk or network volume and ends when
+  that answers, or with the container.
+- Another node's volume may show `save_quit` a little later than you made it (NFS: up to a minute). One that is left when a run
+  ends or starts is removed and ignored.
 - `--resume_from_checkpoint` refuses to start when there is no checkpoint yet, so the first start leaves it out:
   `if ls /output/run/*/latest >/dev/null 2>&1; then RESUME=--resume_from_checkpoint; fi`, and `$RESUME` in the command.
 - The refiner distillation goes on with `resume_from = 'latest'` in its `[student]` table. Without it a restarted job begins
@@ -868,8 +877,8 @@ the launcher's port.
   shared folders. A directory or a bucket is the
   smallest unit, so a dataset with fewer of them than nodes leaves some nodes idle, and one very
   large directory has its metadata cached by one node. A caching failure on any node stops every
-  node, and so does a rank that gives no sign of life for 15 minutes (a killed or hung process),
-  rather than leaving the others waiting. `multi_node_caching = false` caches everything on global rank 0's node instead, as before.
+  node, a killed process or worker included, rather than leaving the others waiting; a GPU that is at one task for
+  15 minutes says so with what it is doing, and goes on. `multi_node_caching = false` caches everything on global rank 0's node instead, as before.
 - Network: over Ethernet, set `NCCL_SOCKET_IFNAME` and `GLOO_SOCKET_IFNAME` to the interface the
   nodes reach each other on. Over InfiniBand, give the pods the RDMA device (and `IPC_LOCK`), and set
   `NCCL_IB_HCA` if needed. With `NCCL_DEBUG=INFO`, the log shows `NET/IB` rather than `NET/Socket`
@@ -877,6 +886,12 @@ the launcher's port.
 - Collectives time out after 30 minutes by default. Raise `DEEPSPEED_TIMEOUT` (minutes) if the ranks
   can drift further apart than that, for example while every rank loads a large dataset's metadata
   from a slow volume at start.
+- At the start the nodes are compared: another config, dataset config, command line or code on one of them is an error that
+  names it, other library versions a warning, `output_dir` on a volume that is not shared an error, and cache folders that
+  are not shared a warning. Before the first step so are the batches.
+- A process that fails, is killed (out of memory) or gets Ctrl+C ends the run on every node within about 20 seconds, and each
+  prints which one it was and why; one whose machine is gone, after 3 to 10 minutes. This is so with every kind of training
+  here: data-parallel copies, pipeline stages, ZeRO, `[rl]`, `[turbo]`, `[loop]`, Iris Turbo and the refiner.
 - Resuming on another number of GPUs or nodes keeps the epoch and continues it after about the same
   number of examples, with a warning: a batch then holds a different number of examples.
 

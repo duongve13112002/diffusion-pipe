@@ -38,6 +38,7 @@ import math
 import os
 import random
 import shutil
+import socket
 import sys
 from pathlib import Path
 
@@ -60,7 +61,7 @@ from models.cosmos_predict2 import (get_dit_config, _tokenize as cosmos_tokenize
                                     normalise_hidden_layer)
 from models.cosmos_predict2_modeling import MiniTrainDIT
 from models.text_refiner import ContextRefiner, extract_refiner_state_dict
-from utils import delta_rule, stop_signal
+from utils import delta_rule, node_check, rank_watch, stop_signal
 from utils.common import iterate_safetensors, load_state_dict
 from utils.caption_corpus import read_corpus
 # The batch fill keys mean the same thing here as in a dataset config and are validated by the
@@ -69,7 +70,7 @@ from utils.caption_corpus import read_corpus
 # to avoid.
 from utils.dataset import resolve_batch_fill_config
 from utils.lr_schedule import create_lr_scheduler
-from utils.optimizer_factory import resolve_optimizer_class
+from utils.optimizer_factory import resolve_optimizer_class, step_alike
 from utils.captions import enumerate_captions, preprocess_caption, tag_markers
 
 MAX_TEXT_LENGTH_DEFAULT = 512
@@ -881,6 +882,7 @@ def setup_distributed():
                                 timeout=datetime.timedelta(hours=1))
     if torch.cuda.is_available():
         torch.cuda.set_device(local_rank)
+    rank_watch.start()
     return rank, world_size, local_rank
 
 
@@ -1437,6 +1439,7 @@ def main():
 
     rank, world_size, local_rank = setup_distributed()
     is_main = rank == 0
+    node_check.check_run(config, config['distill']['output_dir'])
 
     configured_device = config['distill'].get('device', None)
     if configured_device is not None:
@@ -1691,6 +1694,8 @@ def main():
     provenance = refiner_provenance(config, cap_feat_dim, max_text_length)
 
     optimizer = build_optimizer(config, refiner, is_main)
+    if world_size > 1:
+        step_alike(optimizer, lambda: 0)
     scheduler = build_lr_scheduler(config, optimizer, steps)
     if is_main:
         print(f'Optimizer: {type(optimizer).__name__} | '
@@ -1727,6 +1732,7 @@ def main():
             batch_size=batch_size, grad_accum=grad_accum, precision_name=precision.name,
             batch_fill=distill_fill,
         )
+        refuse_different_steps(resume_path, start_step, world_size)
         if start_step >= steps:
             raise RuntimeError(
                 f'{resume_path} was already trained for {start_step} steps and this config asks '
@@ -1735,8 +1741,11 @@ def main():
         if not (sharded_state or is_main):
             # A DDP checkpoint carries rank 0's `random` stream only. Re-offset the other ranks
             # rather than leaving them all on rank 0's, which would correlate the caption
-            # augmentation across the job for the rest of the run.
+            # augmentation across the job for the rest of the run. The rollout's two streams likewise.
             random.seed(seed + rank + start_step)
+            if rollout_generator is not None:
+                rollout_generator.manual_seed(seed + 10_000 + rank + world_size * start_step)
+                rollout_rng.seed(seed + 20_000 + rank + world_size * start_step)
 
     save_every = config['distill'].get('save_every', None)
     save_every_n_epochs = config['distill'].get('save_every_n_epochs', None)
@@ -1956,18 +1965,22 @@ def main():
         grad_norm = strategy.step()
 
         running += accum_loss
-        if is_main and (step + 1) % log_every == 0:
+        if (step + 1) % log_every == 0:
+            shown = mean_over_ranks({
+                'loss': running / log_every, 'spread': float(last_spread), 'teacher_spread': float(last_teacher_spread),
+                **{f'term {name}': float(value) for name, value in last_terms.items()},
+            }, world_size)
             progress_bar.set_postfix({
-                'loss': f'{running / log_every:.5f}',
+                'loss': f'{shown["loss"]:.5f}',
                 'grad': f'{grad_norm:.3f}',
                 'lr': f'{strategy.last_lr():.2e}',
                 # spread is the mean pairwise cosine distance between captions in the batch.
                 # It should track the teacher's. Falling toward 0 means collapse: distinct
                 # captions are being mapped to the same feature.
                 'ep': f'{step // sampler.steps_per_epoch + 1}',
-                'spread': f'{last_spread:.3f}/{last_teacher_spread:.3f}',
+                'spread': f'{shown["spread"]:.3f}/{shown["teacher_spread"]:.3f}',
                 # Each weighted term, so a dominant one is visible rather than buried in the sum.
-                **{name: f'{value:.4f}' for name, value in last_terms.items()},
+                **{name.removeprefix('term '): f'{value:.4f}' for name, value in shown.items() if name.startswith('term ')},
             })
             running = 0.0
 
@@ -2033,6 +2046,7 @@ def main():
                 dist.barrier()
             if is_main:
                 print(f'SIGTERM: step {step + 1} is saved; resume with resume_from = "latest" in [student]', flush=True)
+            rank_watch.stop()
             sys.exit(stop_signal.EXIT_CODE)
     stop_signal.uninstall()
 
@@ -2049,6 +2063,7 @@ def main():
 
     if world_size > 1:
         dist.barrier()
+        rank_watch.stop()
         dist.destroy_process_group()
 
 
@@ -2350,6 +2365,32 @@ def save_training_state(refiner_path, optimizer, scheduler, step, rank=None, wor
     os.replace(tmp, path)
 
 
+def refuse_different_steps(resume_path, step, world_size):
+    """Every rank reads the training state for itself, and one whose file is missing starts at step 0: the copies would
+    drift apart and save at different times."""
+    if world_size == 1:
+        return
+    found = [None] * world_size
+    dist.all_gather_object(found, (socket.gethostname(), step))
+    if len({step for _, step in found}) > 1:
+        steps = ', '.join(f'rank {i} on {host}: {step or "no training state"}' for i, (host, step) in enumerate(found))
+        raise RuntimeError(
+            f'The ranks resume {resume_path} from different steps ({steps}). The distill_state files beside it must be '
+            'there on every node: put them on a volume the nodes share.'
+        )
+
+
+def mean_over_ranks(values, world_size):
+    """{name: the mean over the ranks that have it}. A collective."""
+    if world_size == 1:
+        return values
+    everyone = [None] * world_size
+    dist.all_gather_object(everyone, values)
+    names = dict.fromkeys(name for values in everyone for name in values)
+    found = {name: [values[name] for values in everyone if name in values] for name in names}
+    return {name: sum(numbers) / len(numbers) for name, numbers in found.items()}
+
+
 def load_training_state(refiner_path, optimizer, scheduler, is_main, rank=None, world_size=1,
                         own_python_rng=True, rollout_generator=None, rollout_rng=None,
                         scaler=None, batch_size=None, grad_accum=None, precision_name=None,
@@ -2366,7 +2407,8 @@ def load_training_state(refiner_path, optimizer, scheduler, is_main, rank=None, 
     `own_python_rng` says whether this file's `random` stream belongs to this rank. It does under
     ZeRO, where every rank writes its own; under DDP only rank 0 writes, and pushing rank 0's
     stream onto every rank would undo the `random.seed(seed + rank)` offset that keeps the ranks
-    drawing different caption augmentations. The caller re-offsets instead.
+    drawing different caption augmentations. The same goes for `rollout_generator` and `rollout_rng`. The caller re-offsets
+    them instead.
     """
     path = training_state_path(refiner_path, rank)
     if not path.exists():
@@ -2445,9 +2487,9 @@ def load_training_state(refiner_path, optimizer, scheduler, is_main, rank=None, 
         # Rank-uniform by construction (torch.manual_seed(seed), no rank offset), so restoring
         # one rank's copy everywhere is what an uninterrupted run would have had.
         torch.set_rng_state(state['torch_rng'])
-    if rollout_generator is not None and 'rollout_generator' in state:
+    if rollout_generator is not None and 'rollout_generator' in state and own_python_rng:
         rollout_generator.set_state(state['rollout_generator'])
-    if rollout_rng is not None and 'rollout_rng' in state:
+    if rollout_rng is not None and 'rollout_rng' in state and own_python_rng:
         rollout_rng.setstate(state['rollout_rng'])
     if scaler is not None and 'scaler' in state:
         scaler.load_state_dict(state['scaler'])

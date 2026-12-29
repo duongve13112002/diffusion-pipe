@@ -4,6 +4,7 @@ from array import array
 from pathlib import Path
 import os
 import io
+import socket
 import time
 
 import torch
@@ -20,7 +21,10 @@ class Cache:
 
     def __init__(self, path: str, fingerprint: str, shard_size_gb=1,
                  keep_on_fingerprint_change=False, identity=None, content_digest=None,
-                 require_identity=False):
+                 require_identity=False, load_only=False):
+        # For a rank that reads what another one has written: it never clears a cache, of which a machine with another
+        # config or another version of a library would delete what all others work with.
+        self.load_only = load_only
         self.keep_on_fingerprint_change = keep_on_fingerprint_change
         # Set when the caller's contents differ from what any cache that records no identity
         # holds (a model changed how it encodes): such a cache is rebuilt, keep_* or not.
@@ -44,9 +48,28 @@ class Cache:
         # the latter can be resumed, while the former is only reusable when its row count still
         # matches the dataset exactly.
         self.reused_after_fingerprint_change = False
+        if load_only:
+            self._wait_until_there()
         os.makedirs(self.path, exist_ok=True)
 
         self.init()
+
+    def _wait_until_there(self, seconds=60):
+        """A network volume shows a file of another machine a little later."""
+        deadline = time.monotonic() + (seconds if torch.distributed.is_initialized() else 0)
+        while not self.metadata_db.is_file():
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f'{socket.gethostname()} does not see the cache {self.path}. Every node must read and write '
+                                   'the caches (cache_path, or the dataset directories) on a volume they share')
+            time.sleep(1)
+
+    def _outdated(self, reason):
+        if self.load_only:
+            self.con.close()
+            raise RuntimeError(f'{socket.gethostname()} cannot use the cache {self.path}, which was written a moment ago: {reason} '
+                               'Does this node have another config, another version of the code or of the datasets or dill '
+                               'library than the others? The cache is left as it is.')
+        self.clear()
 
 
     def __len__(self):
@@ -82,8 +105,9 @@ class Cache:
                 # An incompatible cache is rebuilt no matter what keep_* says. keep_* exists to
                 # avoid recaching UNNECESSARILY, not to reuse contents produced by something
                 # else -- reusing latents from a different VAE trains on silently wrong data.
-                print(f'[CACHE] {reason} Rebuilding.')
-                self.clear()
+                if not self.load_only:
+                    print(f'[CACHE] {reason} Rebuilding.')
+                self._outdated(reason)
                 return
             if self.fingerprint != existing_fingerprint:
                 if self.keep_on_fingerprint_change:
@@ -97,8 +121,9 @@ class Cache:
                     )
                     self.reused_after_fingerprint_change = True
                 else:
-                    print('[CACHE] Fingerprint changed, deleting existing cache files')
-                    self.clear()
+                    if not self.load_only:
+                        print('[CACHE] Fingerprint changed, deleting existing cache files')
+                    self._outdated(f'it has fingerprint {existing_fingerprint}, not {self.fingerprint}.')
                     return
         else:
             print(f'[CACHE] Storing new fingerprint: {self.fingerprint}')
@@ -188,7 +213,7 @@ class Cache:
             record['identity'] = self.identity
         if self.content_digest and not identity_only:
             record['content_digest'] = self.content_digest
-        tmp = self.manifest_file.with_name(self.manifest_file.name + '.tmp')
+        tmp = self.manifest_file.with_name(f'{self.manifest_file.name}.{socket.gethostname()}-{os.getpid()}.tmp')
         with open(tmp, 'w', encoding='utf-8') as f:
             json.dump(record, f, sort_keys=True)
         os.replace(tmp, self.manifest_file)

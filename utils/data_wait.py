@@ -4,6 +4,7 @@ the worker does not outlive the training process, whose GPU memory it would keep
 
 import ctypes
 import faulthandler
+import multiprocessing
 import os
 import signal
 import sys
@@ -17,12 +18,22 @@ NEXT_REPORT = 300
 PR_SET_PDEATHSIG = 1
 
 
+def end_with_parent(parent=None):
+    """In a child process, as it starts: Linux ends it when the one that started it is gone, however that ended. (Linux looks
+    at the thread that did: ours are started by threads that live as long as the work does.) `parent`: its process id, for a
+    parent that is gone already."""
+    if sys.platform == 'linux':
+        ctypes.CDLL(None, use_errno=True).prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
+        if parent is not None and os.getppid() != parent:
+            os._exit(1)
+
+
 def start_worker():
     """In a worker, as it starts. It looks whether the training process still lives between two batches only, so one that is
     stuck in a batch would stay for good, with the handles of the GPU it was forked with: Linux ends it instead. And it
     prints what its threads are doing when it gets SIGUSR1, even while it waits for a lock."""
-    if sys.platform == 'linux':
-        ctypes.CDLL(None, use_errno=True).prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
+    parent = multiprocessing.parent_process()
+    end_with_parent(None if parent is None else parent.pid)
     if hasattr(signal, 'SIGUSR1'):
         faulthandler.register(signal.SIGUSR1, file=sys.__stderr__, all_threads=True)
 

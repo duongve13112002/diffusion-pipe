@@ -115,7 +115,7 @@ def build_pipeline(teacher=None, cfg=None, step=0, shift=None):
     # missing attribute there would mean __init__ had not run, which is worth an exception
     # rather than a quietly empty log.
     pipe._last_teacher_lambda = None
-    pipe.teacher_metrics = StreamMetrics(['flow_loss', 'teacher_loss']) if teacher is not None else None
+    pipe.teacher_metrics = StreamMetrics(['flow_loss', 'teacher_loss', 'teacher_lambda']) if teacher is not None else None
     pipe._teacher_decay_announced = False
     return pipe
 
@@ -163,7 +163,7 @@ class TestPrepareInputs:
         torch.testing.assert_close(loss, loss_fn(output, (mixed, mask)))
         gradient, = torch.autograd.grad(loss, output)
         torch.testing.assert_close(gradient, 2 * (output - mixed).detach() / output.numel())
-        pipe.teacher_metrics.drop()
+        assert 'train/teacher_lambda' in pipe.get_extra_log_scalars()
         loss_fn(output, label)
         scalars = pipe.get_extra_log_scalars()
         assert scalars['train/flow_loss'] == pytest.approx(F.mse_loss(output, target).item(), rel=1e-5)
@@ -172,6 +172,7 @@ class TestPrepareInputs:
         pipe.drop_extra_log_scalars()
         with torch.no_grad():
             loss_fn(output, (target, mask))
+        # The last one known, though the step had none.
         assert set(pipe.get_extra_log_scalars()) == {'train/teacher_lambda'}
 
     def test_the_target_moves_when_the_teacher_is_on(self):

@@ -21,25 +21,26 @@ SCRIPT = Path(__file__).with_name('train_tiny_moss.py')
 TEACHER = {'loss_weight': 0.5, 'references': True}
 
 
-def start(root, options, *flags, ranks=1):
-    """[(process, its log)] of a run."""
+def start(root, options, *flags, ranks=1, nodes=1):
+    """[(process, its log)] of a run. `nodes`: as if the ranks were on so many machines."""
     with socket.socket() as free:
         free.bind(('127.0.0.1', 0))
         port = free.getsockname()[1]
     env = {**os.environ, 'MASTER_ADDR': '127.0.0.1', 'MASTER_PORT': str(port), 'WORLD_SIZE': str(ranks),
-           'LOCAL_WORLD_SIZE': str(ranks), 'TINY_LAUNCH': str(port), 'OMP_NUM_THREADS': '1'}
+           'LOCAL_WORLD_SIZE': str(ranks // nodes), 'TINY_LAUNCH': str(port), 'OMP_NUM_THREADS': '1'}
     logs = [root.with_name(f'{root.name}_{port}_{rank}.log') for rank in range(ranks)]
     processes = []
     for rank, log in enumerate(logs):
         with open(log, 'w') as out:
             processes.append(subprocess.Popen(
                 [sys.executable, str(SCRIPT), str(root), json.dumps(options), *flags],
-                env={**env, 'RANK': str(rank), 'LOCAL_RANK': str(rank)}, stdout=out, stderr=subprocess.STDOUT))
+                env={**env, 'RANK': str(rank), 'LOCAL_RANK': str(rank % (ranks // nodes)),
+                     'TINY_NODE': f'node{rank // (ranks // nodes)}' if nodes > 1 else ''}, stdout=out, stderr=subprocess.STDOUT))
     return list(zip(processes, logs))
 
 
-def launch(root, options, *flags, ranks=1):
-    processes, logs = zip(*start(root, options, *flags, ranks=ranks))
+def launch(root, options, *flags, ranks=1, nodes=1):
+    processes, logs = zip(*start(root, options, *flags, ranks=ranks, nodes=nodes))
     try:
         for process in processes:
             process.wait(timeout=400)

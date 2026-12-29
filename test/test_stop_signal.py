@@ -381,7 +381,7 @@ def test_a_run_that_ends_by_itself_does_not_wait_for_its_workers():
         print('done')
     ''')
     result = subprocess.run([sys.executable, '-c', code], cwd=REPO, capture_output=True, text=True, timeout=45)
-    assert result.returncode == 0 and result.stdout == 'done\n', result.stderr
+    assert result.returncode == 0 and result.stdout.endswith('done\n') and 'DataLoader worker' not in result.stderr, result.stderr
 
 
 def test_the_turbo_lora_loop_saves_and_leaves(installed, monkeypatch):
