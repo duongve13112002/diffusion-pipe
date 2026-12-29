@@ -38,10 +38,16 @@ def anchor_to(reference, *tensors):
 
 
 class InitialLayer(nn.Module):
-    """input_ids, positions, mask, pixels, grid, times, ce labels, ... -> hidden states and what the final layer reads."""
+    """input_ids, positions, mask, pixels, grid, times, ce labels, ... -> hidden states and what the final layer reads.
 
-    def __init__(self, model):
+    same_calls: the vision tower and the time token run in a batch without pictures too, on a blank one that goes nowhere. With
+    [zero] every rank has to run the same modules in the same order (stage 3 collects a module's weights from all of them, stage 2
+    sends the gradients in the order they are made), and the ranks' rows of a conversations directory can be some with and some
+    without pictures. The operations are the same as well: they decide when a checkpointed layer is recomputed."""
+
+    def __init__(self, model, same_calls=False):
         super().__init__()
+        self.same_calls = same_calls
         self.embed_tokens = model.lm.embed_tokens
         self.visual = model.visual
         self.time_token = model.time_token
@@ -69,18 +75,21 @@ class InitialLayer(nn.Module):
                 vit_grid.append([t, h, w])
                 offset += n
         patch = None
-        if rows:
+        if rows or self.same_calls:
+            shown = bool(rows)
+            if not shown:
+                rows, vit_grid = [tie(pixels.new_zeros(4, pixels.shape[-1]), pixels)], [[1, 2, 2]]
             merged, patch = self.visual(torch.cat(rows), vit_grid)
             pad_mask = (ids == IMG_PAD_ID)[..., None]
-            if int(pad_mask.sum()) != merged.shape[0]:
-                raise ValueError(f'{int(pad_mask.sum())} image pad tokens for {merged.shape[0]} image tokens')
+            if int(pad_mask.sum()) != merged.shape[0] * shown:
+                raise ValueError(f'{int(pad_mask.sum())} image pad tokens for {merged.shape[0] * shown} image tokens')
             emb = emb.masked_scatter(pad_mask, merged.to(emb.dtype))
         time_mask = (ids == TIME_TOKEN_ID)[..., None]
         valid = times[times >= 0]
-        if valid.numel():
+        if valid.numel() or self.same_calls:
             if int(time_mask.sum()) != valid.numel():
                 raise ValueError(f'{int(time_mask.sum())} <time> tokens for {valid.numel()} timesteps')
-            emb = emb.masked_scatter(time_mask, self.time_token(valid).to(emb.dtype))
+            emb = emb.masked_scatter(time_mask, self.time_token(valid if valid.numel() else times.new_zeros(1)).to(emb.dtype))
         width = self.cfg.head.high_embed_dim
         if gen_idx.shape[1] > 0:
             t_gen = times[torch.arange(batch, device=times.device), gen_block]

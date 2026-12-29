@@ -66,17 +66,21 @@ def _gate_init(self, *args, original=MoEGate.__init__, **kwargs):
 MoEGate.__init__ = _gate_init
 
 
-def _moe_forward(self, x, original=MOEFeedForwardSwiGLU.forward):
-    """MOEFeedForwardSwiGLU.forward in training, which looks up the tokens of each expert with a mask, twice: eight waits for
-    the GPU per block with four experts. Here the tokens are sorted by expert, and their counts are read once."""
-    if not self.training or torch.compiler.is_compiling():
-        return original(self, x)
+def _moe_forward(self, x):
+    """MOEFeedForwardSwiGLU.forward. HiDream's own looks up the tokens of each expert with a mask, twice, in training: eight
+    waits for the GPU per block with four experts. Here the tokens are sorted by expert, and their counts are read once.
+    In evaluation HiDream's own leaves out an expert no token chose: with ZeRO-3 a rank then does not take part in collecting
+    that expert's weights, and the others wait for it. Here every expert runs, on no tokens if need be, in both modes."""
     chosen, weight, _ = self.gate(x)
     chosen = chosen.view(-1)
     tokens = x.view(-1, x.shape[-1]).repeat_interleave(self.num_activated_experts, dim=0)
-    counts = (chosen[:, None] == torch.arange(len(self.experts), device=x.device)).sum(0).tolist()
+    if torch.compiler.is_compiling():
+        parts = [chosen == i for i in range(len(self.experts))]
+    else:
+        counts = (chosen[:, None] == torch.arange(len(self.experts), device=x.device)).sum(0).tolist()
+        parts = chosen.argsort(stable=True).split(counts)
     y = torch.empty_like(tokens)
-    for expert, rows in zip(self.experts, chosen.argsort(stable=True).split(counts)):
+    for expert, rows in zip(self.experts, parts):
         y[rows] = expert(tokens[rows]).to(x.dtype)
     y = (y.view(*weight.shape, -1) * weight.unsqueeze(-1)).sum(dim=1)
     return y.view(x.shape).to(x.dtype) + self.shared_experts(x)

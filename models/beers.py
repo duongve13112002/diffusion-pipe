@@ -42,6 +42,7 @@ from utils.common import is_main_process, iterate_safetensors, warn_ignored
 from utils.table_source import open_media
 from utils.offloading import ModelOffloader
 from utils.vae_on_the_fly import cache_latents_setting, pixels_to_uint8
+from utils.zero_engine import zero_stage
 
 MAX_REFERENCES = 9
 CONTROL_KEYS = tuple(control_key(n) for n in range(MAX_REFERENCES))
@@ -665,7 +666,7 @@ class BeersPipeline(BasePipeline):
         from models import beers_layers
         model = self.transformer
         head_weight = self.lm_head_weight()
-        layers = [beers_layers.InitialLayer(model)]
+        layers = [beers_layers.InitialLayer(model, same_calls=zero_stage(self.config) is not None)]
         text = self.beers_config.text
         for i, block in enumerate(model.lm.layers):
             layers.append(beers_layers.DecoderLayer(block, i, text, self.offloader))
