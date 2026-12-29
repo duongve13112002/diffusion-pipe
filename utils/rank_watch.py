@@ -114,10 +114,14 @@ class _Watch:
         self.thread.start()
 
     def fail(self, message):
-        """Tell all processes that the run has failed; the first message stays."""
+        """Tell all processes that the run has failed; the first message stays, and is printed here if it is another's: what this
+        process fails with is then often only that the other one is gone."""
         self.failed = True
         try:
-            self.store.compare_set('failed', '', message[:4000])
+            message = message.encode()[:4000]
+            first = self.store.compare_set('failed', '', message)
+            if first != message:
+                os.write(2, f'\n{self.name} fails after another: the run has failed: {first.decode(errors="replace")}\n'.encode())
         except Exception:  # noqa: BLE001
             pass  # the others find the store gone
 

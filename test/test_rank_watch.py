@@ -74,6 +74,20 @@ stuck()
             assert f'the run has failed: global rank {culprit} on ' in out and 'ValueError: the disk is full' in out
 
 
+def test_a_rank_that_fails_because_of_another_says_which_one():
+    results = finish(launch("""
+if rank == 1:
+    time.sleep(1)
+    raise ValueError('the disk is full')
+while not rank_watch._watch.store.check(['failed']):
+    time.sleep(0.01)
+raise RuntimeError('Connection closed by peer')
+"""))
+    for rank, (code, out) in enumerate(results):
+        assert code not in (0, None)
+        assert ('fails after another: the run has failed: global rank 1 on ' in out) == (rank != 1)
+
+
 @pytest.mark.parametrize('victim', [0, 1])
 def test_a_killed_rank_ends_the_others(victim):
     processes = launch('stuck()')

@@ -51,9 +51,7 @@ def test_a_gpu_that_runs_out_of_memory_ends_the_run_on_both_machines(tmp_path, k
     texts = ended(runs, 200)
     assert all(process.returncode for process, _ in runs)
     for rank in (0, 1, 3):
-        assert 'global rank 2 on node1: RuntimeError: this GPU ran out of memory' in texts[rank] \
-            or 'Connection closed by peer' in texts[rank] or 'Connection reset' in texts[rank], texts[rank][-3000:]
-    assert any('the run has failed: global rank 2 on node1: RuntimeError' in text for text in texts)
+        assert 'the run has failed: global rank 2 on node1: RuntimeError: this GPU ran out of memory' in texts[rank], texts[rank][-3000:]
 
 
 def test_a_process_that_is_killed_ends_the_run_on_both_machines(tmp_path):
