@@ -272,6 +272,7 @@ class StreamingPool:
 
     feeders = []
     chunksizes = []
+    _pool = ()
 
     def __init__(self, count, initializer, args):
         from concurrent.futures import ThreadPoolExecutor
@@ -290,10 +291,11 @@ class StreamingPool:
         feeder.start()
         self.feeders.append(feeder)
 
-        def results():
-            while (future := futures.get()) is not None:
-                yield future.result()
-        return results()
+        def following(timeout=None):
+            if (future := futures.get()) is None:
+                raise StopIteration
+            return future.result()
+        return types.SimpleNamespace(next=following)
 
     def close(self):
         self.executor.shutdown(wait=True)
@@ -302,13 +304,18 @@ class StreamingPool:
         pass
 
 
+def workers_are_threads(monkeypatch):
+    monkeypatch.setattr(dataset_util.mp, 'Pool', StreamingPool)
+    monkeypatch.setattr(dataset_util, '_start_manager', lambda: types.SimpleNamespace(Queue=queue.Queue, shutdown=lambda: None))
+    # They would end this process, which is not the child of itself.
+    monkeypatch.setattr(dataset_util.data_wait, 'end_with_parent', lambda parent=None: None)
+
+
 def test_workers_do_not_run_far_ahead_of_the_cache(tmp_path, monkeypatch):
     """The rows the workers return wait in memory until they are written: how many batches are out
     at once is bounded, whatever the disk does."""
     monkeypatch.setattr(dataset_util, 'NUM_PROC', 2)
-    monkeypatch.setattr(dataset_util.mp, 'Pool', StreamingPool)
-    monkeypatch.setattr(dataset_util.mp, 'Manager', lambda: types.SimpleNamespace(
-        Queue=queue.Queue, shutdown=lambda: None))
+    workers_are_threads(monkeypatch)
     started = consumed = highest = 0
     lock = threading.Lock()
 
@@ -346,9 +353,7 @@ def test_a_table_is_handed_to_the_workers_in_runs_of_batches(tmp_path, monkeypat
     import pyarrow as pa
     import pyarrow.parquet as pq
     monkeypatch.setattr(dataset_util, 'NUM_PROC', 2)
-    monkeypatch.setattr(dataset_util.mp, 'Pool', StreamingPool)
-    monkeypatch.setattr(dataset_util.mp, 'Manager', lambda: types.SimpleNamespace(
-        Queue=queue.Queue, shutdown=lambda: None))
+    workers_are_threads(monkeypatch)
     table = tmp_path / 't.parquet'
     pq.write_table(pa.table({'image': [b'x'] * 4}), table)
     from utils import table_source
@@ -399,9 +404,7 @@ def test_a_failing_worker_does_not_leave_the_pool_hanging(tmp_path, monkeypatch)
     """The pool's shutdown joins the thread that feeds its workers; that thread must not stay
     blocked on the window of batches in flight once the caching loop has failed."""
     monkeypatch.setattr(dataset_util, 'NUM_PROC', 2)
-    monkeypatch.setattr(dataset_util.mp, 'Pool', StreamingPool)
-    monkeypatch.setattr(dataset_util.mp, 'Manager', lambda: types.SimpleNamespace(
-        Queue=queue.Queue, shutdown=lambda: None))
+    workers_are_threads(monkeypatch)
     StreamingPool.feeders = []
 
     def map_fn(batch, rank):

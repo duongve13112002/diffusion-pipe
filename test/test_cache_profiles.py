@@ -756,7 +756,7 @@ def test_digest_lookups_keep_the_legacy_duplicate_rules():
 
 def test_single_worker_mapping_does_not_spawn_transport(tmp_path, monkeypatch):
     metadata = datasets.Dataset.from_dict({'caption': ['one', 'two']})
-    monkeypatch.setattr(current.mp, 'Manager', lambda: pytest.fail('single worker spawned manager'))
+    monkeypatch.setattr(current, '_start_manager', lambda: pytest.fail('single worker spawned manager'))
     cache = current._map_and_cache(metadata, text_map, tmp_path / 'single')
     assert len(cache) == 2
     cache.con.close()

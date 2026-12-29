@@ -38,7 +38,8 @@ class LocalPool:
 def local_workers(monkeypatch):
     monkeypatch.setattr(dataset_util, 'NUM_PROC', 1)
     monkeypatch.setattr(dataset_util, 'mp', types.SimpleNamespace(
-        Manager=lambda: types.SimpleNamespace(Queue=queue.Queue), Pool=LocalPool, Pipe=multiprocessing.Pipe))
+        Manager=lambda: types.SimpleNamespace(Queue=queue.Queue), Pool=LocalPool, Pipe=multiprocessing.Pipe,
+        TimeoutError=multiprocessing.TimeoutError))
     monkeypatch.setattr(dataset_util, 'is_main_process', lambda: True)
 
 

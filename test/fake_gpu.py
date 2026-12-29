@@ -43,6 +43,9 @@ class OnGPU(torch.Tensor):
     def is_pinned(self, *args):
         return False
 
+    def new_tensor(self, data, *, dtype=None, device=None):
+        return torch.tensor(data, dtype=dtype or self.dtype, device=self.device if device is None else device)
+
     def tolist(self):
         _waited()
         return self.held.tolist()
@@ -105,11 +108,18 @@ class FakeGPU(TorchDispatchMode):
             out = tensor(data, *args, **kwargs)
             return out if device is None or not _is_gpu(device) else out.to(DEVICE)
 
-        torch.tensor = make
+        self._as_tensor = as_tensor = torch.as_tensor
+
+        def make_unless_tensor(data, *args, device=None, **kwargs):
+            # The same with torch.as_tensor and a number.
+            out = as_tensor(data, *args, **kwargs)
+            return out if device is None or not _is_gpu(device) else out.to(DEVICE)
+
+        torch.tensor, torch.as_tensor = make, make_unless_tensor
         return super().__enter__()
 
     def __exit__(self, *args):
-        torch.tensor = self._tensor
+        torch.tensor, torch.as_tensor = self._tensor, self._as_tensor
         return super().__exit__(*args)
 
     def _copied(self, tensor, there):
