@@ -166,9 +166,9 @@ class _Watch:
                         seen, seen_at = count, now
                     elif now - seen_at > (SILENCE_IN_CALL if self.store.check([f'in_call{other}']) else SILENCE):
                         self.store.compare_set('failed', '', (
-                            f'global rank {other} ended {SILENCE} s ago and others still run: see its log'
+                            f'global rank {other} ended {now - seen_at:.0f} s ago and others still run: see its log'
                             if self.store.check([f'done{other}']) else
-                            f'global rank {other} has given no sign of life for {SILENCE} s: it hangs, was killed or its machine is gone'))
+                            f'global rank {other} has given no sign of life for {now - seen_at:.0f} s: it hangs, was killed or its machine is gone'))
                     beat_at = now
                 reached, gone_since = time.monotonic(), None
             except Exception as error:  # noqa: BLE001

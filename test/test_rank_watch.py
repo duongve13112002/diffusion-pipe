@@ -2,6 +2,7 @@
 that ends as it should does not. Real processes, as torchrun starts them, without a launcher that would end them."""
 
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -93,7 +94,7 @@ def test_a_rank_of_another_machine_that_falls_silent_ends_the_others():
     processes[2].kill()
     results = finish(processes, 40)
     assert [code for code, _ in results[:2]] == [1, 1]
-    assert 'global rank 2 has given no sign of life for 3 s' in results[0][1]
+    assert re.search(r'global rank 2 has given no sign of life for \d+ s', results[0][1])
 
 
 @pytest.mark.parametrize('call, machines, fine', [
@@ -119,7 +120,7 @@ time.sleep(1)
     if fine:
         assert all(code == 0 and 'goes on' in out for code, out in results), results
     else:
-        assert any('global rank 1 has given no sign of life for 3 s' in out for _, out in results)
+        assert any(re.search(r'global rank 1 has given no sign of life for \d+ s', out) for _, out in results)
 
 
 def test_ctrl_c_on_one_rank_ends_the_others():
@@ -144,7 +145,7 @@ def test_a_rank_that_ended_early_is_no_failure_until_the_others_have_gone_on_for
     assert [code for code, _ in results] == [0] * 3
     results = finish(launch("sys.exit('no such file') if rank == 1 else stuck()", settings=FAST + '\nrank_watch.SILENCE = 3'))
     assert results[0][0] == results[2][0] == 1
-    assert 'global rank 1 ended 3 s ago and others still run' in results[0][1] + results[2][1]
+    assert re.search(r'global rank 1 ended \d+ s ago and others still run', results[0][1] + results[2][1])
 
 
 def test_the_workers_end_with_the_process(tmp_path):
