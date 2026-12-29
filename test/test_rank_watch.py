@@ -79,7 +79,7 @@ def test_a_killed_rank_ends_the_others(victim):
     wait_until_up(processes)
     time.sleep(1.5)
     processes[victim].kill()
-    for rank, (code, out) in enumerate(finish(processes, 40)):
+    for rank, (code, out) in enumerate(finish(processes, 90)):
         if rank != victim:
             assert code == 1
             assert ('global rank 0, which keeps it, has ended' if victim == 0 else f'global rank {victim} on ') in out, out
@@ -94,6 +94,32 @@ def test_a_rank_of_another_machine_that_falls_silent_ends_the_others():
     results = finish(processes, 40)
     assert [code for code, _ in results[:2]] == [1, 1]
     assert 'global rank 2 has given no sign of life for 3 s' in results[0][1]
+
+
+@pytest.mark.parametrize('call, machines, fine', [
+    ('contextlib.nullcontext()', 1, True), ('rank_watch.long_call()', 3, True), ('contextlib.nullcontext()', 3, False)],
+    ids=['others of the machine see it', 'said before', 'unseen'])
+def test_a_file_that_is_written_with_python_s_lock_held_is_no_silence(call, machines, fine):
+    """As safetensors before 0.8 writes one: no thread of the process runs until it is done."""
+    results = finish(launch(f"""
+import contextlib
+store = dist.distributed_c10d._get_default_store()
+if rank == 1:
+    with {call}:
+        ctypes.PyDLL(None).sleep(9)
+    assert not rank_watch._watch.store.check(['in_call1'])
+    store.set('written', '1')
+else:
+    while not store.check(['written']):
+        time.sleep(0.1)
+print('goes on', flush=True)
+rank_watch.stop()
+time.sleep(1)
+""", settings=FAST + f"\nrank_watch.SILENCE = 3\nrank_watch.socket.gethostname = lambda: f'node{{int(os.environ[\"RANK\"]) % {machines}}}'"))
+    if fine:
+        assert all(code == 0 and 'goes on' in out for code, out in results), results
+    else:
+        assert any('global rank 1 has given no sign of life for 3 s' in out for _, out in results)
 
 
 def test_ctrl_c_on_one_rank_ends_the_others():

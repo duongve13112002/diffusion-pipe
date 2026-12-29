@@ -891,7 +891,8 @@ class LoraDistiller:
             name = 'ema' if self.ema is not None else 'student'
             state = adapter_state(self.layers, name, DTYPES[cfg.save_dtype])
             state = {'diffusion_model.' + k: v.contiguous() for k, v in state.items()}
-            safetensors.torch.save_file(state, str(tmp / 'adapter_model.safetensors'), metadata={'format': 'pt'})
+            with rank_watch.long_call():
+                safetensors.torch.save_file(state, str(tmp / 'adapter_model.safetensors'), metadata={'format': 'pt'})
             peft.LoraConfig(r=cfg.adapter.rank, lora_alpha=cfg.adapter.alpha, lora_dropout=0.0, bias='none',
                             target_modules=sorted(self.layers)).save_pretrained(str(tmp))
             height, width = cfg.resolutions[0]

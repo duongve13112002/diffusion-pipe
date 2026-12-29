@@ -21,9 +21,12 @@ import torch
 
 # Seconds between two looks at the store.
 POLL = 2
-# Seconds between two signs of life, and how long one may be missing. Long: a call that keeps Python's lock stops the thread.
+# Seconds between two signs of life, and how long one may be missing. Long: a call that keeps Python's lock stops the thread. The
+# processes of a machine give each other's sign as well, so it is the machine that has to fall silent.
 BEAT = 10
 SILENCE = 600
+# The same for a process that is in long_call().
+SILENCE_IN_CALL = 4 * 3600
 # Seconds the store may be out of reach. It lives in global rank 0's process (torchrun: in its first launcher). Once its
 # machine answers that nobody listens there, that process has ended, and there is little to wait for.
 STORE_LOST = 180
@@ -156,11 +159,12 @@ class _Watch:
                     return
                 self.look_at_this_machine()
                 if now - beat_at >= BEAT:
-                    self.store.add(f'alive{self.rank}', 1)
+                    for rank in (self.rank, *self.here):
+                        self.store.add(f'alive{rank}', 1)
                     count = self.store.add(f'alive{other}', 0)
                     if count != seen:
                         seen, seen_at = count, now
-                    elif now - seen_at > SILENCE:
+                    elif now - seen_at > (SILENCE_IN_CALL if self.store.check([f'in_call{other}']) else SILENCE):
                         self.store.compare_set('failed', '', (
                             f'global rank {other} ended {SILENCE} s ago and others still run: see its log'
                             if self.store.check([f'done{other}']) else
@@ -229,6 +233,26 @@ def failed(reason):
         signal.alarm(4 * GRACE)
     # The store may end with this process or with its launcher's others: first let everyone read it.
     time.sleep(2 * POLL)
+
+
+@contextlib.contextmanager
+def long_call():
+    """Around a call that may keep Python's lock for minutes: safetensors before 0.8 does while it writes a file, which takes that
+    long for a large model on a slow volume."""
+    watch, key = _watch if running() else None, None
+    try:
+        if watch is not None:
+            watch.store.set(key := f'in_call{watch.rank}', '1')
+    except Exception:  # noqa: BLE001
+        pass  # the thread deals with a store that is out of reach
+    try:
+        yield
+    finally:
+        try:
+            if key is not None:
+                watch.store.delete_key(key)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def stop():

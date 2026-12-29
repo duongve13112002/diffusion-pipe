@@ -2107,7 +2107,8 @@ def _save_file_atomically(state_dict, path, metadata):
     """
     path = Path(path)
     tmp = path.with_name(path.name + '.tmp')
-    safetensors.torch.save_file(state_dict, str(tmp), metadata=metadata)
+    with rank_watch.long_call():
+        safetensors.torch.save_file(state_dict, str(tmp), metadata=metadata)
     os.replace(tmp, path)
 
 

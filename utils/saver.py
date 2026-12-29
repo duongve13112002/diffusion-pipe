@@ -425,7 +425,8 @@ class Saver:
                     state_dict.update(torch.load(path, weights_only=True, map_location='cpu'))
                 shutil.rmtree(tmp_dir)
                 finish = self.maker.saving(state_dict) if hasattr(self.maker, 'saving') else None
-                write(staging, state_dict)
+                with rank_watch.long_call():
+                    write(staging, state_dict)
                 if finish is not None:
                     finish(staging)
                 shutil.copy(self.args.config, staging)
