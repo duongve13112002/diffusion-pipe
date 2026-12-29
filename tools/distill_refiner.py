@@ -1942,22 +1942,22 @@ def main():
                     teacher_dit.crossattn_emb = None
                     teacher_dit.affline_emb = None
 
-                if is_main:
-                    # Diagnostic only, and free: the pooled features already exist.
-                    #
-                    # Real samples only. A masked repeat sits exactly on top of the caption it
-                    # was copied from, so counting it drags the mean pairwise distance down and
-                    # the number reads as collapse starting -- which is the one thing this
-                    # figure exists to warn about, so a false reading of it is worse than no
-                    # figure at all.
-                    spread_student = student_pooled.detach()
-                    spread_teacher = teacher_pooled.detach().float()
-                    if real_index is not None:
-                        spread_student = spread_student[real_index]
-                        spread_teacher = spread_teacher[real_index]
-                    last_spread = mean_pairwise_cosine_distance(spread_student)
-                    last_teacher_spread = mean_pairwise_cosine_distance(spread_teacher)
-                    last_terms = terms
+                # Diagnostic only, and free: the pooled features already exist. On every rank, as
+                # the log shows the mean over them.
+                #
+                # Real samples only. A masked repeat sits exactly on top of the caption it
+                # was copied from, so counting it drags the mean pairwise distance down and
+                # the number reads as collapse starting -- which is the one thing this
+                # figure exists to warn about, so a false reading of it is worse than no
+                # figure at all.
+                spread_student = student_pooled.detach()
+                spread_teacher = teacher_pooled.detach().float()
+                if real_index is not None:
+                    spread_student = spread_student[real_index]
+                    spread_teacher = spread_teacher[real_index]
+                last_spread = mean_pairwise_cosine_distance(spread_student)
+                last_teacher_spread = mean_pairwise_cosine_distance(spread_teacher)
+                last_terms = terms
 
                 strategy.backward(loss)
             accum_loss += loss.item() / grad_accum

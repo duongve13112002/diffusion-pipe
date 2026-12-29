@@ -3,12 +3,16 @@ Iris Turbo."""
 
 import os
 import random
+import re
+import signal
 import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
+import toml
 import torch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -171,3 +175,75 @@ def test_the_empty_prompt_is_kept_with_the_run_and_written_by_rank_0_alone(disti
     file.write_bytes(b'')
     monkeypatch.setenv('RANK', '3')
     assert encoder._null_cache_path() == file
+
+
+def refine(folder, *arguments, stop=False, **keys):
+    """What each of four ranks on two machines says in a whole run of the refiner distillation, and how it ended."""
+    (folder / 'captions.txt').write_text('\n'.join(f'a picture of {thing}' for thing in 'abcdefghijklmnopqrstuvwxyz'))
+    student = {'llm_path': '', **keys.pop('student', {})}
+    config = {'distill': {'captions': str(folder / 'captions.txt'), 'output_dir': str(folder / 'out'), 'steps': 4, 'batch_size': 2,
+                          'gradient_accumulation_steps': 2, 'lr': 1e-2, 'warmup_steps': 1, 'max_text_length': 32, 'dtype': 'float32',
+                          'precision': 'fp32', 'device': 'cpu', 'save_every': 2, 'log_every': 1, **keys},
+              'teacher': {'llm_path': '', 'transformer_path': ''}, 'student': student,
+              'probe': {'num_blocks': 2, 'num_queries': 8}, 'rollout': {'loss_weight': 0.5, 'steps': 2, 'loss_points': 1, 'resolution': 64}}
+    (folder / 'config.toml').write_text(toml.dumps(config))
+    with socket.socket() as s:
+        s.bind(('localhost', 0))
+        port = s.getsockname()[1]
+    logs = [folder / f'rank{r}.log' for r in range(4)]
+    processes = []
+    for r, log in enumerate(logs):
+        with open(log, 'w') as out:
+            processes.append(subprocess.Popen(
+                [sys.executable, str(ROOT / 'test/train_tiny_refiner.py'), str(folder / 'config.toml'), *arguments], cwd=ROOT,
+                stdout=out, stderr=subprocess.STDOUT,
+                env={**os.environ, 'RANK': str(r), 'WORLD_SIZE': '4', 'LOCAL_RANK': str(r % 2), 'TINY_NODE': f'node{r // 2}',
+                     'MASTER_ADDR': 'localhost', 'MASTER_PORT': str(port), 'OMP_NUM_THREADS': '1'}))
+    try:
+        if stop:
+            end = time.monotonic() + 100
+            while 'probe=' not in logs[0].read_text():
+                assert time.monotonic() < end and all(p.poll() is None for p in processes), logs[0].read_text()[-3000:]
+                time.sleep(0.1)
+            processes[3].send_signal(signal.SIGTERM)
+        codes = [p.wait(120) for p in processes]
+    finally:
+        for p in processes:
+            p.kill()
+    return codes, [log.read_text() for log in logs]
+
+
+def said(texts, word):
+    return [re.search(rf'^{word} (.*)$', text, re.M).group(1).split() for text in texts]
+
+
+@pytest.mark.parametrize('strategy', ['ddp', 'zero2'])
+def test_the_refiner_trains_and_resumes_on_two_machines(tmp_path, strategy):
+    if strategy == 'zero2':
+        pytest.importorskip('deepspeed')
+    codes, texts = refine(tmp_path, distributed_strategy=strategy, steps=2)
+    assert codes == [0] * 4, texts[0][-3000:]
+    assert len({weights for weights, in said(texts, 'WEIGHTS')}) == 1
+    first = said(texts, 'NOISE')
+    # Every rank walks trajectories of its own, before and after a resume.
+    assert len({noise for noises in first for noise in noises}) == 4 * 2 * 2
+    codes, texts = refine(tmp_path, distributed_strategy=strategy, student={'resume_from': 'latest'})
+    assert codes == [0] * 4, texts[0][-3000:]
+    assert 'at step 2' in texts[0] and len({weights for weights, in said(texts, 'WEIGHTS')}) == 1
+    assert len({noise for noises in first + said(texts, 'NOISE') for noise in noises}) == 4 * 4 * 2
+
+
+def test_the_refiner_stops_when_one_machine_lacks_the_training_state(tmp_path):
+    codes, texts = refine(tmp_path, steps=2)
+    assert codes == [0] * 4, texts[0][-3000:]
+    codes, texts = refine(tmp_path, 'context_refiner', student={'resume_from': 'latest'})
+    assert all(codes)
+    assert all('from different steps (rank 0 on node0: 2, rank 1 on node0: 2, rank 2 on node1: no training state' in text for text in texts)
+
+
+def test_sigterm_to_one_rank_of_the_refiner_saves_on_all(tmp_path):
+    codes, texts = refine(tmp_path, steps=4000, save_every=4000, stop=True)
+    assert codes == [143] * 4, [text[-2000:] for text in texts]
+    step = int(re.search(r'SIGTERM: step (\d+) is saved', texts[0]).group(1))
+    codes, texts = refine(tmp_path, steps=step + 1, student={'resume_from': 'latest'})
+    assert codes == [0] * 4 and f'at step {step}' in texts[0], texts[0][-3000:]
