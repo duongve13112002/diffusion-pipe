@@ -44,6 +44,7 @@ from utils.common import select_local_gpu
 select_local_gpu()
 from comfy_api.latest import InputImpl
 
+from utils import data_wait
 from utils import startup_timing
 from utils import stop_signal
 from utils.batch_device import HostNoise, WaitingInputs, to_device
@@ -124,6 +125,7 @@ def _start_dataloader_worker(read_threads, decode_threads, worker_id):
     defaults of the thread counts."""
     cache_rows.CACHE_READ_THREADS, media_ahead.MEDIA_DECODE_THREADS = read_threads, decode_threads
     stop_signal.let_worker_finish(worker_id)
+    data_wait.start_worker()
 
 
 _read_pool = None
@@ -5951,7 +5953,7 @@ class PipelineDataLoader:
     def _batches(self):
         batches = iter(self.dataloader)
         while True:
-            with phase('data'):
+            with phase('data'), data_wait.watched(batches):
                 batch = next(batches, None)
             if batch is None:
                 return
