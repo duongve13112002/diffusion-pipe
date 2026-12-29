@@ -188,6 +188,25 @@ class StageOutputs:
         torch.autograd.backward(self.tensors, list(gradient))
 
 
+def _own_gradients(engine):
+    """Autograd keeps a piece of the gradient it is given as a weight's .grad where nothing between the two makes a new tensor: a
+    learned token that is concatenated to the text at the end of a stage, with one sample in the micro batch. That gradient lies in
+    a buffer of the engine, which the next micro batch is received into: the weight would lose the gradient of this one."""
+    received = {buffer.untyped_storage().data_ptr() for buffer in engine._grad_layer_buf}
+    for p in engine.module.parameters():
+        if p.grad is not None and p.grad.untyped_storage().data_ptr() in received:
+            p.grad = p.grad.clone()
+
+
+def with_own_gradients(exec_backward_pass):
+    def _exec_backward_pass(self, buffer_id):
+        exec_backward_pass(self, buffer_id)
+        if not self.is_last_stage():
+            _own_gradients(self)
+    _exec_backward_pass.deepspeed_original = getattr(exec_backward_pass, 'deepspeed_original', exec_backward_pass)
+    return _exec_backward_pass
+
+
 def single_backward_pass(exec_backward_pass):
     """DeepSpeed's _exec_backward_pass with one backward pass per micro batch. On every stage but the last it runs one per floating
     output, which walks the layers behind several outputs again for each: a checkpointed block is recomputed every time, and
@@ -209,13 +228,14 @@ def patch_stage_backward():
         return
     source = inspect.getsource(backward_pass)
     if 'out.backward(gradient=grad, retain_graph=' in source and 'outputs.backward(gradient=grad_tensors)' in source:
-        PipelineEngine._exec_backward_pass = single_backward_pass(backward_pass)
-        # The engine looks its instructions up here.
-        PipelineEngine._INSTRUCTION_MAP[BackwardPass] = PipelineEngine._exec_backward_pass
+        backward_pass = single_backward_pass(backward_pass)
     elif 'torch.autograd.backward(' not in source:
         print(f'WARNING: DeepSpeed {deepspeed.__version__} runs the backward pass of a pipeline stage in a way this trainer does not '
               'know. With pipeline_stages > 1 it may recompute checkpointed blocks several times per micro batch (slower), and '
               '[optimizer] gradient_release may step a weight more than once per micro batch.')
+    PipelineEngine._exec_backward_pass = with_own_gradients(backward_pass)
+    # The engine looks its instructions up here.
+    PipelineEngine._INSTRUCTION_MAP[BackwardPass] = PipelineEngine._exec_backward_pass
 
 
 def _allocate_or_extend_buffers(self, idx, shape, dtype):

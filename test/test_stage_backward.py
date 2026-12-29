@@ -43,6 +43,18 @@ class Joint(nn.Module):
         return img + self.out_img(joint), txt + self.out_txt(joint), vec, table, ints
 
 
+class Tokens(nn.Module):
+    """A learned token before the text, as AuraFlow's register tokens."""
+
+    def __init__(self):
+        super().__init__()
+        self.token = nn.Parameter(torch.randn(1, 1, WIDTH))
+
+    def forward(self, inputs):
+        img, txt, *others = inputs
+        return img, torch.cat([self.token.repeat(len(txt), 1, 1), txt[:, 1:]], dim=1), *others
+
+
 class Last(nn.Module):
     def __init__(self):
         super().__init__()
@@ -52,12 +64,14 @@ class Last(nn.Module):
         return self.lin(inputs[0] * inputs[3])
 
 
-def build(adapter=False, tied=False):
+def build(adapter=False, tied=False, tokens=False):
     """First, three blocks | three blocks, Last."""
     torch.manual_seed(0)
     layers = [First(), *(Joint() for _ in range(6)), Last()]
     if tied:
         layers[2].out_img = layers[1].out_img
+    if tokens:
+        layers.insert(CUT, Tokens())
     if adapter:
         for i, layer in enumerate(layers):
             for name, p in layer.named_parameters():
@@ -69,9 +83,9 @@ def loss_fn(output, target):
     return (output - target).square().mean()
 
 
-def batches(count):
+def batches(count, rows=2):
     g = torch.Generator().manual_seed(1)
-    draw = lambda: torch.randn(2, 5, WIDTH, generator=g)  # noqa: E731
+    draw = lambda: torch.randn(rows, 5, WIDTH, generator=g)  # noqa: E731
     return [((draw(), draw()), draw()) for _ in range(count)]
 
 
@@ -80,16 +94,16 @@ def parameters(layers):
     return {name: p for name, p in nn.ModuleList(layers).named_parameters() if p.requires_grad}
 
 
-def expected(micro_batches, **kwargs):
+def expected(micro_batches, rows=2, **kwargs):
     """The weights after one SGD step on the mean loss, by one process without any checkpoint."""
     layers = build(**kwargs)
-    for inputs, target in batches(micro_batches):
+    for inputs, target in batches(micro_batches, rows):
         x = inputs
         for layer in layers:
             x = layer(x)
         (loss_fn(x, target) / micro_batches).backward()
     # Nothing reads the last block's text: its layer has no gradient.
-    assert layers[1].a.weight.grad is not None and layers[6].out_txt.weight.grad is None
+    assert layers[1].a.weight.grad is not None and layers[-2].out_txt.weight.grad is None
     return {name: (p if p.grad is None else p - LR * p.grad).detach() for name, p in parameters(layers).items()}
 
 
@@ -102,13 +116,17 @@ CASES['one micro batch'] = dict(way='non-reentrant', micro_batches=1)
 CASES['released'] = dict(way='non-reentrant', micro_batches=1, release=True)
 CASES['released, two micro batches'] = dict(way='reentrant', release=True)
 CASES['released, AdamW'] = dict(way='non-reentrant', micro_batches=3, release=True, klass=torch.optim.AdamW)
+# A weight whose gradient is a piece of what the next stage sent, right before the cut and with one sample per micro batch.
+CASES |= {f'{way}-tokens before the cut': dict(way=way, tokens=True, rows=1, micro_batches=3) for way in (None, 'reentrant')}
 # Controls: DeepSpeed's own method.
+CASES['DeepSpeed, tokens before the cut'] = dict(way=None, tokens=True, rows=1, micro_batches=3, deepspeed=True)
 CASES['DeepSpeed'] = dict(way='non-reentrant', deepspeed=True)
 CASES['DeepSpeed, reentrant'] = dict(way='reentrant', deepspeed=True)
 CASES['DeepSpeed, released'] = dict(way='non-reentrant', micro_batches=1, release=True, deepspeed=True)
 
 
-def _run_case(way, micro_batches=2, release=False, deepspeed=False, fraction=1.0, klass=torch.optim.SGD, **kwargs):
+def _run_case(way, micro_batches=2, release=False, deepspeed=False, fraction=1.0, klass=torch.optim.SGD, rows=2,
+              **kwargs):
     import deepspeed as ds
     from deepspeed.runtime.pipe.engine import PipelineEngine
     from deepspeed.runtime.pipe.schedule import BackwardPass, ReduceGrads
@@ -121,9 +139,10 @@ def _run_case(way, micro_batches=2, release=False, deepspeed=False, fraction=1.0
         checkpointing = dict(activation_checkpoint_interval=1, activation_checkpoint_func=func, checkpointable_layers=['Joint'],
                              mark_first_stage_inputs=way != 'non-reentrant', checkpoint_fraction=fraction)
     layers = build(**kwargs)
-    pipe = ManualPipelineModule(layers=layers, num_stages=2, loss_fn=loss_fn, partition_method='manual', manual_partition_split=[CUT],
+    cut = CUT + bool(kwargs.get('tokens'))
+    pipe = ManualPipelineModule(layers=layers, num_stages=2, loss_fn=loss_fn, partition_method='manual', manual_partition_split=[cut],
                                 dynamic_shape=True, keep_used_weights=release and micro_batches > 1, **checkpointing)
-    mine = {name: p for name, p in parameters(layers).items() if (int(name[0]) >= CUT) == pipe.stage_id}
+    mine = {name: p for name, p in parameters(layers).items() if (int(name[0]) >= cut) == pipe.stage_id}
     steps = {name: 0 for name in mine}
     if release:
         # As train.py does for [optimizer] gradient_release.
@@ -149,7 +168,7 @@ def _run_case(way, micro_batches=2, release=False, deepspeed=False, fraction=1.0
         PipelineEngine._INSTRUCTION_MAP[BackwardPass] = PipelineEngine._exec_backward_pass.deepspeed_original
     if release:
         PipelineEngine._INSTRUCTION_MAP[ReduceGrads] = lambda self: None
-    engine.train_batch(iter(batches(micro_batches)))
+    engine.train_batch(iter(batches(micro_batches, rows)))
     PipelineEngine._INSTRUCTION_MAP.update(instructions)
     return {'weights': {name: p.detach().clone() for name, p in mine.items()}, 'steps': steps,
             'runs': [layer.runs for layer in layers if isinstance(layer, Joint)][pipe.stage_id * 3:][:3]}
@@ -186,7 +205,7 @@ def results(tmp_path_factory):
 
 def off(name, got):
     case = CASES[name]
-    want = expected(case.get('micro_batches', 2), adapter=case.get('adapter', False), tied=case.get('tied', False))
+    want = expected(case.get('micro_batches', 2), **{key: case[key] for key in ('rows', 'adapter', 'tied', 'tokens') if key in case})
     assert want.keys() == got.keys()
     return max(float((got[k] - w).abs().max()) for k, w in want.items())
 
@@ -197,6 +216,10 @@ def test_the_step_is_that_of_one_process_and_a_block_is_recomputed_once(results,
     case = CASES[name]
     once = [1] * 6 if case['way'] is None else [2, 2, 1] * 2 if 'fraction' in case else [2] * 6
     assert results[name]['runs'] == [case.get('micro_batches', 2) * n for n in once]
+
+
+def test_without_the_patch_a_token_loses_the_gradient_of_earlier_micro_batches(results):
+    assert off('DeepSpeed, tokens before the cut', results['DeepSpeed, tokens before the cut']['weights']) > 1e-5
 
 
 def test_deepspeeds_own_method_recomputes_a_block_once_per_output(results):
@@ -266,12 +289,12 @@ def test_a_deepspeed_with_another_backward_is_left_alone(engine_class, capsys):
     def renamed(self, buffer_id):
         for output, gradient in zip(self.outputs, self.gradients):
             output.backward(gradient, retain_graph=True)
-    assert engine_class(renamed)._exec_backward_pass is renamed
+    assert engine_class(renamed)._exec_backward_pass.deepspeed_original is renamed
     assert 'WARNING: DeepSpeed' in capsys.readouterr().out
 
     def already_one(self, buffer_id):
         torch.autograd.backward(tensors=self.outputs, grad_tensors=self.gradients)
-    assert engine_class(already_one)._exec_backward_pass is already_one
+    assert engine_class(already_one)._exec_backward_pass.deepspeed_original is already_one
     assert capsys.readouterr().out == ''
 
 
