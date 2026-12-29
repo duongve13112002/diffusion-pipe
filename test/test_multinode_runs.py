@@ -66,6 +66,7 @@ def test_a_process_that_is_killed_ends_the_run_on_both_machines(tmp_path):
     runs[3][0].send_signal(signal.SIGKILL)
     texts = ended(runs, 60)
     assert all(process.returncode for process, _ in runs)
-    # gloo notices as well, which NCCL would not; the others are told either way.
-    assert any('the run has failed: ' in text for text in texts[:3])
+    # gloo notices as well, which NCCL would not, and a process may end with its error before it is told.
+    for text in texts[:3]:
+        assert any(reason in text for reason in ('the run has failed: ', 'Connection closed by peer', 'Connection reset')), text[-3000:]
     assert not any('TRAINED TO THE END' in text for text in texts)

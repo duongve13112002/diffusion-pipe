@@ -66,6 +66,7 @@ sys.path.insert(0, str(ROOT / 'submodules' / 'iris-3b' / 'src'))
 sys.path.insert(0, str(ROOT))
 
 from utils import node_check, rank_watch, step_timing, stop_signal  # noqa: E402
+from utils.common import wait_if_watched  # noqa: E402
 from utils.step_timing import phase, suspended  # noqa: E402
 
 FORMAT_VERSION = 1
@@ -250,6 +251,7 @@ def log(message):
 
 def barrier():
     if world_size() > 1:
+        wait_if_watched()
         torch.distributed.barrier()
 
 
@@ -267,6 +269,7 @@ def all_ok(error):
         if error is not None:
             raise error
         return
+    wait_if_watched()
     errors = [None] * world_size()
     torch.distributed.all_gather_object(errors, None if error is None else f'{type(error).__name__}: {error}')
     failed = [f'rank {i}: {e}' for i, e in enumerate(errors) if e is not None]
@@ -1011,8 +1014,7 @@ class LoraDistiller:
             if step % cfg.save_every == 0 or step == cfg.max_steps or terminated:
                 self.save()
             if terminated and step < cfg.max_steps:
-                if self.world > 1:
-                    torch.distributed.barrier()
+                barrier()
                 log(f'SIGTERM: step {step} is saved; the same command resumes from it')
                 raise SystemExit(stop_signal.EXIT_CODE)
             if cfg.sample_every and (step % cfg.sample_every == 0 or step == cfg.max_steps):

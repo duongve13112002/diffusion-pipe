@@ -152,24 +152,50 @@ def max_over_ranks(values):
 
 
 _meetings = 0
+# Seconds of waiting after which the ranks that are missing are named, and again after each such time.
+SLOW_MEETING = 300
 
 
 def wait_for_everyone():
     """Until every rank has come here, however long that takes; a collective gives up after its timeout. For work that takes
-    one rank much longer than another, as with a server that judges images. A rank that fails ends the others that wait
-    here (utils/rank_watch.py)."""
+    one rank much longer than another: a server that judges images, a save to a slow volume. A rank that fails ends the
+    others that wait here (utils/rank_watch.py)."""
     global _meetings
     distributed = torch.distributed
     if not distributed.is_available() or not distributed.is_initialized() or distributed.get_world_size() == 1:
         return
     from utils.step_timing import phase
     _meetings += 1
-    store, name, pause = distributed.distributed_c10d._get_default_store(), f'meeting{_meetings}', 0.002
+    rank, world = distributed.get_rank(), distributed.get_world_size()
+    store, name = distributed.distributed_c10d._get_default_store(), f'meeting{_meetings}'
+    # How many meetings each rank has come to tells who is missing.
+    store.add(f'meetings_of{rank}', 1)
     store.add(name, 1)
+    started = time.monotonic()
+    told = started
     with phase('other_gpus'):
-        while store.add(name, 0) < distributed.get_world_size():
-            time.sleep(pause)
-            pause = min(2 * pause, 0.5)
+        while store.add(name, 0) < world:
+            now = time.monotonic()
+            if now - told >= SLOW_MEETING:
+                told = now
+                missing = [r for r in range(world) if store.add(f'meetings_of{r}', 0) < _meetings]
+                # One of those that wait says it.
+                if missing and rank == min(set(range(world)) - set(missing)):
+                    print(f'Waiting for global rank {", ".join(map(str, missing))} for {(now - started) / 60:.0f} minutes. Saving to a slow '
+                          'volume takes long; a process that `ps` shows in state D waits for a volume that does not answer.', flush=True)
+            # Short at first, and never long next to what was waited already.
+            time.sleep(min(max((now - started) / 20, 0.002), 0.5))
+    if rank == 0 and _meetings > 1:
+        # Everyone who is here has left the one before.
+        store.delete_key(f'meeting{_meetings - 1}')
+
+
+def wait_if_watched():
+    """wait_for_everyone() in a run whose processes watch each other. Without that, a rank that dies would be waited for
+    forever, and the timeout of the collective that follows is all there is."""
+    from utils import rank_watch
+    if rank_watch.running():
+        wait_for_everyone()
 
 
 _warned = set()
@@ -644,13 +670,15 @@ def _write_atomic(path, write):
 def all_ok(error):
     """Raise on every rank if any rank failed, before anyone enters another collective. Work done
     on one rank (saving, exporting) goes between two of these, so a failure there stops every
-    rank instead of leaving the others waiting out the process group timeout."""
+    rank instead of leaving the others waiting out the process group timeout. The work may take longer than that timeout:
+    a model written to a slow volume."""
     import torch.distributed as torch_dist
     if not torch_dist.is_available() or not torch_dist.is_initialized() or torch_dist.get_world_size() == 1:
         if error is not None:
             raise error
         return
     from utils.step_timing import phase
+    wait_if_watched()
     errors = [None] * torch_dist.get_world_size()
     with phase('other_gpus'):
         torch_dist.all_gather_object(errors, None if error is None else f'{type(error).__name__}: {error}')

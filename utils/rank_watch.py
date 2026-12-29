@@ -213,14 +213,14 @@ def start():
     atexit.register(stop)
 
 
-def _running():
-    # Not in a process forked from this one.
+def running():
+    """Whether this process watches the others and is watched. Not one forked from it."""
     return _watch is not None and not _watch.failed and not _watch.stopped.is_set() and _watch.pid == os.getpid()
 
 
 def failed(reason):
     """This process has failed and is about to end."""
-    if not _running():
+    if not running():
         return
     _watch.fail(f'{_watch.name}: {reason}')
     if threading.current_thread() is threading.main_thread() and hasattr(signal, 'SIGALRM'):
@@ -233,7 +233,7 @@ def failed(reason):
 
 def stop():
     """The run ends as it should: the processes do not end in the same moment, and rank 0 takes the store with it."""
-    if _running():
+    if running():
         _watch.end()
 
 
@@ -254,7 +254,7 @@ def watching():
         failed(error.code) if isinstance(error.code, str) else stop()
         raise
     except BaseException as error:
-        if _running():
+        if running():
             # Before anything that may keep it from being printed at the end.
             traceback.print_exc()
             failed(describe(error))

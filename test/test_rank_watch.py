@@ -231,7 +231,7 @@ worker.start()
     assert code == 0 and time.monotonic() - started < 35
 
 
-def test_sigterm_is_noted_though_nobody_reads_the_output():
+def test_sigterm_is_noted_though_nobody_reads_the_output(tmp_path):
     read, write = os.pipe()
     process = subprocess.Popen([sys.executable, '-c', """
 import os, signal, sys, time
@@ -242,9 +242,11 @@ while not stop_signal.received():
     time.sleep(0.05)
 print('saving', flush=True)
 os._exit(7)
-""", '/dev/null'], cwd=ROOT, stdout=write, stderr=write)
+""", str(tmp_path / 'ready')], cwd=ROOT, stdout=write, stderr=write)
     os.close(write)
-    time.sleep(6)
+    end = time.monotonic() + 60
+    while not (tmp_path / 'ready').exists() and time.monotonic() < end:
+        time.sleep(0.1)
     os.close(read)
     process.send_signal(signal.SIGTERM)
     assert process.wait(30) == 7

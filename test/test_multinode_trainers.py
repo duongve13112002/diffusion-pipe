@@ -38,7 +38,7 @@ def on_two_ranks(body, timeout=60):
                                   env={**os.environ, 'RANK': str(r), 'WORLD_SIZE': '2', 'LOCAL_RANK': str(r),
                                        'MASTER_ADDR': 'localhost', 'MASTER_PORT': str(port), 'OMP_NUM_THREADS': '1'})
                  for r in range(2)]
-    return [p.communicate(timeout=120)[0] for p in processes]
+    return [p.communicate(timeout=400)[0] for p in processes]
 
 
 def test_a_wait_may_be_longer_than_a_collectives():

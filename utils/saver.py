@@ -9,7 +9,7 @@ import torch
 from deepspeed.runtime.checkpoint_engine.torch_checkpoint_engine import TorchCheckpointEngine
 from deepspeed.utils.logging import logger
 
-from utils.common import all_ok, fsync_dir, is_main_process, max_over_ranks, torch_save_atomic, warn_ignored, write_atomic
+from utils.common import all_ok, fsync_dir, is_main_process, max_over_ranks, torch_save_atomic, wait_if_watched, warn_ignored, write_atomic
 from utils import memory_partition, rank_watch, stop_signal
 from utils.checkpoint_layout import PARAM_GROUPS_FILE
 from utils.dora import saved_key, saved_value
@@ -96,7 +96,8 @@ class _CheckpointWrites:
     temporary name and renamed into place, and a failed write is kept instead of raised:
     DeepSpeed has barriers after the writes, and a rank that raised before them would leave the
     others waiting there until the process group times out. Saver.save_checkpoint raises it on
-    every rank once DeepSpeed returns."""
+    every rank once DeepSpeed returns. Before its last barrier the ranks wait for the slowest
+    writer, which may take longer than that timeout."""
 
     def __init__(self, engine):
         self.engine = engine
@@ -122,6 +123,10 @@ class _CheckpointWrites:
                         _use_new_zipfile_serialization=self.engine.zipfile_serialization)
         else:
             self._guard(self.engine.save, state_dict, path)
+
+    def commit(self, info):
+        wait_if_watched()
+        return self.engine.commit(info)
 
 
 def prune_old_checkpoints(save_root, prefix, keep, dry_run=False, keep_every=None, key='keep_last_n_checkpoints',
@@ -574,6 +579,8 @@ class Saver:
         except OSError as e:
             # What was saved is whole; the next save removes what is too many.
             logger.warning(f'could not look for old saves to remove in {self.save_root} ({e}); they stay for now')
+        # Removing large files takes rank 0 long on some volumes, and the others would wait in the next step's collectives.
+        wait_if_watched()
 
     def agree(self):
         """What the ranks have to know of each other after a step, in one all_reduce: the loader's epoch (only the first and

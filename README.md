@@ -884,8 +884,8 @@ the launcher's port.
   `NCCL_IB_HCA` if needed. With `NCCL_DEBUG=INFO`, the log shows `NET/IB` rather than `NET/Socket`
   when NCCL uses it, since NCCL silently falls back to TCP.
 - Collectives time out after 30 minutes by default. Raise `DEEPSPEED_TIMEOUT` (minutes) if the ranks
-  can drift further apart than that, for example while every rank loads a large dataset's metadata
-  from a slow volume at start.
+  can drift further apart than that. Saving, loading and removing old saves do not count: the other ranks wait for the
+  one that writes for as long as it lives, and every 5 minutes the log names the rank they wait for.
 - At the start the nodes are compared: another config, dataset config, command line or code on one of them is an error that
   names it, other library versions a warning, `output_dir` on a volume that is not shared an error, and cache folders that
   are not shared a warning. Before the first step so are the batches.

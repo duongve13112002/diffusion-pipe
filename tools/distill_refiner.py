@@ -62,7 +62,7 @@ from models.cosmos_predict2 import (get_dit_config, _tokenize as cosmos_tokenize
 from models.cosmos_predict2_modeling import MiniTrainDIT
 from models.text_refiner import ContextRefiner, extract_refiner_state_dict
 from utils import delta_rule, node_check, rank_watch, stop_signal
-from utils.common import iterate_safetensors, load_state_dict
+from utils.common import iterate_safetensors, load_state_dict, wait_if_watched
 from utils.caption_corpus import read_corpus
 # The batch fill keys mean the same thing here as in a dataset config and are validated by the
 # same function, so the two cannot drift into accepting different spellings. It costs 1.6s of
@@ -2033,13 +2033,15 @@ def main():
 
             if world_size > 1:
                 # Before the prune, so no rank is still writing a shard of an older tag when
-                # rank 0 starts deleting the files that belong to it.
+                # rank 0 starts deleting the files that belong to it. A slow volume may take longer than a barrier waits.
+                wait_if_watched()
                 dist.barrier()
             if is_main:
                 for gone in prune_distill_checkpoints(output_dir, keep_last_n,
                                                       protect_tag=checkpoint_tags[-1],
                                                       protect_tags=tags_written_here):
                     print(f'keep_last_n_checkpoints: removed {gone.name}')
+            wait_if_watched()
 
         if terminated and step + 1 < steps:
             if world_size > 1:
