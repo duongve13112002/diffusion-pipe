@@ -464,7 +464,7 @@ def sabotage():
             self.layer, self.plain = layer, plain
 
         def forward(self, x):
-            time.sleep(0.05 if self.plain and torch.is_grad_enabled() else 0)
+            time.sleep(0.4 if self.plain and torch.is_grad_enabled() else 0)
             return self.layer(x)
     make = speed.pipeline_module
 
@@ -618,7 +618,7 @@ def test_what_is_broken_is_reported(results):
 
 
 def test_hidreams_experts_are_trained(results):
-    # In eval mode they run without autograd.
+    # HiDream's own code runs them without autograd in eval mode.
     assert results['experts'] == []
 
 

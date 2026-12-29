@@ -62,7 +62,7 @@ class Net:
         self.blocks = [(list(built or ()), full) for built, full in blocks]
         self.layers = pipe.to_layers()
         for module in self.modules():
-            module.train()   # none has dropout; HiDream's experts get no gradient otherwise
+            module.train()   # as in a run; none has dropout
 
     def modules(self):
         return [layer for layer in self.layers if isinstance(layer, nn.Module)]
@@ -385,7 +385,8 @@ def sdxl(build, notes):
     # The attributes the pipeline has as properties, which read `parts`, are not set on it.
     pipe = pipeline('sdxl', 'SDXLPipeline').__new__(pipeline('sdxl', 'SDXLPipeline'))
     pipe.config = {'model': {}}
-    vars(pipe).update(diffusers_pipeline=parts, model_config={}, v_pred=False, _get_input_ids=lambda caption, tokenizer: ids)
+    vars(pipe).update(diffusers_pipeline=parts, model_config={}, v_pred=False, min_snr_gamma=None,
+                      debiased_estimation_loss=None, _get_input_ids=lambda caption, tokenizer: ids)
     return pipe, nn.ModuleList([unet, *encoders]), batch(build.latents(4, tiny=(32, 32))), []
 
 
@@ -623,19 +624,22 @@ def cosmos(build, notes):
 def cosmos_predict2_like(real, full, kind, build, notes):
     """kind: 'cosmos_predict2', 'anima' (its llm_adapter) or 'anima_refiner' (its context refiner)."""
     module = importlib.import_module('models.cosmos_predict2')
-    tiny = dict(max_img_h=32, max_img_w=32, max_frames=4, model_channels=64, num_heads=4, crossattn_emb_channels=1024 if kind == 'anima' else 96,
+    tiny = dict(max_img_h=32, max_img_w=32, max_frames=4, model_channels=64, num_heads=4, crossattn_emb_channels=96,
                 adaln_lora_dim=16)
     real = dict(max_img_h=1024, max_img_w=1024, max_frames=128, crossattn_emb_channels=1024, adaln_lora_dim=256, pos_emb_interpolation='crop',
                 min_fps=1, max_fps=30, extra_per_block_abs_pos_emb=False, rope_h_extrapolation_ratio=4.0, rope_w_extrapolation_ratio=4.0,
                 rope_t_extrapolation_ratio=1.0, rope_enable_fps_modulation=False, **real)
     refiner = kind == 'anima_refiner'
     # Qwen3.5-2B (configs/qwen3_5_2b_base) feeds the refiner, Qwen3-0.6B the llm_adapter, T5-11B the first Cosmos-Predict2.
-    text_width = build.pick(96, 2048) if refiner else 1024 if kind == 'anima' else build.pick(96, 1024)
+    text_width = build.pick(96, 2048 if refiner else 1024)
     more = dict(cap_feat_dim=text_width, n_refiner_layers=build.pick(1, 6)) if refiner else dict(use_llm_adapter=True) if kind == 'anima' else {}
     model = build.make(module.MiniTrainDIT, in_channels=16, out_channels=16, patch_spatial=2, patch_temporal=1, concat_padding_mask=True,
                        pos_emb_cls='rope3d', pos_emb_learnable=True, use_adaln_lora=True, num_blocks=build.depth(full), **build.pick(tiny, real), **more)
+    if kind == 'anima' and build.pick(True, False):
+        # The model makes it in its real size only: 129M parameters.
+        model.llm_adapter = build.make(importlib.import_module('models.llm_adapter').LLMAdapter, text_width, 96, 96, num_layers=2, num_heads=4, self_attn=True)
     pipe = bare(module.CosmosPredict2Pipeline, build, model, cache_text_embeddings=True, use_context_refiner=refiner, teacher=None, name=kind,
-                llm_hidden_layer=None, use_llm_adapter=kind == 'anima', **(dict(adapter_target_modules=['Block', 'ContextRefiner']) if refiner else {}))
+                llm_hidden_layer=None, multiscale_loss_weight=None, teacher_metrics=None, use_llm_adapter=kind == 'anima', **(dict(adapter_target_modules=['Block', 'ContextRefiner']) if refiner else {}))
     text, mask = build.padded(text_width, build.pick(16, 512))
     inputs = batch(build.latents(16, frames=(1,)), prompt_embeds=text, attn_mask=mask)
     if not refiner:
@@ -923,7 +927,7 @@ def beers(build, notes):
     config = beers_modeling.parse_config(raw)
     model = build.make(beers_modeling.BeersModel, config)
     pipe = bare(module.BeersPipeline, build, model, beers_config=config, encoder=beers_sequence.Encoder(Letters()), ce_chunk=4096, has_text_loss=False,
-                build_settings=beers_data.BuildSettings(cfg_drop_rate=0.0))
+                build_settings=beers_data.BuildSettings(cfg_drop_rate=0.0), text_loss_weight=1.0)
     pixels = (torch.rand(build.rows, 3, *build.pick((64, 96), (1024, 1024))) * 255).to(torch.uint8)
     inputs = batch(pixels)
     inputs['caption'] = [('a cat ' * 40)[:n] for n in build.lengths()]
