@@ -44,6 +44,8 @@ slow_vae = options.pop('slow_vae', 0)
 rank = int(os.environ['RANK'])
 # [steps before it, rank]: train_batch raises there.
 fails_at = options.pop('fails_at', None)
+# The ranks have drawn different numbers of random numbers when a step begins, as with other data on each.
+draws_apart = options.pop('draws_apart', False)
 if os.environ.get('TINY_NODE'):
     # Several machines on one, by their names.
     socket.gethostname = lambda: os.environ['TINY_NODE']
@@ -282,6 +284,15 @@ if fails_at is not None:
         return call
     for cls in (PipelineEngine, ZeroEngine):
         cls.train_batch = failing(cls.train_batch)
+if draws_apart:
+    from deepspeed.runtime.pipe.engine import PipelineEngine
+
+    def drawing(train_batch):
+        def call(engine, *args, **kwargs):
+            torch.rand(rank), np.random.rand(rank), [random.random() for _ in range(rank)]
+            return train_batch(engine, *args, **kwargs)
+        return call
+    PipelineEngine.train_batch = drawing(PipelineEngine.train_batch)
 if poisoned_step is not None or poisoned_from is not None:
     from deepspeed.runtime.pipe.engine import PipelineEngine
     from utils.zero_engine import ZeroEngine

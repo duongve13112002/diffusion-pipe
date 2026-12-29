@@ -103,23 +103,25 @@ def test_folders_that_are_not_shared(tmp_path):
 
 BATCHES = """
     class Bucket(list):
-        size_bucket, iteration_order = (512, 512, 1), [[0, 1], [0, {row}]]
+        size_bucket, iteration_order = (512, {height}, 1), [[0, 1], [0, {row}]]
     class Data(list):
         iteration_order, buckets = [(0, 0), (0, {last})], [Bucket([1, 2])]
     node_check.check_batches({{'train': Data([1, 2]), 'rl': object()}})"""
 
 
 def test_other_batches_are_an_error():
-    assert all('RESULT fine' in out for out in on_ranks('pass' + BATCHES.format(row=2, last=1)))
-    for change in ({'row': 'rank // 2', 'last': 1}, {'row': 2, 'last': 'rank // 2'}):
+    assert all('RESULT fine' in out for out in on_ranks('pass' + BATCHES.format(row=2, last=1, height=512)))
+    for change in ({'row': 'rank // 2'}, {'last': 'rank // 2'}, {'height': '512 + rank // 2'}):
         assert all('node1 has other batches of the dataset train than node0 (2 batches' in out
-                   for out in on_ranks('pass' + BATCHES.format(**change)))
+                   for out in on_ranks('pass' + BATCHES.format(**{'row': 2, 'last': 1, 'height': 512, **change})))
 
 
 def test_flat_names_every_setting():
     names = node_check.flat({'a': {'b': 1, 'c': {}}, 'd': [{'e': 1}, {'e': 2}], 'f': [1, 2]})
     assert set(names) == {'a.b', 'a.c', 'd[0].e', 'd[1].e', 'f'}
     assert names['d[0].e'] == names['a.b'] != names['d[1].e']
+    # The values go to the other machines, a key for a service among them.
+    assert 'hunter2' not in str(node_check.flat({'api_key': 'hunter2'}))
 
 
 class Noisy(torch.optim.SGD):

@@ -153,9 +153,9 @@ with rank_watch.watching():
     results = finish(launch("""
 with rank_watch.watching():
     pass
-dist.barrier() if rank else None
-""", world=1))
-    assert results[0][0] == 0
+print('still watched:', not rank_watch._watch.stopped.is_set())
+"""))
+    assert all(code == 0 and 'still watched: False' in out for code, out in results)
 
 
 def test_every_group_gets_the_timeout(monkeypatch):
@@ -165,6 +165,8 @@ def test_every_group_gets_the_timeout(monkeypatch):
     monkeypatch.setattr(c10d, 'default_pg_timeout', c10d.default_pg_timeout)
     monkeypatch.setattr(c10d, 'default_pg_nccl_timeout', c10d.default_pg_nccl_timeout)
     assert rank_watch.collective_timeout({}) == timedelta(minutes=30)
+    # By name: a PyTorch without NCCL takes the other one for it.
+    assert c10d.default_pg_nccl_timeout == timedelta(minutes=30)
     assert c10d._get_default_timeout('nccl') == c10d._get_default_timeout('gloo') == timedelta(minutes=30)
     assert rank_watch.collective_timeout({'DEEPSPEED_TIMEOUT': '5'}) == timedelta(minutes=5)
 
@@ -219,7 +221,11 @@ class Unkillable(multiprocessing.get_context('fork').Process):
     kill = terminate = lambda self: None
 stop_signal.install()
 signal.signal(signal.SIGALRM, signal.SIG_IGN)
-worker = Unkillable(target=time.sleep, args=(40,), daemon=True)
+def work():
+    # multiprocessing's own exit function would send it, and then wait for the worker.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    time.sleep(40)
+worker = Unkillable(target=work, daemon=True)
 worker.start()
 """], cwd=ROOT, timeout=60)
     assert code == 0 and time.monotonic() - started < 35

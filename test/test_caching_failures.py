@@ -99,20 +99,21 @@ def test_the_processes_of_the_caching_end_with_the_one_that_started_them(tmp_pat
 import os, time
 from pathlib import Path
 import multiprocess as mp
-from utils import data_wait, dataset
+from utils import dataset
 folder = Path({str(tmp_path)!r})
 def note(name):
     (folder / f'{{name}}.{{os.getpid()}}').touch()
 def work(x):
     note('worker')
     time.sleep(300)
-def init(parent):
-    data_wait.end_with_parent(parent)
 def caching(datasets, *args):
     note('caching')
     manager = dataset._start_manager()
     (folder / f'manager.{{manager._process.pid}}').touch()
-    pool = mp.Pool(2, init, (os.getpid(),))
+    numbers = manager.Queue()
+    for number in range(2):
+        numbers.put(number)
+    pool = mp.Pool(2, dataset._start_map_worker, (numbers, os.getpid()))
     pool.map(work, range(2))
 dataset._cache_datasets = caching
 manager = dataset._start_manager()

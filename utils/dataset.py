@@ -788,6 +788,13 @@ def _start_manager():
     return manager
 
 
+def _start_map_worker(queue, parent):
+    """In each worker of a pool of the caching, as it starts: its number, by which the map functions tell them apart."""
+    global rank
+    data_wait.end_with_parent(parent)
+    rank = queue.get()
+
+
 # How often the results of a pool look whether its workers still live.
 POOL_POLL_SECONDS = 5
 
@@ -901,14 +908,9 @@ def _map_and_cache(dataset, map_fn, cache_dir, cache_file_prefix='', new_fingerp
         manager = _start_manager()
         id_queue = manager.Queue()
 
-        def init(queue, parent):
-            global rank
-            data_wait.end_with_parent(parent)
-            rank = queue.get()
-
         for i in range(NUM_PROC):
             id_queue.put(i)
-        pool = mp.Pool(NUM_PROC, init, (id_queue, os.getpid()))
+        pool = mp.Pool(NUM_PROC, _start_map_worker, (id_queue, os.getpid()))
 
         def wrapper(example):
             global rank
