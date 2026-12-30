@@ -32,4 +32,5 @@ ninja
 comfy-kitchen>=0.2.40
 comfy-aimdo>=0.6.0
 scipy
+nvidia-ml-py
 av>=16.0.0

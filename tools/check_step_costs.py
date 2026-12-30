@@ -148,14 +148,17 @@ def check_timing(device):
         for number in range(1, steps):
             step()
             step_timing.report(number)
+            if number == step_timing.FIRST_REPORT:
+                counted_from = time.perf_counter()
         step()
         wait()
-        seconds.setdefault(every, []).append(time.perf_counter() - started)
+        ended = time.perf_counter()
+        seconds.setdefault(every, []).append(ended - started)
         # The first report clears the sums at the tenth step.
         found = step_timing.report(steps)
     counted = steps - step_timing.FIRST_REPORT
     total = sum(value for name, value in found.items() if name != 'time/host_wait') * counted / 1e3
-    whole = seconds[steps][-1] * counted / steps
+    whole = ended - counted_from
     check(abs(total / whole - 1) < 0.1, f'the phases of {counted} steps add up to {total:.3f} s, the clock says {whole:.3f} s')
     off, on = min(seconds[0]), min(seconds[steps])
     check(cpu or on < 1.03 * off, f'{on / steps * 1e3:.2f} ms per step while recording, {off / steps * 1e3:.2f} without')

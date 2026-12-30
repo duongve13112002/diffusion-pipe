@@ -1,5 +1,6 @@
 """The core of [loop] (utils/loop): the plan of executions, and turning every model into a looped one."""
 import sys
+import types
 import warnings
 
 import pytest
@@ -41,6 +42,18 @@ def run(net, layers):
 def plan_of(pipe, kind, segment, keep=lambda n: None, pass_embedding=True):
     counts = C.block_counts(pipe, kind)
     return LoopPlan(kind, counts, {name: stack_executions(n, keep(n), [(0, segment(n))]) for name, n in counts.items()}, pass_embedding)
+
+
+def test_cosmos_builds_after_a_failed_import_of_its_model(monkeypatch):
+    # Without pynvml, the import of its loader fails and leaves the package of the loader loaded.
+    package = 'cosmos1.models.diffusion.inference'
+    for name in [n for n in sys.modules if n.split('.')[0] == 'cosmos1' or n == 'models.cosmos']:
+        monkeypatch.delitem(sys.modules, name)
+    left = types.ModuleType(package)
+    left.__path__ = [str(M.ROOT / 'submodules' / 'Cosmos' / package.replace('.', '/'))]
+    monkeypatch.setitem(sys.modules, package, left)
+    monkeypatch.setitem(sys.modules, 'pynvml', None)
+    assert M.build_net('cosmos').pipe.name == 'cosmos'
 
 
 def parameters(pipe, kind):

@@ -30,6 +30,13 @@ def example_configs():
             yield pytest.param(config, id=str(path.relative_to(ROOT / 'examples')))
 
 
+def test_the_local_save_folder_is_checked_at_the_start(train):
+    config = {'local_save_folder': 'scratch', 'pipeline_stages': 2, 'save_every_n_epochs': 1, 'optimizer': {'type': 'adamw'},
+              'model': {'type': 'flux', 'dtype': 'bfloat16'}}
+    with pytest.raises(ValueError, match='local_save_folder must be the full path'):
+        train.set_config_defaults(config)
+
+
 @pytest.mark.parametrize('config', example_configs())
 def test_set_config_defaults_runs_before_the_process_group_exists(train, config):
     # set_config_defaults runs before deepspeed.init_distributed(): it must not ask for the rank. A [teacher]

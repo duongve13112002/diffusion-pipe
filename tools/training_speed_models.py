@@ -549,7 +549,8 @@ def cosmos_modules(notes):
         attention = module('transformer_engine.pytorch.attention', DotProductAttention=DotProductAttention, apply_rotary_pos_emb=rotated)
         module('transformer_engine', pytorch=module('transformer_engine.pytorch', RMSNorm=RMSNorm, attention=attention))
         notes.append("transformer_engine is not installed: PyTorch's SDPA in its place")
-    if 'cosmos1.models.diffusion.inference' not in sys.modules:
+    # An import of models.cosmos that failed leaves the package without its loader.
+    if 'cosmos1.models.diffusion.inference.inference_utils' not in sys.modules:
         module('cosmos1.models.diffusion.inference', __path__=[])
         module('cosmos1.models.diffusion.inference.inference_utils', load_model_by_config=None)
 

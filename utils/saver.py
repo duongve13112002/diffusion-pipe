@@ -305,6 +305,15 @@ def stage_files(tmp_dir, stages):
     return paths
 
 
+def read_parts(folder, stages):
+    """The weights that the stages after the first one wrote there, whose files go."""
+    state_dict = {}
+    for path in stage_files(folder, range(1, stages)):
+        state_dict.update(torch.load(path, weights_only=True, map_location='cpu'))
+        path.unlink()
+    return state_dict
+
+
 # Config: a folder on a disk of the node, over which the pipeline stages of one node hand each other the weights of a save.
 LOCAL_FOLDER_KEY = 'local_save_folder'
 
@@ -481,10 +490,10 @@ class Saver:
         hands_over = dp_id == 0 and not writer
         name_of_part = f'state_dict_{stage_id}.bin'
         local = local_folder(self.config, self.save_root) if stages > 1 else None
-        if local is not None and not self._hand_over_on_the_node(local, partial_state_dict, name_of_part, hands_over, writer):
-            local = None
+        # What the other stages hold, where it came over a disk of the node.
+        others = self._hand_over_on_the_node(local, partial_state_dict, name_of_part, hands_over, writer) if local is not None else None
         error = None
-        if hands_over and local is None:
+        if hands_over and others is None:
             try:
                 torch_save_atomic(partial_state_dict, tmp_dir / name_of_part)
             except Exception as e:
@@ -499,9 +508,7 @@ class Saver:
                     # A copy: what is exported may be converted in place, and this may be the weight itself.
                     value = partial_state_dict.pop(key)
                     state_dict[key] = value.detach().to('cpu', copy=True) if torch.is_tensor(value) else value
-                for path in stage_files(local or tmp_dir, range(1, stages)):
-                    state_dict.update(torch.load(path, weights_only=True, map_location='cpu'))
-                    path.unlink()
+                state_dict.update(read_parts(tmp_dir, stages) if others is None else others)
                 shutil.rmtree(tmp_dir)
                 finish = self.maker.saving(state_dict) if hasattr(self.maker, 'saving') else None
                 with rank_watch.long_call():
@@ -512,20 +519,24 @@ class Saver:
                 publish_dir(staging, save_dir)
             except Exception as e:
                 error = e
-            if local is not None:
-                shutil.rmtree(local, ignore_errors=True)
         all_ok(error)
 
     def _hand_over_on_the_node(self, folder, part, name, hands_over, writer):
-        """Write the parts of the stages into this folder of the node. False, with nothing left there, where they have to go
-        through the volume of the run: the stages are on several nodes, or the disk of the node has no room. A collective."""
+        """The parts of the other stages, over this folder of the node (the writer gets them, every other rank {}). None where
+        they have to go through the volume of the run: the stages are on several nodes, or the disk of the node has no room or
+        fails. Nothing is left in the folder. A collective."""
         world = torch.distributed.get_world_size()
 
         def every(value):
             values = [None] * world
+            # What was written before this may have taken longer than a collective waits.
+            wait_if_watched()
             torch.distributed.all_gather_object(values, value)
             return values
-        token, room = None, 0
+
+        def first(value):
+            return next((v for v in every(value) if v is not None), None)
+        token, room, parts, failed = None, 0, {}, None
         if writer:
             # Another node may have a folder of this name too, left by a run that was killed: only this one has the token.
             token = uuid.uuid4().hex
@@ -535,29 +546,34 @@ class Saver:
                 (folder / token).touch()
                 room = shutil.disk_usage(folder).free
             except OSError as e:
-                print(f'WARNING: {LOCAL_FOLDER_KEY}: {e}')
-        token = next(t for t in every(token) if t is not None)
+                failed = f'{type(e).__name__}: {e}'
+        token = first(token)
         size = sum(t.numel() * t.element_size() for t in part.values() if torch.is_tensor(t)) if hands_over else 0
         sizes, sees, rooms = zip(*every((size, not hands_over or os.path.exists(folder / token), room)))
-        why = None
-        if not all(sees):
+        why = first(failed)
+        if why is None and not all(sees):
             why = 'the pipeline stages are on several nodes, or do not share it'
-        elif max(rooms) < 1.1 * sum(sizes) + (1 << 30):
+        if why is None and max(rooms) < 1.1 * sum(sizes) + (1 << 30):
             why = f'it has {max(rooms) / 1e9:.1f} GB free, and the weights take {sum(sizes) / 1e9:.1f} GB'
-        else:
-            error = None
+        if why is None:
             if hands_over:
                 try:
                     torch.save(part, folder / name)
                 except Exception as e:  # noqa: BLE001
-                    error = f'{type(e).__name__}: {e}'
-            why = next((e for e in every(error) if e is not None), None)
+                    failed = f'{type(e).__name__}: {e}'
+            why = first(failed)
         if why is None:
-            return True
+            if writer:
+                try:
+                    parts = read_parts(folder, self.model_engine.num_stages)
+                except Exception as e:  # noqa: BLE001
+                    failed = f'{type(e).__name__}: {e}'
+            why = first(failed)
         if writer:
             shutil.rmtree(folder, ignore_errors=True)
-            warn_ignored(f'{LOCAL_FOLDER_KEY} is not used, the weights go through output_dir: {why}.')
-        return False
+            if why is not None:
+                warn_ignored(f'{LOCAL_FOLDER_KEY} is not used, the weights go through output_dir: {why}.')
+        return parts if why is None else None
 
     def _read(self, p, read):
         """read(p) on the weights of `p`. With ZeRO-3 every rank gathers it (a collective, the same parameter on all

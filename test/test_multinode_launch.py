@@ -6,6 +6,7 @@ which the ranks of other machines cannot reach.
 """
 
 import json
+import time
 from collections import defaultdict
 import types
 import socket
@@ -729,8 +730,10 @@ def _export_worker(rank, init_file, out_dir, case):
     import types
     import torch
     import torch.distributed as torch_dist
-    from utils import saver as saver_util
-    torch_dist.init_process_group('gloo', init_method=f'file://{init_file}', rank=rank, world_size=3)
+    from datetime import timedelta
+    from utils import rank_watch, saver as saver_util
+    torch_dist.init_process_group('gloo', init_method=f'file://{init_file}', rank=rank, world_size=3,
+                                  timeout=timedelta(seconds=5 if case == 'slow to write' else 60))
     saver_util.is_main_process = lambda: rank == 0
     out_dir = Path(out_dir)
     # Ranks 0 and 1 are the two stages of the first copy, and rank 2 is the first stage of another.
@@ -753,7 +756,25 @@ def _export_worker(rank, init_file, out_dir, case):
                 raise OSError(28, 'No space left on device')
             save(obj, file, **kwargs)
         torch.save = full
-    if 'two nodes' in case and rank == 1:
+    if case == 'slow to write':
+        def slow(obj, file, **kwargs):
+            if 'state_dict_1' in str(file):
+                time.sleep(9)
+            save(obj, file, **kwargs)
+        torch.save = slow
+        rank_watch.start()
+    if case == 'cannot be read':
+        load = torch.load
+        def unreadable(path, **kwargs):
+            if str(path).startswith(str(out_dir / 'disk')):
+                raise OSError(5, 'Input/output error')
+            return load(path, **kwargs)
+        torch.load = unreadable
+    if case == 'cannot be made':
+        (out_dir / 'disk' / 'file').touch()
+        config = {'local_save_folder': str(out_dir / 'disk' / 'file')}
+    # The other copy is on another node.
+    if rank == 2 and config or 'two nodes' in case and rank == 1:
         config = {'local_save_folder': str(out_dir / 'disk of the other node')}
 
     class Exporter:
@@ -773,20 +794,24 @@ def _export_worker(rank, init_file, out_dir, case):
 
 
 @pytest.mark.parametrize('case', ['one node', 'one node, empty stage', 'two nodes', 'two nodes, empty stage', 'no room',
-                                  'full while it writes', 'not asked for'])
+                                  'full while it writes', 'slow to write', 'cannot be read', 'cannot be made', 'not asked for'])
 def test_the_stages_of_one_node_hand_their_weights_over_on_its_own_disk(case, tmp_path):
     import torch
+    from utils.saver import local_folder
     for name in ('disk', 'run', 'disk of the other node'):
         (tmp_path / name).mkdir()
     (tmp_path / 'train.toml').write_text('')
+    # What a run that was killed left on the other node.
+    local_folder({'local_save_folder': str(tmp_path / 'disk of the other node')}, tmp_path / 'run').mkdir()
     mp.spawn(_export_worker, args=(str(tmp_path / 'init'), str(tmp_path), case), nprocs=3)
     saved = torch.load(tmp_path / 'run' / 'step1' / 'model.pt')
     assert {name: w.tolist() for name, w in saved.items()} == {
         'w0': [10.0] * 3, **({} if 'empty' in case else {'w1': [11.0] * 3})}
     assert sorted(p.name for p in (tmp_path / 'run' / 'step1').iterdir()) == ['model.pt', 'train.toml']
     written = [json.loads((tmp_path / f'{rank}.json').read_text()) for rank in range(3)]
-    assert written == [[], [] if 'one node' in case else ['state_dict_1.bin'], []]
-    assert not list((tmp_path / 'disk').iterdir()) and not list((tmp_path / 'disk of the other node').iterdir())
+    assert written == [[], [] if 'one node' in case or case == 'slow to write' else ['state_dict_1.bin'], []]
+    assert [p.name for p in (tmp_path / 'disk').iterdir()] == (['file'] if case == 'cannot be made' else [])
+    assert not list((tmp_path / 'disk of the other node').glob('*/*'))
 
 
 def test_the_setting_of_the_local_save_folder(capsys):

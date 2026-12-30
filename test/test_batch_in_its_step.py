@@ -235,17 +235,49 @@ def test_what_is_encoded_on_the_fly_goes_when_the_batch_is_prepared(workers):
     del micro_batch
 
 
+@pytest.mark.parametrize('workers', [0, 1])
+def test_the_rows_of_a_rollout_go_when_the_rollout_lets_go_of_them(workers):
+    from utils import row_loader
+    from utils.text_encoding import CONTROL_FILE_KEY
+
+    class Rows(Batches):
+        def set_for_rl(self, table):
+            pass
+
+        def batch_size_bucket(self, i):
+            return 1.0, 64, 64, 1
+
+        def batch_kind(self, i):
+            return 'no_reference'
+
+        def __getitem__(self, i):
+            return {'caption': ['a'], CONTROL_FILE_KEY: [None], row_loader.FILES_KEY: [[]], row_loader.NAME_KEY: ['a.png']}
+    encoded = []
+
+    def encode(batch, evaluating=False):
+        batch['rows'] = torch.zeros(1, 100)
+        if batch['caption'] != ['']:
+            encoded.append(weakref.ref(batch['rows']))
+        return batch
+    model = types.SimpleNamespace(rl_row=lambda row: row)
+    loader = row_loader.RowLoader(Rows(count=3), ONE_GPU, model, num_dataloader_workers=workers, text_encoding=encode)
+    for step in range(1, 6):
+        item = next(loader)
+        assert len(encoded) == step and encoded[-1]() is not None
+        del item
+        assert encoded[-1]() is None
+
+
 @pytest.mark.parametrize('how', ['epoch', 'resume_epoch_only'])
 def test_the_workers_of_an_epoch_are_gone_when_those_of_the_next_start(how, monkeypatch):
     loader = PipelineDataLoader(Batches(count=2), ONE_GPU, 1, Model(), num_dataloader_workers=1)
     next(loader)
     alive, create = [], PipelineDataLoader._create_dataloader
-    workers = lambda: [p for p in multiprocessing.active_children() if 'DataLoader' in repr(p) or p.pid in pids]
     pids = {w.pid for w in loader.dataloader._iterator._workers}
 
     def counted(self, *args, **kwargs):
         self.dataloader = None
-        alive.append(len(workers()))
+        alive.append(sum(p.pid in pids for p in multiprocessing.active_children()))
         create(self, *args, **kwargs)
     monkeypatch.setattr(PipelineDataLoader, '_create_dataloader', counted)
     next(loader) if how == 'epoch' else loader.resume_epoch_only(5)
@@ -517,8 +549,8 @@ def test_a_resumed_last_stage_is_where_the_first_one_is(monkeypatch, pulled):
     assert torch.equal(next(first)[1][0], next(last)[1][0]) and last.epoch == 1
 
 
-@pytest.mark.parametrize('read', [True, False])
-def test_a_batch_the_first_stage_cannot_make_ends_the_last_one_with_the_reason(monkeypatch, read):
+@pytest.mark.parametrize('fails', ['read', 'inputs', 'split', 'settle'])
+def test_a_batch_the_first_stage_cannot_make_ends_the_last_one_with_the_reason(monkeypatch, fails):
     class Broken(Model):
         def prepare_inputs(self, batch, timestep_quantile=None):
             raise ValueError('no such size')
@@ -526,8 +558,16 @@ def test_a_batch_the_first_stage_cannot_make_ends_the_last_one_with_the_reason(m
     class Unreadable(Batches):
         def __getitem__(self, i):
             raise ValueError('no such size')
+
+    def fail(*args):
+        raise ValueError('no such size')
     stages = LaterStages(monkeypatch)
-    first = PipelineDataLoader(Batches() if read else Unreadable(), stages.engine(0), 1, Broken(), num_dataloader_workers=0)
+    first = PipelineDataLoader(Unreadable() if fails == 'read' else Batches(), stages.engine(0), 1,
+                               Broken() if fails == 'inputs' else Model(), num_dataloader_workers=0)
+    if fails == 'split':
+        monkeypatch.setattr(first, '_micro_batches', fail)
+    if fails == 'settle':
+        first.waiting = types.SimpleNamespace(place=lambda pictures: 'cpu', settle=fail)
     last = PipelineDataLoader(Unread(), stages.engine(1), 1, None, num_dataloader_workers=0)
     with pytest.raises(ValueError, match='no such size'):
         next(first)
