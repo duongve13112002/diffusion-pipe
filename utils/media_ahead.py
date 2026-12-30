@@ -3,6 +3,7 @@ media_decode_threads). PIL lets go of the GIL while it decodes and resizes, so t
 work at the same time, with the random draws of one worker."""
 
 import inspect
+import math
 
 from PIL import Image
 
@@ -13,10 +14,13 @@ from utils.common import cpus_per_process
 MEDIA_DECODE_THREADS = 1
 
 
-def default_decode_threads(dataloader_workers, local_world_size):
-    """What a dataloader worker can use when every process of this machine has as many, one CPU kept for each training
-    process."""
-    return max(1, min(8, (cpus_per_process(local_world_size) - 1) // max(1, dataloader_workers)))
+def default_decode_threads(dataloader_workers, local_world_size, readers=None):
+    """What a dataloader worker can use when `readers` of the processes of this machine have as many (default: all), one CPU
+    kept for each training process."""
+    readers = readers or local_world_size
+    # A process bound to CPUs of its own has these and no others, however few of the processes read.
+    cpus = max(cpus_per_process(local_world_size) - 1, cpus_per_process(readers) - math.ceil(local_world_size / readers))
+    return max(1, min(8, cpus // max(1, dataloader_workers)))
 
 
 def decode_ahead(decode, items):

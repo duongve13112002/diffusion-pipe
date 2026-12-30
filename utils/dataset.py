@@ -107,6 +107,15 @@ METADATA_READ_THREADS = 16
 UNCOND_FRACTION = 0.0
 
 
+def default_dataloader_workers(config):
+    """dataloader_workers of a config that does not say. With pipeline stages one GPU reads for all the stages, so it gets the
+    workers they would have had, up to 4: each reads one batch at a time, and a step cannot be shorter than that divided by the
+    number of workers. Media read while training (cache_latents = false) is decoded in threads of one worker."""
+    if config.get('model', {}).get('cache_latents', True) is False:
+        return 1
+    return max(1, min(4, config.get('pipeline_stages', 1)))
+
+
 def set_thread_counts(config, local_world_size):
     """The top-level keys metadata_read_threads, cache_read_threads and media_decode_threads of a run with
     local_world_size processes on this machine."""
@@ -120,7 +129,9 @@ def set_thread_counts(config, local_world_size):
     METADATA_READ_THREADS = threads('metadata_read_threads', METADATA_READ_THREADS)
     cache_rows.CACHE_READ_THREADS = threads('cache_read_threads', cache_rows.CACHE_READ_THREADS)
     media_ahead.MEDIA_DECODE_THREADS = threads('media_decode_threads', media_ahead.default_decode_threads(
-        config.get('dataloader_workers', 1), local_world_size))
+        config.get('dataloader_workers', default_dataloader_workers(config)), local_world_size,
+        readers_of_a_node(local_world_size, int(os.environ.get('WORLD_SIZE') or local_world_size),
+                          config.get('pipeline_stages', 1), config.get('pipeline_placement', DEFAULT_PLACEMENT))))
 
 
 def _start_dataloader_worker(read_threads, decode_threads, worker_id):
@@ -365,7 +376,8 @@ from utils import tag_balance
 from utils import table_source
 from utils.text_encoding import CONTROL_FILE_KEY, IS_VIDEO_KEY, encodes_text_in_loader
 from utils.vae_on_the_fly import AUDIO_KEY, CONTROL_KEY, PIXELS_KEY, encodes_vae_in_loader, pixels_to_uint8, shapes_of
-from utils.step_timing import phase
+from utils.placement import DEFAULT_PLACEMENT, readers_of_a_node
+from utils.step_timing import batch_read, phase
 
 
 def size_bucket_matching_is_current(metadata_dir, suffix):
@@ -5847,6 +5859,13 @@ def _broadcast_device():
     return 'cuda' if torch.cuda.is_available() else 'cpu'
 
 
+def _object_device():
+    # Only NCCL moves objects through the GPU; gloo (and a CPU run) keep them on the host.
+    if torch.distributed.get_backend() == 'nccl' and torch.cuda.is_available():
+        return torch.device('cuda', torch.cuda.current_device())
+    return None
+
+
 def _picture_shapes(batch):
     """The sizes of a collated batch's latents and references, or of the pixels they are made from; None for conversations."""
     if not isinstance(batch, dict) or 'conversation' in batch:
@@ -5881,12 +5900,63 @@ def split_batch(batch, pieces):
 #     return examples
 
 
+# Host memory for the batches of one evaluation dataset, which every noise level reads again.
+EVAL_BATCH_BYTES = 2 << 30
+
+
+def _copied(value):
+    """(a copy of a collated batch, its bytes)."""
+    if torch.is_tensor(value):
+        return value.clone(), value.numel() * value.element_size()
+    if isinstance(value, dict):
+        copies = {key: _copied(v) for key, v in value.items()}
+        return {key: copy for key, (copy, _) in copies.items()}, sum(size for _, size in copies.values())
+    if type(value) in (list, tuple):
+        copies = [_copied(v) for v in value]
+        return type(value)(copy for copy, _ in copies), sum(size for _, size in copies)
+    return value, 0
+
+
+class _Reader(torch.utils.data.Dataset):
+    """What the DataLoader reads: (batch, the seconds it took, the bytes that came from the caches)."""
+
+    def __init__(self, dataset):
+        self.dataset = dataset
+        # {index: batch} while the levels of an evaluation go over the same batches, else None.
+        self.kept = None
+        self.bytes_kept = 0
+
+    def __len__(self):
+        return len(self.dataset)
+
+    def __getitem__(self, i):
+        began, bytes_before = time.monotonic(), cache_rows.bytes_read
+        if self.kept is not None and i in self.kept:
+            batch = _copied(self.kept[i])[0]
+        else:
+            batch = self.dataset[i]
+            if self.kept is not None and self.bytes_kept < EVAL_BATCH_BYTES:
+                self.kept[i], size = _copied(batch)
+                self.bytes_kept += size
+        return batch, time.monotonic() - began, cache_rows.bytes_read - bytes_before
+
+    def keep(self, keeps):
+        self.kept, self.bytes_kept = {} if keeps else None, 0
+
+
 # DataLoader that divides batches into microbatches for gradient accumulation steps when doing
 # pipeline parallel training. Iterates indefinitely (deepspeed requirement). Keeps track of epoch.
 # Updates epoch as soon as the final batch is returned (notably different from qlora-pipe).
 class PipelineDataLoader:
+    # With pipeline stages, whether the first one alone reads the batches and sends their label to the last, which reads and
+    # prepares nothing. False: both read them ([rl] and [turbo] make their own items from the rows on both).
+    label_from_first_stage = True
+    # Whether this process gets the labels, or sends them.
+    receives = sends = False
     # The micro batches of the current batch that __next__ has not given yet.
     _ready = ()
+    # The DataLoader's iterator, where it was started before its first batch is asked for.
+    _reading = None
 
     def __init__(self, dataset, model_engine, gradient_accumulation_steps, model, num_dataloader_workers=1,
                  text_encoding=None, teacher=None, vae_encoding=None, device=None, pin_memory=False):
@@ -5901,6 +5971,9 @@ class PipelineDataLoader:
         self.text_encoding = text_encoding
         if hasattr(text_encoding, 'bind'):
             text_encoding.bind(model_engine)
+        if self.label_from_first_stage and model_engine.is_pipe_parallel:
+            self.sends = model_engine.is_first_stage()
+            self.receives = not self.sends
         # A utils.vae_on_the_fly.VaeOnTheFly when the latents are encoded per batch.
         self.vae_encoding = vae_encoding
         if hasattr(vae_encoding, 'bind'):
@@ -5925,8 +5998,6 @@ class PipelineDataLoader:
         self.kind = None
         self.epoch = 1
         self.num_batches_pulled = 0
-        # What self.data gave ahead of its turn: (kind, the batch as the dataset has it).
-        self.next_batch = None
         self.recreate_dataloader = False
         self._set_dataset_epoch()
         # Be careful to only create the DataLoader some bounded number of times: https://github.com/pytorch/pytorch/issues/91252
@@ -5955,8 +6026,8 @@ class PipelineDataLoader:
     def reset(self):
         self.epoch = 1
         self.num_batches_pulled = 0
-        self.next_batch = None
         self._ready = ()
+        self._reading = None
         self._set_dataset_epoch()
         self.data = self._pull_batches_from_dataloader()
 
@@ -5981,17 +6052,15 @@ class PipelineDataLoader:
 
     def __next__(self):
         if not self._ready:
-            # Only the batch as the dataset has it is read ahead: prepared, it would lie on the GPU through the step
-            # before its own.
-            self.kind, batch = next(self.data) if self.next_batch is None else self.next_batch
-            self.next_batch = None
+            # The workers read ahead. A batch prepared ahead would lie on the GPU through the step before its own.
+            try:
+                self.kind, batch = next(self.data)
+            except Exception as error:  # noqa: BLE001
+                self._tell_last_stage(error)
+                raise
             self._ready = deque(self._prepare(batch))
         ret = self._ready.popleft()
-        if self._ready:
-            return ret
-        try:
-            self.next_batch = next(self.data)
-        except StopIteration:
+        if not self._ready and self.num_batches_pulled >= len(self.dataset):
             self.epoch += 1
             # Before the DataLoader is rebuilt, so a rebuild triggered here picks up the new
             # epoch's tail rather than the previous one's.
@@ -5999,17 +6068,28 @@ class PipelineDataLoader:
             if self.recreate_dataloader:
                 self._create_dataloader()
                 self.recreate_dataloader = False
+            if self.num_dataloader_workers > 0 and self.dataloader is not None:
+                # The workers begin with the new epoch during this step, not when the next one waits for its batch.
+                self._reading = iter(self.dataloader)
             self.data = self._pull_batches_from_dataloader()
             self.num_batches_pulled = 0
         return ret
 
+    def keep_batches(self, keeps):
+        """Around the levels of an evaluation: what the first one reads stays in memory for the others."""
+        if self.dataloader is not None and self.num_dataloader_workers == 0:
+            self.dataloader.dataset.keep(keeps)
+
     def _create_dataloader(self, skip_first_n_batches=None):
+        self.dataloader = self._reading = None
+        if self.receives:
+            return
         if skip_first_n_batches is not None:
             sampler = SkipFirstNSampler(skip_first_n_batches, len(self.dataset))
         else:
             sampler = None
         self.dataloader = torch.utils.data.DataLoader(
-            self.dataset,
+            _Reader(self.dataset),
             pin_memory=self.pin_memory,
             batch_size=None,
             sampler=sampler,
@@ -6021,12 +6101,20 @@ class PipelineDataLoader:
         )
 
     def _batches(self):
-        batches = iter(self.dataloader)
+        if self.receives:
+            # Counted like those the first stage reads, so that the epoch ends with the same one.
+            while True:
+                yield ()
+        batches = iter(self.dataloader) if self._reading is None else self._reading
+        self._reading = None
         while True:
             with phase('data'), data_wait.watched(batches):
-                batch = next(batches, None)
-            if batch is None:
+                read = next(batches, None)
+            if read is None:
                 return
+            batch, seconds, size = read
+            read = None
+            batch_read(seconds, size, self.num_dataloader_workers)
             yield batch
 
     def _pull_batches_from_dataloader(self):
@@ -6038,6 +6126,8 @@ class PipelineDataLoader:
 
     def _prepare(self, batch):
         """The micro batches of a batch of the dataset."""
+        if self.receives:
+            return self._received_micro_batches()
         training = self.eval_quantile is None
         # For models whose training noise levels follow an epoch schedule (MOSS-Image's
         # clean_end_share); eval batches are prepared with a quantile instead.
@@ -6045,7 +6135,21 @@ class PipelineDataLoader:
             self.model.set_training_epoch(self.epoch)
         pictures = None if self.waiting is None else _picture_shapes(batch)
         device = self.device if self.waiting is None else self.waiting.place(pictures)
+        try:
+            features, label = self._make_inputs(batch, training, device)
+        except Exception as error:  # noqa: BLE001
+            self._tell_last_stage(error)
+            raise
+        if self.sends:
+            self._send_label(label)
+        micro_batches = self._micro_batches(features, label)
+        return micro_batches if self.waiting is None else self.waiting.settle(pictures, micro_batches, device)
+
+    def _make_inputs(self, batch, training, device):
+        """(features, label) of a batch, the teacher's output at the end of the label."""
         on_device = {} if device is None else {'device': device}
+        if self.sends:
+            on_device['relay'] = False
         if self.text_encoding is not None:
             with phase('text_encoder'):
                 batch = self.text_encoding(batch, evaluating=not training, **on_device)
@@ -6057,25 +6161,9 @@ class PipelineDataLoader:
             if device is not None:
                 batch = to_device(batch, device)
             features, label = self.model.prepare_inputs(batch, timestep_quantile=self.eval_quantile)
-        *target_list, mask = label
-        # The target depends on the noise, so we must broadcast it from the first stage to the last.
-        # NOTE: I had to patch the pipeline parallel TrainSchedule so that the LoadMicroBatch commands
-        # would line up on the first and last stage so that this doesn't deadlock.
-        broadcasted_targets = []
-        for t in target_list:
-            broadcasted_targets.append(self._broadcast_target(t))
-        if getattr(self.model, 'draws_the_mask', False) and mask is not None:
-            mask = self._broadcast_target(mask)
-        teacher_targets = self._teacher_targets(features, label, target_list) if self.teacher is not None else ()
-        label = (*broadcasted_targets, mask, *teacher_targets)
-        engine = self.model_engine
-        if engine.is_pipe_parallel and not engine.is_first_stage():
-            # The last stage reads the label alone.
-            micro_batches = [((torch.zeros(1),), micro_label)
-                             for _, micro_label in split_batch((features, label), self.gradient_accumulation_steps)]
-        else:
-            micro_batches = self._micro_batches(features, label)
-        return micro_batches if self.waiting is None else self.waiting.settle(pictures, micro_batches, device)
+        if self.teacher is not None:
+            label = (*label, *self._teacher_targets(features, label))
+        return features, label
 
     def _micro_batches(self, features, label):
         micro_batches = split_batch((features, label), self.gradient_accumulation_steps)
@@ -6084,45 +6172,66 @@ class PipelineDataLoader:
             return micro_batches
         return [(trim(micro_features), micro_label) for micro_features, micro_label in micro_batches]
 
-    def _broadcast_target(self, target):
-        model_engine = self.model_engine
-        if not model_engine.is_pipe_parallel:
-            return target
+    def _last_stage(self):
+        grid = self.model_engine.grid
+        return grid.stage_to_global(self.model_engine.num_stages - 1)
 
-        assert model_engine.is_first_stage() or model_engine.is_last_stage()
-        grid = model_engine.grid
-
-        src_rank = grid.stage_to_global(0)
-        dest_rank = grid.stage_to_global(model_engine.num_stages - 1)
-        assert src_rank in grid.pp_group
-        assert dest_rank in grid.pp_group
-        # Must be on the GPU to broadcast, and NCCL takes no tensor with gaps.
-        target = target.to(_broadcast_device()).contiguous()
-
+    def _send_objects(self, value):
         with phase('other_gpus'):
-            if model_engine.is_first_stage():
-                dist.send(target, dest_rank)
-            else:
-                dist.recv(target, src_rank)
-        return target
+            torch.distributed.send_object_list([value], self._last_stage(), device=_object_device())
 
-    def _teacher_targets(self, features, label, target_list):
+    def _tell_last_stage(self, error):
+        """It is waiting for the label of a batch that will not come: with this it fails now, not at its timeout."""
+        if self.sends:
+            self._send_objects(f'{type(error).__name__}: {error}')
+
+    def _send_label(self, label):
+        """The label is made of what the first stage has drawn, and the last one, which reads it for the loss, has not even
+        seen the batch: the sizes first, then each tensor."""
+        self._send_objects([None if t is None else (tuple(t.shape), t.dtype) for t in label])
+        with phase('other_gpus'):
+            for t in label:
+                if t is not None and t.numel():
+                    # NCCL sends from the GPU alone, and takes no tensor with gaps.
+                    dist.send(t.detach().to(_broadcast_device()).contiguous(), self._last_stage())
+
+    def _receive_label(self):
+        source = self.model_engine.grid.stage_to_global(0)
+        with phase('other_gpus'):
+            sizes = [None]
+            torch.distributed.recv_object_list(sizes, source, device=_object_device())
+            if isinstance(sizes[0], str):
+                raise RuntimeError(f'The first pipeline stage could not make this batch: {sizes[0]}')
+            label = []
+            for size in sizes[0]:
+                t = None if size is None else torch.empty(size[0], dtype=size[1], device=_broadcast_device())
+                if t is not None and t.numel():
+                    dist.recv(t, source)
+                label.append(t)
+        return tuple(label)
+
+    def _received_micro_batches(self):
+        label = self._receive_label()
+        # The last stage reads the label alone.
+        micro_batches = [((torch.zeros(1),), micro_label)
+                         for _, micro_label in split_batch((label[:1], label), self.gradient_accumulation_steps)]
+        if self.waiting is None:
+            return micro_batches
+        shapes = shapes_of(label)
+        device = self.waiting.place(shapes)
+        if device is None:
+            micro_batches = to_device(micro_batches, 'cpu')
+        return self.waiting.settle(shapes, micro_batches, device)
+
+    def _teacher_targets(self, features, label):
         """The teacher's output for this batch, one tensor per target, shaped and typed like the target it stands
-        in for. The first stage computes it from the features, micro batch by micro batch, and sends it to the last
-        stage, which allocates the buffers from its own targets (the same way _broadcast_target pairs them); with no
-        pipeline parallelism the one process does both."""
-        engine = self.model_engine
+        in for, computed micro batch by micro batch."""
+        *target_list, _ = label
         target_list = target_list[:getattr(self.model, 'teacher_label_targets', None)]
-        if engine.is_pipe_parallel and not engine.is_first_stage():
-            return [self._broadcast_target(torch.empty_like(t)) for t in target_list]
         if self.teacher.finished():
-            self.teacher.release(protect=getattr(engine, 'module', None))
-            # lambda is 0 from here on, so the loss never reads these; they keep the label's shape and the send/recv
-            # pairing with the last stage, which allocates its buffers the same way.
-            teacher_targets = [torch.zeros_like(t) for t in target_list]
-            if engine.is_pipe_parallel:
-                teacher_targets = [self._broadcast_target(t) for t in teacher_targets]
-            return teacher_targets
+            self.teacher.release(protect=getattr(self.model_engine, 'module', None))
+            # lambda is 0 from here on, so the loss never reads these; they keep the label's shape.
+            return [torch.zeros_like(t) for t in target_list]
         columns = None
         for micro_features, _ in self._micro_batches(features, label):
             with phase('teacher'):
@@ -6139,29 +6248,25 @@ class PipelineDataLoader:
                 raise RuntimeError(f'[teacher]: the teacher output {tuple(teacher_target.shape)} does not match the '
                                    f'target {tuple(target.shape)} it stands in for')
             teacher_targets.append(teacher_target)
-        if engine.is_pipe_parallel:
-            teacher_targets = [self._broadcast_target(t) for t in teacher_targets]
         return teacher_targets
 
-    # Only the first and last stages in the pipeline pull from the dataloader. Parts of the code need
-    # to know the epoch, so we synchronize the epoch so the processes that don't use the dataloader
-    # know the current epoch.
+    # The first stage reads the batches and the last one gets their labels; the stages between them never call __next__.
+    # Parts of the code need to know the epoch, so it is synchronized.
     def sync_epoch(self):
         (self.epoch,) = max_over_ranks([self.epoch])
 
     def state_dict(self):
         return {
             'epoch': self.epoch,
-            'num_batches_pulled': self.num_batches_pulled,
+            # One more than were given: checkpoints count the batch that used to be pulled ahead of its turn.
+            'num_batches_pulled': self.num_batches_pulled + 1 if self.num_batches_pulled else 0,
             'batches_per_epoch': len(self.dataset),
         }
 
     def load_state_dict(self, state_dict):
         assert not self.iter_called
         self.epoch = state_dict['epoch']
-        # -1 because by preloading the next micro_batch, it's always going to have one more batch
-        # pulled than the actual number of batches iterated by the caller. A checkpoint saved right
-        # after the epoch rolled over has pulled none, and skips none.
+        # state_dict() counts one more. A checkpoint saved right after the epoch rolled over has pulled none, and skips none.
         self.num_batches_pulled = max(state_dict['num_batches_pulled'] - 1, 0)
         saved = state_dict.get('batches_per_epoch')
         now = len(self.dataset)
@@ -6175,7 +6280,6 @@ class PipelineDataLoader:
                       f'resuming epoch {self.epoch} after {converted} batches instead of {self.num_batches_pulled}, '
                       'about where it stopped.')
             self.num_batches_pulled = converted
-        self.next_batch = None
         self._ready = ()
         # The resumed epoch decides which samples pad the final batch, so this has to happen
         # before the DataLoader is built or the first epoch after a resume walks a different

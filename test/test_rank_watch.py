@@ -302,6 +302,28 @@ def test_signal_files_of_the_run_before_are_dropped(tmp_path, capsys):
     assert capsys.readouterr().out.count('is ignored') == len(saver.SIGNAL_FILES)
 
 
+def test_a_slow_look_for_a_signal_file_holds_up_no_step(tmp_path, monkeypatch):
+    import threading
+    from utils import saver
+    monkeypatch.setattr(saver, 'SECONDS_BETWEEN_LOOKS', 0)
+    answers, take, looks = threading.Event(), saver.take_signal_file, []
+
+    def slow(root):
+        looks.append(root)
+        assert answers.wait(60)
+        return take(root)
+    monkeypatch.setattr(saver, 'take_signal_file', slow)
+    (tmp_path / 'save_quit').touch()
+    watch = saver.SignalFileWatch(tmp_path)
+    began = time.monotonic()
+    assert [watch.take() for _ in range(5)] == [0] * 5
+    # One look, for which the steps do not wait.
+    assert len(looks) == 1 and time.monotonic() - began < 10
+    answers.set()
+    watch.thread.join()
+    assert watch.take() == 2 and watch.take() == 0 and not list(tmp_path.iterdir())
+
+
 def test_a_volume_that_does_not_answer_is_no_reason_to_stop(tmp_path, monkeypatch, capsys):
     from utils import saver
 

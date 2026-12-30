@@ -20,6 +20,12 @@ from utils.embedding_dtype import decode_row
 
 # Threads that read the rows of a batch, the calling one included. Config: cache_read_threads.
 CACHE_READ_THREADS = 16
+# A row larger than this is read in several pieces at once: one read after the other gets a fraction of what a network volume
+# can give, and the text embeddings of a single caption may take 50 MB.
+PIECE_BYTES = 4 << 20
+
+# What this process has read so far.
+bytes_read = 0
 
 
 class _Helpers:
@@ -109,32 +115,44 @@ def read_into(file, offset, buffer):
 def read_rows(reads):
     """The rows [(cache, index), ...], in this order. cache.locate(index) says where a row is: (file, offset, size). What
     one of them raises is raised here, the first in this order."""
-    if CACHE_READ_THREADS <= 1 or len(reads) < 2:
+    global bytes_read
+    if CACHE_READ_THREADS <= 1:
         rows = []
         for cache, index in reads:
             file, offset, size = cache.locate(index)
             buffer = np.empty(size, dtype=np.uint8)
-            rows.append(decode_row(load_row(buffer[:read_into(file, offset, buffer)])))
+            size = read_into(file, offset, buffer)
+            bytes_read += size
+            rows.append(decode_row(load_row(buffer[:size])))
         return rows
-    places = []
-    for cache, index in reads:
+    buffers, pieces = [], []
+    for n, (cache, index) in enumerate(reads):
         try:
             file, offset, size = cache.locate(index)
-            places.append((file, offset, np.empty(size, dtype=np.uint8)))
+            buffers.append(np.empty(size, dtype=np.uint8))
+            pieces += [(n, file, offset, start) for start in range(0, max(size, 1), PIECE_BYTES)]
         except Exception as error:  # noqa: BLE001
-            places.append(error)
+            buffers.append(None)
+            pieces.append((n, error, None, None))
 
-    def read(place):
-        if isinstance(place, Exception):
-            raise place
-        return read_into(*place)
+    def read(piece):
+        n, file, offset, start = piece
+        if isinstance(file, Exception):
+            raise file
+        return read_into(file, offset + start, buffers[n][start:start + PIECE_BYTES])
 
+    results = zip(pieces, in_threads(read, pieces, CACHE_READ_THREADS))
     rows = []
-    for n, (size, error) in enumerate(in_threads(read, places, CACHE_READ_THREADS)):
-        if error is not None:
-            raise error
-        rows.append(decode_row(load_row(places[n][2][:size])))
-        places[n] = None  # A decoded row (int8_rot) no longer needs its bytes.
+    for n, of_row in itertools.groupby(results, key=lambda result: result[0][0]):
+        size = 0
+        for _, (count, error) in of_row:
+            if error is not None:
+                raise error
+            # Past the end of a file cut short every piece is empty, so this is what the row has from its start.
+            size += count
+        bytes_read += size
+        rows.append(decode_row(load_row(buffers[n][:size])))
+        buffers[n] = None  # A decoded row (int8_rot) no longer needs its bytes.
     return rows
 
 

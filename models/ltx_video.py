@@ -140,11 +140,6 @@ class LTXVideoPipeline(BasePipeline):
                     'prompt_attention_mask': F.pad(prompt_attention_mask, (0, max_length - prompt_attention_mask.shape[1]))}
         return fn
 
-    @property
-    def draws_the_mask(self):
-        """Whether prepare_inputs draws part of the mask: the last pipeline stage then needs the first stage's."""
-        return bool(self.model_config.get('first_frame_conditioning_p', 0))
-
     def prepare_inputs(self, inputs, timestep_quantile=None):
         latents = inputs['latents'].float()
         prompt_embeds = inputs['prompt_embeds']

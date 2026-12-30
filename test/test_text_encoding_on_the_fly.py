@@ -456,6 +456,11 @@ def _relay_worker(rank, world, init_file, out_dir):
         for _ in RELAY_BATCHES:
             _, label = next(loader)
             result['targets'].append(label[0].tolist())
+        # [rl] and [turbo] take the rows themselves on both stages, also after an evaluation has loaded the encoders.
+        result['rows'] = []
+        for batch in RELAY_BATCHES:
+            rows = encoder(dict(batch))
+            result['rows'].append([[*rows[key].shape, str(rows[key].dtype)] for key in ('emb1', 'emb2')])
     result['calls'] = len(model.calls)
     result['uncond'] = None if not hasattr(model, 'uncond_dict') else {
         k: v.float().tolist() for k, v in model.uncond_dict.items()}
@@ -470,10 +475,10 @@ def test_with_pipeline_stages_only_the_first_stage_encodes_and_the_last_receives
     results = [json.loads((tmp_path / f'{r}.json').read_text()) for r in range(world)]
     first, last = results[0], results[-1]
     assert first['encoders'] == 2 and first['calls'] > 0
-    # the last stage has rows of the same shapes, without running an encoder or keeping one
+    # The last stage prepares nothing of a training batch, and keeps no encoder.
     assert last['calls'] == 0 and last['encoders'] == 0
-    assert last['features'] == first['features']
-    assert len(first['features']) == len(RELAY_BATCHES)
+    assert last['features'] == [] and len(first['features']) == len(RELAY_BATCHES)
+    assert last['rows'] == first['rows'] == first['features']
     assert last['uncond'] == first['uncond'] and first['uncond']
     # the label's target still comes from the first stage
     assert first['targets'] == [[0.0, 0.0]] * 2 and last['targets'] == first['targets']

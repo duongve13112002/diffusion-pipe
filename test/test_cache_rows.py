@@ -271,14 +271,35 @@ def test_the_first_bad_row_of_a_batch_is_the_one_that_raises(tmp_path, monkeypat
             return preadv(descriptor, buffers, offset)
         monkeypatch.setattr(os, 'preadv', failing)
     messages = []
-    for count in (1, 16):
+    for count, piece in ((1, 4 << 20), (16, 4 << 20), (16, 300)):
         monkeypatch.setattr(cache_rows, 'CACHE_READ_THREADS', count)
+        monkeypatch.setattr(cache_rows, 'PIECE_BYTES', piece)
         assert same(cache_rows.read_rows([(cache, n) for n in (0, 7, 1)]), [rows[n] for n in (0, 7, 1)])
         with pytest.raises(expected) as raised:
             cache_rows.read_rows([(cache, n) for n in wanted])
         messages.append(str(raised.value))
-    assert messages[0] == messages[1]
+    assert messages[0] == messages[1] == messages[2]
     assert harm not in ('gone', 'unreadable') or 'shard_5.bin' in messages[0]
+
+
+def test_a_large_row_is_read_in_pieces_at_once(tmp_path, monkeypatch, threads):
+    monkeypatch.setattr(cache_rows, 'PIECE_BYTES', 1000)
+    rows = [{'x': torch.randn(1000)}, {'x': torch.randn(3)}]
+    cache = make_cache(tmp_path, rows)
+    size = cache.locate(0)[2]
+    preadv, reads, pieces = os.preadv, [], -(-size // 1000)
+    together = threading.Barrier(pieces)
+
+    def read(file, buffers, offset):
+        reads.append(len(buffers[0]))
+        if threads > 1:
+            together.wait(20)  # Passes when all of them are under way side by side.
+        return preadv(file, buffers, offset)
+    monkeypatch.setattr(os, 'preadv', read)
+    before = cache_rows.bytes_read
+    assert same(cache_rows.read_rows([(cache, 0)]), rows[:1])
+    assert sorted(reads) == ([size] if threads == 1 else [size - 1000 * (pieces - 1)] + [1000] * (pieces - 1))
+    assert cache_rows.bytes_read - before == size
 
 
 def test_short_reads_are_continued(tmp_path, monkeypatch, threads):
@@ -454,6 +475,25 @@ def test_the_row_of_the_empty_caption_is_read_once_and_not_shared(tmp_path):
     assert set(reads.values()) == {1} and len(reads) == 2
 
 
+@pytest.mark.parametrize('cpus, ranks, readers, workers, expected', [(32, 8, 1, 1, 8), (32, 8, 1, 4, 6), (32, 8, 2, 2, 6),
+                                                                    (8, 8, 1, 4, 1), (32, 8, 8, 1, 3)])
+def test_the_processes_that_read_nothing_leave_their_cpus_to_those_that_do(cpus, ranks, readers, workers, expected, monkeypatch):
+    monkeypatch.setattr(media_ahead, 'cpus_per_process', lambda processes: max(1, cpus // processes))
+    assert media_ahead.default_decode_threads(workers, ranks, readers) == expected
+
+
+def test_a_process_bound_to_its_cpus_has_no_others(monkeypatch):
+    monkeypatch.setattr(media_ahead, 'cpus_per_process', lambda processes: 4)
+    assert media_ahead.default_decode_threads(1, 8, 1) == 3
+
+
+@pytest.mark.parametrize('config, expected', [
+    ({}, 1), ({'pipeline_stages': 2}, 2), ({'pipeline_stages': 8}, 4), ({'pipeline_stages': 8, 'model': {'cache_latents': False}}, 1),
+    ({'pipeline_stages': 8, 'model': {'cache_latents': True}}, 4)])
+def test_default_of_dataloader_workers(config, expected):
+    assert dataset_util.default_dataloader_workers(config) == expected
+
+
 @pytest.mark.parametrize('cpus, ranks, workers, expected', [(1, 1, 1, 1), (4, 1, 1, 3), (64, 8, 1, 7), (64, 8, 4, 1),
                                                            (64, 8, 0, 7), (128, 1, 1, 8), (4, 8, 1, 1)])
 def test_default_of_media_decode_threads(cpus, ranks, workers, expected, monkeypatch):
@@ -472,10 +512,10 @@ class ThreadCounts(torch.utils.data.Dataset):
 def test_a_dataloader_worker_that_is_not_forked_has_the_thread_counts_too(monkeypatch):
     monkeypatch.setattr(cache_rows, 'CACHE_READ_THREADS', 5)
     monkeypatch.setattr(media_ahead, 'MEDIA_DECODE_THREADS', 3)
-    loader = types.SimpleNamespace(dataset=ThreadCounts(), pin_memory=False, num_dataloader_workers=1)
+    loader = types.SimpleNamespace(dataset=ThreadCounts(), pin_memory=False, num_dataloader_workers=1, receives=False)
     dataset_util.PipelineDataLoader._create_dataloader(loader)
     loader.dataloader.multiprocessing_context = 'spawn'
-    assert [batch['counts'].tolist() for batch in loader.dataloader] == [[5, 3]]
+    assert [batch['counts'].tolist() for batch, _, _ in loader.dataloader] == [[5, 3]]
 
 
 def test_the_thread_keys(monkeypatch):
@@ -489,6 +529,11 @@ def test_the_thread_keys(monkeypatch):
         return dataset_util.METADATA_READ_THREADS, cache_rows.CACHE_READ_THREADS, media_ahead.MEDIA_DECODE_THREADS
 
     assert counts() == (16, 16, 7)
+    # One of the four processes reads, with four workers of (32 - 4) // 4 threads, and in the second case two of them do.
+    assert counts(pipeline_stages=4) == (16, 16, 7)
+    monkeypatch.setenv('WORLD_SIZE', '8')
+    assert counts(pipeline_stages=4, pipeline_placement='stage_major', dataloader_workers=2) == (16, 16, 7)
+    assert counts(pipeline_stages=4, pipeline_placement='node_local', dataloader_workers=8) == (16, 16, 3)
     assert counts(dataloader_workers=2) == (16, 16, 3)
     assert counts(metadata_read_threads=2, cache_read_threads=1, media_decode_threads=5) == (2, 1, 5)
     for key, value in itertools.product(('metadata_read_threads', 'cache_read_threads', 'media_decode_threads'),

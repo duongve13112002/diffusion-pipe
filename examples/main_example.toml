@@ -197,11 +197,15 @@ caching_batch_size = 1
 # threads make it several times faster. On a local disk they make it slower: set 1 there.
 #metadata_read_threads = 16
 # Threads that read the cached latents and text embeddings of a batch at the same time, in each
-# dataloader worker (default 16). 1 reads one row after the other.
+# dataloader worker (default 16); rows of more than 4 MB in pieces. 1 reads one row after the other.
 #cache_read_threads = 16
+# Processes that read batches ahead, for each GPU that reads (with pipeline_stages > 1 only the first
+# stage of each pipeline does). Each reads one batch at a time and holds two. Default: pipeline_stages, at
+# most 4; 1 with [model] cache_latents = false. Raise it when the step timing says the GPUs wait for data.
+#dataloader_workers = 4
 # Threads that decode and resize the pictures of a batch, in each dataloader worker, for a run that
 # reads its images while it trains ([model] cache_latents = false, Iris, Beers' conversations). The
-# default takes the CPUs per GPU process less one, divided by dataloader_workers, at most 8. 1
+# default takes the CPUs per GPU process that reads less one, divided by dataloader_workers, at most 8. 1
 # decodes one after the other. Videos are always decoded one at a time in a worker.
 #media_decode_threads = 8
 

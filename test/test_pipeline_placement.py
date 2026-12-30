@@ -80,6 +80,8 @@ def test_node_local_puts_the_stages_of_a_pipeline_on_consecutive_ranks():
     assert [placement.data_rank_of_rank(r, 8, 4, 'node_local') for r in range(8)] == [0, 0, 0, 0, 1, 1, 1, 1]
     assert [placement.stage_of_rank(r, 8, 4, 'stage_major') for r in range(8)] == [0, 0, 1, 1, 2, 2, 3, 3]
     assert [placement.data_rank_of_rank(r, 8, 4, 'stage_major') for r in range(8)] == [0, 1, 0, 1, 0, 1, 0, 1]
+    assert [placement.readers_of_a_node(8, 16, stages) for stages in (1, 4, 8, 16)] == [8, 2, 1, 1]
+    assert [placement.readers_of_a_node(8, 32, stages, 'stage_major') for stages in (1, 4, 8)] == [8, 8, 4]
     assert placement.stage_of_rank(5, 8, 1) == 0 and placement.data_rank_of_rank(5, 8, 1) == 5
 
 
@@ -189,21 +191,25 @@ def _relay_replicas_worker(rank, world, stages, placement_name, init_file, out_d
             return with_mask
 
     model = Masked(cache_text_embeddings=False)
-    result = {'stage': engine.stage_id, 'replica': replica, 'rows': [], 'targets': [], 'embeddings': []}
+    result = {'stage': engine.stage_id, 'replica': replica, 'rows': [], 'targets': [], 'embeddings': [], 'prepared': 0}
 
     class Prepared:
         def prepare_inputs(self, batch, timestep_quantile=None):
-            # Of the embeddings the last stage gets the shape alone.
-            result['rows'].append(batch['mask'].float().tolist())
-            result['embeddings'].append([list(batch['emb1'].shape), bool(batch['emb1'].isnan().all())])
+            result['prepared'] += 1
             return (batch['emb1'],), (torch.full((2,), float(replica)), None)
 
-    loader = dataset_util.PipelineDataLoader(batches, engine, 1, Prepared(), num_dataloader_workers=0,
-                                             text_encoding=TextEncodingOnTheFly(model))
+    loader = dataset_util.PipelineDataLoader([dict(b) for b in batches], engine, 1, Prepared(), num_dataloader_workers=0,
+                                             text_encoding=(encoder := TextEncodingOnTheFly(model)))
     if engine.is_first_stage() or engine.is_last_stage():
         for _ in batches:
             _, label = next(loader)
             result['targets'].append(label[0].tolist())
+        # As [rl] and [turbo] ask for the rows, on both stages.
+        for batch in batches:
+            rows = encoder(dict(batch))
+            # Of the embeddings the last stage gets the shape alone.
+            result['rows'].append(rows['mask'].float().tolist())
+            result['embeddings'].append([list(rows['emb1'].shape), bool(rows['emb1'].isnan().all())])
     result['calls'] = len(model.calls)
     import json
     with open(f'{out_dir}/{rank}.json', 'w') as f:
@@ -218,6 +224,7 @@ def test_the_relay_pairs_each_replicas_first_and_last_stage_under_either_placeme
         first = next(r for r in results if r['replica'] == replica and r['stage'] == 0)
         last = next(r for r in results if r['replica'] == replica and r['stage'] == 1)
         assert first['calls'] > 0 and last['calls'] == 0
+        assert first['prepared'] == 2 and last['prepared'] == 0
         assert len(first['rows']) == 2 and last['rows'] == first['rows']
         assert first['embeddings'] == [[[2, 3, 2], False]] * 2 and last['embeddings'] == [[[2, 3, 2], True]] * 2
         assert last['targets'] == first['targets'] == [[float(replica)] * 2] * 2

@@ -36,6 +36,7 @@ class RowLoader(PipelineDataLoader):
 
     # The table of the config the messages name.
     table = 'rl'
+    label_from_first_stage = False
     keeps_masks = False
 
     def __init__(self, dataset, model_engine, model, **kwargs):

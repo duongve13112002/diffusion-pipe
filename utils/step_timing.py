@@ -8,6 +8,7 @@ nothing, and CPU work the GPU has to wait for is charged to the phase that did i
 read once they are done. Without CUDA the clock of the CPU is read instead.
 """
 
+import socket
 import threading
 import time
 from collections import deque
@@ -15,7 +16,6 @@ from contextlib import contextmanager, nullcontext
 
 import torch
 import torch.distributed as torch_dist
-from deepspeed.accelerator import get_accelerator
 
 from utils.common import is_main_process
 
@@ -31,6 +31,8 @@ HOLDS = {'teacher': ENGINE_PHASES, 'make': ENGINE_PHASES}
 SHARED_BY_STAGES = ('teacher', 'make', 'forward', 'backward')
 # The first steps compile, choose kernels and fill the allocator's cache: they are left out, and the first report comes soon.
 WARMUP_STEPS = 2
+# From this share of a step on, a wait for data is explained.
+DATA_WAIT_SHARE = 0.05
 FIRST_REPORT = 10
 
 _timeline = None
@@ -68,6 +70,8 @@ class Timeline:
         self.sums = dict.fromkeys(PHASES, 0.0)
         self.host_wait = 0.0
         self.counted = 0
+        # The batches this GPU's dataloader read: how many, their seconds and bytes, and the workers that read side by side.
+        self.read = [0, 0.0, 0, 1]
 
     def mark(self, phase):
         if self.free:
@@ -116,43 +120,61 @@ class Timeline:
         self.mark(self.stack[-1][0])
         self.harvest()
         mine = [self.sums[phase] / self.counted for phase in PHASES] + [self.host_wait / self.counted]
-        counted = self.counted
+        counted, read = self.counted, self.read
         self.clear()
-        by_stage = _slowest_of_each_stage(mine, self.stage, self.stages)
+        ranks = _of_every_rank((mine, self.stage, socket.gethostname(), read))
         if not is_main_process():
             return {}
         names = (*PHASES, 'host_wait')
-        named = [(name, own, max(column)) for name, own, column in zip(names, mine, zip(*by_stage))]
-        together = {name: sum(column) for name, column in zip(names, zip(*by_stage)) if self.stages > 1 and name in SHARED_BY_STAGES}
+        by_rank = dict(zip(names, zip(*(values for values, *_ in ranks))))
+        named = [(name, own, max(by_rank[name])) for name, own in zip(names, mine)]
+        # Of the GPUs that run a stage, the slowest one.
+        together = {name: sum(max(ms for ms, (_, stage, *_) in zip(by_rank[name], ranks) if stage == s)
+                              for s in {stage for _, stage, *_ in ranks})
+                    for name in SHARED_BY_STAGES if self.stages > 1}
+
+        def which(rank):
+            _, stage, host, _ = ranks[rank]
+            node = f' on {host}' if len({host for _, _, host, _ in ranks}) > 1 else ''
+            return f'rank {rank}{node}' + (f', stage {stage + 1} of {self.stages}' if self.stages > 1 else '')
 
         def others(name, own, most):
             if together.get(name, 0) > own:
                 return f' (all {self.stages} stages {_ms(together[name])})'
             # In these two the GPU that is through first waits for the slowest.
             slower = name not in ('other_gpus', 'reduce') and most > 1.2 * own and most - own >= 1
-            return f' (slowest GPU {_ms(most)})' if slower else ''
+            return f' (slowest GPU {_ms(most)}: {which(by_rank[name].index(most))})' if slower else ''
         parts = [f'{name} {_ms(own)}{others(name, own, most)}' for name, own, most in named[:-1] if max(own, most) >= 0.05]
         print(f'step {step} time, ms per step over the last {counted}: {"  ".join(parts)}  | sum {_ms(sum(mine[:-1]))}, '
               f'CPU waiting for the GPU {_ms(mine[-1])}')
+        readers = [(seconds / count, size / count, workers, rank)
+                   for rank, (*_, (count, seconds, size, workers)) in enumerate(ranks) if count]
+        waited = max(by_rank['data'])
+        if readers:
+            seconds, size, workers, rank = max(readers, key=lambda reader: reader[0] / max(1, reader[2]))
+            if waited >= DATA_WAIT_SHARE * sum(mine[:-1]):
+                speed = f' ({size / 1e6:.0f} MB, {size / 1e6 / seconds:.0f} MB/s)' if size and seconds else ''
+                print(f'  The GPUs wait for data. {which(rank)[0].upper()}{which(rank)[1:]} reads one batch in {seconds:.1f} s{speed}, '
+                      f'{workers} at a time (dataloader_workers), and a step takes at least the one divided by the other.')
         for note in self.notes:
             print(f'  {note}')
         self.notes = ()
         return {**{f'time/{name}': own for name, own, most in named if name == 'host_wait' or max(own, most) > 0},
-                **{f'time/{name}_all_stages': total for name, total in together.items() if total > 0}}
+                **{f'time/{name}_all_stages': total for name, total in together.items() if total > 0},
+                **({'time/data_slowest_gpu': waited} if len(ranks) > 1 and waited > 0 else {}),
+                **({'time/read_one_batch': seconds * 1e3} if readers else {})}
 
 
 def _ms(value):
     return f'{value:.0f}' if value >= 10 else f'{value:.1f}'
 
 
-def _slowest_of_each_stage(values, stage, stages):
-    """A row of the values for each pipeline stage, each the largest of the GPUs that run the stage."""
+def _of_every_rank(value):
     if not torch_dist.is_initialized() or torch_dist.get_world_size() == 1:
-        return [values]
-    rows = torch.zeros(stages, len(values), dtype=torch.float64, device=get_accelerator().current_device_name())
-    rows[stage] = torch.tensor(values)
-    torch_dist.all_reduce(rows, op=torch_dist.ReduceOp.MAX)
-    return rows.tolist()
+        return [value]
+    values = [None] * torch_dist.get_world_size()
+    torch_dist.all_gather_object(values, value)
+    return values
 
 
 def check_setting(config):
@@ -220,6 +242,13 @@ def host_wait():
     finally:
         if _timeline is not None and not _timeline.suspended:
             _timeline.host_wait += (time.perf_counter() - started) * 1e3
+
+
+def batch_read(seconds, size, workers):
+    """A dataloader took so long to read a batch, of which so many bytes came from the caches."""
+    if _timeline is not None and not _timeline.suspended:
+        count, total, bytes_total, _ = _timeline.read
+        _timeline.read = [count + 1, total + seconds, bytes_total + size, workers]
 
 
 @contextmanager

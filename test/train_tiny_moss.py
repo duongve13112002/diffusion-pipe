@@ -333,12 +333,12 @@ if generic_teacher:
     moss_image.parse_distill_config = lambda config: None
 if slow_vae:
     from utils import step_timing
-    gather = step_timing._slowest_of_each_stage
+    gather = step_timing._of_every_rank
 
-    def with_a_note(mine, stage, stages):
-        print('TIME OF THIS RANK', json.dumps(dict(zip((*step_timing.PHASES, 'host_wait'), mine))))
-        return gather(mine, stage, stages)
-    step_timing._slowest_of_each_stage = with_a_note
+    def with_a_note(mine):
+        print('TIME OF THIS RANK', json.dumps(dict(zip((*step_timing.PHASES, 'host_wait'), mine[0]))))
+        return gather(mine)
+    step_timing._of_every_rank = with_a_note
 # An adapter's first weights are drawn at random.
 torch.manual_seed(0)
 sys.argv = ['train.py', '--deepspeed', '--config', str(root / 'config.toml'), *flags]

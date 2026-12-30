@@ -9,6 +9,7 @@ import json
 from collections import defaultdict
 import types
 import socket
+from pathlib import Path
 
 import pytest
 import torch.multiprocessing as mp
@@ -611,7 +612,8 @@ def _loader(batches_per_epoch):
 def test_the_dataloader_resumes_after_the_same_share_of_the_epoch(saved, resumed, pulled, skipped, monkeypatch):
     monkeypatch.setattr('utils.dataset.is_main_process', lambda: True)
     state = _loader(saved)
-    state.epoch, state.num_batches_pulled = 3, pulled
+    state.epoch, state.num_batches_pulled = 3, max(pulled - 1, 0)
+    assert state.state_dict()['num_batches_pulled'] == pulled
     loader = _loader(resumed)
     loader.load_state_dict(state.state_dict())
     assert (loader.epoch, loader.skipped) == (3, skipped)
@@ -723,6 +725,73 @@ def test_resuming_from_an_output_dir_that_does_not_exist_is_refused(tmp_path):
         resume_run_dir(tmp_path / 'missing', True)
 
 
+def _export_worker(rank, init_file, out_dir, case):
+    import types
+    import torch
+    import torch.distributed as torch_dist
+    from utils import saver as saver_util
+    torch_dist.init_process_group('gloo', init_method=f'file://{init_file}', rank=rank, world_size=3)
+    saver_util.is_main_process = lambda: rank == 0
+    out_dir = Path(out_dir)
+    run = out_dir / 'run'
+    # Ranks 0 and 1 are the two stages of the first copy, and rank 2 is the first stage of another.
+    grid = types.SimpleNamespace(get_data_parallel_rank=lambda: rank // 2, get_pipe_parallel_rank=lambda: rank % 2)
+    weight = torch.nn.Parameter(torch.full((3,), float(rank)))
+    weight.original_name = f'w{rank}'
+    module = types.SimpleNamespace(parameters=lambda: [weight])
+    volume, written = saver_util.torch_save_atomic, []
+    saver_util.torch_save_atomic = lambda obj, path: written.append(path.name) or volume(obj, path)
+    saver_util.in_memory = lambda path: case == 'in memory'
+    if case == 'no room':
+        saver_util.shutil.disk_usage = lambda path: types.SimpleNamespace(free=(1 << 30) + 24)
+    if case == 'two nodes' and rank == 1:
+        # A folder of the same name, which a run that was killed left on this node.
+        saver_util.local_folder = lambda root: out_dir / 'other node'
+
+    class Exporter:
+        def save_model(self, folder, weights):
+            assert all(not w.requires_grad for w in weights.values())
+            for w in weights.values():
+                w += 10
+            torch.save(weights, folder / 'model.pt')
+    torch_dist.barrier()
+    saver = saver_util.Saver(types.SimpleNamespace(config=str(out_dir / 'train.toml')), {}, False, run, Exporter(), None,
+                             types.SimpleNamespace(grid=grid, num_stages=2), module)
+    saver.save_model('step1')
+    # What is exported may be converted in place; the weights that train may not.
+    assert torch.equal(weight, torch.full((3,), float(rank)))
+    (out_dir / f'{rank}.json').write_text(json.dumps(written))
+    torch_dist.destroy_process_group()
+
+
+@pytest.mark.parametrize('case', ['one node', 'two nodes', 'no room', 'in memory'])
+def test_the_stages_of_one_node_hand_their_weights_over_on_its_own_disk(case, tmp_path, monkeypatch):
+    import torch
+    monkeypatch.setenv('TMPDIR', str(tmp_path / 'tmp'))
+    for name in ('tmp', 'run', 'other node'):
+        (tmp_path / name).mkdir()
+    (tmp_path / 'train.toml').write_text('')
+    mp.spawn(_export_worker, args=(str(tmp_path / 'init'), str(tmp_path), case), nprocs=3)
+    saved = torch.load(tmp_path / 'run' / 'step1' / 'model.pt')
+    assert {name: w.tolist() for name, w in saved.items()} == {'w0': [10.0] * 3, 'w1': [11.0] * 3}
+    assert sorted(p.name for p in (tmp_path / 'run' / 'step1').iterdir()) == ['model.pt', 'train.toml']
+    written = [json.loads((tmp_path / f'{rank}.json').read_text()) for rank in range(3)]
+    assert written == [[], [] if case == 'one node' else ['state_dict_1.bin'], []]
+    assert not list((tmp_path / 'tmp').glob('diffusion-pipe-save-*'))
+
+
+def test_which_folders_are_in_memory(monkeypatch):
+    from utils import saver
+    mounts = 'overlay / overlay rw 0 0\ntmpfs /dev/shm tmpfs rw 0 0\n/dev/sda /dev/shm/disk ext4 rw 0 0\n'
+    monkeypatch.setattr(saver.Path, 'read_text', lambda self: mounts)
+    assert [saver.in_memory(p) for p in ('/some/tmp', '/dev/shm/x', '/dev/shm/disk/x', '/dev/shmem')] == [False, True, False, False]
+
+    def none(self):
+        raise FileNotFoundError(self)
+    monkeypatch.setattr(saver.Path, 'read_text', none)
+    assert saver.in_memory('/some/tmp')
+
+
 def test_a_save_missing_a_pipeline_stage_fails_instead_of_publishing_part_of_the_model(tmp_path, monkeypatch):
     import threading
     import time
@@ -734,13 +803,13 @@ def test_a_save_missing_a_pipeline_stage_fails_instead_of_publishing_part_of_the
     # A file another node wrote shows up late: waited for.
     late = threading.Timer(0.5, lambda: torch.save({}, tmp_path / 'state_dict_1.bin'))
     late.start()
-    assert [p.name for p in saver.stage_files(tmp_path, 3)] == [f'state_dict_{s}.bin' for s in range(3)]
+    assert [p.name for p in saver.stage_files(tmp_path, range(3))] == [f'state_dict_{s}.bin' for s in range(3)]
     late.join()
     # One that never does: refused, rather than an export without that stage's layers.
     monkeypatch.setattr(saver, 'STAGE_FILE_WAIT_SECONDS', 0.5)
     start = time.monotonic()
     with pytest.raises(RuntimeError, match='state_dict_3.bin not found .* volume that every node shares'):
-        saver.stage_files(tmp_path, 4)
+        saver.stage_files(tmp_path, range(4))
     assert time.monotonic() - start < 5
 
 

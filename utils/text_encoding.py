@@ -5,10 +5,9 @@ The model's own text encoder functions -- the ones that fill the cache -- encode
 captions in the training process, and their results go into the batch as the cache's rows would
 have, so prepare_inputs sees the same keys, shapes and dtypes either way.
 
-With pipeline parallelism the first and the last stage both pull every batch through prepare_inputs
-(the last stage keeps only the label), so both would load the text encoders and encode each caption.
-Only the first stage does: it sends the encoded rows to the last stage, and the stages that pull no
-batch drop the encoders they were built with.
+With pipeline parallelism only the first stage encodes; the others drop the encoders they were built with. A
+PipelineDataLoader sends the last stage the label alone (relay = False). The rows of [rl] and [turbo] are worked
+on by both, so there the encoded rows are sent.
 """
 
 import itertools
@@ -263,6 +262,8 @@ class TextEncodingOnTheFly:
                        for _ in self.text_encoders]
         self.loaded = False
         self.encoders_loaded = False
+        # Whether the last stage has the empty caption's embeddings of the first.
+        self.uncond_relayed = False
         self.eval_cache = {}
         self.eval_cache_bytes = 0
         # None: this process encodes and nobody else needs the rows. ('send', rank): it encodes and sends
@@ -332,9 +333,6 @@ class TextEncodingOnTheFly:
 
     def _load(self):
         self.loaded = True
-        if self.relay is not None and self.relay[0] == 'recv':
-            self.model.uncond_dict = self._received()
-            return
         try:
             self._load_encoders()
             # The empty caption's embeddings, which caching leaves in model.uncond_dict for a model
@@ -343,8 +341,6 @@ class TextEncodingOnTheFly:
         except Exception as e:  # noqa: BLE001
             self._send_error(e)
             raise
-        if self.relay is not None:
-            self._send(self.model.uncond_dict)
 
     def _received(self):
         received = self._receive()
@@ -370,20 +366,34 @@ class TextEncodingOnTheFly:
         return rows
 
     @torch.no_grad()
-    def __call__(self, batch, evaluating=False, device=None):
-        """device: the GPU the batch will be prepared on, where the rows then stay; None gives them on the CPU."""
+    def __call__(self, batch, evaluating=False, device=None, relay=True):
+        """device: the GPU the batch will be prepared on, where the rows then stay; None gives them on the CPU.
+        relay=False: the last stage does not ask for these rows (it gets the label they were made into)."""
+        if not relay:
+            stages, self.relay = self.relay, None
+            try:
+                return self(batch, evaluating=evaluating, device=device)
+            finally:
+                self.relay = stages
         if not evaluating and self.eval_cache:
             self.eval_cache.clear()
             self.eval_cache_bytes = 0
-        if not self.loaded:
+        receives = self.relay is not None and self.relay[0] == 'recv'
+        if not self.loaded and not receives:
             self._load()
+        if self.relay is not None and not self.uncond_relayed:
+            self.uncond_relayed = True
+            if receives:
+                self.model.uncond_dict = self._received()
+            else:
+                self._send(self.model.uncond_dict)
         captions = list(batch['caption'])
         is_video = list(batch.pop(IS_VIDEO_KEY))
         control_files = list(batch.pop(CONTROL_FILE_KEY))
         if all(control_file is None for control_file in control_files):
             # As caching passes it for a dataset without control images.
             control_files = None
-        if self.relay is not None and self.relay[0] == 'recv':
+        if receives:
             batch.update(self._received())
             return batch
         try:

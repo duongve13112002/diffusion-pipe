@@ -355,7 +355,6 @@ def test_the_first_frame_of_ltx_video_leaves_the_mask_and_the_others_keep_it(mon
     made = made.view(2, 3, 6, 8, 16)
     assert not made[:, 0].any() and torch.equal(made[:, 1:], mask[:, None, :, :, None].expand(2, 2, 6, 8, 16))
     assert mask[0].all()
-    assert pipe.draws_the_mask and not ltx(monkeypatch)[0].draws_the_mask
 
 
 def test_a_row_of_minimax_h3_without_audio_is_silence(monkeypatch, importable):  # noqa: F811

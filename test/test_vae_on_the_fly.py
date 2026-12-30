@@ -626,17 +626,23 @@ def _relay_worker(rank, world, init_file, out_dir):
             result['features'].append(batch['latents'].float().tolist())
             return (batch['latents'],), (torch.full((len(batch['caption']),), float(rank)), batch['mask'])
 
-    batches_ = [{PIXELS_KEY: torch.full((2, 3, 4, 4), 10 * (k + 1), dtype=torch.uint8), 'caption': ['a', 'b'],
+    def pictures():
+        return [{PIXELS_KEY: torch.full((2, 3, 4, 4), 10 * (k + 1), dtype=torch.uint8), 'caption': ['a', 'b'],
                  'mask': torch.full((2, 4, 4), 0.5 + k) if rank == 0 else None} for k in range(2)]
+    batches_ = pictures()
     encoder = VaeOnTheFly(model)
     loader = dataset_util.PipelineDataLoader(batches_, engine, 1, Prepared(), num_dataloader_workers=0,
                                              vae_encoding=encoder)
-    result = {'calls': 0, 'features': [], 'targets': [], 'masks': []}
+    result = {'calls': 0, 'features': [], 'targets': [], 'masks': [], 'rows': []}
     if rank == 0 or rank == world - 1:
         for _ in batches_:
             _, label = next(loader)
             result['targets'].append(label[0].tolist())
             result['masks'].append(label[1].tolist())
+        # [rl] and [turbo] take the rows themselves on both stages.
+        for batch in pictures():
+            row = encoder(batch)
+            result['rows'].append([row['latents'].float().tolist(), row['mask'].tolist()])
     result['calls'] = len(model.vae_calls)
     result['weights_left'] = model.vae.weight.numel()
     with open(f'{out_dir}/{rank}.json', 'w') as f:
@@ -649,10 +655,11 @@ def test_with_pipeline_stages_only_the_first_stage_encodes_and_the_last_receives
     torch.multiprocessing.spawn(_relay_worker, args=(world, str(tmp_path / 'init'), str(tmp_path)), nprocs=world)
     results = [json.loads((tmp_path / f'{r}.json').read_text()) for r in range(world)]
     first, last = results[0], results[-1]
-    assert first['calls'] == 4 and first['weights_left'] == 4
-    # the last stage built the same latents prepare_inputs sees, without running a VAE or keeping one
+    assert first['calls'] == 8 and first['weights_left'] == 4
+    # The last stage prepares nothing of a training batch, and keeps no VAE.
     assert last['calls'] == 0 and last['weights_left'] == 0
-    assert last['features'] == first['features'] and len(first['features']) == 2
+    assert last['features'] == [] and len(first['features']) == 2
+    assert last['rows'] == first['rows'] and [row[0] for row in first['rows']] == first['features']
     assert first['targets'] == [[0.0, 0.0]] * 2 and last['targets'] == first['targets']
     # The loss is on the last stage, whose own samples were not read: the masks come along.
     assert first['masks'][1][0][0] == [1.5] * 4 and last['masks'] == first['masks']
@@ -844,7 +851,7 @@ def test_resuming_with_reset_dataloader_rebuilds_the_workers_for_the_epoch(tmp_p
     before = loader.dataloader
     loader.resume_epoch_only(5)
     assert loader.dataloader is not before
-    from_workers = next(iter(loader.dataloader))[PIXELS_KEY]
+    from_workers = next(iter(loader.dataloader))[0][PIXELS_KEY]
     ds.set_epoch(5)
     assert torch.equal(from_workers, ds[0][PIXELS_KEY])
     ds.set_epoch(1)

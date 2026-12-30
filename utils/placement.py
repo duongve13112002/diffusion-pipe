@@ -39,6 +39,13 @@ def data_rank_of_rank(rank, world, stages, placement=DEFAULT_PLACEMENT):
     return rank // stages
 
 
+def readers_of_a_node(local_world, world, stages, placement=DEFAULT_PLACEMENT):
+    """How many ranks of one node can be first stages, which read the batches."""
+    if placement == 'stage_major':
+        return max(1, min(local_world, world // stages))
+    return max(1, local_world // stages)
+
+
 def pipeline_topology(stages, world, placement=DEFAULT_PLACEMENT):
     """The DeepSpeed topology of this placement, or None for DeepSpeed's own (stage-major)."""
     if stages <= 1 or placement == 'stage_major':

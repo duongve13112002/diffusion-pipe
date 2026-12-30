@@ -303,8 +303,8 @@ def print_model_info(model):
             print()
 
 
-# Need to preload all micro batches since pulling from the dataloader does IPC between the
-# first and last stage. Can't do that during the train or inference pipeline schedule execution
+# Need to preload all micro batches since pulling from the dataloader sends the label from the
+# first stage to the last. Can't do that during the train or inference pipeline schedule execution
 # because it conflicts with the send / recv steps.
 def get_micro_batches_for_step(dataloader, engine, num_micro_batches=None):
     """The step's micro batches [(features, label)] on the first and last stage, None on the stages between."""
@@ -362,6 +362,7 @@ def _evaluate(model_engine, eval_dataloaders, tb_writer, step, eval_gradient_acc
     start = time.time()
     for name, eval_dataloader in eval_dataloaders.items():
         losses = []
+        eval_dataloader.keep_batches(True)
         for quantile in TIMESTEP_QUANTILES_FOR_EVAL:
             loss = evaluate_single(model_engine, eval_dataloader, eval_gradient_accumulation_steps, quantile, pbar=pbar)
             if loss is None:
@@ -374,6 +375,7 @@ def _evaluate(model_engine, eval_dataloaders, tb_writer, step, eval_gradient_acc
                 tb_writer.add_scalar(f'{name}/loss_quantile_{quantile:.2f}', loss, step)
                 if wandb_enable:
                     wandb.log({f'{name}/loss_quantile_{quantile:.2f}': loss, 'step': step})
+        eval_dataloader.keep_batches(False)
         avg_loss = sum(losses) / len(losses)
         if is_main_process():
             tb_writer.add_scalar(f'{name}/loss', avg_loss, step)
@@ -1546,7 +1548,8 @@ if __name__ == '__main__':
 
     # One worker reads the cached rows and decodes the pictures of a batch in threads (cache_read_threads,
     # media_decode_threads). More of them pay off when videos are decoded while training, one at a time in each.
-    dataloader_kwargs = {'num_dataloader_workers': config.get('dataloader_workers', 1), 'text_encoding': text_encoding,
+    dataloader_workers = config.get('dataloader_workers', dataset_util.default_dataloader_workers(config))
+    dataloader_kwargs = {'num_dataloader_workers': dataloader_workers, 'text_encoding': text_encoding,
                          'vae_encoding': vae_encoding}
     inputs_device = batch_device.input_device(model_engine, config)
     if maker is not None:
@@ -1781,7 +1784,7 @@ if __name__ == '__main__':
                   f'every {config["ema_update_every"]} step(s), from step {config["ema_start_step"]}')
 
     epoch = train_dataloader.epoch
-    tb_writer = SummaryWriter(log_dir=run_dir) if is_main_process() else None
+    tb_writer = SummaryWriter(log_dir=run_dir, max_queue=1000) if is_main_process() else None
     saver = utils.saver.Saver(args, config, is_adapter, run_dir, model, train_dataloader, model_engine, pipeline_model,
                               ema=ema, loss_average=loss_average, maker=maker, loop=loop)
     if resume_from_checkpoint and not (args.reset_optimizer or args.reset_optimizer_params or args.reset_dataloader):

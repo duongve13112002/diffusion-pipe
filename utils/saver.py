@@ -1,9 +1,13 @@
 from pathlib import Path
+import hashlib
 import json
 import os
 import shutil
+import tempfile
+import threading
 import time
 import sys
+import uuid
 
 import torch
 from deepspeed.runtime.checkpoint_engine.torch_checkpoint_engine import TorchCheckpointEngine
@@ -286,10 +290,10 @@ def minutes_checkpoint_due(config):
 STAGE_FILE_WAIT_SECONDS = 180
 
 
-def stage_files(tmp_dir, num_stages):
-    """The weights file of every pipeline stage in tmp_dir, waiting a little for late ones. A save
+def stage_files(tmp_dir, stages):
+    """The weights file of each of these pipeline stages in tmp_dir, waiting a little for late ones. A save
     missing a stage must fail rather than publish part of the model."""
-    paths = [Path(tmp_dir) / f'state_dict_{stage}.bin' for stage in range(num_stages)]
+    paths = [Path(tmp_dir) / f'state_dict_{stage}.bin' for stage in stages]
     deadline = time.monotonic() + STAGE_FILE_WAIT_SECONDS
     while missing := [p for p in paths if not p.is_file()]:
         if time.monotonic() > deadline:
@@ -302,11 +306,61 @@ def stage_files(tmp_dir, num_stages):
     return paths
 
 
+def local_folder(save_root):
+    """Where the pipeline stages of a run hand each other their weights when they are all on one node. One name for a run: what
+    a save that was killed left is found again and removed."""
+    run = hashlib.sha256(str(Path(save_root).resolve()).encode()).hexdigest()[:16]
+    return Path(tempfile.gettempdir()) / f'diffusion-pipe-save-{run}'
+
+
+def in_memory(path):
+    """Whether a folder is on a file system that lives in the memory of the host (/proc/mounts), or that is not known."""
+    try:
+        mounts = [line.split()[1:3] for line in Path('/proc/mounts').read_text().splitlines()]
+    except OSError:
+        return True
+    path = Path(path).resolve()
+    of_path = [(len(point), kind) for point, kind in mounts if path == Path(point) or Path(point) in path.parents]
+    return not of_path or max(of_path)[1] in ('tmpfs', 'ramfs')
+
+
 # The files the user can create in the run directory, with the exit code of a run that quits after the save: `save`,
 # `save_quit`, and `save_restart`, whose code is SIGTERM's and has a job with a restart policy start again.
 SIGNAL_FILES = (('save', None), ('save_quit', 0), ('save_restart', stop_signal.EXIT_CODE))
 # A look costs three questions to the volume, which may be a network's.
 SECONDS_BETWEEN_LOOKS = 1.0
+
+
+# How long a step waits for the answer to a look. A volume that takes longer answers to a later step.
+SECONDS_FOR_A_LOOK = 0.02
+
+
+class SignalFileWatch:
+    """take_signal_file on another thread: all GPUs would wait for a volume that is slow to say that there is no file."""
+
+    def __init__(self, save_root):
+        self.save_root = save_root
+        self.thread = None
+        self.began = float('-inf')
+        self.found = 0
+
+    def _look(self):
+        self.found = take_signal_file(self.save_root)
+
+    def take(self):
+        """The number of the file that was found since the last call, or 0."""
+        if self.thread is None and time.monotonic() - self.began >= SECONDS_BETWEEN_LOOKS:
+            self.began = time.monotonic()
+            self.thread = threading.Thread(target=self._look, daemon=True, name='signal-files')
+            self.thread.start()
+        if self.thread is None:
+            return 0
+        self.thread.join(SECONDS_FOR_A_LOOK)
+        if self.thread.is_alive():
+            return 0
+        self.thread = None
+        found, self.found = self.found, 0
+        return found
 
 
 def take_signal_file(save_root):
@@ -344,7 +398,7 @@ class Saver:
     terminated = False
     signal_file = 0
     minutes_due = False
-    last_look = float('-inf')
+    signal_files = None
 
     def __init__(self, args, config, is_adapter, save_root, model, train_dataloader, model_engine, pipeline_model,
                  ema=None, loss_average=None, maker=None, loop=None):
@@ -373,6 +427,7 @@ class Saver:
         self.gathers_parameters = bool(getattr(model_engine, 'zero_optimization_partition_weights', lambda: False)())
         if is_main_process():
             remove_unpublished_saves(self.save_root)
+            shutil.rmtree(local_folder(self.save_root), ignore_errors=True)
             drop_signal_files(self.save_root)
 
     def _save(self, name, ema, collect, write):
@@ -404,7 +459,7 @@ class Saver:
                 error = e
         all_ok(error)
 
-        error = None
+        error, partial_state_dict = None, {}
         if dp_id == 0 or self.gathers_parameters:
             try:
                 partial_state_dict = collect()
@@ -412,7 +467,21 @@ class Saver:
                 if dp_id == 0:
                     if 'save_dtype' in self.config:
                         convert_state_dict_dtype(partial_state_dict, self.config['save_dtype'], (*getattr(self.model, 'save_float32_prefixes', ()), *getattr(self.maker, 'save_float32_prefixes', ())))
-                    torch_save_atomic(partial_state_dict, tmp_dir / f'state_dict_{stage_id}.bin')
+            except Exception as e:
+                error = e
+        all_ok(error)
+
+        stages = self.model_engine.num_stages
+        local = self._stages_share_a_folder(partial_state_dict if dp_id == 0 else {}, writer) if stages > 1 else None
+        error = None
+        # The writer keeps its own part: through the volume it would go there and back.
+        if dp_id == 0 and not writer:
+            try:
+                name_of_part = f'state_dict_{stage_id}.bin'
+                if local is None:
+                    torch_save_atomic(partial_state_dict, tmp_dir / name_of_part)
+                else:
+                    torch.save(partial_state_dict, local / name_of_part)
             except Exception as e:
                 error = e
         all_ok(error)
@@ -421,8 +490,13 @@ class Saver:
         if writer:
             try:
                 state_dict = {}
-                for path in stage_files(tmp_dir, self.model_engine.num_stages):
+                for key in list(partial_state_dict):
+                    # A copy: what is exported may be converted in place, and this may be the weight itself.
+                    value = partial_state_dict.pop(key)
+                    state_dict[key] = value.detach().to('cpu', copy=True) if torch.is_tensor(value) else value
+                for path in stage_files(local or tmp_dir, range(1, stages)):
                     state_dict.update(torch.load(path, weights_only=True, map_location='cpu'))
+                    path.unlink()
                 shutil.rmtree(tmp_dir)
                 finish = self.maker.saving(state_dict) if hasattr(self.maker, 'saving') else None
                 with rank_watch.long_call():
@@ -433,7 +507,42 @@ class Saver:
                 publish_dir(staging, save_dir)
             except Exception as e:
                 error = e
+            if local is not None:
+                shutil.rmtree(local, ignore_errors=True)
         all_ok(error)
+
+    def _stages_share_a_folder(self, part, writer):
+        """A folder of the node for the weights every stage hands to the writer, or None where they go through the volume of the
+        run: the stages are on several nodes, or the disk of the node has no room for them. A collective."""
+        folder = local_folder(self.save_root)
+        room = 0
+        if writer:
+            try:
+                shutil.rmtree(folder, ignore_errors=True)
+                folder.mkdir(mode=0o700)
+                if not in_memory(folder):
+                    room = shutil.disk_usage(folder).free
+            except OSError:
+                pass
+        # Another node may have a folder of this name too, left by a run that was killed: only this one has the token.
+        token = [uuid.uuid4().hex if writer else None]
+        if writer and room:
+            try:
+                (folder / token[0]).touch()
+            except OSError:
+                room = 0
+        tokens = [None] * torch.distributed.get_world_size()
+        torch.distributed.all_gather_object(tokens, token[0])
+        token = next(t for t in tokens if t is not None)
+        size = sum(t.numel() * t.element_size() for t in part.values() if torch.is_tensor(t))
+        answers = [None] * len(tokens)
+        torch.distributed.all_gather_object(answers, (size, not part or os.path.exists(folder / token), room))
+        sizes, sees, rooms = zip(*answers)
+        if all(sees) and max(rooms) > 1.1 * sum(sizes) + (1 << 30):
+            return folder
+        if writer:
+            shutil.rmtree(folder, ignore_errors=True)
+        return None
 
     def _read(self, p, read):
         """read(p) on the weights of `p`. With ZeRO-3 every rank gathers it (a collective, the same parameter on all
@@ -589,9 +698,9 @@ class Saver:
         a file or a signal alone would wait in the save's collectives while the others train on."""
         signal_file, minutes_due = 0, False
         if is_main_process():
-            if time.monotonic() - self.last_look >= SECONDS_BETWEEN_LOOKS:
-                signal_file = take_signal_file(self.save_root)
-                self.last_look = time.monotonic()
+            if self.signal_files is None:
+                self.signal_files = SignalFileWatch(self.save_root)
+            signal_file = self.signal_files.take()
             minutes_due = minutes_checkpoint_due(self.config)
         with phase('other_gpus'):
             self.train_dataloader.epoch, terminated, signal_file, minutes_due = max_over_ranks(

@@ -182,7 +182,8 @@ STEP = {'data': 3, 'text_encoder': 20, 'forward': 44, 'optimizer': 11, 'rest': 2
 def test_each_phase_has_its_own_time_and_they_add_up(engines, ranks, name):
     """The teacher's forwards are `teacher`, without the captions it encodes, and an eval is in none of them."""
     for rank in ranks:
-        assert engines[rank][name] == STEP | {'teacher': 42}
+        waited = {} if rank == '1-0' else {'data_slowest_gpu': STEP['data']}
+        assert engines[rank][name] == STEP | {'teacher': 42} | waited
 
 
 @pytest.mark.parametrize('name', ['checkpointing', 'reentrant checkpointing', 'unsloth'])
@@ -207,32 +208,51 @@ def test_recording_changes_no_weight(engines):
     assert engines['1-0']['weights'] == engines['1-0']['weights without']
 
 
+def several_ranks(monkeypatch, *others):
+    """A report of this rank 0 and of others: (ms per phase, stage, host, what its dataloader read)."""
+    names = (*step_timing.PHASES, 'host_wait')
+    monkeypatch.setattr(step_timing, '_of_every_rank', lambda mine: [
+        mine, *(([ms.get(name, 0) for name in names], *rest) for ms, *rest in others)])
+    monkeypatch.setattr(step_timing.socket, 'gethostname', lambda: 'node1')
+
+
+NOTHING_READ = [0, 0.0, 0, 1]
+
+
 def test_the_slowest_gpu_of_a_stage_stands_behind_the_phase_that_makes_it_slow(monkeypatch, capsys):
     """Two stages of two GPUs: this one is on the first stage, and its partner there loads its batches more slowly."""
-    names = (*step_timing.PHASES, 'host_wait')
-    partner = {'data': 90, 'forward': 10, 'reduce': 1, 'other_gpus': 5}
-    later = [{'forward': 30, 'other_gpus': 80, 'reduce': 60}] * 2
-
-    def all_reduce(rows, op):
-        assert rows.shape == (2, len(names))
-        every = [rows.clone()]
-        for stage, values in ((0, partner), *((1, values) for values in later)):
-            other = torch.zeros_like(rows)
-            other[stage] = torch.tensor([values.get(name, 0) for name in names])
-            every.append(other)
-        rows.copy_(torch.stack(every).amax(0) if op == torch.distributed.ReduceOp.MAX else torch.stack(every).sum(0))
-    monkeypatch.setattr(torch.distributed, 'is_initialized', lambda: True)
-    monkeypatch.setattr(torch.distributed, 'get_world_size', lambda group=None: 4)
-    monkeypatch.setattr(torch.distributed, 'all_reduce', all_reduce)
+    later = ({'forward': 30, 'other_gpus': 80, 'reduce': 60}, 1, 'node1', NOTHING_READ)
+    several_ranks(monkeypatch, later, ({'data': 90, 'forward': 10, 'reduce': 1, 'other_gpus': 5}, 0, 'node2', [4, 0.36, 8e6, 1]), later)
     begin(1, types.SimpleNamespace(stage_id=0, num_stages=2))
     for name, ms in {'data': 3, 'forward': 11, 'reduce': 40, 'other_gpus': 20}.items():
         with phase(name):
             CLOCK.spend(ms)
     capsys.readouterr()
-    assert report()['forward_all_stages'] == 11 + 30
-    line = capsys.readouterr().out
-    assert 'data 3.0 (slowest GPU 90)' in line and 'forward 11 (all 2 stages 41)' in line
+    found = report()
+    assert found['forward_all_stages'] == 11 + 30
+    assert found['data'] == 3 and found['data_slowest_gpu'] == 90 and found['read_one_batch'] == 90
+    line, reading = capsys.readouterr().out.splitlines()
+    assert 'data 3.0 (slowest GPU 90: rank 2 on node2, stage 1 of 2)' in line and 'forward 11 (all 2 stages 41)' in line
     assert line.count('slowest GPU') == 1
+    assert 'Rank 2 on node2, stage 1 of 2 reads one batch in 0.1 s (2 MB, 22 MB/s), 1 at a time (dataloader_workers)' in reading
+
+
+def test_the_reader_named_is_the_one_whose_workers_keep_up_the_least(monkeypatch, capsys):
+    several_ranks(monkeypatch, ({'data': 5}, 0, 'node1', [2, 6.0, 0, 1]), ({}, 0, 'node1', NOTHING_READ))
+    begin()
+    step_timing.batch_read(8.0, 1e9, 4)
+    with suspended():
+        step_timing.batch_read(1000.0, 0, 4)
+    with phase('forward'):
+        CLOCK.spend(100)
+    assert report()['read_one_batch'] == 3000
+    # Four batches of 8 s at once are faster than one of 3 s. No byte of it came from a cache.
+    assert '  The GPUs wait for data. Rank 1 reads one batch in 3.0 s, 1 at a time' in capsys.readouterr().out
+    # The next report counts from here.
+    with phase('forward'):
+        CLOCK.spend(101)
+    report(2)
+    assert 'wait for data' not in capsys.readouterr().out
 
 
 def test_a_checkpoint_is_no_part_of_the_step():
@@ -277,7 +297,7 @@ def test_the_wait_for_another_gpu_is_no_work_whatever_it_is_part_of(monkeypatch)
         monkeypatch.setattr(torch.distributed, name, wait)
     monkeypatch.setattr(torch.distributed, 'get_world_size', lambda group=None: 2)
     monkeypatch.setattr(torch.distributed, 'is_initialized', lambda: True)
-    monkeypatch.setattr(step_timing, '_slowest_of_each_stage', lambda mine, stage, stages: [mine])
+    monkeypatch.setattr(step_timing, '_of_every_rank', lambda mine: [mine])
     monkeypatch.setattr(patches, 'dist', types.SimpleNamespace(
         get_world_size=lambda group: 1, all_reduce=wait, ReduceOp=torch.distributed.ReduceOp))
     monkeypatch.setattr(patches.groups, '_get_data_parallel_group', lambda: None)
@@ -491,9 +511,10 @@ def test_the_loader_gives_each_of_its_parts_a_phase():
     loader = dataset_util.PipelineDataLoader(Data(), engine, 1, Model(), num_dataloader_workers=0, text_encoding=encoder(2),
                                              vae_encoding=encoder(4), teacher=Teacher())
     begin()
-    # The first pull reads the batch after it as well, and prepares only its own.
     next(iter(loader))
-    assert report() == {'data': 2, 'text_encoder': 2, 'vae': 4, 'inputs': 8, 'teacher': 16, 'host_wait': 0}
+    found = report()
+    assert found.pop('read_one_batch') >= 0
+    assert found == {'data': 1, 'text_encoder': 2, 'vae': 4, 'inputs': 8, 'teacher': 16, 'host_wait': 0}
 
 
 def test_the_rows_of_a_rollout_are_read_and_encoded_in_phases_of_their_own():
@@ -530,5 +551,7 @@ def test_the_rows_of_a_rollout_are_read_and_encoded_in_phases_of_their_own():
     with phase('make'):
         CLOCK.spend(16)
         next(iter(loader))
-    # Two rows, the second read ahead. The empty caption is encoded once.
-    assert report() == {'make': 16, 'data': 2, 'text_encoder': 2 * 2 + 2, 'vae': 2 * 4, 'host_wait': 0}
+    found = report()
+    assert found.pop('read_one_batch') >= 0
+    # The caption, and the empty one.
+    assert found == {'make': 16, 'data': 1, 'text_encoder': 2 + 2, 'vae': 4, 'host_wait': 0}

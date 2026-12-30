@@ -7,10 +7,9 @@ four times smaller). The training process runs the model's own VAE functions -- 
 cache, in the dtype the user's vae_dtype names -- on each batch's pixels, and the results go into the batch
 as the cache's rows would have, so prepare_inputs sees the same keys, shapes and dtypes either way.
 
-With pipeline parallelism the first and the last stage both pull every batch through prepare_inputs (the
-last stage keeps only the label), so both would load the VAE and encode every image. Only the first stage
-does: it sends the encoded rows to the last stage, and the stages that pull no batch drop the VAE they were
-built with.
+With pipeline parallelism only the first stage encodes; the others drop the VAE they were built with. A
+PipelineDataLoader sends the last stage the label alone (relay = False). The rows of [rl] and [turbo] are worked
+on by both, so there the encoded rows are sent.
 """
 
 from inspect import signature
@@ -165,8 +164,15 @@ class VaeOnTheFly:
             self.vae.load_model_if_needed()
 
     @torch.no_grad()
-    def __call__(self, batch, device=None):
-        """device: the GPU the batch will be prepared on, where the latents then stay; None gives them on the CPU."""
+    def __call__(self, batch, device=None, relay=True):
+        """device: the GPU the batch will be prepared on, where the latents then stay; None gives them on the CPU.
+        relay=False: the last stage does not ask for these rows (it gets the label they were made into)."""
+        if not relay:
+            stages, self.relay = self.relay, None
+            try:
+                return self(batch, device=device)
+            finally:
+                self.relay = stages
         pixels = batch.pop(PIXELS_KEY)
         control = batch.pop(CONTROL_KEY, None)
         audio = batch.pop(AUDIO_KEY, None)

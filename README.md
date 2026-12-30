@@ -18,6 +18,13 @@ Models supported: SDXL, Flux, LTX-Video, HunyuanVideo (t2v), Cosmos, Lumina Imag
 
 ## Recent changes
 
+- 2026-12-30
+  - Less waiting for data on slow volumes, above all with `pipeline_stages` above 1. The first stage alone reads and prepares the batches and sends the last one the label; the last stage used to read every cached batch a second time, text embeddings included, and each of the two could hold up the whole run. A cached row of more than 4 MB (the text embeddings of a single caption can be 50 MB) is read in pieces, in the threads of `cache_read_threads`; before, one row was one read. `dataloader_workers` now defaults to the number of stages, at most 4 (1 without stages, and with `cache_latents = false`). No cache is made again, checkpoints resume as before.
+  - The step timing names the GPU and node that wait for data the longest, and says how long a dataloader takes to read one batch and at how many MB/s. Tensorboard has both as `time/data_slowest_gpu` and `time/read_one_batch`. See [Where the time of a step goes](#where-the-time-of-a-step-goes).
+  - The first step of an epoch waits for one batch, not for two, and the dataloader workers begin with it during the step before.
+  - An evaluation reads its batches once for all its noise levels (up to 2 GB per dataset stay in host memory while it runs), not once for each. Where a dataset has several captions per picture, or drops captions, all levels of an evaluation now see the same draw.
+  - Saving a model sends the weights over the volume once, when the pipeline stages share a node with enough free disk space in its temporary directory (`TMPDIR`), or there is only one stage. It used to be three times: written by each stage, read back, written as the model.
+  - A volume that is slow to say whether there is a `save` file no longer holds up every GPU. `media_decode_threads` defaults to more threads with `pipeline_stages` above 1, where few of the processes decode.
 - 2026-12-29
   - A batch of the dataloader that takes more than 60 s is reported, by every GPU that waits for one: which workers, whether the disk or volume does not answer, and what each of their threads is doing. A worker that is stuck no longer outlives a run that was stopped, which kept the memory of its GPU (Linux; a worker in state `D` can only be freed by the volume or a restart of the machine or container).
   - Fixed: with several GPUs in a node, every process opened a CUDA context of some 400 MB on the node's first GPU while it started; now it opens its own GPU's. (NCCL may still list a process on the GPUs it exchanges data with.) Block swap waited on a stream of the first GPU instead of its own, and so did the EMA that is averaged in the background.
@@ -640,7 +647,8 @@ Every `log_step_timing` steps (100 by default, and once after the first 10) the 
 step 200 time, ms per step over the last 100: data 3.1  text_encoder 41  forward 260  backward 610  optimizer 9.4 ...  | sum 931, CPU waiting for the GPU 820
 ```
 and Tensorboard and wandb get the same numbers as `time/<phase>`. `log_step_timing = 0` turns it off. The numbers are rank 0's, in
-milliseconds per step (all micro batches together); where another GPU needs more than 1.2 times as long, its time stands behind them.
+milliseconds per step (all micro batches together); where another GPU needs more than 1.2 times as long, its time stands behind them,
+with its rank, node and stage (`data 12 (slowest GPU 28630: rank 8 on node2, stage 1 of 8)`).
 With `pipeline_stages` above 1, `teacher`, `make`, `forward` and `backward` are this stage's part, and the parts of all stages together
 stand behind them (`teacher 900 (all 8 stages 7200)`, `time/teacher_all_stages`). That is the work of the phase, not what it adds to the step: the stages overlap, each on another micro batch, or the student's
 first stages already on the `forward` while the `teacher` is in the last ones.
@@ -648,7 +656,7 @@ The first two steps, evals, previews and saves are left out. The phases add up t
 
 | Phase | What it holds |
 |---|---|
-| `data` | waiting for the dataloader workers. More than a few ms: raise `cache_read_threads`, `media_decode_threads` or `dataloader_workers`, or look at the disk |
+| `data` | waiting for the dataloader workers. More than a few ms: see below |
 | `text_encoder`, `vae` | encoding captions and images on the fly, the captions a `[teacher]` or a rollout encodes included |
 | `inputs` | noise, timesteps and the copy to the GPU |
 | `teacher` | the forwards of the `[teacher]`, without its captions |
@@ -659,7 +667,17 @@ The first two steps, evals, previews and saves are left out. The phases add up t
 | `after_step`, `ema` | what follows the step: projections and decays, `log_update_norm`, the average of the weights |
 | `rest` | everything else in the loop, such as logging |
 
-**GPUs at 100% that do little.** A GPU that waits for another one spins in NCCL and shows 100% utilization: look at the power (some 100 W of an A100's 400 W is waiting). With `pipeline_stages` above 1, only the first and the last stage of each pipeline take batches from the dataloader. When these two are at 0% and all the others, on every node, at 100% with low power, the whole run is probably waiting for the data of that pipeline: compare `data` in the line above. After 60 s the console says which dataloader workers are late and what they are doing.
+**Waiting for data.** When a GPU waits for data in more than 5% of the step, a second line says what the slowest dataloader does:
+`Rank 8 on node2, stage 1 of 8 reads one batch in 28.1 s (50 MB, 2 MB/s), 1 at a time (dataloader_workers)`. A step cannot be shorter than that
+time divided by the workers. What helps, in this order:
+- `dataloader_workers`, as long as the volume gives more to several readers; each holds two batches in host memory. `cache_read_threads` for many
+  rows or large ones, `media_decode_threads` for pictures decoded while training.
+- `cache_path` in the dataset config on a disk of the node, when the volume itself is slow. Every node needs its copy.
+- smaller rows: `text_embedding_dtype = 'int8_rot'`, for which the text embeddings are cached again.
+- one node slower than the other, with `pipeline_stages` above 1: `pipeline_placement = 'stage_major'` puts the first stages, which do all the reading, on
+  the first node. The activations of each pipeline then cross the network.
+
+**GPUs at 100% that do little.** A GPU that waits for another one spins in NCCL and shows 100% utilization: look at the power (some 100 W of an A100's 400 W is waiting). With `pipeline_stages` above 1, only the first stage of each pipeline takes batches from the dataloader. When one is at 0% and all the other GPUs, on every node, at 100% with low power, the whole run is probably waiting for the data of that pipeline: compare `data` in the line above. After 60 s the console says which dataloader workers are late and what they are doing.
 
 `train/batch_time`, `train/teacher_time` and `train/train_time` ([Step metrics](#step-metrics)) are the same step on rank 0's clock, by what the
 loop was in: `batch_time` is `data`, `vae`, `inputs` and the captions encoded in the loader; `teacher_time` ends when rank 0 is through with
@@ -865,13 +883,15 @@ the launcher's port.
   `pipeline_stages` does not divide the GPUs of a node (3 stages on 8 GPUs: a startup warning says so). Pick a
   `pipeline_stages` that divides the GPUs per node. `'stage_major'` is DeepSpeed's own numbering (stage 0 is ranks
   `0..dp-1`, stage 1 the next `dp`, ...), the only placement before; it keeps the all-reduce inside a node and
-  sends activations across nodes. Checkpoints are the same under both: a run saved with one resumes with the other.
+  sends activations across nodes. Worth a try in a full fine-tune with several pipelines, where the gradients of a step
+  (gigabytes) are far more than the activations that would cross; with an adapter it is the other way round. It also has
+  the first node read all the data. Checkpoints are the same under both: a run saved with one resumes with the other.
   Needs the ranks to be numbered node by node, as `deepspeed` and `torchrun` do. With `pipeline_stages = 1` the
   all-reduce crosses nodes on every step. Tested with real gloo pipeline engines on CPU; not measured on several
   GPU nodes.
 - `output_dir` and the dataset directories (their `cache` folders) must be on a volume that every
   node shares, such as NFS or a ReadWriteMany PVC. Training checks `output_dir` at start; pipeline
-  stages pass saved weights to stage 0 through it.
+  stages on several nodes pass saved weights to stage 0 through it.
 - Dataset caching runs on every node, from pools of work the nodes share: a node that finishes a
   unit takes the next one, so faster nodes and lighter units even out by themselves. First the
   metadata, one `[[directory]]` at a time (entries reading the same `path` count as one), then,
@@ -1042,11 +1062,8 @@ small. Equal captions of a batch (repeats, dropped captions) are encoded once.
 `caching_batch_size` has no part in this.
 
 Where the text encoders live with `pipeline_stages > 1`: the first stage encodes. For the models of
-the last row, whose captions are encoded before the model (`utils/text_encoding.py`), the last stage
-also reads every batch (it needs the label), so it used to load the text encoders and encode every
-caption a second time; now the first stage sends it the sizes of the encoded rows and their masks (the label needs no more
-of them), and the last stage holds no
-text encoder, and the stages between hold none either (they empty the weights the model loaded; a ComfyUI
+the last row, whose captions are encoded before the model (`utils/text_encoding.py`), the first stage
+sends the last one the label of each batch, which is all it needs, so no other stage holds a text encoder (they empty the weights the model loaded; a ComfyUI
 encoder is never loaded there). Wan, Cosmos-Predict2 / Anima, Iris and SDXL
 encode in their first layer, so only the first stage's GPU holds the encoder; Wan, Cosmos-Predict2,
 Iris and SDXL (both encoders) free its weights from the other stages' host memory once the pipeline is built. HiDream's Llama is its first layer too and is freed from the other stages the same way. MOSS-Image's `[teacher]` copy of a full fine-tune is made when the teacher pipeline is built, one
@@ -1110,7 +1127,7 @@ training.
 a batch side by side in `media_decode_threads` threads (top level; the default takes the CPUs of the
 machine divided by its GPU processes, less one, 8 at most; `1` decodes one after the other). Each
 thread holds one full-size picture. Videos are decoded one at a time in a worker, as their frames
-take gigabytes: raise `dataloader_workers` (default 1) for those. The pixels are made exactly as the
+take gigabytes: raise `dataloader_workers` (default 1 here) for those. The pixels are made exactly as the
 caching run would (the bucket's crop, the control images of an edit dataset, the audio of
 MiniMax-H3), and hand them over as uint8, which loses nothing: every pixel the preprocessing makes
 is a multiple of 1/255. The training process then runs the model's own VAE function on them,
@@ -1143,9 +1160,8 @@ when the buckets or the VAE change.
   latents than the cache did, and it can push a ComfyUI-managed text encoder (`cache_text_embeddings =
   false`) off the GPU, which then comes back on its next call. Not seen on a GPU; if the step time jumps,
   lower `caching_batch_size` or cache the latents.
-- **Pipeline stages.** The first stage runs the VAE and sends the latents to the last stage (as the
-  text encoders' rows are sent); the stages in between and the last drop the VAE weights they were
-  built with.
+- **Pipeline stages.** The first stage runs the VAE and sends the last stage the label; the other stages drop the
+  VAE weights they were built with. With `[rl]` and `[turbo]`, whose last stage works on the latents too, it gets those.
 - **Models that read their media while training anyway** (Iris, with `cache_pixels = false`, its
   default) already behave like this; `cache_pixels = true` is ignored with a warning when
   `cache_latents = false`.

@@ -2,6 +2,7 @@
 order and the epochs are those of a loader that prepares one step ahead; and what lies on the GPU when, and for how long."""
 import gc
 import sys
+import time
 import types
 import weakref
 from pathlib import Path
@@ -85,18 +86,23 @@ class OneStepAhead(PipelineDataLoader):
         return ret
 
     def _pull_batches_from_dataloader(self):
-        for batch in self.dataloader:
+        for batch, _, _ in self.dataloader:
             self._pulled_kind = self.dataset.batch_kind(self.num_batches_pulled) if self.dataset.has_both_kinds() else None
             micro_batches = self._prepare(batch)
             self.num_batches_pulled += 1
             yield from micro_batches
 
+    def state_dict(self):
+        return {**super().state_dict(), 'num_batches_pulled': self.num_batches_pulled}
+
 
 def seen(loader, count):
     out = []
-    for _ in range(count):
+    for i in range(count):
         (x, first), (target, _) = next(loader)
-        out.append((loader.epoch, loader.kind, loader.num_batches_pulled, x, first, target))
+        # A checkpoint is saved between two batches.
+        saved = loader.state_dict() if (i + 1) % loader.gradient_accumulation_steps == 0 else None
+        out.append((loader.epoch, loader.kind, saved, x, first, target))
     return out
 
 
@@ -153,6 +159,95 @@ def test_a_batch_is_prepared_when_its_own_step_asks_for_it(accumulation):
     loader = OneStepAhead(Batches(), ONE_GPU, accumulation, ahead, num_dataloader_workers=0)
     seen(loader, accumulation)
     assert len(ahead.prepared) == 2
+
+
+class Counted(Batches):
+    """Its reads, counted where they happen."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.reads = []
+
+    def __getitem__(self, i):
+        self.reads.append(i)
+        return super().__getitem__(i)
+
+
+def test_no_step_waits_for_the_batch_of_the_next_one():
+    data = Counted(count=3)
+    loader = PipelineDataLoader(data, ONE_GPU, 2, Model(), num_dataloader_workers=0)
+    for step in range(1, 8):
+        next(loader), next(loader)
+        assert len(data.reads) == step
+    assert data.reads == [0, 1, 2, 0, 1, 2, 0] and loader.epoch == 3
+
+
+class Shared(Batches):
+    """Its workers write down which batch of which epoch they read."""
+
+    def __init__(self, folder, static):
+        super().__init__(count=2)
+        self.folder, self.static = folder, static
+
+    def is_batch_fill_static(self):
+        return self.static
+
+    def __getitem__(self, i):
+        (self.folder / f'{self.epoch}-{i}').touch()
+        return super().__getitem__(i)
+
+
+@pytest.mark.parametrize('static', [True, False])
+def test_the_workers_begin_with_an_epoch_during_the_step_before(tmp_path, static):
+    loader = PipelineDataLoader(Shared(tmp_path, static), ONE_GPU, 1, Model(), num_dataloader_workers=1)
+    next(loader)
+    for path in tmp_path.iterdir():
+        path.unlink()
+    next(loader)
+    assert loader.epoch == 2
+    # Nobody has asked for a batch of the second epoch. (Workers that stay know the epoch they were started in.)
+    began = time.monotonic()
+    while not (tmp_path / f'{1 if static else 2}-0').exists():
+        assert time.monotonic() - began < 60
+        time.sleep(0.05)
+    # And what they began with is what the epoch gives.
+    whole = PipelineDataLoader(Batches(count=2), ONE_GPU, 1, Model(), num_dataloader_workers=1)
+    whole.dataset.is_batch_fill_static = lambda: static
+    whole.recreate_dataloader = loader.recreate_dataloader
+    seen(whole, 2)
+    assert_same(seen(loader, 4), seen(whole, 4))
+
+
+class Spoils(Model):
+    """A model that works on the tensors it is given."""
+
+    def prepare_inputs(self, batch, timestep_quantile=None):
+        features, label = super().prepare_inputs(batch, timestep_quantile)
+        batch['latents'].zero_()
+        batch.pop('mask')
+        return features, label
+
+
+@pytest.mark.parametrize('limit, reads', [(2 << 30, 3), (1, 3 + 2 * 2), (0, 9)])
+def test_the_levels_of_an_evaluation_share_the_batches_they_read(monkeypatch, limit, reads):
+    monkeypatch.setattr(dataset_util, 'EVAL_BATCH_BYTES', limit)
+
+    def evaluate(loader, keeps):
+        rows = []
+        loader.keep_batches(keeps)
+        for quantile in (0.1, 0.5, 0.9):
+            loader.set_eval_quantile(quantile)
+            rows += seen(loader, 3)
+            assert loader.epoch == 2
+            loader.reset()
+        loader.keep_batches(False)
+        return rows
+    data = Counted(count=3)
+    loader = PipelineDataLoader(data, ONE_GPU, 1, Spoils(), num_dataloader_workers=0)
+    expected = evaluate(PipelineDataLoader(Batches(count=3), ONE_GPU, 1, Model(), num_dataloader_workers=0), False)
+    for evaluation in (1, 2):
+        assert_same(evaluate(loader, True), expected)
+        assert len(data.reads) == evaluation * reads and loader.dataloader.dataset.kept is None
 
 
 def test_the_batch_a_nan_check_calls_the_latest_is_the_one_that_trains():
@@ -298,32 +393,104 @@ def test_an_evaluation_draws_the_cpus_numbers_on_the_gpu():
         assert_same(run(None, DEVICE), run(None, None))
 
 
-def test_a_target_with_gaps_is_sent_whole(monkeypatch):
-    sent = []
-    monkeypatch.setattr(dataset_util.dist, 'send', lambda t, rank: sent.append(t))
-    grid = types.SimpleNamespace(stage_to_global=lambda stage: stage, pp_group=[0, 1])
-    engine = types.SimpleNamespace(is_pipe_parallel=True, grid=grid, num_stages=2, is_first_stage=lambda: True,
-                                   is_last_stage=lambda: False)
-    loader = PipelineDataLoader(Batches(), engine, 1, Model(), num_dataloader_workers=0)
-    target = torch.arange(24.0).view(4, 6)[:, :3]
-    assert not target.is_contiguous()
-    loader._broadcast_target(target)
-    assert sent[0].is_contiguous() and torch.equal(sent[0], target)
+class LaterStages:
+    """What the first of two stages sends the last one, in one process."""
+
+    def __init__(self, monkeypatch):
+        self.sent = []
+        monkeypatch.setattr(torch.distributed, 'get_backend', lambda *args: 'gloo')
+        monkeypatch.setattr(torch.distributed, 'send_object_list', lambda values, rank, device=None: self.sent.append(*values))
+        monkeypatch.setattr(torch.distributed, 'recv_object_list',
+                            lambda values, rank, device=None: values.__setitem__(0, self.sent.pop(0)))
+        monkeypatch.setattr(dataset_util.dist, 'send', lambda t, rank: self.sent.append(t))
+        monkeypatch.setattr(dataset_util.dist, 'recv', lambda t, rank: t.copy_(self.sent.pop(0)))
+
+    @staticmethod
+    def engine(stage):
+        grid = types.SimpleNamespace(stage_to_global=lambda stage: stage, pp_group=[0, 1])
+        return types.SimpleNamespace(is_pipe_parallel=True, grid=grid, num_stages=2, is_first_stage=lambda: stage == 0,
+                                     is_last_stage=lambda: stage == 1)
 
 
-@pytest.mark.parametrize('masked', [False, True])
-def test_a_drawn_mask_is_sent_where_there_is_one(monkeypatch, masked):
-    class Drawing(Model):
-        draws_the_mask = True
+class Labels(Model):
+    """A label of every kind of entry a model may have."""
 
+    def prepare_inputs(self, batch, timestep_quantile=None):
+        features, _ = super().prepare_inputs(batch, timestep_quantile)
+        rows = torch.arange(24.0).view(4, 6)
+        return features, ((rows + batch['number'])[:, :3], None, torch.arange(4), rows.to(torch.bfloat16), torch.empty(4, 0),
+                          torch.tensor([True, False, True, True]) if batch['number'] % 2 else None)
+
+
+class Unread(Batches):
+    """The dataset of a stage that must not read it."""
+
+    def __getitem__(self, i):
+        raise AssertionError('the last stage read a batch')
+
+
+@pytest.mark.parametrize('accumulation', [1, 2])
+def test_the_last_stage_gets_the_label_as_the_first_one_has_it(monkeypatch, accumulation):
+    stages = LaterStages(monkeypatch)
+    first = PipelineDataLoader(Batches(kinds=True, count=3), stages.engine(0), accumulation, Labels(), num_dataloader_workers=0)
+    last = PipelineDataLoader(Unread(kinds=True, count=3), stages.engine(1), accumulation, None, num_dataloader_workers=0)
+    for step in range(7):
+        for _ in range(accumulation):
+            _, label = next(first)
+            if stages.sent:
+                assert all(t.is_contiguous() for t in stages.sent if torch.is_tensor(t))
+            (unread,), received = next(last)
+            assert unread.numel() == 1 and len(received) == len(label) == 6
+            for mine, other in zip(received, label):
+                assert mine.dtype == other.dtype and torch.equal(mine, other)
+        assert not stages.sent
+        assert (last.epoch, last.num_batches_pulled, last.kind) == (first.epoch, first.num_batches_pulled, first.kind)
+    assert first.epoch == 3
+
+
+@pytest.mark.parametrize('pulled', [0, 2, 3, 5])
+def test_a_resumed_last_stage_is_where_the_first_one_is(monkeypatch, pulled):
+    stages = LaterStages(monkeypatch)
+    before = PipelineDataLoader(Batches(count=3), ONE_GPU, 1, Labels(), num_dataloader_workers=0)
+    for _ in range(pulled):
+        next(before)
+    state = before.state_dict()
+    loaders = [PipelineDataLoader(data(count=3), stages.engine(stage), 1, Labels(), num_dataloader_workers=0)
+               for stage, data in enumerate((Batches, Unread))]
+    for loader in loaders:
+        loader.load_state_dict(state)
+    first, last = loaders
+    for _ in range(7):
+        want, sent = next(before)[1], next(first)[1]
+        got = next(last)[1]
+        assert torch.equal(got[0], want[0]) and torch.equal(got[0], sent[0])
+        assert last.epoch == first.epoch == before.epoch
+    last.reset(), first.reset()
+    assert torch.equal(next(first)[1][0], next(last)[1][0]) and last.epoch == 1
+
+
+@pytest.mark.parametrize('read', [True, False])
+def test_a_batch_the_first_stage_cannot_make_ends_the_last_one_with_the_reason(monkeypatch, read):
+    class Broken(Model):
         def prepare_inputs(self, batch, timestep_quantile=None):
-            features, (target, _) = super().prepare_inputs(batch, timestep_quantile)
-            return features, (target, torch.ones(4) if masked else None)
-    loader = PipelineDataLoader(Batches(), ONE_GPU, 1, Drawing(), num_dataloader_workers=0)
-    sent = []
-    monkeypatch.setattr(loader, '_broadcast_target', lambda target: sent.append(target.shape) or target)
-    _, (_, mask) = next(loader)
-    assert sent == [(4, 3), (4,)][:1 + masked] and mask.numel() == 4 * masked
+            raise ValueError('no such size')
+
+    class Unreadable(Batches):
+        def __getitem__(self, i):
+            raise ValueError('no such size')
+    stages = LaterStages(monkeypatch)
+    first = PipelineDataLoader(Batches() if read else Unreadable(), stages.engine(0), 1, Broken(), num_dataloader_workers=0)
+    last = PipelineDataLoader(Unread(), stages.engine(1), 1, None, num_dataloader_workers=0)
+    with pytest.raises(ValueError, match='no such size'):
+        next(first)
+    with pytest.raises(RuntimeError, match='first pipeline stage could not make this batch: ValueError: no such size'):
+        next(last)
+
+
+@pytest.mark.parametrize('stage', [1, 2])
+def test_no_worker_starts_on_a_stage_that_reads_nothing(stage):
+    loader = PipelineDataLoader(Unread(), LaterStages.engine(stage), 1, None, num_dataloader_workers=3)
+    assert loader.dataloader is None
 
 
 def alive(refs):
@@ -383,23 +550,19 @@ def test_the_teachers_pipeline_lets_go_of_them_too(train):
 
 
 class Relayed:
-    """The captions' rows go from the first stage to the last, as TextEncodingOnTheFly sends them."""
+    """Encodes captions, as TextEncodingOnTheFly does."""
 
     def __init__(self, rank):
         self.rank = rank
 
-    def __call__(self, batch, evaluating=False):
-        rows = [torch.randn(4, 1) if self.rank == 0 else None]
-        (torch.distributed.send_object_list if self.rank == 0 else torch.distributed.recv_object_list)(rows, 1 - self.rank)
-        return {**batch, 'rows': rows[0]}
+    def __call__(self, batch, evaluating=False, relay=True):
+        # The last stage gets the label these rows were made into, not the rows.
+        assert self.rank == 0 and not relay
+        return {**batch, 'rows': torch.randn(4, 1)}
 
 
 class Drawn:
-    """Each stage draws noise of its own, and half of the mask."""
-    draws_the_mask = True
-
-    def __init__(self, broadcasts=True):
-        self.draws_the_mask = broadcasts
+    """The first stage draws the noise, and half of the mask."""
 
     def prepare_inputs(self, batch, timestep_quantile=None):
         noise = torch.randn_like(batch['latents'])
@@ -407,7 +570,7 @@ class Drawn:
         return (batch['latents'] + noise,), (noise - batch['latents'], batch['rows'] * noise[:, :1], mask)
 
 
-def _stage(rank, broadcasts, folder):
+def _stage(rank, folder):
     import os
     os.environ.setdefault('DS_ACCELERATOR', 'cpu')
     os.environ['LOCAL_RANK'] = str(rank)
@@ -421,7 +584,7 @@ def _stage(rank, broadcasts, folder):
                                    is_last_stage=lambda: rank == 1, module=None)
     teacher = types.SimpleNamespace(finished=lambda: False, run=lambda features: [features[0] * 2, features[0][:, :1] * 3])
     # Three steps of two micro batches in an epoch, five steps in all.
-    loader = PipelineDataLoader(Batches(count=3), engine, 2, Drawn(broadcasts), num_dataloader_workers=0,
+    loader = PipelineDataLoader((Batches if rank == 0 else Unread)(count=3), engine, 2, Drawn(), num_dataloader_workers=0,
                                 text_encoding=Relayed(rank), teacher=teacher)
     steps = []
     for _ in range(5):
@@ -431,23 +594,18 @@ def _stage(rank, broadcasts, folder):
     torch.distributed.destroy_process_group()
 
 
-@pytest.mark.parametrize('broadcasts', [True, False])
-def test_two_pipeline_stages_train_on_one_batch(broadcasts, tmp_path, monkeypatch):
+def test_two_pipeline_stages_train_on_one_batch(tmp_path, monkeypatch):
     # The processes import this file by its name: not the test.py of a submodule another test put in front.
     monkeypatch.syspath_prepend(str(Path(__file__).parent.parent))
-    torch.multiprocessing.spawn(_stage, args=(broadcasts, str(tmp_path)), nprocs=2)
+    torch.multiprocessing.spawn(_stage, args=(str(tmp_path),), nprocs=2)
     (epoch, first), (last_epoch, last) = (torch.load(tmp_path / str(rank)) for rank in range(2))
     assert epoch == last_epoch == 2
-    masks_agree = []
     for (features, label), (unread, last_label) in zip(sum(first, []), sum(last, [])):
-        target, second, mask, *teacher = label
-        assert all(torch.equal(a, b) for a, b in zip((target, second, *teacher), (last_label[0], last_label[1], *last_label[3:])))
-        assert torch.equal(teacher[0], features[0] * 2)
+        *_, teacher, _ = label
+        assert len(label) == len(last_label) == 5 and all(map(torch.equal, label, last_label))
+        assert torch.equal(teacher, features[0] * 2)
         # The last stage reads no features: it is not given any.
         assert len(features[0]) == 2 and [t.numel() for t in unread] == [1]
-        masks_agree.append(torch.equal(mask, last_label[2]))
-    # A stage's own draw would hide other rows from the loss than those of the sample.
-    assert all(masks_agree) is broadcasts
 
 
 def test_a_training_step_tells_the_teacher_its_step_before_it_asks_for_the_batch():
