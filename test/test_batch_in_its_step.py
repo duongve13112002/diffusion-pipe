@@ -14,7 +14,9 @@ import torch
 from test.fake_gpu import DEVICE, FakeGPU, OnGPU, held
 from utils import batch_device
 from utils import dataset as dataset_util
+from utils import row_loader
 from utils.dataset import PipelineDataLoader
+from utils.text_encoding import CONTROL_FILE_KEY
 
 ONE_GPU = types.SimpleNamespace(is_pipe_parallel=False)
 
@@ -235,23 +237,41 @@ def test_what_is_encoded_on_the_fly_goes_when_the_batch_is_prepared(workers):
     del micro_batch
 
 
+class Rows(Batches):
+    """The dataset of a rollout: one row a batch."""
+
+    def set_for_rl(self, table):
+        pass
+
+    def batch_size_bucket(self, i):
+        return 1.0, 64, 64, 1
+
+    def batch_kind(self, i):
+        return 'no_reference'
+
+    def __getitem__(self, i):
+        return {'caption': ['a'], CONTROL_FILE_KEY: [None], row_loader.FILES_KEY: [[]], row_loader.NAME_KEY: [f'{i}.png']}
+
+
+@pytest.mark.parametrize('table', ['rl', 'turbo'])
+def test_a_nan_check_on_the_last_stage_of_a_rollout_knows_its_rows(table):
+    from utils.nan_check import NanCheck
+    from utils.rl.source import PromptLoader
+    layers = torch.nn.Module()
+    layers.forward_funcs = []
+    for stage in (0, 1):
+        model = types.SimpleNamespace(rl_row=lambda row: row, prepare_inputs=None)
+        check = NanCheck(layers, model, stage)
+        kind = PromptLoader if table == 'rl' else row_loader.RowLoader
+        loader = kind(Rows(count=3), LaterStages.engine(stage), model, num_dataloader_workers=0, text_encoding=lambda batch, evaluating=False: batch)
+        next(loader), next(loader)
+        # The first one is told in prepare_inputs.
+        assert check.batches == ([] if stage == 0 else [['caption lengths (chars) [1]', f"images ['{i}.png']"] for i in range(2)])
+        assert check.names == (None if stage == 0 else ['1.png'])
+
+
 @pytest.mark.parametrize('workers', [0, 1])
 def test_the_rows_of_a_rollout_go_when_the_rollout_lets_go_of_them(workers):
-    from utils import row_loader
-    from utils.text_encoding import CONTROL_FILE_KEY
-
-    class Rows(Batches):
-        def set_for_rl(self, table):
-            pass
-
-        def batch_size_bucket(self, i):
-            return 1.0, 64, 64, 1
-
-        def batch_kind(self, i):
-            return 'no_reference'
-
-        def __getitem__(self, i):
-            return {'caption': ['a'], CONTROL_FILE_KEY: [None], row_loader.FILES_KEY: [[]], row_loader.NAME_KEY: ['a.png']}
     encoded = []
 
     def encode(batch, evaluating=False):

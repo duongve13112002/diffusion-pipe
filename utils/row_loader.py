@@ -5,6 +5,7 @@ import torch
 
 from utils.common import warn_ignored
 from utils.dataset import PipelineDataLoader, _handed_over
+from utils.nan_check import describe_batch
 from utils.step_timing import phase
 from utils.text_encoding import CONTROL_FILE_KEY, IS_VIDEO_KEY, _batched
 
@@ -96,6 +97,11 @@ class RowLoader(PipelineDataLoader):
 
     def _prepare(self, item):
         # The run makes its own noise levels and labels from the item.
+        check = getattr(self.model, 'nan_check', None)
+        if check is not None and self.model_engine.is_pipe_parallel and not self.model_engine.is_first_stage():
+            # The first stage tells it of the batch in prepare_inputs, which the last one does not call.
+            names = item['names'] if 'names' in item else [item['name']]
+            check.add_batch([*describe_batch(item['batch']), f'images {names}'], names)
         return [item]
 
     def _item(self, item):
