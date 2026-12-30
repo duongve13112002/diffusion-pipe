@@ -1,6 +1,7 @@
 """PipelineDataLoader prepares a batch in the step that trains on it, on the GPU (fake_gpu.py) or the CPU: the batches, their
 order and the epochs are those of a loader that prepares one step ahead; and what lies on the GPU when, and for how long."""
 import gc
+import multiprocessing
 import sys
 import time
 import types
@@ -218,6 +219,39 @@ def test_the_workers_begin_with_an_epoch_during_the_step_before(tmp_path, static
     assert_same(seen(loader, 4), seen(whole, 4))
 
 
+@pytest.mark.parametrize('workers', [0, 1])
+def test_what_is_encoded_on_the_fly_goes_when_the_batch_is_prepared(workers):
+    encoded = []
+
+    def encode(batch, evaluating=False):
+        batch['rows'] = torch.zeros(4, 100)
+        encoded.append(weakref.ref(batch['rows']))
+        return batch
+    loader = PipelineDataLoader(Batches(count=3), ONE_GPU, 1, Model(), num_dataloader_workers=workers, text_encoding=encode)
+    for step in range(1, 6):
+        micro_batch = next(loader)
+        # The step trains on this one now.
+        assert len(encoded) == step and encoded[-1]() is None
+    del micro_batch
+
+
+@pytest.mark.parametrize('how', ['epoch', 'resume_epoch_only'])
+def test_the_workers_of_an_epoch_are_gone_when_those_of_the_next_start(how, monkeypatch):
+    loader = PipelineDataLoader(Batches(count=2), ONE_GPU, 1, Model(), num_dataloader_workers=1)
+    next(loader)
+    alive, create = [], PipelineDataLoader._create_dataloader
+    workers = lambda: [p for p in multiprocessing.active_children() if 'DataLoader' in repr(p) or p.pid in pids]
+    pids = {w.pid for w in loader.dataloader._iterator._workers}
+
+    def counted(self, *args, **kwargs):
+        self.dataloader = None
+        alive.append(len(workers()))
+        create(self, *args, **kwargs)
+    monkeypatch.setattr(PipelineDataLoader, '_create_dataloader', counted)
+    next(loader) if how == 'epoch' else loader.resume_epoch_only(5)
+    assert alive == [0]
+
+
 class Spoils(Model):
     """A model that works on the tensors it is given."""
 
@@ -259,6 +293,20 @@ def test_the_batch_a_nan_check_calls_the_latest_is_the_one_that_trains():
     for size in (3, 4, 5):
         next(loader)
         assert check.batches[-1] == [f'latents (4, {size}) torch.float32']
+
+
+def test_a_nan_check_on_the_last_stage_knows_the_batch_too(monkeypatch):
+    from utils.nan_check import NanCheck
+    stages, checks, loaders = LaterStages(monkeypatch), [], []
+    for stage, data in enumerate((Batches, Unread)):
+        model, layers = Model(), torch.nn.Module()
+        layers.forward_funcs = []
+        checks.append(NanCheck(layers, model, stage))
+        loaders.append(PipelineDataLoader(data(), stages.engine(stage), 1, model, num_dataloader_workers=0))
+    for size in (3, 4, 5):
+        next(loaders[0]), next(loaders[1])
+        assert checks[1].batches[-1] == [f'latents (4, {size}) torch.float32']
+    assert checks[1].batches == checks[0].batches and checks[1].names == checks[0].names
 
 
 def on_gpu(monkeypatch, spare, accumulation, model=None, **kwargs):

@@ -141,6 +141,7 @@ def set_config_defaults(config):
         config['reentrant_activation_checkpointing'] = True
     config.setdefault('warmup_steps', 0)
     utils.saver.check_retention_settings(config)
+    utils.saver.check_local_folder(config)
     if not isinstance(config.setdefault('save_on_sigterm', True), bool):
         raise ValueError(f'save_on_sigterm must be true or false, got {config["save_on_sigterm"]!r}')
     if 'save_dtype' in config:

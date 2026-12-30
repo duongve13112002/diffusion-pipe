@@ -4,7 +4,7 @@ its dropped caption."""
 import torch
 
 from utils.common import warn_ignored
-from utils.dataset import PipelineDataLoader
+from utils.dataset import PipelineDataLoader, _handed_over
 from utils.step_timing import phase
 from utils.text_encoding import CONTROL_FILE_KEY, IS_VIDEO_KEY, _batched
 
@@ -62,7 +62,8 @@ class RowLoader(PipelineDataLoader):
 
     def _pull_batches_from_dataloader(self):
         keeps_references = getattr(self.model, 'keeps_references_on_caption_dropout', False)
-        for batch in self._batches():
+        batches = self._batches()
+        while (batch := next(batches, None)) is not None:
             index = self.num_batches_pulled
             size = tuple(int(n) for n in self.dataset.batch_size_bucket(index)[-3:])
             files = batch.pop(FILES_KEY)
@@ -88,8 +89,10 @@ class RowLoader(PipelineDataLoader):
                 batch['mask'] = None
             batch.setdefault('mask', None)
             self.num_batches_pulled += 1
-            yield None, self._item({'batch': batch, 'null': {**batch, **empty}, 'size': size, 'references': files,
-                                    'names': names, 'edits': self.dataset.batch_kind(index) == 'reference'})
+            item = [self._item({'batch': batch, 'null': {**batch, **empty}, 'size': size, 'references': files, 'names': names,
+                                'edits': self.dataset.batch_kind(index) == 'reference'})]
+            batch = empty = None
+            yield None, _handed_over(item)
 
     def _prepare(self, item):
         # The run makes its own noise levels and labels from the item.
@@ -110,7 +113,7 @@ class RowLoader(PipelineDataLoader):
     def mark(self):
         """The rows of a step (a rollout) are about to be pulled. Until release() a checkpoint resumes from here, with the same
         rows."""
-        # Nothing is pulled ahead right after a load, which state_dict() would take for granted.
+        # Right after a load it is what was loaded: a checkpoint of another number of GPUs has another epoch length.
         self._marked, self._loaded = self._loaded or super().state_dict(), None
 
     def hold(self):

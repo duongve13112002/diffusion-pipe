@@ -230,6 +230,7 @@ def test_the_last_stage_is_sent_rows_of_the_cpu(monkeypatch):
     for encoder in (text, pixels):
         encoder.loaded, encoder.relay = True, ('send', 1)
         monkeypatch.setattr(encoder, '_send', sent.append)
+    text.uncond_relayed = True
     with FakeGPU():
         kept = text({'caption': ['a', 'bb'], IS_VIDEO_KEY: [False] * 2, CONTROL_FILE_KEY: [None] * 2}, device=DEVICE)['embeds']
         latents = pixels({PIXELS_KEY: torch.ones(1, 3, 4, 4, dtype=torch.uint8), 'mask': None}, device=DEVICE)['latents']

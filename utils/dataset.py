@@ -5917,6 +5917,14 @@ def _copied(value):
     return value, 0
 
 
+def _handed_over(read):
+    """The first of a list, which is then empty. A generator that waits in its yield holds on to its own variables, and what is
+    encoded on the fly is added to the batch: it would stay on the GPU through the whole step."""
+    batch = read[0]
+    read.clear()
+    return batch
+
+
 class _Reader(torch.utils.data.Dataset):
     """What the DataLoader reads: (batch, the seconds it took, the bytes that came from the caches)."""
 
@@ -6039,6 +6047,7 @@ class PipelineDataLoader:
         self.epoch = epoch
         self._set_dataset_epoch()
         if self.recreate_dataloader:
+            self.data = ()
             self._create_dataloader()
             self.recreate_dataloader = False
             self.data = self._pull_batches_from_dataloader()
@@ -6065,6 +6074,8 @@ class PipelineDataLoader:
             # Before the DataLoader is rebuilt, so a rebuild triggered here picks up the new
             # epoch's tail rather than the previous one's.
             self._set_dataset_epoch()
+            # Lets go of the workers of the old DataLoader before those of a new one start.
+            self.data = ()
             if self.recreate_dataloader:
                 self._create_dataloader()
                 self.recreate_dataloader = False
@@ -6112,17 +6123,17 @@ class PipelineDataLoader:
                 read = next(batches, None)
             if read is None:
                 return
-            batch, seconds, size = read
-            read = None
-            batch_read(seconds, size, self.num_dataloader_workers)
-            yield batch
+            batch_read(*read[1:], self.num_dataloader_workers)
+            yield _handed_over(read)
 
     def _pull_batches_from_dataloader(self):
         both_kinds = getattr(self.dataset, 'has_both_kinds', lambda: False)()
-        for batch in self._batches():
+        batches = self._batches()
+        while (read := next(batches, None)) is not None:
             kind = self.dataset.batch_kind(self.num_batches_pulled) if both_kinds else None
             self.num_batches_pulled += 1
-            yield kind, batch
+            read = [read]
+            yield kind, _handed_over(read)
 
     def _prepare(self, batch):
         """The micro batches of a batch of the dataset."""
@@ -6137,13 +6148,15 @@ class PipelineDataLoader:
         device = self.device if self.waiting is None else self.waiting.place(pictures)
         try:
             features, label = self._make_inputs(batch, training, device)
+            micro_batches = self._micro_batches(features, label)
+            if self.waiting is not None:
+                micro_batches = self.waiting.settle(pictures, micro_batches, device)
         except Exception as error:  # noqa: BLE001
             self._tell_last_stage(error)
             raise
         if self.sends:
             self._send_label(label)
-        micro_batches = self._micro_batches(features, label)
-        return micro_batches if self.waiting is None else self.waiting.settle(pictures, micro_batches, device)
+        return micro_batches
 
     def _make_inputs(self, batch, training, device):
         """(features, label) of a batch, the teacher's output at the end of the label."""
@@ -6188,7 +6201,9 @@ class PipelineDataLoader:
     def _send_label(self, label):
         """The label is made of what the first stage has drawn, and the last one, which reads it for the loss, has not even
         seen the batch: the sizes first, then each tensor."""
-        self._send_objects([None if t is None else (tuple(t.shape), t.dtype) for t in label])
+        check = getattr(self.model, 'nan_check', None)
+        self._send_objects(([None if t is None else (tuple(t.shape), t.dtype) for t in label],
+                            None if check is None else check.latest_batch()))
         with phase('other_gpus'):
             for t in label:
                 if t is not None and t.numel():
@@ -6198,12 +6213,15 @@ class PipelineDataLoader:
     def _receive_label(self):
         source = self.model_engine.grid.stage_to_global(0)
         with phase('other_gpus'):
-            sizes = [None]
-            torch.distributed.recv_object_list(sizes, source, device=_object_device())
-            if isinstance(sizes[0], str):
-                raise RuntimeError(f'The first pipeline stage could not make this batch: {sizes[0]}')
+            received = [None]
+            torch.distributed.recv_object_list(received, source, device=_object_device())
+            if isinstance(received[0], str):
+                raise RuntimeError(f'The first pipeline stage could not make this batch: {received[0]}')
+            sizes, described = received[0]
+            if (check := getattr(self.model, 'nan_check', None)) is not None:
+                check.add_batch(*described)
             label = []
-            for size in sizes[0]:
+            for size in sizes:
                 t = None if size is None else torch.empty(size[0], dtype=size[1], device=_broadcast_device())
                 if t is not None and t.numel():
                     dist.recv(t, source)
@@ -6285,6 +6303,7 @@ class PipelineDataLoader:
         # before the DataLoader is built or the first epoch after a resume walks a different
         # tail than the run that was interrupted.
         self._set_dataset_epoch()
+        self.data = ()
         self._create_dataloader(skip_first_n_batches=self.num_batches_pulled)
         self.data = self._pull_batches_from_dataloader()
         # Recreate the dataloader after the first pass so that it won't skip

@@ -116,6 +116,9 @@ checkpoint_every_n_minutes = 120
 # Another number for the saved models (epoch<N>/ and step<N>/, with their ema/) than for the resume checkpoints: an integer,
 # or 'all' to delete none. Unset, keep_last_n_checkpoints counts them too.
 #keep_last_n_models = 5
+# With pipeline_stages > 1: a folder on a disk of the node, over which the stages hand their weights to the first one at every
+# save, instead of over output_dir. For a slow volume and a large model; it needs free space for the whole model.
+#local_save_folder = '/scratch'
 # On top of those, the saves whose step (or epoch) is a multiple of this are never deleted.
 #keep_model_every_n_steps = 10000
 #keep_model_every_n_epochs = 10

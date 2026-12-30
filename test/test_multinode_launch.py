@@ -733,20 +733,28 @@ def _export_worker(rank, init_file, out_dir, case):
     torch_dist.init_process_group('gloo', init_method=f'file://{init_file}', rank=rank, world_size=3)
     saver_util.is_main_process = lambda: rank == 0
     out_dir = Path(out_dir)
-    run = out_dir / 'run'
     # Ranks 0 and 1 are the two stages of the first copy, and rank 2 is the first stage of another.
     grid = types.SimpleNamespace(get_data_parallel_rank=lambda: rank // 2, get_pipe_parallel_rank=lambda: rank % 2)
     weight = torch.nn.Parameter(torch.full((3,), float(rank)))
     weight.original_name = f'w{rank}'
-    module = types.SimpleNamespace(parameters=lambda: [weight])
-    volume, written = saver_util.torch_save_atomic, []
+    # A stage may have no weight that is saved: an adapter with exclude_modules.
+    module = types.SimpleNamespace(parameters=lambda: [] if 'empty' in case and rank == 1 else [weight])
+    volume, save, written = saver_util.torch_save_atomic, torch.save, []
     saver_util.torch_save_atomic = lambda obj, path: written.append(path.name) or volume(obj, path)
-    saver_util.in_memory = lambda path: case == 'in memory'
+    config = {'local_save_folder': str(out_dir / 'disk')}
+    if case == 'not asked for':
+        config = {}
     if case == 'no room':
-        saver_util.shutil.disk_usage = lambda path: types.SimpleNamespace(free=(1 << 30) + 24)
-    if case == 'two nodes' and rank == 1:
-        # A folder of the same name, which a run that was killed left on this node.
-        saver_util.local_folder = lambda root: out_dir / 'other node'
+        saver_util.shutil.disk_usage = lambda path: types.SimpleNamespace(free=(1 << 30) + 1)
+    if case == 'full while it writes':
+        def full(obj, file, **kwargs):
+            if str(file).startswith(str(out_dir / 'disk')):
+                Path(file).write_bytes(b'half of it')
+                raise OSError(28, 'No space left on device')
+            save(obj, file, **kwargs)
+        torch.save = full
+    if 'two nodes' in case and rank == 1:
+        config = {'local_save_folder': str(out_dir / 'disk of the other node')}
 
     class Exporter:
         def save_model(self, folder, weights):
@@ -755,8 +763,8 @@ def _export_worker(rank, init_file, out_dir, case):
                 w += 10
             torch.save(weights, folder / 'model.pt')
     torch_dist.barrier()
-    saver = saver_util.Saver(types.SimpleNamespace(config=str(out_dir / 'train.toml')), {}, False, run, Exporter(), None,
-                             types.SimpleNamespace(grid=grid, num_stages=2), module)
+    saver = saver_util.Saver(types.SimpleNamespace(config=str(out_dir / 'train.toml')), config, False, out_dir / 'run', Exporter(),
+                             None, types.SimpleNamespace(grid=grid, num_stages=2), module)
     saver.save_model('step1')
     # What is exported may be converted in place; the weights that train may not.
     assert torch.equal(weight, torch.full((3,), float(rank)))
@@ -764,32 +772,33 @@ def _export_worker(rank, init_file, out_dir, case):
     torch_dist.destroy_process_group()
 
 
-@pytest.mark.parametrize('case', ['one node', 'two nodes', 'no room', 'in memory'])
-def test_the_stages_of_one_node_hand_their_weights_over_on_its_own_disk(case, tmp_path, monkeypatch):
+@pytest.mark.parametrize('case', ['one node', 'one node, empty stage', 'two nodes', 'two nodes, empty stage', 'no room',
+                                  'full while it writes', 'not asked for'])
+def test_the_stages_of_one_node_hand_their_weights_over_on_its_own_disk(case, tmp_path):
     import torch
-    monkeypatch.setenv('TMPDIR', str(tmp_path / 'tmp'))
-    for name in ('tmp', 'run', 'other node'):
+    for name in ('disk', 'run', 'disk of the other node'):
         (tmp_path / name).mkdir()
     (tmp_path / 'train.toml').write_text('')
     mp.spawn(_export_worker, args=(str(tmp_path / 'init'), str(tmp_path), case), nprocs=3)
     saved = torch.load(tmp_path / 'run' / 'step1' / 'model.pt')
-    assert {name: w.tolist() for name, w in saved.items()} == {'w0': [10.0] * 3, 'w1': [11.0] * 3}
+    assert {name: w.tolist() for name, w in saved.items()} == {
+        'w0': [10.0] * 3, **({} if 'empty' in case else {'w1': [11.0] * 3})}
     assert sorted(p.name for p in (tmp_path / 'run' / 'step1').iterdir()) == ['model.pt', 'train.toml']
     written = [json.loads((tmp_path / f'{rank}.json').read_text()) for rank in range(3)]
-    assert written == [[], [] if case == 'one node' else ['state_dict_1.bin'], []]
-    assert not list((tmp_path / 'tmp').glob('diffusion-pipe-save-*'))
+    assert written == [[], [] if 'one node' in case else ['state_dict_1.bin'], []]
+    assert not list((tmp_path / 'disk').iterdir()) and not list((tmp_path / 'disk of the other node').iterdir())
 
 
-def test_which_folders_are_in_memory(monkeypatch):
+def test_the_setting_of_the_local_save_folder(capsys):
     from utils import saver
-    mounts = 'overlay / overlay rw 0 0\ntmpfs /dev/shm tmpfs rw 0 0\n/dev/sda /dev/shm/disk ext4 rw 0 0\n'
-    monkeypatch.setattr(saver.Path, 'read_text', lambda self: mounts)
-    assert [saver.in_memory(p) for p in ('/some/tmp', '/dev/shm/x', '/dev/shm/disk/x', '/dev/shmem')] == [False, True, False, False]
-
-    def none(self):
-        raise FileNotFoundError(self)
-    monkeypatch.setattr(saver.Path, 'read_text', none)
-    assert saver.in_memory('/some/tmp')
+    saver.check_local_folder({})
+    saver.check_local_folder({'local_save_folder': '/scratch', 'pipeline_stages': 2})
+    assert not capsys.readouterr().out
+    saver.check_local_folder({'local_save_folder': '/scratch', 'pipeline_stages': 1})
+    assert 'local_save_folder is ignored' in capsys.readouterr().out
+    for value in ('scratch', 3, True):
+        with pytest.raises(ValueError, match='local_save_folder must be the full path'):
+            saver.check_local_folder({'local_save_folder': value, 'pipeline_stages': 2})
 
 
 def test_a_save_missing_a_pipeline_stage_fails_instead_of_publishing_part_of_the_model(tmp_path, monkeypatch):

@@ -445,7 +445,7 @@ class TextEncodingOnTheFly:
 def free_text_encoder_off_first_stage(text_encoder, engine):
     """For a model whose first pipeline layer runs its text encoder: the other stages were built with the
     encoder too (the model loads it before the stages exist) and never run it, so its weights go from their
-    memory. Only the weights: the tokenizer, which prepare_inputs of the first and last stage uses, stays.
+    memory. Only the weights: the tokenizer, which prepare_inputs of the first stage uses, stays.
     Returns whether anything was freed."""
     if text_encoder is None or not getattr(engine, 'is_pipe_parallel', False) or engine.is_first_stage():
         return False

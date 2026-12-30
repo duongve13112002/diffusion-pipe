@@ -297,7 +297,7 @@ class WanPipeline(BasePipeline):
 
     def free_unused_text_encoder(self, engine):
         # The T5 is read on every rank (it is part of the model), but only the first stage's layer runs it: the
-        # tokenizer, which the loader of the first and last stage uses, stays.
+        # tokenizer, which the loader of the first stage uses, stays.
         if not self.cache_text_embeddings:
             free_text_encoder_off_first_stage(self.text_encoder.model, engine)
 

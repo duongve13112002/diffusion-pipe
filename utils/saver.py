@@ -3,7 +3,6 @@ import hashlib
 import json
 import os
 import shutil
-import tempfile
 import threading
 import time
 import sys
@@ -306,22 +305,27 @@ def stage_files(tmp_dir, stages):
     return paths
 
 
-def local_folder(save_root):
-    """Where the pipeline stages of a run hand each other their weights when they are all on one node. One name for a run: what
-    a save that was killed left is found again and removed."""
+# Config: a folder on a disk of the node, over which the pipeline stages of one node hand each other the weights of a save.
+LOCAL_FOLDER_KEY = 'local_save_folder'
+
+
+def local_folder(config, save_root):
+    """The folder of this run in local_save_folder, or None. One name for a run: what a save that was killed left is found again
+    and removed."""
+    if not (folder := config.get(LOCAL_FOLDER_KEY)):
+        return None
     run = hashlib.sha256(str(Path(save_root).resolve()).encode()).hexdigest()[:16]
-    return Path(tempfile.gettempdir()) / f'diffusion-pipe-save-{run}'
+    return Path(folder) / f'diffusion-pipe-save-{run}'
 
 
-def in_memory(path):
-    """Whether a folder is on a file system that lives in the memory of the host (/proc/mounts), or that is not known."""
-    try:
-        mounts = [line.split()[1:3] for line in Path('/proc/mounts').read_text().splitlines()]
-    except OSError:
-        return True
-    path = Path(path).resolve()
-    of_path = [(len(point), kind) for point, kind in mounts if path == Path(point) or Path(point) in path.parents]
-    return not of_path or max(of_path)[1] in ('tmpfs', 'ramfs')
+def check_local_folder(config):
+    folder = config.get(LOCAL_FOLDER_KEY)
+    if folder is None:
+        return
+    if not isinstance(folder, str) or not Path(folder).is_absolute():
+        raise ValueError(f'{LOCAL_FOLDER_KEY} must be the full path of a folder on a disk of the node, got {folder!r}')
+    if config.get('pipeline_stages', 1) <= 1:
+        warn_ignored(f'{LOCAL_FOLDER_KEY} is ignored: with one pipeline stage no weights are handed over.')
 
 
 # The files the user can create in the run directory, with the exit code of a run that quits after the save: `save`,
@@ -427,7 +431,8 @@ class Saver:
         self.gathers_parameters = bool(getattr(model_engine, 'zero_optimization_partition_weights', lambda: False)())
         if is_main_process():
             remove_unpublished_saves(self.save_root)
-            shutil.rmtree(local_folder(self.save_root), ignore_errors=True)
+            if (left := local_folder(config, self.save_root)) is not None:
+                shutil.rmtree(left, ignore_errors=True)
             drop_signal_files(self.save_root)
 
     def _save(self, name, ema, collect, write):
@@ -472,16 +477,16 @@ class Saver:
         all_ok(error)
 
         stages = self.model_engine.num_stages
-        local = self._stages_share_a_folder(partial_state_dict if dp_id == 0 else {}, writer) if stages > 1 else None
-        error = None
         # The writer keeps its own part: through the volume it would go there and back.
-        if dp_id == 0 and not writer:
+        hands_over = dp_id == 0 and not writer
+        name_of_part = f'state_dict_{stage_id}.bin'
+        local = local_folder(self.config, self.save_root) if stages > 1 else None
+        if local is not None and not self._hand_over_on_the_node(local, partial_state_dict, name_of_part, hands_over, writer):
+            local = None
+        error = None
+        if hands_over and local is None:
             try:
-                name_of_part = f'state_dict_{stage_id}.bin'
-                if local is None:
-                    torch_save_atomic(partial_state_dict, tmp_dir / name_of_part)
-                else:
-                    torch.save(partial_state_dict, local / name_of_part)
+                torch_save_atomic(partial_state_dict, tmp_dir / name_of_part)
             except Exception as e:
                 error = e
         all_ok(error)
@@ -511,38 +516,48 @@ class Saver:
                 shutil.rmtree(local, ignore_errors=True)
         all_ok(error)
 
-    def _stages_share_a_folder(self, part, writer):
-        """A folder of the node for the weights every stage hands to the writer, or None where they go through the volume of the
-        run: the stages are on several nodes, or the disk of the node has no room for them. A collective."""
-        folder = local_folder(self.save_root)
-        room = 0
+    def _hand_over_on_the_node(self, folder, part, name, hands_over, writer):
+        """Write the parts of the stages into this folder of the node. False, with nothing left there, where they have to go
+        through the volume of the run: the stages are on several nodes, or the disk of the node has no room. A collective."""
+        world = torch.distributed.get_world_size()
+
+        def every(value):
+            values = [None] * world
+            torch.distributed.all_gather_object(values, value)
+            return values
+        token, room = None, 0
         if writer:
+            # Another node may have a folder of this name too, left by a run that was killed: only this one has the token.
+            token = uuid.uuid4().hex
             try:
                 shutil.rmtree(folder, ignore_errors=True)
-                folder.mkdir(mode=0o700)
-                if not in_memory(folder):
-                    room = shutil.disk_usage(folder).free
-            except OSError:
-                pass
-        # Another node may have a folder of this name too, left by a run that was killed: only this one has the token.
-        token = [uuid.uuid4().hex if writer else None]
-        if writer and room:
-            try:
-                (folder / token[0]).touch()
-            except OSError:
-                room = 0
-        tokens = [None] * torch.distributed.get_world_size()
-        torch.distributed.all_gather_object(tokens, token[0])
-        token = next(t for t in tokens if t is not None)
-        size = sum(t.numel() * t.element_size() for t in part.values() if torch.is_tensor(t))
-        answers = [None] * len(tokens)
-        torch.distributed.all_gather_object(answers, (size, not part or os.path.exists(folder / token), room))
-        sizes, sees, rooms = zip(*answers)
-        if all(sees) and max(rooms) > 1.1 * sum(sizes) + (1 << 30):
-            return folder
+                folder.mkdir(mode=0o700, parents=True)
+                (folder / token).touch()
+                room = shutil.disk_usage(folder).free
+            except OSError as e:
+                print(f'WARNING: {LOCAL_FOLDER_KEY}: {e}')
+        token = next(t for t in every(token) if t is not None)
+        size = sum(t.numel() * t.element_size() for t in part.values() if torch.is_tensor(t)) if hands_over else 0
+        sizes, sees, rooms = zip(*every((size, not hands_over or os.path.exists(folder / token), room)))
+        why = None
+        if not all(sees):
+            why = 'the pipeline stages are on several nodes, or do not share it'
+        elif max(rooms) < 1.1 * sum(sizes) + (1 << 30):
+            why = f'it has {max(rooms) / 1e9:.1f} GB free, and the weights take {sum(sizes) / 1e9:.1f} GB'
+        else:
+            error = None
+            if hands_over:
+                try:
+                    torch.save(part, folder / name)
+                except Exception as e:  # noqa: BLE001
+                    error = f'{type(e).__name__}: {e}'
+            why = next((e for e in every(error) if e is not None), None)
+        if why is None:
+            return True
         if writer:
             shutil.rmtree(folder, ignore_errors=True)
-        return None
+            warn_ignored(f'{LOCAL_FOLDER_KEY} is not used, the weights go through output_dir: {why}.')
+        return False
 
     def _read(self, p, read):
         """read(p) on the weights of `p`. With ZeRO-3 every rank gathers it (a collective, the same parameter on all
@@ -693,8 +708,8 @@ class Saver:
         wait_if_watched()
 
     def agree(self):
-        """What the ranks have to know of each other after a step, in one all_reduce: the loader's epoch (only the first and
-        the last pipeline stage read batches), and what stops or saves the run. Every rank acts on the same answer: one that saw
+        """What the ranks have to know of each other after a step, in one all_reduce: the loader's epoch (the pipeline
+        stages between the first and the last do not count it), and what stops or saves the run. Every rank acts on the same answer: one that saw
         a file or a signal alone would wait in the save's collectives while the others train on."""
         signal_file, minutes_due = 0, False
         if is_main_process():

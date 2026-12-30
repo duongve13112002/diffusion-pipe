@@ -136,11 +136,19 @@ class NanCheck:
         tokenizer = getattr(getattr(model, 'text_encoder', None), 'tokenizer', None)
 
         def prepare_inputs(inputs, *args, **kwargs):
-            # Kept per pulled batch: with gradient accumulation a step consumes several.
-            self.batches = (self.batches + [describe_batch(inputs, tokenizer)])[-4:]
-            self.names = batch_names(inputs)
+            self.add_batch(describe_batch(inputs, tokenizer), batch_names(inputs))
             return original(inputs, *args, **kwargs)
         model.prepare_inputs = prepare_inputs
+        # The dataloader of the first pipeline stage sends the last one, which sees no batch, what is known of it.
+        model.nan_check = self
+
+    def add_batch(self, lines, names):
+        # Kept per pulled batch: with gradient accumulation a step consumes several.
+        self.batches = (self.batches + [lines])[-4:]
+        self.names = names
+
+    def latest_batch(self):
+        return self.batches[-1], self.names
 
     def _fail(self, what, detail, extra=()):
         lines = [f'[nan_check] rank {self.rank}, step {self.step}: {what}', f'[nan_check]   {detail}']

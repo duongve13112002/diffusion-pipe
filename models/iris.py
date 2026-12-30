@@ -1014,7 +1014,7 @@ class IrisPipeline(BasePipeline):
         return [('text_encoder', self.text_encoder.decoder)]
 
     def free_unused_text_encoder(self, engine):
-        # The decoder only: prepare_inputs of the first and last stage tokenizes with the rest.
+        # The decoder only: prepare_inputs of the first stage tokenizes with the rest.
         if not self.cache_text_embeddings and self.text_encoder is not None:
             free_text_encoder_off_first_stage(self.text_encoder.decoder, engine)
 

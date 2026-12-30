@@ -22,8 +22,8 @@ Models supported: SDXL, Flux, LTX-Video, HunyuanVideo (t2v), Cosmos, Lumina Imag
   - Less waiting for data on slow volumes, above all with `pipeline_stages` above 1. The first stage alone reads and prepares the batches and sends the last one the label; the last stage used to read every cached batch a second time, text embeddings included, and each of the two could hold up the whole run. A cached row of more than 4 MB (the text embeddings of a single caption can be 50 MB) is read in pieces, in the threads of `cache_read_threads`; before, one row was one read. `dataloader_workers` now defaults to the number of stages, at most 4 (1 without stages, and with `cache_latents = false`). No cache is made again, checkpoints resume as before.
   - The step timing names the GPU and node that wait for data the longest, and says how long a dataloader takes to read one batch and at how many MB/s. Tensorboard has both as `time/data_slowest_gpu` and `time/read_one_batch`. See [Where the time of a step goes](#where-the-time-of-a-step-goes).
   - The first step of an epoch waits for one batch, not for two, and the dataloader workers begin with it during the step before.
-  - An evaluation reads its batches once for all its noise levels (up to 2 GB per dataset stay in host memory while it runs), not once for each. Where a dataset has several captions per picture, or drops captions, all levels of an evaluation now see the same draw.
-  - Saving a model sends the weights over the volume once, when the pipeline stages share a node with enough free disk space in its temporary directory (`TMPDIR`), or there is only one stage. It used to be three times: written by each stage, read back, written as the model.
+  - An evaluation reads its batches once for all its noise levels (up to 2 GB per GPU that reads stay in host memory while it runs), not once for each. Where a dataset has several captions per picture, or drops captions, all levels of an evaluation now see the same draw.
+  - Saving a model without pipeline stages writes the weights to the volume once; they used to go there, back, and there again. With stages, the first one no longer sends itself its part, and `local_save_folder = '/a/disk/of/the/node'` (top level, new, off by default) has the stages of one node hand over theirs on that disk.
   - A volume that is slow to say whether there is a `save` file no longer holds up every GPU. `media_decode_threads` defaults to more threads with `pipeline_stages` above 1, where few of the processes decode.
 - 2026-12-29
   - A batch of the dataloader that takes more than 60 s is reported, by every GPU that waits for one: which workers, whether the disk or volume does not answer, and what each of their threads is doing. A worker that is stuck no longer outlives a run that was stopped, which kept the memory of its GPU (Linux; a worker in state `D` can only be freed by the volume or a restart of the machine or container).
@@ -891,7 +891,10 @@ the launcher's port.
   GPU nodes.
 - `output_dir` and the dataset directories (their `cache` folders) must be on a volume that every
   node shares, such as NFS or a ReadWriteMany PVC. Training checks `output_dir` at start; pipeline
-  stages on several nodes pass saved weights to stage 0 through it.
+  stages pass saved weights to stage 0 through it. When the stages of a pipeline are on one node, `local_save_folder`
+  (top level) names a folder on a disk of the node for that, which makes a save of a large model on a slow volume
+  faster. It needs room for the model; without it, or with stages on several nodes, the weights go through `output_dir`,
+  with a warning. On Kubernetes the disk counts toward the `ephemeral-storage` limit of the pod.
 - Dataset caching runs on every node, from pools of work the nodes share: a node that finishes a
   unit takes the next one, so faster nodes and lighter units even out by themselves. First the
   metadata, one `[[directory]]` at a time (entries reading the same `path` count as one), then,
