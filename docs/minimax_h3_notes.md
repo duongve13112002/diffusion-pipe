@@ -6,6 +6,8 @@
 - CFG-augmented training (see the example TOML config). This modifies the model's output with its own unconditional prediction when fitting the target, in order to cause the model output to have built-in CFG. This preserves the guidance distillation that the model comes with. You can think of this as "baking in" as CFG value using the model's own uncond prediction during training time, even though you are still fitting the standard flow-matching target. This technique works very well and is recommended.
 - Training adapter. Ostris has a [training adapter](https://huggingface.co/ostris/minimax_h3_training_adapter/tree/main) for the model, but I haven't tested this myself.
 
+To take the distillation out on purpose, see [dedistill.md](dedistill.md).
+
 ## General notes
 The AdaLN weights are not trained with LoRA. This makes the LoRA compatible with both the full and pruned checkpoints, regardless of which one you trained with.
 

@@ -13,11 +13,16 @@ Models supported: SDXL, Flux, LTX-Video, HunyuanVideo (t2v), Cosmos, Lumina Imag
 - Seemlessly supports both image and video models in a unified way
 - Easily add new models by implementing a single subclass
 - Reinforcement learning on the model's own images ([docs/rl.md](docs/rl.md)) and distillation into few-step models ([docs/turbo.md](docs/turbo.md)), for every model
+- Taking the distillation out of a few-step or guidance-distilled model, as a training adapter or a base model ([docs/dedistill.md](docs/dedistill.md))
 - Smaller models whose blocks run several times ([docs/loop.md](docs/loop.md)), for every model but SDXL
 - Optional OPLoRA (orthogonal projection LoRA) to reduce catastrophic forgetting when training LoRAs
 
 ## Recent changes
 
+- 2026-12-31
+  - New guide: [taking the distillation out of a model](docs/dedistill.md) such as FLUX.1-schnell or Z-Image-Turbo, as a training adapter or as a base model, with two example configs in `examples/dedistill`.
+  - Fixed: a LoKr on Flux trained and then failed at its first save. It is saved, continued with `init_from_existing`, merged with `merge_adapters` and read by ComfyUI now.
+  - Fixed: `merge_adapters` could not read the adapters SD3 and AuraFlow save, for want of an `adapter_config.json`, which is saved with them now.
 - 2026-12-30
   - Less waiting for data on slow volumes, above all with `pipeline_stages` above 1. The first stage alone reads and prepares the batches and sends the last one the label; the last stage used to read every cached batch a second time, text embeddings included, and each of the two could hold up the whole run. A cached row of more than 4 MB (the text embeddings of a single caption can be 50 MB) is read in pieces, in the threads of `cache_read_threads`; before, one row was one read. `dataloader_workers` now defaults to the number of stages, at most 4 (1 without stages, and with `cache_latents = false`). No cache is made again, checkpoints resume as before.
   - The step timing names the GPU and node that wait for data the longest, and says how long a dataloader takes to read one batch and at how many MB/s. Tensorboard has both as `time/data_slowest_gpu` and `time/read_one_batch`. See [Where the time of a step goes](#where-the-time-of-a-step-goes).

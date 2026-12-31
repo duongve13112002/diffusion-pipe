@@ -1,0 +1,11 @@
+# For training_adapter.toml: pictures the distilled model made itself, with its own few steps, in many sizes, each with its
+# prompt in a .txt of the same name. For base_model.toml: real pictures as well, or only those. docs/dedistill.md.
+resolutions = [512, 1024]
+enable_ar_bucket = true
+min_ar = 0.5
+max_ar = 2.0
+num_ar_buckets = 7
+
+[[directory]]
+path = '/data/dedistill/pictures'
+num_repeats = 1

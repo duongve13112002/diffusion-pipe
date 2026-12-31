@@ -1,0 +1,63 @@
+# A training adapter: a LoRA that takes the distillation out of a model and little else (docs/dedistill.md, way A). Later LoRAs are
+# trained with it merged in, and used without it on the distilled model, which keeps its few steps.
+#   deepspeed --num_gpus=1 train.py --deepspeed --config examples/dedistill/training_adapter.toml
+output_dir = '/data/diffusion_pipe_training_runs/training_adapter'
+# Pictures Z-Image-Turbo made.
+dataset = 'examples/dedistill/dataset.toml'
+
+epochs = 15
+micro_batch_size_per_gpu = 1
+gradient_accumulation_steps = 4
+pipeline_stages = 1
+gradient_clipping = 1.0
+warmup_steps = 100
+activation_checkpointing = true
+save_dtype = 'bfloat16'
+caching_batch_size = 4
+steps_per_print = 1
+
+# CFG needs a model that knows the empty caption: for the second preview, and for using the adapter to sample with CFG.
+uncond_fraction = 0.1
+
+save_every_n_epochs = 1
+checkpoint_every_n_minutes = 120
+
+[model]
+type = 'z_image'
+diffusion_model = '/data/models/z_image/z_image_turbo_bf16.safetensors'
+vae = '/data/models/z_image/flux_vae.safetensors'
+text_encoders = [{path = '/data/models/z_image/qwen_3_4b.safetensors', type = 'lumina2'}]
+dtype = 'bfloat16'
+# Every noise level, not only those of the few steps.
+timestep_sample_method = 'uniform'
+
+[adapter]
+type = 'lora'
+rank = 16
+dtype = 'bfloat16'
+
+[optimizer]
+type = 'adamw_optimi'
+# Low on purpose: the distillation goes first, what the model knows should stay.
+lr = 1e-5
+betas = [0.9, 0.99]
+weight_decay = 0.01
+eps = 1e-8
+
+[preview]
+every_n_steps = 500
+before_first_step = true
+width = 1024
+height = 1024
+
+# As the distilled model is used. This one gets worse as the distillation goes.
+[[preview.sample]]
+prompt = 'a photo of a red fox in the snow'
+steps = 8
+cfg = 1.0
+
+# As an undistilled model is used. This one should get better.
+[[preview.sample]]
+prompt = 'a photo of a red fox in the snow'
+steps = 30
+cfg = 3.5

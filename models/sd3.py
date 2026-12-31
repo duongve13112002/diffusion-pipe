@@ -74,6 +74,8 @@ class SD3Pipeline(BasePipeline):
         return [self.text_encoder, self.text_encoder_2, self.text_encoder_3]
 
     def save_adapter(self, save_dir, peft_state_dict):
+        # merge_adapters reads it.
+        self.peft_config.save_pretrained(save_dir)
         self.save_lora_weights(save_dir, transformer_lora_layers=peft_state_dict)
 
     def save_model(self, save_dir, diffusers_sd):

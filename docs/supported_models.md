@@ -8,6 +8,7 @@ See [source snapshots and cache profiles](caption-processing.md#source-snapshots
 Every model that trains through `train.py` can also be made into a few-step model with `[turbo]` ([turbo.md](turbo.md)) and be trained on
 its own images with `[rl]` ([rl.md](rl.md)).
 With `[loop]` ([loop.md](loop.md)) every model but SDXL can be distilled into one with fewer parameters, some of whose blocks run several times.
+To take the distillation out of a distilled model (schnell, a Turbo, guidance-distilled ones), or to train LoRAs on one without breaking it: [dedistill.md](dedistill.md).
 
 | Model          | LoRA | Full Fine Tune | fp8/quantization |
 |----------------|------|----------------|------------------|
@@ -96,7 +97,9 @@ flux_shift = true
 ```
 For Flux, you can override the transformer weights by setting transformer_path to an original Black Forest Labs (BFL) format checkpoint. For example, the above config loads the model from Diffusers format FLUX.1-dev, but the transformer_path, if uncommented, loads the transformer from Flux Dev De-distill.
 
-Flux LoRAs are saved in Diffusers format.
+Flux LoRAs are saved in Diffusers format. LoKr (`type = 'lokr'`) works too, for training, continuing, merging and in ComfyUI.
+
+FLUX.1-dev and schnell are distilled models. To take that out of them, see [dedistill.md](dedistill.md).
 
 ## LTX-Video
 ```

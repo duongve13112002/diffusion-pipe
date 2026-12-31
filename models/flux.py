@@ -4,6 +4,7 @@ from functools import partial
 from pathlib import Path
 
 import diffusers
+import peft
 import torch
 from torch import nn
 import torch.nn.functional as F
@@ -289,6 +290,11 @@ class FluxPipeline(BasePipeline):
         adapter_type = self.config['adapter']['type']
         if adapter_type == 'lora':
             self.save_lora_weights(save_dir, transformer_lora_layers=peft_state_dict)
+        elif adapter_type == 'lokr':
+            # diffusers has no LoKr. ComfyUI reads these names, and merging one needs what adapter_config.json says.
+            self.peft_config.save_pretrained(save_dir)
+            sd = {'transformer.' + k: v for k, v in peft_state_dict.items()}
+            save_file(sd, save_dir / 'adapter_model.safetensors', metadata={'format': 'pt'})
         else:
             raise NotImplementedError(f'Adapter type {adapter_type} is not implemented')
 
@@ -319,11 +325,16 @@ class FluxPipeline(BasePipeline):
                 raise RuntimeError(f'Multiple safetensors files found in {adapter_path}')
             safetensors_file = safetensors_files[0]
         adapter_state_dict = load_state_dict(safetensors_file)
+        is_lokr = any('.lokr_' in k for k in adapter_state_dict)
+        if fuse and is_lokr:
+            self._fuse_lokr(adapter_state_dict, safetensors_file, fuse_weight)
+            return
         if not fuse:
             check_init_matches(self.config['adapter'], adapter_state_dict, safetensors_file)
-        if has_dora_scale(adapter_state_dict) or getattr(self, 'loop_plan', None) is not None:
-            # diffusers' load_lora_weights drops dora_scale and would load a plain LoRA, and does not find the Linears of a looped model
-            # (into which nothing is merged: merge_adapters is of the original, before it is looped).
+        continues_lokr = not fuse and (is_lokr or self.config['adapter']['type'] == 'lokr')
+        if has_dora_scale(adapter_state_dict) or continues_lokr or getattr(self, 'loop_plan', None) is not None:
+            # diffusers' load_lora_weights drops dora_scale and would load a plain LoRA, knows no LoKr, and does not find the
+            # Linears of a looped model (into which nothing is merged: merge_adapters is of the original, before it is looped).
             if fuse:
                 raise NotImplementedError(f'{safetensors_file} is a DoRA adapter, which cannot be merged into Flux (fuse_adapters or '
                                           'merge_adapters): diffusers drops its magnitude vector')
@@ -337,6 +348,20 @@ class FluxPipeline(BasePipeline):
 
         if fuse:
             self.fuse_lora(lora_scale=fuse_weight)
+
+    def _fuse_lokr(self, state_dict, file, weight):
+        folder = Path(file).parent
+        if not (folder / 'adapter_config.json').is_file():
+            raise RuntimeError(f'{file} is a LoKr adapter with no adapter_config.json beside it, which merging it needs: name the '
+                               'folder a run of this repository saved')
+        peft_config = peft.PeftConfig.from_pretrained(str(folder))
+        # get_peft_model freezes the model it wraps.
+        trainable = {p: p.requires_grad for p in self.transformer.parameters()}
+        lora_model = peft.get_peft_model(self.transformer, peft_config)
+        self.load_adapter_state_dict_into(self.transformer, state_dict, file)
+        self._merge_loaded_adapter(lora_model, peft_config, weight)
+        for p in self.transformer.parameters():
+            p.requires_grad_(trainable[p])
 
     def save_model(self, save_dir, diffusers_sd):
         diffusers_to_bfl_map = make_diffusers_to_bfl_map()

@@ -269,13 +269,15 @@ same path add up. A plain path keeps meaning weight 1, so existing configs read 
 | --- | --- | --- |
 | every ComfyUI-based model: MOSS-Image, LTX-2, MiniMax-H3 and P-H3 Image, Ideogram 4 / 4.6, Z-Image, Flux 2, Krea 2, Qwen-Image 2.1, ERNIE-Image, HunyuanVideo 1.5 | merged by ComfyUI's patcher as the model loads (LoRA, LoKr and the other formats ComfyUI reads) | a file, or a saved run folder (its `adapter_model.safetensors`) |
 | Iris, Beers | merged with PEFT as the model loads | a diffusion-pipe adapter folder, or its `adapter_model.safetensors`; Beers' dense heads move the same fraction of the way to the trained ones |
-| every other model (Flux, Chroma, SDXL, SD3, HiDream, Cosmos, Lumina, Wan, ...) | merged right after the model loads (before `[adapter]` and `[fp8_training]`): PEFT on the transformer, `fuse_lora` for Flux and SDXL | a diffusion-pipe adapter folder, or its `adapter_model.safetensors` (SDXL and Flux: a kohya or diffusers LoRA file, which may sit in a folder with other LoRAs) |
+| every other model (Flux, Chroma, SDXL, SD3, HiDream, Cosmos, Lumina, Wan, ...) | merged right after the model loads (before `[adapter]` and `[fp8_training]`): PEFT on the transformer, `fuse_lora` for Flux and SDXL (PEFT for a LoKr of Flux) | a diffusion-pipe adapter folder, or its `adapter_model.safetensors` (SDXL and Flux: a kohya or diffusers LoRA file, which may sit in a folder with other LoRAs; a LoKr of Flux needs the `adapter_config.json` beside it) |
 
 - Every adapter type a run trains merges: LoRA, LoKr, DoRA and OPLoRA (saved as a LoRA). A weight scales the change the
   adapter makes to the weights: for LoRA and LoKr that is the adapter's scale, for DoRA, which rescales each weight by a
   trained magnitude, it is `base + weight * (merged - base)` (ComfyUI does the same). Two DoRA merges therefore do not
-  add up the way two LoRA merges do. Flux and SDXL (diffusers `fuse_lora`) read LoRA files only and refuse a DoRA one,
-  as diffusers drops its magnitude vector.
+  add up the way two LoRA merges do. Flux and SDXL (diffusers `fuse_lora`) refuse a DoRA one,
+  as diffusers drops its magnitude vector; SDXL has no LoKr.
+- SD3 and AuraFlow adapters saved before 2026-12-31 have no `adapter_config.json`, which merging needs: train on or save them once more
+  with `init_from_existing`, or copy the file from a new run with the same `[adapter]` table.
 - A float8 `transformer_dtype` merges too: each float8 layer is merged at 32 bit and rounded back to float8 (the same
   rounding as casting a checkpoint merged beforehand); for DoRA and for Flux and SDXL the whole denoiser is held at 32
   bit while it merges, so the host needs that memory for a moment. A quantized denoiser (int8, 4-bit) is refused.

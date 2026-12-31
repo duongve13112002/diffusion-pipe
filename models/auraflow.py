@@ -90,6 +90,8 @@ class AuraFlowPipeline(BasePipeline):
         return True
 
     def save_adapter(self, save_dir, peft_state_dict):
+        # merge_adapters reads it.
+        self.peft_config.save_pretrained(save_dir)
         self.save_lora_weights(save_dir, transformer_lora_layers=peft_state_dict)
 
     def load_vae(self, dtype):
