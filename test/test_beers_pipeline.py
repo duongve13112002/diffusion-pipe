@@ -13,6 +13,7 @@ from models import beers
 from models import beers_data as bd
 from models import beers_modeling as bm
 from models import beers_sequence as bs
+from models.beers_layers import ExactCrossEntropy, chunked_cross_entropy
 from test import beers_fixtures as fx
 
 
@@ -149,6 +150,39 @@ def test_text_loss_chunks_do_not_change_it(ckpt, monkeypatch):
         values.append((float(loss), pipe.transformer.lm.embed_tokens.weight.grad.clone()))
     assert values[0][0] == pytest.approx(values[1][0], rel=1e-5)
     torch.testing.assert_close(values[0][1], values[1][1], rtol=1e-4, atol=1e-6)
+
+
+def _loss_and_gradient(loss, logits):
+    logits = logits.clone().requires_grad_()
+    value = loss(logits)
+    value.backward()
+    return value.detach(), logits.grad
+
+
+def test_the_text_loss_is_the_cross_entropy():
+    torch.manual_seed(0)
+    logits = torch.randn(40, 30, dtype=torch.float64) * 4
+    labels = torch.randint(0, 30, (40,))
+    logits[:5] = 0
+    logits[torch.arange(5, 15), labels[5:15]] += 15
+    logits[torch.arange(15, 25), labels[15:25]] -= 60
+    ours = _loss_and_gradient(lambda z: 3 * ExactCrossEntropy.apply(z, labels), logits)
+    torchs = _loss_and_gradient(lambda z: 3 * torch.nn.functional.cross_entropy(z, labels, reduction='sum'), logits)
+    torch.testing.assert_close(ours, torchs, rtol=1e-12, atol=1e-12)
+    few = logits[:30:3].clone().requires_grad_()
+    assert torch.autograd.gradcheck(lambda z: ExactCrossEntropy.apply(z, labels[:30:3]), few)
+
+
+@pytest.mark.parametrize('chunk', [2048, 1])
+def test_a_sure_answer_keeps_its_gradient_in_the_text_loss(chunk):
+    """Labels 18 ahead: F.cross_entropy gives a loss of 0 and no gradient for the label in float32."""
+    logits = torch.tensor([[9.0, -9.0, -9.0], [-9.0, -9.0, 9.0]])
+    labels = torch.tensor([0, 2])
+    assert torch.nn.functional.cross_entropy(logits, labels) == 0
+    exact = _loss_and_gradient(lambda z: torch.nn.functional.cross_entropy(z, labels, reduction='sum'), logits.double())
+    value, grad = _loss_and_gradient(lambda z: chunked_cross_entropy(z, torch.eye(3), labels, chunk), logits)
+    torch.testing.assert_close((value, grad), (exact[0].float(), exact[1].float()), rtol=1e-5, atol=0)
+    assert (grad.sum(1).abs() < 1e-6 * grad.abs().sum(1)).all()
 
 
 def test_a_stage_without_pixels_still_builds_the_label(ckpt, monkeypatch):

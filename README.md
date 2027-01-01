@@ -19,6 +19,8 @@ Models supported: SDXL, Flux, LTX-Video, HunyuanVideo (t2v), Cosmos, Lumina Imag
 
 ## Recent changes
 
+- 2027-01-01
+  - Beers: the text loss keeps the gradient of an answer the model is already sure of, which rounding used to set to 0 ([A Fix for Softmax and Cross-Entropy](https://arxiv.org/abs/2610.31642)). The loss is the same otherwise, there is no setting for it, and checkpoints resume as before.
 - 2026-12-31
   - New guide: [taking the distillation out of a model](docs/dedistill.md) such as FLUX.1-schnell or Z-Image-Turbo, as a training adapter or as a base model, with two example configs in `examples/dedistill`.
   - Fixed: a LoKr on Flux trained and then failed at its first save. It is saved, continued with `init_from_existing`, merged with `merge_adapters` and read by ComfyUI now.

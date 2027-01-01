@@ -9,6 +9,7 @@ the two time conditionings of the heads, and the text-loss labels.
 
 import torch
 from torch import nn
+from torch.autograd.function import once_differentiable
 from torch.utils.checkpoint import checkpoint
 
 from models.base import make_contiguous
@@ -132,8 +133,34 @@ class DecoderLayer(nn.Module):
         return make_contiguous(x, position, mask, *rest)
 
 
+class ExactCrossEntropy(torch.autograd.Function):
+    """Sum of the cross entropies of `logits` [M, V] against `labels` [M] (no ignored labels), the same loss as
+    F.cross_entropy. That one computes log(1 + s), s the other tokens' share against the label's: once s is below the
+    rounding of 1 (a label about 17 ahead in float32) the loss and the label's gradient are 0 while the other tokens are
+    still pushed down. Here s is summed without the 1 (arXiv 2610.31642). Keeps one tensor of the logits' size for
+    backward, as F.cross_entropy does."""
+
+    @staticmethod
+    def forward(ctx, logits, labels):
+        labels = labels[:, None]
+        others = logits - logits.gather(1, labels)
+        # Above 0 where another token is ahead of the label.
+        ahead = others.amax(1, keepdim=True)
+        others.sub_(ahead).exp_().scatter_(1, labels, 0)
+        share = others.sum(1, keepdim=True)
+        ctx.save_for_backward(others, share, ahead, labels)
+        return (ahead + torch.log1p(share + torch.expm1(-ahead))).sum()
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad):
+        others, share, ahead, labels = ctx.saved_tensors
+        scale = grad / (share + torch.exp(-ahead))
+        return (others * scale).scatter_(1, labels, -share * scale), None
+
+
 def cross_entropy_sum(hidden, weight, labels):
-    return nn.functional.cross_entropy(nn.functional.linear(hidden, weight).float(), labels, reduction='sum')
+    return ExactCrossEntropy.apply(nn.functional.linear(hidden, weight).float(), labels)
 
 
 def chunked_cross_entropy(hidden, weight, labels, chunk):
